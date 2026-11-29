@@ -28,6 +28,7 @@
 
 pub mod base64_text;
 pub mod bson;
+pub mod cbor;
 pub mod java;
 pub mod jwt;
 pub mod php;

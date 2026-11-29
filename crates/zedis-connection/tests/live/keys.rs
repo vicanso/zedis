@@ -1091,10 +1091,25 @@ pub(super) async fn check_batch_ttl_conditions(id: &str) {
         .await
         .expect("persist");
     let applied = client
-        .set_ttl_keys_scattered(keys, None, None)
+        .set_ttl_keys_scattered(keys.clone(), None, None)
         .await
         .expect("persist batch");
     assert_eq!(applied, [true, false], "PERSIST only changes the volatile key");
+
+    // Jittered range with NX only sets TTL on the permanent key within [300, 600].
+    let outcomes = client
+        .set_ttl_keys_target_scattered(
+            keys.clone(),
+            zedis_connection::TtlTarget::Seconds { min: 300, max: 600 },
+            Some(ExpireCondition::Nx),
+        )
+        .await
+        .expect("jitter nx");
+    assert_eq!(outcomes[0], None);
+    let assigned = outcomes[1].expect("permanent key should receive a sampled TTL");
+    assert!((300..=600).contains(&assigned), "sampled TTL out of bounds: {assigned}");
+    let ttl_perm: i64 = cmd("TTL").arg(&permanent).query_async(&mut c).await.expect("ttl perm");
+    assert!((295..=600).contains(&ttl_perm), "server TTL mismatch: {ttl_perm}");
 
     cmd("DEL")
         .arg(&volatile)

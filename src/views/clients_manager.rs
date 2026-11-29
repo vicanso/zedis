@@ -12,29 +12,34 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/// Redis Client Management viewer.
+///
+/// Displays a sortable table of connected clients fetched via `CLIENT LIST`
+/// along with `By IP` and `By user` aggregation views, buffer anomaly
+/// highlights (`qbuf` / `omem` / `tot-mem`), and `CLIENT KILL` / `CLIENT PAUSE`.
+mod aggregate;
+mod model;
+mod table;
+
 use crate::assets::CustomIconName;
 use crate::connection::{
     Capability, PauseMode, RedisServer, ServerDb, client_kill_by, client_kill_id, client_list, client_pause,
     client_unpause, floors,
 };
 use crate::error::Error;
-use crate::helpers::channel;
-use crate::helpers::format_duration_units;
-/// Redis Client Management viewer.
-///
-/// Displays a sortable table of connected clients fetched via `CLIENT LIST`.
-/// Supports sorting by IP, connected time, and idle time, and allows
-/// killing individual client connections via `CLIENT KILL ID`.
+use crate::helpers::{channel, format_duration_units};
 use crate::states::{
     ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, back_to_editor_tooltip, content_area_width,
     dialog_button_props, escalate_dangerous_body, i18n_clients_manager, i18n_common,
 };
 use crate::views::{KillFilterSupport, ZedisClientKillFilterDialog, ZedisClientPauseDialog, unavailable_chip};
-use gpui::{App, ClickEvent, Edges, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
-use gpui_kit::component::button::ButtonVariants;
+use aggregate::build_agg_table;
+use gpui::{App, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, IndexPath, Sizable, StyledExt, WindowExt,
-    button::Button,
+    ActiveTheme, Disableable, Icon, IconName, IndexPath, Selectable, Sizable, StyledExt, WindowExt,
+    alert::Alert,
+    button::{Button, ButtonGroup, ButtonVariants},
+    empty::{Empty, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
@@ -43,532 +48,18 @@ use gpui_kit::component::{
     tooltip::Tooltip,
     v_flex,
 };
+use model::*;
 use rust_i18n::t;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
+use table::*;
 use tracing::error;
-use zedis_ui::{
-    CellRenderer, CellStyle, CellStyleProvider, RowPredicate, TextColumn, ZedisDialog, ZedisTextTable, fitted_table,
-    panel_header,
-};
+use zedis_ui::{ZedisDialog, ZedisTextTable, fitted_table, panel_header};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
-
-/// Callback type for killing a client: (id, addr, node).
-type KillCallback = Arc<dyn Fn(SharedString, SharedString, RedisServer) + Send + Sync + 'static>;
-
-/// A single parsed client from `CLIENT LIST` output.
-#[derive(Clone, Debug)]
-struct ClientRow {
-    id: SharedString,
-    addr: SharedString,
-    name: SharedString,
-    /// ACL user (`user=`, Redis 6+); empty before that.
-    user: SharedString,
-    /// Connection age in seconds.
-    age: u64,
-    age_display: SharedString,
-    /// Idle time in seconds.
-    idle: u64,
-    idle_display: SharedString,
-    db: SharedString,
-    flags: SharedString,
-    command: SharedString,
-    /// `lib-name lib-ver` as the client announced with `CLIENT SETINFO`
-    /// (Redis 7.2+); empty for clients that never did.
-    lib: SharedString,
-    /// Query buffer bytes (`qbuf=`): a large one means a command is still
-    /// being received — or a client that never finishes one.
-    qbuf: u64,
-    qbuf_display: SharedString,
-    /// Total memory the connection holds (`tot-mem=`, Redis 7.0+): buffers,
-    /// pub/sub state, the `MULTI` queue — what `maxmemory-clients` counts.
-    tot_mem: u64,
-    tot_mem_display: SharedString,
-    /// The node this client is connected to (for targeted CLIENT KILL).
-    node: RedisServer,
-}
-
-/// Bytes as the table shows them; `0` stays a bare zero.
-fn format_bytes(bytes: u64) -> SharedString {
-    if bytes == 0 {
-        return "0".into();
-    }
-    humansize::format_size(bytes, humansize::FormatSizeOptions::default().decimal_places(1)).into()
-}
-
-/// Parses the raw `CLIENT LIST` output (one line per client) into rows.
-fn parse_client_list(raw: &str, node: &RedisServer) -> Vec<ClientRow> {
-    raw.lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| {
-            let mut id = String::new();
-            let mut addr = String::new();
-            let mut name = String::new();
-            let mut user = String::new();
-            let mut age: u64 = 0;
-            let mut idle: u64 = 0;
-            let mut db = String::new();
-            let mut flags = String::new();
-            let mut command = String::new();
-            let mut lib_name = String::new();
-            let mut lib_ver = String::new();
-            let mut qbuf: u64 = 0;
-            let mut tot_mem: u64 = 0;
-
-            for part in line.split_whitespace() {
-                if let Some((key, value)) = part.split_once('=') {
-                    match key {
-                        "id" => id = value.to_string(),
-                        "addr" => addr = value.to_string(),
-                        "name" => name = value.to_string(),
-                        "user" => user = value.to_string(),
-                        "age" => age = value.parse().unwrap_or(0),
-                        "idle" => idle = value.parse().unwrap_or(0),
-                        "db" => db = value.to_string(),
-                        "flags" => flags = value.to_string(),
-                        "cmd" => command = value.to_string(),
-                        "lib-name" => lib_name = value.to_string(),
-                        "lib-ver" => lib_ver = value.to_string(),
-                        "qbuf" => qbuf = value.parse().unwrap_or(0),
-                        "tot-mem" => tot_mem = value.parse().unwrap_or(0),
-                        _ => {}
-                    }
-                }
-            }
-
-            if id.is_empty() {
-                return None;
-            }
-
-            let lib = format!("{lib_name} {lib_ver}").trim().to_string();
-            Some(ClientRow {
-                id: id.into(),
-                addr: addr.into(),
-                name: name.into(),
-                user: user.into(),
-                age,
-                age_display: format_duration_units(Duration::from_secs(age)).into(),
-                idle,
-                idle_display: format_duration_units(Duration::from_secs(idle)).into(),
-                db: db.into(),
-                flags: flags.into(),
-                command: command.into(),
-                lib: lib.into(),
-                qbuf,
-                qbuf_display: format_bytes(qbuf),
-                tot_mem,
-                tot_mem_display: format_bytes(tot_mem),
-                node: node.clone(),
-            })
-        })
-        .collect()
-}
-
-/// One entry of the client-type filter. `flag` is the letter `CLIENT LIST`
-/// reports in its `flags=` field, so filtering is a plain `contains`:
-/// `N` normal · `S` replica · `M` master · `O` monitor · `P` pub/sub ·
-/// `b` blocked. `None` is the unfiltered default.
-#[derive(Clone, Debug)]
-struct FlagOption {
-    label: SharedString,
-    flag: Option<char>,
-}
-
-impl SelectItem for FlagOption {
-    type Value = Option<char>;
-    fn title(&self) -> SharedString {
-        self.label.clone()
-    }
-    fn value(&self) -> &Self::Value {
-        &self.flag
-    }
-}
-
-/// The filter's entries, in menu order. `i18n` labels are resolved by the caller.
-const FLAG_FILTERS: [(&str, Option<char>); 7] = [
-    ("flag_all", None),
-    ("flag_normal", Some('N')),
-    ("flag_replica", Some('S')),
-    ("flag_master", Some('M')),
-    ("flag_monitor", Some('O')),
-    ("flag_pubsub", Some('P')),
-    ("flag_blocked", Some('b')),
-];
-
-/// The action column holds exactly one xsmall icon button (kill), centered — so
-/// it is sized once and never flexes. 60px also lets the "Action" header sit
-/// unclipped, provided the column drops the 10px side paddings the text columns
-/// use (the button is centered, so it needs none).
-const ACTION_COLUMN_WIDTH: f32 = 80.0;
-
-/// What Redis puts in `cmd=` for a connection that has never run a command —
-/// the literal four letters, not an absent field (see `catClientInfoString`).
-const REDIS_NO_COMMAND: &str = "NULL";
-
-const COLUMN_ID: &str = "id";
-const COLUMN_ADDR: &str = "addr";
-const COLUMN_NAME: &str = "name";
-const COLUMN_USER: &str = "user";
-const COLUMN_AGE: &str = "age";
-const COLUMN_IDLE: &str = "idle";
-const COLUMN_DB: &str = "db";
-const COLUMN_FLAGS: &str = "flags";
-const COLUMN_CMD: &str = "cmd";
-const COLUMN_LIB: &str = "lib";
-const COLUMN_QBUF: &str = "qbuf";
-const COLUMN_TOT_MEM: &str = "tot_mem";
-const COLUMN_ACTION: &str = "action";
-
-const CLIENT_COLUMNS: [&str; 12] = [
-    COLUMN_ID,
-    COLUMN_ADDR,
-    COLUMN_NAME,
-    COLUMN_USER,
-    COLUMN_AGE,
-    COLUMN_IDLE,
-    COLUMN_DB,
-    COLUMN_FLAGS,
-    COLUMN_CMD,
-    COLUMN_LIB,
-    COLUMN_QBUF,
-    COLUMN_TOT_MEM,
-];
-const ID_COLUMN: usize = 0;
-const ADDR_COLUMN: usize = 1;
-const FLAGS_COLUMN: usize = 7;
-const CMD_COLUMN: usize = 8;
-/// The kill-button column, present only when `CLIENT KILL` is usable.
-const ACTION_COLUMN: usize = 12;
-/// Payload cells behind the humanised columns — raw seconds and bytes —
-/// for sorting and the `>=` filters. Always present, so the indexes hold
-/// whether or not the action column is shown.
-const CELL_AGE: usize = 13;
-const CELL_IDLE: usize = 14;
-const CELL_QBUF: usize = 15;
-const CELL_TOT_MEM: usize = 16;
-/// The node the row was listed from, as `host:port` — the key the kill
-/// button and the batch kill find that node by. A client id alone is not:
-/// every node numbers its own clients, so on a cluster the same id is a
-/// different connection on each master.
-const CELL_NODE: usize = 17;
-
-/// The key a listed node is found by in [`KillContext::nodes`].
-fn node_key(node: &RedisServer) -> String {
-    format!("{}:{}", node.host, node.port)
-}
-
-/// A row the batch kill reaches — not a replica link, listed from a known
-/// node — as its client id and that node.
-fn killable_target<'a>(
-    cells: &'a [SharedString],
-    nodes: &'a HashMap<String, RedisServer>,
-) -> Option<(&'a SharedString, &'a RedisServer)> {
-    if cells.get(FLAGS_COLUMN).is_some_and(|flags| is_replica_link(flags)) {
-        return None;
-    }
-    Some((cells.get(ID_COLUMN)?, nodes.get(cells.get(CELL_NODE)?.as_ref())?))
-}
-
-impl ClientRow {
-    fn cells(&self) -> Vec<SharedString> {
-        vec![
-            self.id.clone(),
-            self.addr.clone(),
-            self.name.clone(),
-            self.user.clone(),
-            self.age_display.clone(),
-            self.idle_display.clone(),
-            self.db.clone(),
-            self.flags.clone(),
-            self.command.clone(),
-            self.lib.clone(),
-            self.qbuf_display.clone(),
-            self.tot_mem_display.clone(),
-            SharedString::default(),
-            self.age.to_string().into(),
-            self.idle.to_string().into(),
-            self.qbuf.to_string().into(),
-            self.tot_mem.to_string().into(),
-            node_key(&self.node).into(),
-        ]
-    }
-}
-
-/// A replica link (`S`) or the master's link on a replica (`M`): never a
-/// kill target.
-fn is_replica_link(flags: &str) -> bool {
-    flags.contains('S') || flags.contains('M')
-}
-
-/// What the per-row kill button needs beyond the row: whether kills are
-/// allowed at all, the server (for the PROD-escalated wording), the
-/// callback, and the nodes the rows were listed from, by [`node_key`] (the
-/// row's [`CELL_NODE`]). Shared between
-/// the view, which refreshes it with every `CLIENT LIST`, and the table's
-/// cell renderer.
-#[derive(Default)]
-struct KillContext {
-    readonly: bool,
-    server_id: String,
-    callback: Option<KillCallback>,
-    nodes: HashMap<String, RedisServer>,
-}
-
-/// The question before a kill. A disconnected client is not given back its
-/// connection, so this is the destructive shape: Kill is the danger button
-/// and Return answers Cancel.
-fn confirm_kill(
-    title: impl Into<SharedString>,
-    prompt: impl Into<SharedString>,
-    on_ok: impl Fn(&ClickEvent, &mut Window, &mut App) -> bool + 'static,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    ZedisDialog::new_alert(title, prompt)
-        .danger()
-        .ok_text(i18n_clients_manager(cx, "kill_filter_ok"))
-        .cancel_text(i18n_common(cx, "cancel"))
-        .on_ok(on_ok)
-        .open(window, cx);
-}
-
-/// The client grid: eight text columns plus, when the user may kill
-/// clients, an action column with the per-row button.
-fn build_table(
-    readonly: bool,
-    kill: Rc<RefCell<KillContext>>,
-    window: &mut Window,
-    cx: &mut gpui::App,
-) -> ZedisTextTable {
-    let content_width = content_area_width(window, cx);
-    let id_width = 150.;
-    // Cells are `[label ..flex_1..][copy button ..flex_none..]`, and the copy
-    // button only appears on hover — so it steals ~28px from the label's box
-    // and clips text that fitted perfectly at rest. Both widths budget for it.
-    //
-    // addr must fit the longest IPv4 form, "255.255.255.255:65535" — 21 mono
-    // chars (~176px) plus 20px of padding.
-    //
-    // name is deliberately the smallest column that still identifies the
-    // client ("zedis…" is enough to tell ours apart); most clients set no
-    // name at all, so every pixel spent here is taken from `cmd`, which is
-    // what you actually read when diagnosing. Longer names ellipsize and can
-    // be read via the copy button.
-    let name_width = 180.;
-    let addr_width = 240.;
-    // "default", the user almost every client has. A cell spends about 67px
-    // on padding and the hover copy button (see above) before any text — the
-    // 180px name column fits 13 characters — so seven need more than 120.
-    let user_width = 150.;
-    let age_width = 110.;
-    let idle_width = 110.;
-    let db_width = 90.;
-    let flags_width = 80.;
-    let lib_width = 120.;
-    let qbuf_width = 90.;
-    let tot_mem_width = 100.;
-    // CLIENT KILL is gated by the capability matrix.
-    let can_kill = Capability::KillClient.allowed(readonly);
-    let action_width = if can_kill { ACTION_COLUMN_WIDTH } else { 0. };
-    // `cmd` is the filling column: it has what the others leave, and no
-    // less than this — in a narrow window the table scrolls sideways.
-    let cmd_width = 160.;
-    let widths = [
-        id_width,
-        addr_width,
-        name_width,
-        user_width,
-        age_width,
-        idle_width,
-        db_width,
-        flags_width,
-        cmd_width,
-        lib_width,
-        qbuf_width,
-        tot_mem_width,
-    ];
-    let mut columns: Vec<TextColumn> = CLIENT_COLUMNS
-        .iter()
-        .zip(widths)
-        .map(|(&key, width)| {
-            let column = TextColumn::new(key, i18n_clients_manager(cx, key), width);
-            match key {
-                COLUMN_ID => column.sortable().numeric(),
-                COLUMN_AGE => column.sort_by_cell(CELL_AGE),
-                COLUMN_IDLE => column.sort_by_cell(CELL_IDLE),
-                COLUMN_QBUF => column.sort_by_cell(CELL_QBUF),
-                COLUMN_TOT_MEM => column.sort_by_cell(CELL_TOT_MEM),
-                COLUMN_CMD => column.sortable().fills(),
-                COLUMN_ADDR | COLUMN_USER | COLUMN_DB | COLUMN_FLAGS | COLUMN_LIB => column.sortable(),
-                _ => column,
-            }
-        })
-        .collect();
-    if can_kill {
-        // The action column's cell is a centered button and its header is a
-        // single word — the text columns' side paddings would only eat 20 of
-        // its 80px and clip the header.
-        columns.push(TextColumn::new(COLUMN_ACTION, i18n_clients_manager(cx, COLUMN_ACTION), action_width).unpadded());
-    }
-
-    // Flags column: a replica link shows as a drive, a normal client as a
-    // laptop, anything else as its letters.
-    let style: CellStyleProvider = Rc::new(|col_ix, cells, _cx| {
-        if col_ix != FLAGS_COLUMN {
-            return CellStyle::default();
-        }
-        let flags = cells.get(FLAGS_COLUMN).map(|f| f.as_ref()).unwrap_or("");
-        let icon = if flags.contains('S') {
-            Some(Icon::new(CustomIconName::HardDrive))
-        } else if flags.contains('N') {
-            Some(Icon::new(CustomIconName::Laptop))
-        } else {
-            None
-        };
-        CellStyle {
-            icon_only: icon.is_some(),
-            icon,
-            color: None,
-        }
-    });
-
-    let render: CellRenderer = Rc::new(move |row_ix, col_ix, cells, _window, cx| {
-        let cell = |ix: usize| cells.get(ix).cloned().unwrap_or_default();
-        // `cmd` is the *last command run*, and Redis writes the literal
-        // string "NULL" for a connection that has never run one. Printed
-        // as-is it reads like a command actually named NULL, so show a muted
-        // placeholder and put the meaning in a tooltip. There is nothing
-        // worth copying either, so this cell drops the copy button.
-        if col_ix == CMD_COLUMN && cell(CMD_COLUMN).as_ref() == REDIS_NO_COMMAND {
-            let tooltip = i18n_clients_manager(cx, "cmd_none_tooltip");
-            return Some(
-                h_flex()
-                    .id(("cmd-none", row_ix))
-                    .size_full()
-                    .paddings(Edges {
-                        top: px(2.),
-                        bottom: px(2.),
-                        left: px(10.),
-                        right: px(10.),
-                    })
-                    .child(Label::new("—").text_color(cx.theme().muted_foreground))
-                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-                    .into_any_element(),
-            );
-        }
-        if col_ix != ACTION_COLUMN {
-            return None;
-        }
-        // Action column: the kill button, except for replica links.
-        if is_replica_link(cell(FLAGS_COLUMN).as_ref()) {
-            return Some(div().into_any_element());
-        }
-        let client_id = cell(ID_COLUMN);
-        let client_addr = cell(ADDR_COLUMN);
-        let (kill_callback, client_node, server_id) = {
-            let ctx = kill.borrow();
-            (
-                ctx.callback.clone(),
-                ctx.nodes.get(cell(CELL_NODE).as_ref()).cloned(),
-                ctx.server_id.clone(),
-            )
-        };
-        let client_node = client_node?;
-        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
-        let title = i18n_clients_manager(cx, "kill_confirm_title");
-        let prompt = t!(
-            "clients_manager.kill_confirm_prompt",
-            addr = client_addr.as_ref(),
-            id = client_id.as_ref(),
-            locale = locale
-        )
-        .to_string();
-        let prompt = escalate_dangerous_body(cx, &server_id, prompt);
-        Some(
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    Button::new(("kill-client", row_ix))
-                        .icon(Icon::new(CustomIconName::FileXCorner))
-                        .xsmall()
-                        .tooltip(i18n_clients_manager(cx, "kill_tooltip"))
-                        .on_click(move |_, window, cx: &mut gpui::App| {
-                            let kill_callback = kill_callback.clone();
-                            let client_id = client_id.clone();
-                            let client_addr = client_addr.clone();
-                            let client_node = client_node.clone();
-                            confirm_kill(
-                                title.clone(),
-                                prompt.clone(),
-                                move |_, window, cx| {
-                                    if let Some(ref cb) = kill_callback {
-                                        cb(client_id.clone(), client_addr.clone(), client_node.clone());
-                                    }
-                                    window.close_dialog(cx);
-                                    true
-                                },
-                                window,
-                                cx,
-                            );
-                        }),
-                )
-                .into_any_element(),
-        )
-    });
-
-    ZedisTextTable::new(columns, i18n_common(cx, "copied_to_clipboard"))
-        .copy_tooltip(i18n_common(cx, "copy_cell_tooltip"))
-        .filter_columns(&[
-            COLUMN_ADDR,
-            COLUMN_NAME,
-            COLUMN_USER,
-            COLUMN_ID,
-            COLUMN_DB,
-            COLUMN_FLAGS,
-            COLUMN_CMD,
-            COLUMN_LIB,
-        ])
-        .cell_style(style)
-        .cell_render(render)
-        .fitted_to(content_width)
-}
-
-/// The structured part of the filter — `min_idle` / `min_age` in seconds
-/// and the client-type flag letter (see [`FLAG_FILTERS`]) — as a row
-/// predicate; `None` when none of them is set.
-fn row_predicate(min_idle: Option<u64>, min_age: Option<u64>, flag: Option<char>) -> Option<RowPredicate> {
-    if min_idle.is_none() && min_age.is_none() && flag.is_none() {
-        return None;
-    }
-    Some(Rc::new(move |cells: &[SharedString]| {
-        let secs = |ix: usize| cells.get(ix).and_then(|c| c.parse::<u64>().ok()).unwrap_or(0);
-        if let Some(n) = min_idle
-            && secs(CELL_IDLE) < n
-        {
-            return false;
-        }
-        if let Some(n) = min_age
-            && secs(CELL_AGE) < n
-        {
-            return false;
-        }
-        // Client type: the `flags=` field is a set of letters, so a
-        // membership test is the whole rule.
-        if let Some(flag) = flag
-            && !cells.get(FLAGS_COLUMN).is_some_and(|f| f.contains(flag))
-        {
-            return false;
-        }
-        true
-    }))
-}
 
 const KEYWORD_INPUT_WIDTH: f32 = 200.0;
 /// Wide enough for the longest localized client-type label.
@@ -577,6 +68,9 @@ const FLAG_SELECT_WIDTH: f32 = 120.0;
 pub struct ZedisClientsManager {
     server_state: Entity<ZedisServerState>,
     table_state: Entity<TableState<ZedisTextTable>>,
+    agg_table_state: Entity<TableState<ZedisTextTable>>,
+    view_mode: ClientViewMode,
+    raw_rows: Vec<ClientRow>,
     /// Shared with the table's kill button — see [`KillContext`].
     kill: Rc<RefCell<KillContext>>,
     keyword_state: Entity<InputState>,
@@ -585,20 +79,14 @@ pub struct ZedisClientsManager {
     /// Client-type filter (`CLIENT LIST` flag letter) — see [`FLAG_FILTERS`].
     flag_state: Entity<SelectState<Vec<FlagOption>>>,
     row_count: usize,
-    /// How many of the visible rows the batch kill would reach. Counted
-    /// where the rows or the filter change: the toolbar needs only the
-    /// number, and working it out in `render` copied every row — and the
-    /// node of each — on every repaint.
+    /// How many of the visible rows the batch kill would reach.
     killable_count: usize,
-    /// Set when `CLIENT LIST` fails, so the empty body shows the error
+    /// Set when `CLIENT LIST` fails, so the empty body shows an `Alert`
     /// instead of a misleading "no clients" message.
     error: Option<SharedString>,
     _fetch_task: Option<Task<()>>,
     _kill_task: Option<Task<()>>,
     _unpause_task: Option<Task<()>>,
-    /// One-shot batch kill over the current filtered rows; aggregates the
-    /// outcome into a single notification + refresh (unlike the per-row
-    /// channel, which notifies and refetches per kill).
     _batch_kill_task: Option<Task<()>>,
     _pause_task: Option<Task<()>>,
     _kill_filter_task: Option<Task<()>>,
@@ -608,9 +96,6 @@ pub struct ZedisClientsManager {
 impl ZedisClientsManager {
     pub fn new(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &mut gpui::Context<Self>) -> Self {
         let mut subscriptions = Vec::new();
-        // The delegate's "readonly" is really "no CLIENT KILL": read-only
-        // mode or a server where KILL is missing / denied both hide the
-        // per-row button.
         let readonly = !server_state.read(cx).can(Capability::KillClient);
         let kill = Rc::new(RefCell::new(KillContext {
             readonly,
@@ -618,12 +103,19 @@ impl ZedisClientsManager {
         }));
         let table_state = cx.new(|cx| TableState::new(build_table(readonly, kill.clone(), window, cx), window, cx));
 
-        subscriptions.push(cx.subscribe(&server_state, {
-            let table_state = table_state.clone();
-            move |this, _state, event, cx| {
-                if matches!(event, ServerEvent::ServerSelected(_) | ServerEvent::ServerInfoUpdated) {
-                    this.fetch_clients(table_state.clone(), cx);
-                }
+        let weak_self = cx.weak_entity();
+        let drill_down = Self::drill_down_callback(weak_self.clone());
+        let agg_table_state = cx.new(|cx| {
+            TableState::new(
+                build_agg_table(ClientViewMode::ByIp, drill_down, window, cx),
+                window,
+                cx,
+            )
+        });
+
+        subscriptions.push(cx.subscribe(&server_state, move |this, _state, event, cx| {
+            if matches!(event, ServerEvent::ServerSelected(_) | ServerEvent::ServerInfoUpdated) {
+                this.fetch_clients(cx);
             }
         }));
 
@@ -638,10 +130,6 @@ impl ZedisClientsManager {
         for state in [&keyword_state, &idle_state, &age_state] {
             subscriptions.push(cx.subscribe(state, |this, input, event, cx| match event {
                 InputEvent::PressEnter { .. } => this.handle_filter(cx),
-                // ×, Escape or deleting to empty takes that box's part of the
-                // filter off at once, as in the value tables (#194). The
-                // filter runs over the rows already fetched, so running it
-                // again when nothing changes costs nothing.
                 InputEvent::Change if input.read(cx).value().is_empty() => this.handle_filter(cx),
                 _ => {}
             }));
@@ -654,21 +142,21 @@ impl ZedisClientsManager {
                 flag: *flag,
             })
             .collect::<Vec<_>>();
-        // Index 0 is "all" — the unfiltered default.
         let flag_state = cx.new(|cx| SelectState::new(flag_options, Some(IndexPath::new(0)), window, cx));
         subscriptions.push(cx.subscribe_in(
             &flag_state,
             window,
             |this, _state, event: &SelectEvent<Vec<FlagOption>>, _window, cx| match event {
-                // Re-filter as soon as a type is picked; no need to press the
-                // search button like the free-text fields require.
                 SelectEvent::Confirm(_) => this.handle_filter(cx),
             },
         ));
 
         let mut this = Self {
             server_state,
-            table_state: table_state.clone(),
+            table_state,
+            agg_table_state,
+            view_mode: ClientViewMode::All,
+            raw_rows: Vec::new(),
             keyword_state,
             idle_state,
             age_state,
@@ -686,8 +174,67 @@ impl ZedisClientsManager {
             _subscriptions: subscriptions,
         };
 
-        this.fetch_clients(table_state, cx);
+        this.fetch_clients(cx);
         this
+    }
+
+    fn drill_down_callback(weak_self: gpui::WeakEntity<Self>) -> DrillDownCallback {
+        Rc::new(move |token, window, cx| {
+            let _ = weak_self.update(cx, |this, cx| {
+                this.drill_down_group(token, window, cx);
+            });
+        })
+    }
+
+    fn drill_down_group(&mut self, token: SharedString, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        self.keyword_state.update(cx, |input, cx| {
+            input.set_value(token.to_string(), window, cx);
+        });
+        self.set_view_mode(ClientViewMode::All, window, cx);
+        self.handle_filter(cx);
+    }
+
+    fn set_view_mode(&mut self, mode: ClientViewMode, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        if self.view_mode == mode {
+            return;
+        }
+        self.view_mode = mode;
+        if matches!(mode, ClientViewMode::ByIp | ClientViewMode::ByUser) {
+            let drill_down = Self::drill_down_callback(cx.weak_entity());
+            self.agg_table_state =
+                cx.new(|cx| TableState::new(build_agg_table(mode, drill_down, window, cx), window, cx));
+            self.refresh_agg_table(cx);
+        }
+        self.sync_counts(cx);
+        cx.notify();
+    }
+
+    fn refresh_agg_table(&mut self, cx: &mut gpui::Context<Self>) {
+        let grouped = aggregate_clients(&self.raw_rows, self.view_mode);
+        let keyword = self.keyword_state.read(cx).value().to_string();
+        self.agg_table_state.update(cx, |state, _| {
+            let delegate = state.delegate_mut();
+            delegate.set_rows(grouped.iter().map(ClientGroupRow::cells).collect());
+            delegate.set_filter(&keyword);
+        });
+    }
+
+    fn sync_counts(&mut self, cx: &App) {
+        if self.view_mode == ClientViewMode::All {
+            self.row_count = self.table_state.read(cx).delegate().visible_len();
+            self.killable_count = self.count_killable(cx);
+        } else {
+            self.row_count = self.agg_table_state.read(cx).delegate().visible_len();
+            self.killable_count = 0;
+        }
+    }
+
+    fn active_total_len(&self, cx: &App) -> usize {
+        if self.view_mode == ClientViewMode::All {
+            self.table_state.read(cx).delegate().total_len()
+        } else {
+            self.agg_table_state.read(cx).delegate().total_len()
+        }
     }
 
     fn filter_params(&self, cx: &gpui::Context<Self>) -> (String, Option<u64>, Option<u64>, Option<char>) {
@@ -705,19 +252,47 @@ impl ZedisClientsManager {
             delegate.set_filter(&keyword);
             delegate.set_row_filter(row_predicate(min_idle, min_age, flag));
         });
-        self.row_count = self.table_state.read(cx).delegate().visible_len();
-        self.killable_count = self.count_killable(cx);
+        if self.view_mode != ClientViewMode::All {
+            self.agg_table_state.update(cx, |state, _| {
+                state.delegate_mut().set_filter(&keyword);
+            });
+        }
+        self.sync_counts(cx);
         cx.notify();
     }
 
-    fn fetch_clients(&mut self, table_state: Entity<TableState<ZedisTextTable>>, cx: &mut gpui::Context<Self>) {
+    fn apply_fetched_rows(&mut self, rows: Vec<ClientRow>, cx: &mut gpui::Context<Self>) {
+        let server_id_for_delegate = self.server_state.read(cx).server_id().to_string();
+        let readonly = !self.server_state.read(cx).can(Capability::KillClient);
+        let (keyword, min_idle, min_age, flag) = self.filter_params(cx);
+        {
+            let mut kill = self.kill.borrow_mut();
+            kill.readonly = readonly;
+            kill.server_id = server_id_for_delegate;
+            kill.nodes = rows.iter().map(|r| (node_key(&r.node), r.node.clone())).collect();
+        }
+        self.table_state.update(cx, |state, _| {
+            let delegate = state.delegate_mut();
+            delegate.set_rows(rows.iter().map(ClientRow::cells).collect());
+            delegate.set_filter(&keyword);
+            delegate.set_row_filter(row_predicate(min_idle, min_age, flag));
+        });
+        self.raw_rows = rows;
+        if self.view_mode != ClientViewMode::All {
+            self.refresh_agg_table(cx);
+        }
+        self.sync_counts(cx);
+        self.error = None;
+        self.setup_kill_callback(cx);
+        cx.notify();
+    }
+
+    fn fetch_clients(&mut self, cx: &mut gpui::Context<Self>) {
         let server_id = self.server_state.read(cx).server_id().to_string();
         if server_id.is_empty() {
             return;
         }
         let db = self.server_state.read(cx).db();
-        let readonly = !self.server_state.read(cx).can(Capability::KillClient);
-        let server_id_for_delegate = server_id.clone();
 
         self._fetch_task = Some(cx.spawn(async move |handle, cx| {
             let task = cx.background_spawn(async move {
@@ -730,33 +305,13 @@ impl ZedisClientsManager {
             });
 
             let result: Result<Vec<ClientRow>> = task.await;
-            let _ = handle.update(cx, move |this, cx| {
-                match result {
-                    Ok(rows) => {
-                        let (keyword, min_idle, min_age, flag) = this.filter_params(cx);
-                        {
-                            let mut kill = this.kill.borrow_mut();
-                            kill.readonly = readonly;
-                            kill.server_id = server_id_for_delegate;
-                            kill.nodes = rows.iter().map(|r| (node_key(&r.node), r.node.clone())).collect();
-                        }
-                        table_state.update(cx, |state, _| {
-                            let delegate = state.delegate_mut();
-                            delegate.set_rows(rows.iter().map(ClientRow::cells).collect());
-                            delegate.set_filter(&keyword);
-                            delegate.set_row_filter(row_predicate(min_idle, min_age, flag));
-                        });
-                        this.row_count = table_state.read(cx).delegate().visible_len();
-                        this.killable_count = this.count_killable(cx);
-                        this.error = None;
-                        this.setup_kill_callback(cx);
-                    }
-                    Err(e) => {
-                        error!(error = %e, "Failed to fetch client list");
-                        this.error = Some(e.to_string().into());
-                    }
+            let _ = handle.update(cx, move |this, cx| match result {
+                Ok(rows) => this.apply_fetched_rows(rows, cx),
+                Err(e) => {
+                    error!(error = %e, "Failed to fetch client list");
+                    this.error = Some(e.to_string().into());
+                    cx.notify();
                 }
-                cx.notify();
             });
         }));
     }
@@ -775,7 +330,7 @@ impl ZedisClientsManager {
     }
 
     /// [`Self::killable_targets`]' length, without copying a row.
-    fn count_killable(&self, cx: &gpui::Context<Self>) -> usize {
+    fn count_killable(&self, cx: &App) -> usize {
         let kill = self.kill.borrow();
         self.table_state
             .read(cx)
@@ -787,13 +342,10 @@ impl ZedisClientsManager {
 
     fn setup_kill_callback(&mut self, cx: &mut gpui::Context<Self>) {
         let server_state = self.server_state.clone();
-        let table_state = self.table_state.clone();
 
         let (tx, rx) = channel::unbounded::<(SharedString, SharedString, RedisServer)>();
 
         self.kill.borrow_mut().callback = Some(Arc::new(move |id, addr, node| {
-            // Unbounded, so this never blocks or fills — and a browser has no
-            // thread to block anyway.
             let _ = tx.try_send((id, addr, node));
         }));
 
@@ -808,7 +360,6 @@ impl ZedisClientsManager {
                 });
 
                 let result = task.await;
-                let locale_table_state = table_state.clone();
                 let _ = handle.update(cx, move |this, cx| {
                     let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
                     match result {
@@ -821,7 +372,7 @@ impl ZedisClientsManager {
                             this.server_state.update(cx, |state, cx| {
                                 state.emit_success_notification(msg.into(), "CLIENT KILL".into(), cx);
                             });
-                            this.fetch_clients(locale_table_state, cx);
+                            this.fetch_clients(cx);
                         }
                         Err(e) => {
                             let msg = t!("clients_manager.kill_failed", error = e.to_string(), locale = locale);
@@ -835,10 +386,6 @@ impl ZedisClientsManager {
         }));
     }
 
-    /// `CLIENT UNPAUSE` on every master — lifts a `CLIENT PAUSE` left
-    /// behind by a failover script or a stray terminal command, the state
-    /// where the whole server appears hung. Idempotent and harmless when
-    /// nothing is paused, so no confirm dialog.
     fn handle_unpause(&mut self, cx: &mut gpui::Context<Self>) {
         let server_id = self.server_state.read(cx).server_id().to_string();
         if server_id.is_empty() {
@@ -874,11 +421,7 @@ impl ZedisClientsManager {
         }));
     }
 
-    /// Confirm-and-kill every *currently filtered* client (replica links
-    /// flagged S/M are skipped, same rule as the per-row button). The confirm
-    /// prompt names the exact count and escalates on production-tagged servers.
     fn handle_batch_kill(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
-        // Defense in depth — the button is hidden without KillClient.
         if !self.server_state.read(cx).can(Capability::KillClient) {
             return;
         }
@@ -915,14 +458,11 @@ impl ZedisClientsManager {
         );
     }
 
-    /// Kill the given clients one by one (`CLIENT KILL ID`, each on its own
-    /// node), then surface a single aggregated notification and refresh once.
     fn batch_kill(&mut self, targets: Vec<(SharedString, RedisServer)>, cx: &mut gpui::Context<Self>) {
         let at = {
             let state = self.server_state.read(cx);
             ServerDb::new(state.server_id(), state.db())
         };
-        let table_state = self.table_state.clone();
 
         self._batch_kill_task = Some(cx.spawn(async move |handle, cx| {
             let task = cx.background_spawn(async move {
@@ -964,13 +504,11 @@ impl ZedisClientsManager {
                         state.emit_error_notification(msg.into(), cx);
                     });
                 }
-                this.fetch_clients(table_state, cx);
+                this.fetch_clients(cx);
             });
         }));
     }
-    /// `CLIENT PAUSE` with a duration and, from Redis 6.2, a mode: the
-    /// dialog is the confirmation step — the pause is time-bounded and
-    /// Unpause lifts it early.
+
     fn open_pause_dialog(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
         if !self.server_state.read(cx).can(Capability::KillClient) {
             return;
@@ -1001,7 +539,6 @@ impl ZedisClientsManager {
             .open(window, cx);
     }
 
-    /// `CLIENT PAUSE` on every master, the way Unpause reaches them.
     fn run_pause(&mut self, timeout_ms: u64, mode: PauseMode, mode_supported: bool, cx: &mut gpui::Context<Self>) {
         let server_id = self.server_state.read(cx).server_id().to_string();
         if server_id.is_empty() {
@@ -1042,9 +579,6 @@ impl ZedisClientsManager {
         }));
     }
 
-    /// A filtered `CLIENT KILL` (ids, addresses, user, type, age): the form
-    /// composes the commands, a confirm quotes them, then they run on every
-    /// master.
     fn open_kill_filter_dialog(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
         if !self.server_state.read(cx).can(Capability::KillClient) {
             return;
@@ -1101,24 +635,17 @@ impl ZedisClientsManager {
                     window,
                     cx,
                 );
-                // The form is closed above and the confirm is now the top of
-                // the stack: answering `true` here closed *it*, so the
-                // question was never seen and the kill never sent — the bug
-                // `open_key_op_form` records for the pops.
                 false
             })
             .open(window, cx);
     }
 
-    /// Run each composed `CLIENT KILL …` on every master and sum the counts
-    /// the servers answer with.
     fn run_kill_filter(&mut self, commands: Vec<Vec<String>>, cx: &mut gpui::Context<Self>) {
         let server_id = self.server_state.read(cx).server_id().to_string();
         if server_id.is_empty() || commands.is_empty() {
             return;
         }
         let db = self.server_state.read(cx).db();
-        let table_state = self.table_state.clone();
         self._kill_filter_task = Some(cx.spawn(async move |handle, cx| {
             let task = cx.background_spawn(async move {
                 let killed = client_kill_by(&ServerDb::new(server_id, db), &commands).await?;
@@ -1145,7 +672,7 @@ impl ZedisClientsManager {
                         });
                     }
                 }
-                this.fetch_clients(table_state, cx);
+                this.fetch_clients(cx);
             });
         }));
     }
@@ -1154,28 +681,25 @@ impl ZedisClientsManager {
 impl gpui::Render for ZedisClientsManager {
     fn render(&mut self, _window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let is_empty = self.row_count == 0;
-        // On a fetch error, show the error (red) in the empty body instead of
-        // the misleading "no clients" message.
-        let (empty_text, empty_color) = if let Some(err) = &self.error {
-            (err.clone(), cx.theme().red)
-        } else {
-            (i18n_clients_manager(cx, "no_clients"), cx.theme().muted_foreground)
-        };
-        let total = self.table_state.read(cx).delegate().total_len();
+        let total = self.active_total_len(cx);
         let readonly = self.kill.borrow().readonly;
-        // Batch kill targets = the filtered rows minus replica links (S/M),
-        // mirroring the per-row kill button's rule.
         let killable = self.killable_count;
+        let is_all_mode = self.view_mode == ClientViewMode::All;
+        let view_mode = self.view_mode;
         let count_label = if self.row_count == total {
             format!("({})", total)
         } else {
             format!("({}/{})", self.row_count, total)
         };
+        let active_table = if is_all_mode {
+            &self.table_state
+        } else {
+            &self.agg_table_state
+        };
 
         v_flex()
             .size_full()
             .overflow_hidden()
-            // Toolbar
             .child(
                 panel_header()
                     .justify_between()
@@ -1201,36 +725,45 @@ impl gpui::Render for ZedisClientsManager {
                                 Label::new(count_label)
                                     .text_color(cx.theme().muted_foreground)
                                     .text_sm(),
+                            )
+                            .child(
+                                ButtonGroup::new("clients-view-mode")
+                                    .compact()
+                                    .small()
+                                    .outline()
+                                    .children(ClientViewMode::ALL.into_iter().map(|mode| {
+                                        Button::new(mode.button_id())
+                                            .label(i18n_clients_manager(cx, mode.label_key()))
+                                            .selected(view_mode == mode)
+                                    }))
+                                    .on_click(cx.listener(|this, clicks: &Vec<usize>, window, cx| {
+                                        if let Some(&mode) = clicks.first().and_then(|ix| ClientViewMode::ALL.get(*ix))
+                                        {
+                                            this.set_view_mode(mode, window, cx);
+                                        }
+                                    })),
                             ),
                     )
                     .child(
                         h_flex()
                             .gap_2()
                             .items_center()
-                            // Keyword leads: it is the widest control and the one
-                            // reached for first. The type filter is a secondary
-                            // facet, so it follows.
                             .child(
                                 Input::new(&self.keyword_state)
                                     .w(px(KEYWORD_INPUT_WIDTH))
                                     .cleanable(true)
                                     .small(),
                             )
-                            // Client type (CLIENT LIST flag) — applies on pick, so
-                            // "show me just the normal clients" is one click.
-                            //
-                            // Wrapped in a fixed-width box: `Select`'s outer element
-                            // is `size_full`, so on its own it stretches to fill the
-                            // toolbar (its own `.w()` only refines the inner input),
-                            // shoving everything after it to the right.
-                            .child(
-                                div()
-                                    .w(px(FLAG_SELECT_WIDTH))
-                                    .flex_none()
-                                    .child(Select::new(&self.flag_state).small()),
-                            )
-                            .child(Input::new(&self.idle_state).w(px(80.)).cleanable(true).small())
-                            .child(Input::new(&self.age_state).w(px(80.)).cleanable(true).small())
+                            .when(is_all_mode, |this| {
+                                this.child(
+                                    div()
+                                        .w(px(FLAG_SELECT_WIDTH))
+                                        .flex_none()
+                                        .child(Select::new(&self.flag_state).small()),
+                                )
+                                .child(Input::new(&self.idle_state).w(px(80.)).cleanable(true).small())
+                                .child(Input::new(&self.age_state).w(px(80.)).cleanable(true).small())
+                            })
                             .child(
                                 Button::new("filter-clients")
                                     .outline()
@@ -1241,24 +774,24 @@ impl gpui::Render for ZedisClientsManager {
                                         this.handle_filter(cx);
                                     })),
                             )
-                            // Explain a missing kill button when the server
-                            // (not the access mode) is what takes it away.
                             .when_some(
                                 self.server_state.read(cx).blocked_by(Capability::KillClient),
                                 |this, (command, status)| this.child(unavailable_chip(cx, command, status)),
                             )
                             .when(!readonly, |this| {
-                                this.child(
-                                    Button::new("batch-kill-clients")
-                                        .outline()
-                                        .small()
-                                        .icon(Icon::new(CustomIconName::FileXCorner))
-                                        .tooltip(i18n_clients_manager(cx, "batch_kill_tooltip"))
-                                        .disabled(killable == 0)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.handle_batch_kill(window, cx);
-                                        })),
-                                )
+                                this.when(is_all_mode, |this| {
+                                    this.child(
+                                        Button::new("batch-kill-clients")
+                                            .outline()
+                                            .small()
+                                            .icon(Icon::new(CustomIconName::FileXCorner))
+                                            .tooltip(i18n_clients_manager(cx, "batch_kill_tooltip"))
+                                            .disabled(killable == 0)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.handle_batch_kill(window, cx);
+                                            })),
+                                    )
+                                })
                                 .child(
                                     Button::new("unpause-clients")
                                         .outline()
@@ -1297,32 +830,38 @@ impl gpui::Render for ZedisClientsManager {
                                     .icon(Icon::new(CustomIconName::RotateCw))
                                     .tooltip(i18n_clients_manager(cx, "refresh_tooltip"))
                                     .on_click(cx.listener(|this, _, _window, cx| {
-                                        let table_state = this.table_state.clone();
-                                        this.fetch_clients(table_state, cx);
+                                        this.fetch_clients(cx);
                                     })),
                             ),
                     ),
             )
-            // Table body
             .child(
                 div()
                     .flex_1()
                     .w_full()
                     .min_h_0()
-                    .when(is_empty, |this| {
+                    .when_some(self.error.clone(), |this, err| {
+                        this.child(div().p_4().child(Alert::error("clients-fetch-error", err)))
+                    })
+                    .when(self.error.is_none() && is_empty, |this| {
                         this.child(
-                            div()
-                                .size_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(Label::new(empty_text).text_color(empty_color)),
+                            div().size_full().flex().items_center().justify_center().child(
+                                Empty::new().header(
+                                    EmptyHeader::new()
+                                        .media(
+                                            EmptyMedia::new()
+                                                .with_variant(EmptyMediaVariant::Icon)
+                                                .child(Icon::new(CustomIconName::AudioWaveform)),
+                                        )
+                                        .title(EmptyTitle::new().child(i18n_clients_manager(cx, "no_clients"))),
+                                ),
+                            ),
                         )
                     })
-                    .when(!is_empty, |this| {
+                    .when(self.error.is_none() && !is_empty, |this| {
                         this.child(fitted_table(
-                            &self.table_state,
-                            DataTable::new(&self.table_state)
+                            active_table,
+                            DataTable::new(active_table)
                                 .stripe(true)
                                 .bordered(false)
                                 .scrollbar_visible(true, true),
@@ -1341,9 +880,6 @@ mod tests {
     use gpui_kit::component::Root;
     use gpui_kit::test::TestWindowExt;
 
-    /// A kill — of one client, the filtered ones or by filter — asks in the
-    /// destructive shape, its button named for what it does. Its Return
-    /// used to go ahead.
     #[gpui::test]
     fn a_kill_is_asked_as_a_destructive_confirm(cx: &mut TestAppContext) {
         init_ui(cx);
@@ -1373,8 +909,6 @@ mod tests {
 
     #[test]
     fn a_row_is_found_by_its_node_and_id_not_the_id_alone() {
-        // Two masters that both happen to have a client 137 — ids are
-        // per-process counters, so on a cluster this is the common case.
         let node = |port: u16| RedisServer {
             host: "10.0.0.1".to_string(),
             port,
@@ -1392,8 +926,6 @@ mod tests {
         assert_eq!(nodes.get(row_b[CELL_NODE].as_ref()).map(|n| n.port), Some(7001));
     }
 
-    /// The batch kill skips replica links and rows whose node is not known;
-    /// the toolbar's count is the same test.
     #[test]
     fn the_batch_kill_reaches_clients_not_replica_links() {
         let node = RedisServer {
@@ -1419,12 +951,12 @@ mod tests {
     }
 
     #[test]
-    fn client_list_lines_carry_user_library_and_memory() {
+    fn client_list_lines_carry_user_library_omem_and_memory() {
         let node = RedisServer::default();
         let raw = "id=7 addr=10.0.0.9:50000 laddr=10.0.0.1:6379 fd=12 name=zedis age=120 idle=3 flags=N db=2 \
-                   sub=0 psub=0 multi=-1 qbuf=26 qbuf-free=20448 tot-mem=22400 events=r \
+                   sub=0 psub=0 multi=-1 qbuf=26 qbuf-free=20448 omem=2048000 tot-mem=2240000 events=r \
                    cmd=client|list user=app lib-name=zedis lib-ver=0.8.3\n\
-                   id=8 addr=10.0.0.9:50001 age=1 idle=0 flags=N db=0 cmd=NULL\n\
+                   id=8 addr=[::1]:50001 age=1 idle=0 flags=N db=0 cmd=NULL\n\
                    \n";
         let rows = parse_client_list(raw, &node);
         assert_eq!(rows.len(), 2);
@@ -1433,20 +965,107 @@ mod tests {
             (first.id.as_ref(), first.user.as_ref(), first.lib.as_ref()),
             ("7", "app", "zedis 0.8.3")
         );
-        assert_eq!((first.qbuf, first.tot_mem), (26, 22400));
-        // The largest whole unit only: `2m`, never `2.0m` or `2m 0s`.
+        assert_eq!((first.qbuf, first.omem, first.tot_mem), (26, 2_048_000, 2_240_000));
         assert_eq!((first.age_display.as_ref(), first.idle_display.as_ref()), ("2m", "3s"));
-        assert_eq!(first.tot_mem_display.as_ref(), "22.4kB");
+        assert_eq!(first.omem_display.as_ref(), "2.0MB");
+        assert_eq!(first.tot_mem_display.as_ref(), "2.2MB");
         let cells = first.cells();
         assert_eq!(cells[CELL_QBUF].as_ref(), "26");
-        assert_eq!(cells[CELL_TOT_MEM].as_ref(), "22400");
+        assert_eq!(cells[CELL_OMEM].as_ref(), "2048000");
+        assert_eq!(cells[CELL_TOT_MEM].as_ref(), "2240000");
         assert_eq!(cells.len(), CELL_NODE + 1);
-        // A client that announced nothing: empty user / library, zero bytes.
         let second = &rows[1];
         assert_eq!(
-            (second.user.as_ref(), second.lib.as_ref(), second.qbuf_display.as_ref()),
+            (second.user.as_ref(), second.lib.as_ref(), second.omem_display.as_ref()),
             ("", "", "0")
         );
         assert_eq!(second.command.as_ref(), REDIS_NO_COMMAND);
+    }
+
+    #[test]
+    fn strip_client_port_and_aggregate_clients_by_ip_and_user() {
+        assert_eq!(strip_client_port("10.0.0.9:50000"), "10.0.0.9");
+        assert_eq!(strip_client_port("[2001:db8::1]:50000"), "2001:db8::1");
+        assert_eq!(strip_client_port("/tmp/redis.sock:0"), "/tmp/redis.sock");
+        assert_eq!(strip_client_port(""), "—");
+
+        let node = RedisServer::default();
+        let raw = "id=1 addr=10.0.0.9:50001 age=10 idle=2 flags=N db=0 qbuf=100 omem=2000 tot-mem=5000 user=app cmd=get\n\
+                   id=2 addr=10.0.0.9:50002 age=20 idle=8 flags=N db=0 qbuf=0 omem=4000 tot-mem=7000 user=app cmd=set\n\
+                   id=3 addr=[::1]:50003 age=5 idle=1 flags=N db=0 qbuf=0 omem=0 tot-mem=1000 user=worker cmd=ping\n";
+        let rows = parse_client_list(raw, &node);
+
+        let by_ip = aggregate_clients(&rows, ClientViewMode::ByIp);
+        assert_eq!(by_ip.len(), 2);
+        assert_eq!(by_ip[0].label.as_ref(), "10.0.0.9");
+        assert_eq!(by_ip[0].count, 2);
+        assert_eq!(by_ip[0].total_mem, 12_000);
+        assert_eq!(by_ip[0].max_omem, 4_000);
+        assert_eq!(by_ip[0].max_idle, 8);
+        assert_eq!(by_ip[1].label.as_ref(), "::1");
+        assert_eq!(by_ip[1].filter_token.as_ref(), "::1");
+
+        let by_user = aggregate_clients(&rows, ClientViewMode::ByUser);
+        assert_eq!(by_user.len(), 2);
+        assert_eq!(by_user[0].label.as_ref(), "app");
+        assert_eq!(by_user[0].count, 2);
+        assert_eq!(by_user[1].label.as_ref(), "worker");
+        assert_eq!(by_user[1].count, 1);
+    }
+
+    #[gpui::test]
+    fn switching_to_by_ip_and_drilling_down_filters_raw_table(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let handle = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| ZedisClientsManager::new(server_state.clone(), window, cx));
+            view.update(cx, |this, cx| {
+                let rows = parse_client_list(
+                    "id=1 addr=10.0.0.9:50001 age=10 idle=2 flags=N db=0 omem=0 tot-mem=5000 user=app cmd=get\n\
+                     id=2 addr=10.0.0.9:50002 age=20 idle=8 flags=N db=0 omem=2000000 tot-mem=2500000 user=app cmd=set\n\
+                     id=3 addr=10.0.0.8:50003 age=5 idle=1 flags=N db=0 omem=0 tot-mem=1000 user=worker cmd=ping\n",
+                    &RedisServer::default(),
+                );
+                this.apply_fetched_rows(rows, cx);
+            });
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |root, window, cx| {
+            window.render_frame(cx);
+            window.click("clients-view-by-ip", cx);
+            let _ = root;
+        })
+        .expect("window open");
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |root, window, cx| {
+            window.render_frame(cx);
+            let root = root.downcast::<Root>().expect("root");
+            let view = root
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<ZedisClientsManager>()
+                .expect("clients manager");
+            assert_eq!(view.read(cx).view_mode, ClientViewMode::ByIp);
+            assert_eq!(view.read(cx).row_count, 2);
+            view.update(cx, |this, cx| this.drill_down_group("10.0.0.9".into(), window, cx));
+        })
+        .expect("window open");
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |root, window, cx| {
+            window.render_frame(cx);
+            let root = root.downcast::<Root>().expect("root");
+            let view = root
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<ZedisClientsManager>()
+                .expect("clients manager");
+            assert_eq!(view.read(cx).view_mode, ClientViewMode::All);
+            assert_eq!(view.read(cx).row_count, 2);
+            assert_eq!(view.read(cx).keyword_state.read(cx).value().as_ref(), "10.0.0.9");
+        })
+        .expect("window open");
     }
 }

@@ -17,7 +17,7 @@
 
 use super::*;
 use crate::connection::{Capability, DangerKind, get_server};
-use crate::views::{confirm_dangerous_command, open_pattern_ops_dialog_with_pattern};
+use crate::views::{confirm_dangerous_command, open_pattern_ops_dialog_for_ttl, open_pattern_ops_dialog_with_pattern};
 
 pub(super) fn normalize_prefix_glob(prefix: &str) -> String {
     let trimmed = prefix.trim();
@@ -73,7 +73,8 @@ impl ZedisMemoryAnalysis {
             return None;
         }
         let state = self.server_state.read(cx);
-        let can_pattern_ops = state.can(Capability::DeleteKeys) || state.can(Capability::SetTtl);
+        let can_set_ttl = state.can(Capability::SetTtl);
+        let can_pattern_ops = state.can(Capability::DeleteKeys) || can_set_ttl;
         let can_purge = state.can(Capability::PersistenceWrite);
         let id = ("reco-remediate", ix);
 
@@ -93,7 +94,52 @@ impl ZedisMemoryAnalysis {
                         .into_any_element(),
                 )
             }
-            RecoKind::UnevictableKeys { .. } | RecoKind::NoEvictionPolicy => {
+            RecoKind::UnevictableKeys { .. } => {
+                let show_config = ServerView::Config.in_this_build();
+                if !show_config && !can_set_ttl {
+                    return None;
+                }
+                let server_state = self.server_state.clone();
+                Some(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .when(can_set_ttl, |row| {
+                            let server_state = server_state.clone();
+                            row.child(
+                                Button::new(("reco-set-ttl-nx", ix))
+                                    .xsmall()
+                                    .outline()
+                                    .icon(CustomIconName::Zap)
+                                    .label(i18n_memory_analysis(cx, "remediate_set_ttl_nx"))
+                                    .on_click(move |_, window, cx| {
+                                        open_pattern_ops_dialog_for_ttl(
+                                            server_state.clone(),
+                                            "*".to_string(),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                            )
+                        })
+                        .when(show_config, |row| {
+                            row.child(
+                                Button::new(id)
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::Settings)
+                                    .label(i18n_memory_analysis(cx, "remediate_open_config"))
+                                    .on_click(|_, _window, cx| {
+                                        cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
+                                            store.update(cx, |s, cx| s.go_to_view(ServerView::Config, cx));
+                                        });
+                                    }),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            }
+            RecoKind::NoEvictionPolicy => {
                 if !ServerView::Config.in_this_build() {
                     return None;
                 }

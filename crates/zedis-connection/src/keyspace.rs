@@ -433,6 +433,15 @@ pub async fn persist_key(at: &ServerDb, key: &str) -> Result<()> {
     Ok(cmd("PERSIST").arg(key).query_async(&mut at.connection().await?).await?)
 }
 
+/// Batch TTL target: either persist (`PERSIST`) or expire within an inclusive
+/// `[min, max]` second range (sampled independently per key to avoid thundering
+/// herd expirations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TtlTarget {
+    Persist,
+    Seconds { min: u64, max: u64 },
+}
+
 /// Set (or, with `None`, remove) the TTL of each key; one answer per key, in
 /// order — `false` where `condition` (`NX` / `XX` / `GT` / `LT`) held it back
 /// or the key is gone.
@@ -448,6 +457,20 @@ pub async fn set_keys_ttl(
         .await
 }
 
+/// [`set_keys_ttl`] with a jitter-capable [`TtlTarget`], returning `Some(applied_ttl)`
+/// for each key changed (`-1` when persisted) and `None` when skipped/missing.
+pub async fn set_keys_ttl_target(
+    at: &ServerDb,
+    keys: Vec<String>,
+    target: TtlTarget,
+    condition: Option<ExpireCondition>,
+) -> Result<Vec<Option<i64>>> {
+    at.client()
+        .await?
+        .set_ttl_keys_target_scattered(keys, target, condition)
+        .await
+}
+
 /// [`set_keys_ttl`] for every key matching `pattern`: the keys it changed,
 /// and how many it left alone. Bounded like [`delete_keys_matching`].
 pub async fn set_ttl_matching(
@@ -456,6 +479,22 @@ pub async fn set_ttl_matching(
     ttl_secs: Option<u64>,
     condition: Option<ExpireCondition>,
 ) -> Result<(Vec<String>, usize)> {
+    let target = match ttl_secs {
+        Some(secs) => TtlTarget::Seconds { min: secs, max: secs },
+        None => TtlTarget::Persist,
+    };
+    let (changed, skipped) = set_ttl_matching_target(at, pattern, target, condition).await?;
+    Ok((changed.into_iter().map(|(k, _)| k).collect(), skipped))
+}
+
+/// [`set_keys_ttl_target`] for every key matching `pattern`: `(key, applied_ttl)`
+/// pairs for keys that changed, plus the skipped count. Bounded like [`delete_keys_matching`].
+pub async fn set_ttl_matching_target(
+    at: &ServerDb,
+    pattern: &str,
+    target: TtlTarget,
+    condition: Option<ExpireCondition>,
+) -> Result<(Vec<(String, i64)>, usize)> {
     let client = at.client().await?;
     let mut cursors: Option<Vec<u64>> = None;
     let mut changed = Vec::new();
@@ -463,10 +502,12 @@ pub async fn set_ttl_matching(
     for _ in 0..PREFIX_SCAN_ROUNDS {
         let (next, keys_per_node) = client.scan_nodes(cursors, pattern, PREFIX_SCAN_COUNT, None).await?;
         let keys: Vec<String> = keys_per_node.into_iter().flatten().collect();
-        let applied = client.set_ttl_keys_scattered(keys.clone(), ttl_secs, condition).await?;
-        for (key, done) in keys.into_iter().zip(applied) {
-            if done {
-                changed.push(key);
+        let applied = client
+            .set_ttl_keys_target_scattered(keys.clone(), target, condition)
+            .await?;
+        for (key, outcome) in keys.into_iter().zip(applied) {
+            if let Some(ttl) = outcome {
+                changed.push((key, ttl));
             } else {
                 skipped += 1;
             }

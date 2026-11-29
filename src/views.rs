@@ -144,7 +144,7 @@ pub use key_op_dialog::{
 pub use key_tag_dialog::{OnTagDialogDone, open_batch_key_tag_dialog, open_key_tag_dialog};
 pub use key_timeline_dialog::{open_key_timeline_dialog, open_key_timeline_dialog_for_key};
 pub use key_tree::ZedisKeyTree;
-pub(crate) use key_tree::open_pattern_ops_dialog_with_pattern;
+pub(crate) use key_tree::{open_pattern_ops_dialog_for_ttl, open_pattern_ops_dialog_with_pattern};
 pub use keyspace_notifications::ZedisKeyspaceNotifications;
 pub use kv_table::ZedisKvTable;
 pub(crate) use lcs_dialog::open_lcs_dialog;
@@ -202,7 +202,7 @@ pub use timeseries_editor::ZedisTimeSeriesEditor;
 pub use title_bar::ZedisTitleBar;
 pub use topology::ZedisTopology;
 pub use trash_dialog::open_trash_dialog;
-pub(crate) use ttl_dialog::open_ttl_dialog;
+pub(crate) use ttl_dialog::{open_batch_ttl_dialog, open_ttl_dialog, render_ttl_jitter_section};
 pub use unsupported_panel::ZedisUnsupportedPanel;
 pub use update_prompt::update_prompt;
 pub use value_diff::{DiffCloseCallback, ZedisValueDiff};

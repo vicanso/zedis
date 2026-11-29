@@ -641,7 +641,7 @@ mod tests {
     /// it resolves the TTL column from the settings, where it is on.
     fn open_tree(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ZedisKeyTree>, Entity<ZedisServerState>, Sent) {
         let server_state = cx.new(|_| ZedisServerState::default());
-        server_state.update(cx, |state, cx| state.select("scratch".into(), 0, cx));
+        server_state.update(cx, |state, cx| state.select("scratch-render".into(), 0, cx));
         cx.run_until_parked();
         let sent = Sent::default();
         let mut tree = None;

@@ -22,6 +22,52 @@ const SECS_PER_HOUR: i64 = 3600;
 const SECS_PER_DAY: i64 = 86400;
 const SECS_PER_WEEK: i64 = 7 * SECS_PER_DAY;
 
+/// Relative jitter presets applied around a base TTL when expiring a batch of
+/// keys so they do not all vanish at the same second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TtlJitter {
+    #[default]
+    Off,
+    Pct10,
+    Pct20,
+    Pct30,
+}
+
+impl TtlJitter {
+    pub const ALL: [TtlJitter; 4] = [Self::Off, Self::Pct10, Self::Pct20, Self::Pct30];
+
+    /// Compact badge label for non-zero presets (`±10%`, `±20%`, `±30%`).
+    pub fn short_label(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Pct10 => Some("±10%"),
+            Self::Pct20 => Some("±20%"),
+            Self::Pct30 => Some("±30%"),
+        }
+    }
+
+    /// Inclusive `(min_secs, max_secs)` bounds around `base_secs`, floored at
+    /// 1 second so `EXPIRE` never receives `0`.
+    pub fn apply(self, base_secs: u64) -> (u64, u64) {
+        let base = base_secs.max(1);
+        match self {
+            Self::Off => (base, base),
+            Self::Pct10 => (
+                (base.saturating_mul(90) / 100).max(1),
+                base.saturating_mul(110).div_ceil(100).max(1),
+            ),
+            Self::Pct20 => (
+                (base.saturating_mul(80) / 100).max(1),
+                base.saturating_mul(120).div_ceil(100).max(1),
+            ),
+            Self::Pct30 => (
+                (base.saturating_mul(70) / 100).max(1),
+                base.saturating_mul(130).div_ceil(100).max(1),
+            ),
+        }
+    }
+}
+
 /// Key-tree TTL range filter applied **locally** on the already-loaded
 /// `key_ttls` cache (no extra Redis round-trips). Presets align with the
 /// memory-analyzer histogram buckets plus an ops-oriented "expiring soon".
@@ -286,5 +332,17 @@ mod tests {
     #[test]
     fn chip_missing_renders_nothing() {
         assert!(format_ttl_chip(-2).is_none());
+    }
+
+    #[test]
+    fn jitter_bounds_clamp_minimum_to_one_second() {
+        use super::TtlJitter;
+
+        assert_eq!(TtlJitter::Off.apply(3600), (3600, 3600));
+        assert_eq!(TtlJitter::Pct10.apply(3600), (3240, 3960));
+        assert_eq!(TtlJitter::Pct20.apply(3600), (2880, 4320));
+        assert_eq!(TtlJitter::Pct30.apply(3600), (2520, 4680));
+        assert_eq!(TtlJitter::Pct10.apply(1), (1, 2));
+        assert_eq!(TtlJitter::Pct30.apply(5), (3, 7));
     }
 }

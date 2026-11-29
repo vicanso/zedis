@@ -25,9 +25,10 @@ use crate::{
         get_search_history_manager, recent_keys_scope,
     },
     helpers::{
-        DeepLink, EditorAction, TtlChipKind, TtlFilter, clearing_an_applied_filter, folder_prefixes, format_ttl_chip,
-        get_mono_font_family, group_thousands, saves_files, single_child_expanded_set, split_key_segments,
-        theme_color_for_tag, ttl_chip_kind, ttl_secs, validate_long_string, with_hot_key,
+        DeepLink, EditorAction, TtlChipKind, TtlFilter, TtlJitter, clearing_an_applied_filter, folder_prefixes,
+        format_ttl_chip, get_mono_font_family, group_thousands, saves_files, single_child_expanded_set,
+        split_key_segments, theme_color_for_tag, ttl_chip_kind, ttl_secs, ttl_secs_range, validate_long_string,
+        with_hot_key,
     },
     states::{
         GlobalEvent, KeyType, KeyTypeFilter, LoadedKeys, ProbKind, QueryMode, ServerEvent, ServerView,
@@ -35,7 +36,10 @@ use crate::{
         i18n_common, i18n_editor, i18n_features, i18n_key_tag, i18n_key_tree, i18n_kv_table, i18n_timeseries,
         i18n_vector_set, key_tree_no_scan_body, save_session_option,
     },
-    views::{OnTagDialogDone, confirm_delete_key, open_batch_key_tag_dialog, open_key_tag_dialog, open_ttl_dialog},
+    views::{
+        OnTagDialogDone, confirm_delete_key, open_batch_key_tag_dialog, open_batch_ttl_dialog, open_key_tag_dialog,
+        open_ttl_dialog, render_ttl_jitter_section,
+    },
 };
 use ahash::{AHashMap, AHashSet};
 use gpui::{
@@ -83,7 +87,7 @@ mod pattern_ops;
 mod render;
 mod row_menu;
 
-pub(crate) use pattern_ops::open_pattern_ops_dialog_with_pattern;
+pub(crate) use pattern_ops::{open_pattern_ops_dialog_for_ttl, open_pattern_ops_dialog_with_pattern};
 
 use actions::KeyTreeAction;
 

@@ -16,6 +16,21 @@
 //! deletes and TTLs whose keys may sit on any node.
 
 use super::*;
+use crate::keyspace::TtlTarget;
+use rand::RngExt;
+
+fn sample_per_key_ttls(count: usize, range: Option<(u64, u64)>) -> Vec<i64> {
+    let Some((min, max)) = range else {
+        return vec![-1; count];
+    };
+    if min == max {
+        return vec![i64::try_from(min).unwrap_or(i64::MAX); count];
+    }
+    let mut rng = rand::rng();
+    (0..count)
+        .map(|_| i64::try_from(rng.random_range(min..=max)).unwrap_or(i64::MAX))
+        .collect()
+}
 
 /// A display-only stand-in for a master the bridge answered for.
 ///
@@ -114,25 +129,51 @@ impl RedisClient {
         ttl_secs: Option<u64>,
         condition: Option<ExpireCondition>,
     ) -> Result<Vec<bool>, Error> {
+        let target = match ttl_secs {
+            Some(secs) => TtlTarget::Seconds { min: secs, max: secs },
+            None => TtlTarget::Persist,
+        };
+        let outcomes = self.set_ttl_keys_target_scattered(keys, target, condition).await?;
+        Ok(outcomes.into_iter().map(|o| o.is_some()).collect())
+    }
+
+    /// Jitter-capable variant of [`Self::set_ttl_keys_scattered`]: samples a
+    /// per-key TTL in `[min, max]` before sending, returning `Some(applied_ttl)`
+    /// (`-1` for `Persist`) when the server modified the key and `None` when
+    /// skipped or missing.
+    pub async fn set_ttl_keys_target_scattered(
+        &self,
+        keys: Vec<String>,
+        target: TtlTarget,
+        condition: Option<ExpireCondition>,
+    ) -> Result<Vec<Option<i64>>, Error> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        // `EXPIRE key 0` would delete every key in the batch.
-        let ttl_secs = ttl_secs.map(expire_seconds).transpose()?;
-        let build = move |key: &str| {
-            let mut c = match ttl_secs {
-                Some(secs) => {
-                    let mut c = cmd("EXPIRE");
-                    c.arg(key).arg(secs);
-                    c
+        let validated_range = match target {
+            TtlTarget::Persist => None,
+            TtlTarget::Seconds { min, max } => {
+                let min = expire_seconds(min)?;
+                if max < min {
+                    return Err(Error::Invalid {
+                        message: "max TTL must be >= min TTL".to_string(),
+                    });
                 }
-                None => {
-                    let mut c = cmd("PERSIST");
-                    c.arg(key);
-                    c
-                }
+                Some((min, max))
+            }
+        };
+        let per_key_ttl = sample_per_key_ttls(keys.len(), validated_range);
+        let build = move |key: &str, ttl: i64| {
+            let mut c = if ttl >= 0 {
+                let mut c = cmd("EXPIRE");
+                c.arg(key).arg(ttl);
+                c
+            } else {
+                let mut c = cmd("PERSIST");
+                c.arg(key);
+                c
             };
-            if ttl_secs.is_some()
+            if ttl >= 0
                 && let Some(condition) = condition
             {
                 c.arg(condition.word());
@@ -142,24 +183,28 @@ impl RedisClient {
         if !self.is_cluster() {
             let mut conn = self.connection();
             let mut pipe = redis::pipe();
-            for key in &keys {
-                pipe.add_command(build(key));
+            for (key, &ttl) in keys.iter().zip(&per_key_ttl) {
+                pipe.add_command(build(key, ttl));
             }
             let replies: Vec<i64> = pipe.query_async(&mut conn).await?;
-            return Ok(replies.into_iter().map(|reply| reply == 1).collect());
+            return Ok(replies
+                .into_iter()
+                .zip(per_key_ttl)
+                .map(|(reply, ttl)| (reply == 1).then_some(ttl))
+                .collect());
         }
         let conn = self.connection();
         let mut applied = Vec::with_capacity(keys.len());
-        for chunk in keys.chunks(1000) {
-            let futures = chunk.iter().map(|key| {
+        for chunk in keys.chunks(1000).zip(per_key_ttl.chunks(1000)) {
+            let futures = chunk.0.iter().zip(chunk.1).map(|(key, &ttl)| {
                 let mut conn_clone = conn.clone();
-                let c = build(key);
+                let c = build(key, ttl);
                 async move {
                     let reply: i64 = c.query_async(&mut conn_clone).await?;
-                    Ok::<bool, Error>(reply == 1)
+                    Ok::<Option<i64>, Error>((reply == 1).then_some(ttl))
                 }
             });
-            let flags: Vec<bool> = try_join_all(futures).await?;
+            let flags: Vec<Option<i64>> = try_join_all(futures).await?;
             applied.extend(flags);
         }
         Ok(applied)

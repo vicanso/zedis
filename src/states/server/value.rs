@@ -27,7 +27,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::RwLock;
 pub use zedis_core::MAX_INLINE_VALUE_SIZE;
-use zedis_core::codec::{bson, java, pickle};
+use zedis_core::codec::{bson, cbor, java, pickle};
 use zedis_core::json::keep_stored_layout;
 
 pub(crate) const SUCCESS_NOTIFY_THRESHOLD: usize = 10;
@@ -90,6 +90,8 @@ pub enum DataFormat {
     Pickle,
     /// A BSON document.
     Bson,
+    /// A CBOR document.
+    Cbor,
     /// A Java Object Serialization stream.
     JavaSerialized,
     /// An XML document or fragment.
@@ -123,6 +125,7 @@ impl DataFormat {
             DataFormat::PhpSerialized => "php",
             DataFormat::Pickle => "pickle",
             DataFormat::Bson => "bson",
+            DataFormat::Cbor => "cbor",
             DataFormat::JavaSerialized => "java",
             DataFormat::Xml => "xml",
             DataFormat::Yaml => "yaml",
@@ -235,6 +238,8 @@ pub fn detect_format(bytes: &[u8]) -> (DataFormat, Option<SharedString>) {
             (DataFormat::Bson, Some("application/bson".to_string().into()))
         } else if is_valid_messagepack(bytes) {
             (DataFormat::MessagePack, None)
+        } else if cbor::looks_like(bytes) && cbor::decode(bytes).is_some() {
+            (DataFormat::Cbor, Some("application/cbor".to_string().into()))
         } else if is_unix_timestamp(bytes) {
             (DataFormat::Timestamp, None)
         } else {

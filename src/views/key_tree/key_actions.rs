@@ -212,20 +212,23 @@ pub(super) fn persist_folder(
         .open(window, cx);
 }
 
-/// One TTL for every pick, as the dialog asks for it.
+/// One TTL (with optional anti-stampede jitter for multi-key selections) for
+/// every pick, as the dialog asks for it.
 pub(super) fn set_ttl_picks(this: &mut ZedisKeyTree, window: &mut Window, cx: &mut Context<ZedisKeyTree>) {
     let keys = picked_keys(this, cx);
     if keys.is_empty() {
         return;
     }
+    let show_jitter = keys.len() > 1;
     let server_state = this.server_state.clone();
     let show_condition = server_state.read(cx).supports_expire_conditions();
-    open_ttl_dialog(
+    open_batch_ttl_dialog(
         i18n_key_tree(cx, "batch_ttl_prompt"),
+        show_jitter,
         show_condition,
-        move |secs, condition, cx| {
+        move |range, condition, cx| {
             server_state.update(cx, |state, cx| {
-                state.batch_set_ttl_keys(keys.clone(), Some(secs), condition, cx)
+                state.batch_set_ttl_keys(keys.clone(), Some(range), condition, cx)
             });
         },
         window,
@@ -233,7 +236,8 @@ pub(super) fn set_ttl_picks(this: &mut ZedisKeyTree, window: &mut Window, cx: &m
     );
 }
 
-/// One TTL for every key under a folder, as the dialog asks for it.
+/// One TTL (with optional anti-stampede jitter) for every key under a folder,
+/// as the dialog asks for it.
 pub(super) fn set_ttl_folder(
     this: &mut ZedisKeyTree,
     id: &SharedString,
@@ -243,12 +247,13 @@ pub(super) fn set_ttl_folder(
     let id = id.clone();
     let server_state = this.server_state.clone();
     let show_condition = server_state.read(cx).supports_expire_conditions();
-    open_ttl_dialog(
+    open_batch_ttl_dialog(
         i18n_key_tree(cx, "batch_ttl_prompt"),
+        true,
         show_condition,
-        move |secs, condition, cx| {
+        move |range, condition, cx| {
             server_state.update(cx, |state, cx| {
-                state.batch_set_ttl_folder(id.clone(), Some(secs), condition, cx)
+                state.batch_set_ttl_folder(id.clone(), Some(range), condition, cx)
             });
         },
         window,
@@ -272,7 +277,7 @@ pub(super) fn set_ttl_key(
         false,
         move |secs, _, cx| {
             server_state.update(cx, |state, cx| {
-                state.batch_set_ttl_keys(keys.clone(), Some(secs), None, cx)
+                state.batch_set_ttl_keys(keys.clone(), Some((secs, secs)), None, cx)
             });
         },
         window,

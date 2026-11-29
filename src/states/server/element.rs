@@ -251,6 +251,19 @@ mod tests {
         let element = KvElement::from_raw(gz);
         assert_eq!(element.format(), DataFormat::Gzip);
         assert_eq!(element.text().as_ref(), "line one line two");
+
+        let mut gz_mp = GzEncoder::new(Vec::new(), Compression::default());
+        gz_mp.write_all(&packed).expect("gzip msgpack");
+        let element = KvElement::from_raw(gz_mp.finish().expect("finish gzip msgpack"));
+        assert_eq!(element.format(), DataFormat::Gzip);
+        assert!(element.is_decoded());
+        assert!(element.text().contains("\"name\": \"zedis\""), "{}", element.text());
+
+        let cbor_map: &[u8] = &[0xa1, 0x64, b'k', b'i', b'n', b'd', 0x64, b'c', b'b', b'o', b'r'];
+        let element = KvElement::from_raw(cbor_map.to_vec());
+        assert_eq!(element.format(), DataFormat::Cbor);
+        assert!(element.is_decoded());
+        assert!(element.text().contains("\"kind\": \"cbor\""), "{}", element.text());
     }
 
     #[test]

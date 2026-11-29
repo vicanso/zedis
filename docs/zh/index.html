@@ -181,7 +181,7 @@
               <span class="proof-step">3</span>
               <h3>看得懂数据</h3>
               <p>
-                JSON / JSONPath、Protobuf、MessagePack、Java / pickle / JWT、压缩、图片、Hex，以及 Streams、Pub/Sub、Geo 等专用视图。
+                JSON / JSONPath、Protobuf、MessagePack、CBOR、Java / pickle / JWT、嵌套压缩、图片、Hex，以及 Streams、Pub/Sub、RediSearch、TimeSeries、向量集、Geo、Bloom、Bitmap、HLL 等专用视图。
               </p>
             </article>
           </div>
@@ -200,19 +200,19 @@
             </article>
             <article class="card">
               <div class="icon">🧠</div>
-              <h3>智能查看</h3>
-              <p>自动解压 LZ4/Snappy/GZIP/ZSTD。JSONPath、Protobuf、Java / pickle / JWT、时间戳、图片、自定义脚本查看器——Hash / List / Set / ZSet 的元素内同样适用。</p>
+              <h3>智能解码与模块视图</h3>
+              <p>自动剥壳嵌套 LZ4/Snappy/GZIP/ZSTD 与 Base64（支持压缩 Protobuf/MessagePack/CBOR/BSON），JSONPath、双向自定义解码器（Hash/List/Set/ZSet 元素同样生效），并内置 RediSearch（<code>FT.*</code>）、TimeSeries（<code>TS.*</code>）、向量集 + KNN、Geo、Bloom、Bitmap 与 HLL 视图。</p>
             </article>
             <article class="card">
               <div class="icon">📊</div>
-              <h3>可观测</h3>
-              <p>实时指标 + 7 天历史（可导出 CSV）、内存分析（在线或离线 RDB，含类型 / 编码占比）、MEMORY 与 LATENCY DOCTOR、HOTKEYS、慢日志、MONITOR、原始 INFO、集群与复制工具。</p>
+              <h3>可观测与排障</h3>
+              <p>实时指标 + 7 天历史与阈值告警、内存分析（在线 / 离线 RDB + TTL 直方图 + 数据字典）、<code>CLIENT LIST</code> 按 IP/用户聚合与 <code>omem</code> 排查、内置压测、键时间线、Doctor、HOTKEYS、慢日志、MONITOR 回放、一键排查报告与集群治理。</p>
             </article>
             <article class="card">
               <div class="icon">🔑</div>
               <h3>Key 管理与批量操作</h3>
               <p>
-                命名空间树、标签、回收站、JSON 树编辑、查找替换、按前缀过滤导出（二进制 / JSON / CSV）、跨服务器复制与对比——单个 key 或整个前缀。
+                命名空间树、标签、回收站、JSON 树编辑、查找替换、防雪崩随机抖动批量 TTL、按前缀过滤导出（二进制 / JSON / CSV / <code>.redis</code>），以及限速、断点续传、带校验的跨库迁移与对比。
               </p>
             </article>
             <article class="card">
@@ -240,16 +240,14 @@
               <div class="icon">⌨️</div>
               <h3>重度用户</h3>
               <p>
-                ⌘K 命令面板、⌘P 最近打开的 key、⌘⇧F 多库搜索，redis-cli 终端里输入 <code>?</code> 可以问 AI 助手，还有 Batch 模式。
+                ⌘K 命令面板、⌘P 最近打开、⌘⇧F 多库搜索、redis-cli（<code>?</code> 问 AI + Batch 模式）、Lua 脚本库与可视化 <code>SCRIPT DEBUG</code> 单步断点调试器、Redis Functions（<code>FCALL</code>）及参数化 Query Workbench。
               </p>
             </article>
             <article class="card">
               <div class="icon">🕸️</div>
               <h3>浏览器里也能用</h3>
               <p>
-                同一套代码编译成 WebAssembly，一个约 26&nbsp;MB 的 Docker 镜像即可自托管 &mdash;&mdash;
-                部署在 Redis 旁边，整个团队打开浏览器标签页就能用。内置的 MCP 服务让 Claude Code、Cursor 用只读账号读
-                Redis，而且只能读。目前是早期预览。
+                同源编译为 WebAssembly（约 26&nbsp;MB Docker 镜像）&mdash;&mdash; 多用户账号、按实例 RBAC 与 SSO、15 分钟生产写窗口、审计日志与飞书/企微/钉钉/Slack 通知、PG/MySQL/Redis 共享存储，以及面向 Claude Code / Cursor 的 10 工具只读 MCP 服务。
               </p>
             </article>
           </div>

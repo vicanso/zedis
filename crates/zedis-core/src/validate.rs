@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::duration::parse_human_duration;
+use crate::ttl::TtlJitter;
 
 pub fn validate_ttl(s: &str) -> bool {
     if s.is_empty() || s.parse::<usize>().is_ok() {
@@ -37,6 +38,20 @@ pub fn ttl_secs(s: &str) -> Option<u64> {
         Err(_) => parse_human_duration(s).ok()?.as_secs(),
     };
     (secs > 0).then_some(secs)
+}
+
+/// Parses a batch TTL expression: either an explicit `min..max` range (such as
+/// `1h..2h` or `3600..7200`, ignoring `jitter`) or a single duration adjusted
+/// by `jitter`.
+pub fn ttl_secs_range(input: &str, jitter: TtlJitter) -> Option<(u64, u64)> {
+    let trimmed = input.trim();
+    if let Some((lo_str, hi_str)) = trimmed.split_once("..") {
+        let lo = ttl_secs(lo_str)?;
+        let hi = ttl_secs(hi_str)?;
+        return (hi >= lo).then_some((lo, hi));
+    }
+    let base = ttl_secs(trimmed)?;
+    Some(jitter.apply(base))
 }
 
 pub fn validate_long_string(s: &str) -> bool {
@@ -100,6 +115,19 @@ mod ttl_secs_tests {
         assert_eq!(ttl_secs("0.5s"), None);
         assert_eq!(ttl_secs(""), None);
         assert_eq!(ttl_secs("soon"), None);
+    }
+
+    #[test]
+    fn range_parses_explicit_bounds_or_applies_jitter() {
+        use super::super::ttl::TtlJitter;
+        use super::ttl_secs_range;
+
+        assert_eq!(ttl_secs_range("1h..2h", TtlJitter::Off), Some((3600, 7200)));
+        assert_eq!(ttl_secs_range(" 3600 .. 7200 ", TtlJitter::Pct20), Some((3600, 7200)));
+        assert_eq!(ttl_secs_range("1h", TtlJitter::Pct10), Some((3240, 3960)));
+        assert_eq!(ttl_secs_range("2h..1h", TtlJitter::Off), None);
+        assert_eq!(ttl_secs_range("0..100", TtlJitter::Off), None);
+        assert_eq!(ttl_secs_range("1h..2h..3h", TtlJitter::Off), None);
     }
 }
 

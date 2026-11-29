@@ -49,7 +49,7 @@ enum PatternSubmission {
     },
     SetTtl {
         pattern: SharedString,
-        ttl_secs: u64,
+        ttl_range: (u64, u64),
         condition: Option<ExpireCondition>,
     },
     Persist {
@@ -64,6 +64,9 @@ struct PatternOpsConfig {
     can_mutate: bool,
     show_condition: bool,
     initial_pattern: String,
+    initial_mode: Option<PatternOpMode>,
+    initial_jitter: TtlJitter,
+    initial_condition: Option<ExpireCondition>,
 }
 
 struct PatternOpsForm {
@@ -73,6 +76,7 @@ struct PatternOpsForm {
     can_mutate: bool,
     show_condition: bool,
     mode: PatternOpMode,
+    jitter: TtlJitter,
     condition: Option<ExpireCondition>,
     pattern: Entity<InputState>,
     ttl: Entity<InputState>,
@@ -91,6 +95,9 @@ impl PatternOpsForm {
             can_mutate,
             show_condition,
             initial_pattern,
+            initial_mode,
+            initial_jitter,
+            initial_condition,
         } = config;
         let pattern = cx.new(|cx| {
             let mut state =
@@ -100,7 +107,8 @@ impl PatternOpsForm {
             }
             state
         });
-        let ttl = cx.new(|cx| InputState::new(window, cx).placeholder(i18n_key_tree(cx, "batch_ttl_placeholder")));
+        let ttl =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n_key_tree(cx, "batch_ttl_range_placeholder")));
         let sub = cx.subscribe_in(&pattern, window, |this, _, event, _window, cx| {
             if let InputEvent::PressEnter { .. } = event {
                 this.preview_count(cx);
@@ -109,10 +117,21 @@ impl PatternOpsForm {
                 cx.notify();
             }
         });
-        let mode = if can_delete {
+        let ttl_sub = cx.subscribe(&ttl, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let fallback_mode = if can_delete {
             PatternOpMode::Delete
         } else {
             PatternOpMode::SetTtl
+        };
+        let mode = match initial_mode {
+            Some(PatternOpMode::Delete) if can_delete => PatternOpMode::Delete,
+            Some(PatternOpMode::SetTtl) if can_mutate => PatternOpMode::SetTtl,
+            Some(PatternOpMode::Persist) if can_mutate => PatternOpMode::Persist,
+            _ => fallback_mode,
         };
         Self {
             server_id,
@@ -121,13 +140,14 @@ impl PatternOpsForm {
             can_mutate,
             show_condition,
             mode,
-            condition: None,
+            jitter: initial_jitter,
+            condition: show_condition.then_some(initial_condition).flatten(),
             pattern,
             ttl,
             counting: false,
             impact: None,
             _count_task: None,
-            _subscriptions: vec![sub],
+            _subscriptions: vec![sub, ttl_sub],
         }
     }
 
@@ -197,10 +217,10 @@ impl PatternOpsForm {
         }
         match self.mode {
             PatternOpMode::Delete => PatternSubmission::Delete { pattern },
-            PatternOpMode::SetTtl => match ttl_secs(self.ttl.read(cx).value().as_ref()) {
-                Some(secs) => PatternSubmission::SetTtl {
+            PatternOpMode::SetTtl => match ttl_secs_range(self.ttl.read(cx).value().as_ref(), self.jitter) {
+                Some(ttl_range) => PatternSubmission::SetTtl {
                     pattern,
-                    ttl_secs: secs,
+                    ttl_range,
                     condition: self.show_condition.then_some(self.condition).flatten(),
                 },
                 None => PatternSubmission::InvalidTtl,
@@ -285,7 +305,21 @@ impl Render for PatternOpsForm {
                 this.child(Label::new(delete_warning).text_xs().text_color(danger))
             })
             .when(self.mode == PatternOpMode::SetTtl, |this| {
+                let raw_ttl = self.ttl.read(cx).value().to_string();
+                let entity = cx.entity().clone();
                 this.child(Input::new(&self.ttl).small())
+                    .child(render_ttl_jitter_section(
+                        "pattern-ops-ttl-jitter",
+                        &raw_ttl,
+                        self.jitter,
+                        move |preset, _window, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.jitter = preset;
+                                cx.notify();
+                            });
+                        },
+                        cx,
+                    ))
                     .when(self.show_condition, |this| {
                         this.child(
                             v_flex()
@@ -334,6 +368,37 @@ pub(crate) fn open_pattern_ops_dialog_with_pattern(
     window: &mut Window,
     cx: &mut App,
 ) {
+    open_pattern_ops_dialog_configured(server_state, initial_pattern, None, TtlJitter::Off, None, window, cx);
+}
+
+/// Open the pattern-based bulk operations dialog pre-populated for safe TTL
+/// backfill (`SetTtl` + `EXPIRE ... NX` + `±10%` anti-stampede jitter).
+pub(crate) fn open_pattern_ops_dialog_for_ttl(
+    server_state: Entity<ZedisServerState>,
+    initial_pattern: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    open_pattern_ops_dialog_configured(
+        server_state,
+        initial_pattern,
+        Some(PatternOpMode::SetTtl),
+        TtlJitter::Pct10,
+        Some(ExpireCondition::Nx),
+        window,
+        cx,
+    );
+}
+
+fn open_pattern_ops_dialog_configured(
+    server_state: Entity<ZedisServerState>,
+    initial_pattern: String,
+    initial_mode: Option<PatternOpMode>,
+    initial_jitter: TtlJitter,
+    initial_condition: Option<ExpireCondition>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let (server_id, at, can_delete, can_mutate, show_condition) = {
         let state = server_state.read(cx);
         (
@@ -357,13 +422,20 @@ pub(crate) fn open_pattern_ops_dialog_with_pattern(
                 can_mutate,
                 show_condition,
                 initial_pattern,
+                initial_mode,
+                initial_jitter,
+                initial_condition,
             },
             window,
             cx,
         )
     });
     let body = form.clone();
-    let pattern_field = form.read(cx).pattern.clone();
+    let focus_target = if matches!(initial_mode, Some(PatternOpMode::SetTtl)) && can_mutate {
+        form.read(cx).ttl.clone()
+    } else {
+        form.read(cx).pattern.clone()
+    };
     let ok_label = i18n_key_tree(cx, "pattern_ops_apply");
     let cancel_label = i18n_common(cx, "cancel");
 
@@ -388,11 +460,11 @@ pub(crate) fn open_pattern_ops_dialog_with_pattern(
             }
             PatternSubmission::SetTtl {
                 pattern,
-                ttl_secs,
+                ttl_range,
                 condition,
             } => {
                 server_state.update(cx, |state, cx| {
-                    state.batch_set_ttl_by_pattern(pattern, Some(ttl_secs), condition, cx)
+                    state.batch_set_ttl_by_pattern(pattern, Some(ttl_range), condition, cx)
                 });
                 true
             }
@@ -402,5 +474,5 @@ pub(crate) fn open_pattern_ops_dialog_with_pattern(
             }
         })
         .open(window, cx);
-    pattern_field.update(cx, |field, cx| field.focus(window, cx));
+    focus_target.update(cx, |field, cx| field.focus(window, cx));
 }

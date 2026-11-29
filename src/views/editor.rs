@@ -290,6 +290,7 @@ fn value_export_extension(format: DataFormat) -> &'static str {
         DataFormat::Text | DataFormat::Base64 | DataFormat::UrlEncoded | DataFormat::PhpSerialized => "txt",
         DataFormat::Jwt => "jwt",
         DataFormat::Bson => "bson",
+        DataFormat::Cbor => "cbor",
         DataFormat::Pickle => "pkl",
         DataFormat::JavaSerialized => "ser",
         DataFormat::Xml => "xml",

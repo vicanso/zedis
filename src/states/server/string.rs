@@ -31,7 +31,7 @@ use serde_json::Value;
 use snap::read::FrameDecoder;
 use std::io::Read;
 use tracing::warn;
-use zedis_core::codec::{base64_text, bson, java, jwt, php, pickle, url, xml, yaml};
+use zedis_core::codec::{base64_text, bson, cbor, java, jwt, php, pickle, url, xml, yaml};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -148,16 +148,58 @@ fn decode_binary(format: DataFormat, data: &[u8], max_truncate_length: usize) ->
         DataFormat::JavaSerialized => java::decode(data)?,
         DataFormat::Pickle => pickle::decode(data)?,
         DataFormat::Bson => bson::decode(data)?,
+        DataFormat::Cbor => cbor::decode(data)?,
         _ => return None,
     };
     pretty_value(value, max_truncate_length).map(|text| (format, text))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WrapperKind {
+    Gzip,
+    Zstd,
+    Snappy,
+    Lz4,
+    Base64,
+}
+
+impl WrapperKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Gzip => "gzip",
+            Self::Zstd => "zstd",
+            Self::Snappy => "snappy",
+            Self::Lz4 => "lz4",
+            Self::Base64 => "base64",
+        }
+    }
+
+    fn is_compression(self) -> bool {
+        !matches!(self, Self::Base64)
+    }
+}
+
+struct PeeledLayer {
+    wrappers: Vec<WrapperKind>,
+    bytes: Vec<u8>,
+}
+
+struct DecodedOutcome {
+    format: DataFormat,
+    text: SharedString,
+    chain_mime: Option<SharedString>,
+}
+
+fn format_wrapper_chain(wrappers: &[WrapperKind], inner: &str) -> SharedString {
+    let mut parts: Vec<&str> = wrappers.iter().map(|w| w.label()).collect();
+    parts.push(inner);
+    parts.join(" → ").into()
+}
+
 /// A UTF-8 value: JSON and the text encodings before plain text. The
 /// encodings are tried from the most to the least self-evident — a JWT's
-/// three JSON-bearing segments, PHP's fully-consumed grammar, a percent
-/// escape, and last Base64, which any token can resemble and so only
-/// counts when what it hides is readable.
+/// three JSON-bearing segments, PHP's fully-consumed grammar, and a percent
+/// escape (Base64 is peeled by [`peel_wrappers`] before this runs).
 fn decode_text(data: &[u8], max_truncate_length: usize) -> Option<(DataFormat, SharedString)> {
     let text = std::str::from_utf8(data).ok()?;
     let trimmed = text.trim();
@@ -176,11 +218,6 @@ fn decode_text(data: &[u8], max_truncate_length: usize) -> Option<(DataFormat, S
             };
             return text.map(|t| (DataFormat::UrlEncoded, t));
         }
-        if let Some(bytes) = base64_text::decode(trimmed)
-            && let Some(text) = base64_payload_text(&bytes, max_truncate_length)
-        {
-            return Some((DataFormat::Base64, text));
-        }
         if let Some(pretty) = xml::decode(trimmed) {
             return Some((DataFormat::Xml, SharedString::from(pretty)));
         }
@@ -191,90 +228,193 @@ fn decode_text(data: &[u8], max_truncate_length: usize) -> Option<(DataFormat, S
     format_text(data, max_truncate_length)
 }
 
-/// What Base64 decoded to, if it is worth showing: readable text (JSON
-/// pretty-printed), or a binary format the pipeline itself decodes. Noise
-/// — which is what most Base64-shaped tokens decode to — is `None`, and
-/// the value stays the text it was.
-fn base64_payload_text(bytes: &[u8], max_truncate_length: usize) -> Option<SharedString> {
-    if bytes.is_empty() {
+/// Peels one outer compression or Base64 wrapper when `data` is not already a
+/// recognized binary serialization or explicit text encoding.
+fn peel_one_wrapper(data: &[u8]) -> Option<(WrapperKind, Vec<u8>)> {
+    if data.is_empty() {
         return None;
     }
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        let readable = !text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'));
-        return readable
-            .then(|| format_text(bytes, max_truncate_length).map(|(_, t)| t))
-            .flatten();
-    }
-    let (inner, _) = detect_format(bytes);
-    if matches!(inner, DataFormat::Bytes | DataFormat::Timestamp) || inner_is_image(inner) {
-        return None;
-    }
-    // A decode that failed hands back the sniffed format with lossy text;
-    // only a rendering counts.
-    let (decoded, text) = detect_and_decode(bytes, max_truncate_length);
-    matches!(
-        decoded,
-        DataFormat::Preview
-            | DataFormat::Json
-            | DataFormat::Text
-            | DataFormat::Bson
-            | DataFormat::Pickle
-            | DataFormat::JavaSerialized
-    )
-    .then_some(text)
-}
-
-fn inner_is_image(format: DataFormat) -> bool {
-    matches!(
-        format,
-        DataFormat::Svg | DataFormat::Jpeg | DataFormat::Png | DataFormat::Webp | DataFormat::Gif
-    )
-}
-
-pub fn detect_and_decode(data: &[u8], max_truncate_length: usize) -> (DataFormat, SharedString) {
-    let (initial_format, _) = detect_format(data);
-    let process_decompressed = |decompressed: Option<Vec<u8>>| {
-        decompressed.and_then(|vec| format_text(&vec, max_truncate_length).map(|(_, text)| (DataFormat::Preview, text)))
-    };
-    let result = match initial_format {
-        DataFormat::MessagePack => rmp_serde::from_slice::<serde_json::Value>(data)
+    let (fmt, _) = detect_format(data);
+    match fmt {
+        DataFormat::Gzip => inflate_capped(GzDecoder::new(data)).map(|b| (WrapperKind::Gzip, b)),
+        DataFormat::Zstd => StreamingDecoder::new(data)
             .ok()
-            .and_then(|v| serde_json::to_string_pretty(&v).ok())
-            .map(|s| (DataFormat::Preview, SharedString::from(s))),
-
-        DataFormat::Gzip => process_decompressed(inflate_capped(GzDecoder::new(data))),
-
-        DataFormat::Zstd => process_decompressed(StreamingDecoder::new(data).ok().and_then(inflate_capped)),
-
-        DataFormat::Snappy => process_decompressed(inflate_capped(FrameDecoder::new(data))),
-
-        DataFormat::Svg | DataFormat::Jpeg | DataFormat::Png | DataFormat::Webp | DataFormat::Gif => None,
-
-        DataFormat::JavaSerialized | DataFormat::Pickle | DataFormat::Bson => {
-            decode_binary(initial_format, data, max_truncate_length)
-        }
-
+            .and_then(inflate_capped)
+            .map(|b| (WrapperKind::Zstd, b)),
+        DataFormat::Snappy => inflate_capped(FrameDecoder::new(data)).map(|b| (WrapperKind::Snappy, b)),
+        DataFormat::JavaSerialized
+        | DataFormat::Pickle
+        | DataFormat::Bson
+        | DataFormat::MessagePack
+        | DataFormat::Cbor
+        | DataFormat::Timestamp
+        | DataFormat::Svg
+        | DataFormat::Jpeg
+        | DataFormat::Png
+        | DataFormat::Webp
+        | DataFormat::Gif => None,
         _ => {
             // NUL bytes mean binary even when every byte is valid
             // UTF-8 — a sparse SETBIT bitmap is mostly 0x00 and must
             // stay `Bytes` so the editor's bitmap heuristics get a
             // chance (mirrors `is_probably_text` in bitmap_editor.rs).
-            // The LZ4 sniff also rejects empty output: an all-zero
-            // prefix reads as a size-prepended block of length 0 and
-            // would "decompress" into an empty preview.
             let has_nul = data.contains(&0);
             let is_utf8 = !has_nul && simdutf8::basic::from_utf8(data).is_ok();
-            if !is_utf8 && let Some(decompressed) = inflate_lz4_prepended(data) {
-                process_decompressed(Some(decompressed))
-            } else if has_nul {
+            if !is_utf8 {
+                return inflate_lz4_prepended(data).map(|b| (WrapperKind::Lz4, b));
+            }
+            let text = std::str::from_utf8(data).ok()?;
+            let trimmed = text.trim();
+            let starts_json = trimmed.starts_with('{') || trimmed.starts_with('[');
+            if starts_json
+                || trimmed.is_empty()
+                || jwt::decode(trimmed).is_some()
+                || php::decode(trimmed.as_bytes()).is_some()
+                || url::decode(trimmed).is_some()
+            {
+                return None;
+            }
+            base64_text::decode(trimmed).map(|b| (WrapperKind::Base64, b))
+        }
+    }
+}
+
+/// Peels up to two nested wrappers (`Base64` / `Gzip` / `Zstd` / `Snappy` / `Lz4`),
+/// returning candidates ordered deepest-first so callers try the innermost
+/// payload first and fall back if a coincidental outer Base64 peeled to noise.
+fn peel_wrappers(data: &[u8]) -> Vec<PeeledLayer> {
+    let Some((w1, b1)) = peel_one_wrapper(data) else {
+        return Vec::new();
+    };
+    if !b1.is_empty()
+        && let Some((w2, b2)) = peel_one_wrapper(&b1)
+        && (!b2.is_empty() || w2.is_compression())
+    {
+        return vec![
+            PeeledLayer {
+                wrappers: vec![w1, w2],
+                bytes: b2,
+            },
+            PeeledLayer {
+                wrappers: vec![w1],
+                bytes: b1,
+            },
+        ];
+    }
+    vec![PeeledLayer {
+        wrappers: vec![w1],
+        bytes: b1,
+    }]
+}
+
+/// Decodes raw/unwrapped bytes against structured binary and text codecs.
+fn decode_unwrapped_payload(
+    data: &[u8],
+    max_truncate_length: usize,
+    allow_timestamp: bool,
+    require_printable_utf8: bool,
+) -> Option<(DataFormat, &'static str, SharedString)> {
+    let (fmt, _) = detect_format(data);
+    match fmt {
+        DataFormat::MessagePack => rmp_serde::from_slice::<Value>(data)
+            .ok()
+            .and_then(|v| pretty_value(v, max_truncate_length))
+            .map(|text| (DataFormat::MessagePack, "messagepack", text)),
+        DataFormat::JavaSerialized | DataFormat::Pickle | DataFormat::Bson | DataFormat::Cbor => {
+            decode_binary(fmt, data, max_truncate_length).map(|(_, text)| (fmt, fmt.as_str(), text))
+        }
+        DataFormat::Timestamp if allow_timestamp => {
+            format_unix_timestamp(data).map(|text| (DataFormat::Timestamp, "timestamp", text))
+        }
+        DataFormat::Svg | DataFormat::Jpeg | DataFormat::Png | DataFormat::Webp | DataFormat::Gif => None,
+        _ => {
+            if data.contains(&0) {
+                return None;
+            }
+            if require_printable_utf8 {
+                let text = std::str::from_utf8(data).ok()?;
+                if text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+                    return None;
+                }
+            }
+            decode_text(data, max_truncate_length).map(|(text_fmt, text)| (text_fmt, text_fmt.as_str(), text))
+        }
+    }
+}
+
+fn decode_native_with_peeling(
+    data: &[u8],
+    layers: &[PeeledLayer],
+    initial_format: DataFormat,
+    max_truncate_length: usize,
+    allow_timestamp: bool,
+) -> Option<DecodedOutcome> {
+    for layer in layers {
+        let require_printable_utf8 = layer.wrappers.contains(&WrapperKind::Base64);
+        let allow_ts = allow_timestamp && layer.wrappers.iter().all(|w| w.is_compression());
+        if let Some((inner_fmt, inner_label, text)) =
+            decode_unwrapped_payload(&layer.bytes, max_truncate_length, allow_ts, require_printable_utf8)
+        {
+            let format = if layer.wrappers[0] == WrapperKind::Base64 {
+                DataFormat::Base64
+            } else {
+                DataFormat::Preview
+            };
+            let chain_mime =
+                if layer.wrappers.len() > 1 || (layer.wrappers[0].is_compression() && inner_fmt != DataFormat::Text) {
+                    Some(format_wrapper_chain(&layer.wrappers, inner_label))
+                } else {
+                    None
+                };
+            return Some(DecodedOutcome {
+                format,
+                text,
+                chain_mime,
+            });
+        }
+    }
+
+    match initial_format {
+        DataFormat::MessagePack => rmp_serde::from_slice::<Value>(data)
+            .ok()
+            .and_then(|v| pretty_value(v, max_truncate_length))
+            .map(|text| DecodedOutcome {
+                format: DataFormat::Preview,
+                text,
+                chain_mime: None,
+            }),
+        DataFormat::JavaSerialized | DataFormat::Pickle | DataFormat::Bson | DataFormat::Cbor => {
+            decode_binary(initial_format, data, max_truncate_length).map(|(format, text)| DecodedOutcome {
+                format,
+                text,
+                chain_mime: None,
+            })
+        }
+        DataFormat::Timestamp if allow_timestamp => format_unix_timestamp(data).map(|text| DecodedOutcome {
+            format: DataFormat::Preview,
+            text,
+            chain_mime: None,
+        }),
+        DataFormat::Svg | DataFormat::Jpeg | DataFormat::Png | DataFormat::Webp | DataFormat::Gif => None,
+        _ => {
+            if data.contains(&0) {
                 None
             } else {
-                decode_text(data, max_truncate_length)
+                decode_text(data, max_truncate_length).map(|(format, text)| DecodedOutcome {
+                    format,
+                    text,
+                    chain_mime: None,
+                })
             }
         }
-    };
-    if let Some((new_format, text)) = result {
-        (new_format, text)
+    }
+}
+
+pub fn detect_and_decode(data: &[u8], max_truncate_length: usize) -> (DataFormat, SharedString) {
+    let (initial_format, _) = detect_format(data);
+    let layers = peel_wrappers(data);
+    if let Some(outcome) = decode_native_with_peeling(data, &layers, initial_format, max_truncate_length, false) {
+        (outcome.format, outcome.text)
     } else {
         (initial_format, SharedString::new(String::from_utf8_lossy(data)))
     }
@@ -290,60 +430,25 @@ impl RedisBytesValue {
         let (initial_format, mime) = detect_format(data);
         self.mime = mime;
 
-        let process_decompressed = |decompressed: Option<Vec<u8>>| {
-            decompressed
-                .and_then(|vec| format_text(&vec, max_truncate_length).map(|(_, text)| (DataFormat::Preview, text)))
-        };
-
-        // A script / proto viewer explicitly configured for this key wins over
-        // native format handling. Checked *before* the format match: otherwise a
-        // value that also happens to be gzip / zstd / snappy / an image is
-        // decoded natively and the configured viewer never runs. A viewer whose
-        // decode/execute fails falls through to native handling.
-        let (viewer, viewer_failure) = configured_viewer(server_id, key, data);
+        let layers = peel_wrappers(data);
+        // A proto / script viewer explicitly configured for this key wins over
+        // native format handling. Protobuf rules run first on raw bytes (or on
+        // peeled inner bytes when wrapped in compression/Base64), then script
+        // viewers on raw bytes, then native decoding.
+        let (viewer, viewer_failure) = configured_viewer(server_id, key, data, initial_format, &layers);
         self.viewer_failure = viewer_failure;
-        let result = if let Some(viewer) = viewer {
-            Some(viewer)
-        } else {
-            match initial_format {
-                DataFormat::MessagePack => rmp_serde::from_slice::<serde_json::Value>(data)
-                    .ok()
-                    .and_then(|v| serde_json::to_string_pretty(&v).ok())
-                    .map(|s| (DataFormat::Preview, SharedString::from(s))),
-
-                DataFormat::Gzip => process_decompressed(inflate_capped(GzDecoder::new(data))),
-
-                DataFormat::Zstd => process_decompressed(StreamingDecoder::new(data).ok().and_then(inflate_capped)),
-
-                DataFormat::Snappy => process_decompressed(inflate_capped(FrameDecoder::new(data))),
-
-                DataFormat::Timestamp => format_unix_timestamp(data).map(|text| (DataFormat::Preview, text)),
-
-                DataFormat::Svg | DataFormat::Jpeg | DataFormat::Png | DataFormat::Webp | DataFormat::Gif => None,
-
-                DataFormat::JavaSerialized | DataFormat::Pickle | DataFormat::Bson => {
-                    decode_binary(initial_format, data, max_truncate_length)
-                }
-
-                _ => {
-                    // NUL bytes mean binary even when every byte is valid
-                    // UTF-8 — a sparse SETBIT bitmap is mostly 0x00 and must
-                    // stay `Bytes` so the editor's bitmap heuristics get a
-                    // chance (mirrors `is_probably_text` in bitmap_editor.rs).
-                    // The LZ4 sniff also rejects empty output: an all-zero
-                    // prefix reads as a size-prepended block of length 0 and
-                    // would "decompress" into an empty preview.
-                    let has_nul = data.contains(&0);
-                    let is_utf8 = !has_nul && simdutf8::basic::from_utf8(data).is_ok();
-                    if !is_utf8 && let Some(decompressed) = inflate_lz4_prepended(data) {
-                        process_decompressed(Some(decompressed))
-                    } else if has_nul {
-                        None
-                    } else {
-                        decode_text(data, max_truncate_length)
-                    }
-                }
+        let result = if let Some(outcome) = viewer {
+            if let Some(chain_mime) = outcome.chain_mime {
+                self.mime = Some(chain_mime);
             }
+            Some((outcome.format, outcome.text))
+        } else {
+            decode_native_with_peeling(data, &layers, initial_format, max_truncate_length, true).map(|outcome| {
+                if let Some(chain_mime) = outcome.chain_mime {
+                    self.mime = Some(chain_mime);
+                }
+                (outcome.format, outcome.text)
+            })
         };
 
         if let Some((new_format, text)) = result {
@@ -454,64 +559,112 @@ pub(crate) async fn get_redis_bytes_value(at: &ServerDb, key: &str) -> Result<Re
 
 /// What a configured viewer made of a value: its output, or why there is
 /// none.
-type ViewerOutcome = (Option<(DataFormat, SharedString)>, Option<ViewerFailure>);
+type ViewerOutcome = (Option<DecodedOutcome>, Option<ViewerFailure>);
 
-/// The proto / script viewer the user configured for this key, if any: a
-/// protobuf descriptor decodes the bytes, or a viewer program is run over
-/// them. Both live on disk and the second is a process, so the browser has
-/// neither and every key goes straight to the native format handling.
-///
-/// A viewer that fails — a schema the bytes do not fit, a script whose
-/// program is missing, exits non-zero, times out or says too much — falls
-/// back to the next one and then to native format handling, which is the
-/// right thing to show and looks exactly like "no viewer matched this key".
-/// So the failure is handed back with it, for the editor to say: the first
-/// one, where both a binding and a script matched and failed.
-#[cfg(not(target_family = "wasm"))]
-fn configured_viewer(server_id: &str, key: &str, data: &[u8]) -> ViewerOutcome {
-    let mut failure = None;
-    if let Some(id) = ProtoManager::match_key_to_name(server_id, key) {
+fn run_proto_viewer(
+    server_id: &str,
+    key: &str,
+    data: &[u8],
+    initial_format: DataFormat,
+    layers: &[PeeledLayer],
+) -> ViewerOutcome {
+    let Some(id) = ProtoManager::match_key_to_name(server_id, key) else {
+        return (None, None);
+    };
+    let raw_is_compression = matches!(initial_format, DataFormat::Gzip | DataFormat::Zstd | DataFormat::Snappy);
+    let mut first_error = None;
+    if !raw_is_compression {
         match ProtoManager::decode_data(&id, data) {
-            Ok(decoded) => return (Some((DataFormat::Protobuf, SharedString::from(decoded))), None),
+            Ok(decoded) => {
+                return (
+                    Some(DecodedOutcome {
+                        format: DataFormat::Protobuf,
+                        text: SharedString::from(decoded),
+                        chain_mime: None,
+                    }),
+                    None,
+                );
+            }
             Err(e) => {
-                warn!(id, key, error = %e, "proto binding could not decode the value, falling back");
-                // The binding as the user named it; its id says nothing to them.
-                let rule = ProtoManager::get_proto(&id).map_or(id, |config| config.name);
-                failure = Some(viewer_failure(ViewerKind::Proto, rule, &e.to_string()));
+                first_error = Some(e);
             }
         }
     }
+    for layer in layers {
+        match ProtoManager::decode_data(&id, &layer.bytes) {
+            Ok(decoded) => {
+                let format = if layer.wrappers[0] == WrapperKind::Base64 {
+                    DataFormat::Base64
+                } else {
+                    DataFormat::Preview
+                };
+                return (
+                    Some(DecodedOutcome {
+                        format,
+                        text: SharedString::from(decoded),
+                        chain_mime: Some(format_wrapper_chain(&layer.wrappers, "protobuf")),
+                    }),
+                    None,
+                );
+            }
+            Err(e) => {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+        }
+    }
+    if let Some(e) = first_error {
+        warn!(id, key, error = %e, "proto binding could not decode the value, falling back");
+        let rule = ProtoManager::get_proto(&id).map_or(id, |config| config.name);
+        return (None, Some(viewer_failure(ViewerKind::Proto, rule, &e.to_string())));
+    }
+    (None, None)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn run_script_viewer(server_id: &str, key: &str, data: &[u8]) -> ViewerOutcome {
     let Some(id) = ScriptManager::match_key_to_id(server_id, key) else {
-        return (None, failure);
+        return (None, None);
     };
     match ScriptManager::execute(&id, key, data) {
-        Ok(output) => (Some((DataFormat::Script, SharedString::from(output))), failure),
+        Ok(output) => (
+            Some(DecodedOutcome {
+                format: DataFormat::Script,
+                text: SharedString::from(output),
+                chain_mime: None,
+            }),
+            None,
+        ),
         Err(e) => {
             warn!(id, key, error = %e, "script viewer failed, falling back to native formatting");
-            // The rule as the user named it; its id says nothing to them.
             let rule = ScriptManager::get(&id).map_or(id, |config| config.name);
-            let script = viewer_failure(ViewerKind::Script, rule, &e.to_string());
-            (None, Some(failure.unwrap_or(script)))
+            (None, Some(viewer_failure(ViewerKind::Script, rule, &e.to_string())))
         }
     }
 }
 
-/// [`configured_viewer`] in a page: the account's proto viewers (kept by
-/// the bridge, compiled from their schema text in memory), and no script
-/// viewer — that one is a process.
 #[cfg(target_family = "wasm")]
-fn configured_viewer(server_id: &str, key: &str, data: &[u8]) -> ViewerOutcome {
-    let Some(id) = ProtoManager::match_key_to_name(server_id, key) else {
-        return (None, None);
-    };
-    match ProtoManager::decode_data(&id, data) {
-        Ok(decoded) => (Some((DataFormat::Protobuf, SharedString::from(decoded))), None),
-        Err(e) => {
-            warn!(id, key, error = %e, "proto binding could not decode the value, falling back");
-            let rule = ProtoManager::get_proto(&id).map_or(id, |config| config.name);
-            (None, Some(viewer_failure(ViewerKind::Proto, rule, &e.to_string())))
-        }
+fn run_script_viewer(_server_id: &str, _key: &str, _data: &[u8]) -> ViewerOutcome {
+    (None, None)
+}
+
+/// The proto / script viewer the user configured for this key, if any: a
+/// protobuf descriptor decodes raw bytes (or peeled inner bytes when wrapped in
+/// compression/Base64), or a desktop script viewer runs over raw bytes.
+fn configured_viewer(
+    server_id: &str,
+    key: &str,
+    data: &[u8],
+    initial_format: DataFormat,
+    layers: &[PeeledLayer],
+) -> ViewerOutcome {
+    let (proto_outcome, proto_failure) = run_proto_viewer(server_id, key, data, initial_format, layers);
+    if proto_outcome.is_some() {
+        return (proto_outcome, None);
     }
+    let (script_outcome, script_failure) = run_script_viewer(server_id, key, data);
+    (script_outcome, proto_failure.or(script_failure))
 }
 
 /// Returns `true` when the script viewer matching `(server_id, key)` has a
@@ -536,9 +689,9 @@ pub(crate) fn encode_with_script_viewer(
     edited_text: &str,
 ) -> Result<(Vec<u8>, Option<SharedString>)> {
     let encoded = ScriptManager::encode_for_key(server_id, key, edited_text)?;
-    let redecoded = configured_viewer(server_id, key, &encoded)
+    let redecoded = run_script_viewer(server_id, key, &encoded)
         .0
-        .and_then(|(fmt, text)| (fmt == DataFormat::Script).then_some(text));
+        .and_then(|outcome| (outcome.format == DataFormat::Script).then_some(outcome.text));
     Ok((encoded, redecoded))
 }
 
@@ -785,5 +938,131 @@ mod tests {
         assert_eq!(bin_chunk.format, DataFormat::Bytes);
         assert_eq!(bin_offset, 256);
         assert_eq!(bin_chunk.bytes.as_ref(), &[0x80, 0xff, 0x00, 0xfe]);
+    }
+
+    #[test]
+    fn nested_compressed_and_cbor_payloads_decode_readonly() {
+        let cbor_map: &[u8] = &[0xa2, 0x62, b'i', b'd', 0x07, 0x62, b'o', b'k', 0xf5];
+        let mut val = RedisBytesValue {
+            bytes: Bytes::copy_from_slice(cbor_map),
+            ..Default::default()
+        };
+        val.detect_and_update("srv", "item:1", 1000);
+        assert_eq!(val.format, DataFormat::Cbor);
+        assert!(!val.is_text_editable());
+        assert!(val.text.as_deref().unwrap_or("").contains("\"id\": 7"));
+        assert_eq!(val.mime.as_deref(), Some("application/cbor"));
+
+        // GZIP wrapping MessagePack
+        let packed = rmp_serde::to_vec(&serde_json::json!({"user": "alice", "n": 42})).expect("msgpack");
+        let mut gz_mp = GzEncoder::new(Vec::new(), Compression::fast());
+        gz_mp.write_all(&packed).expect("gzip msgpack");
+        let gz_mp = gz_mp.finish().expect("finish gzip msgpack");
+        let mut val = RedisBytesValue {
+            bytes: Bytes::from(gz_mp),
+            ..Default::default()
+        };
+        val.detect_and_update("srv", "item:2", 1000);
+        assert_eq!(val.format, DataFormat::Preview);
+        assert!(!val.is_text_editable());
+        assert_eq!(val.mime.as_deref(), Some("gzip → messagepack"));
+        assert!(val.text.as_deref().unwrap_or("").contains("\"user\": \"alice\""));
+
+        // ZSTD (RFC 8878 raw block frame) wrapping CBOR
+        let mut zstd_frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00];
+        let hdr = 1_u32 | ((cbor_map.len() as u32) << 3);
+        zstd_frame.extend_from_slice(&[
+            (hdr & 0xff) as u8,
+            ((hdr >> 8) & 0xff) as u8,
+            ((hdr >> 16) & 0xff) as u8,
+        ]);
+        zstd_frame.extend_from_slice(cbor_map);
+        let mut val = RedisBytesValue {
+            bytes: Bytes::from(zstd_frame),
+            ..Default::default()
+        };
+        val.detect_and_update("srv", "item:3", 1000);
+        assert_eq!(val.format, DataFormat::Preview);
+        assert!(!val.is_text_editable());
+        assert_eq!(val.mime.as_deref(), Some("zstd → cbor"));
+        assert!(val.text.as_deref().unwrap_or("").contains("\"ok\": true"));
+
+        // Snappy framed wrapping BSON
+        let bson_doc: &[u8] = &[0x0c, 0, 0, 0, 0x10, b'n', 0, 1, 0, 0, 0, 0];
+        let mut snappy_buf = Vec::new();
+        {
+            let mut enc = snap::write::FrameEncoder::new(&mut snappy_buf);
+            enc.write_all(bson_doc).expect("snappy bson");
+        }
+        let mut val = RedisBytesValue {
+            bytes: Bytes::from(snappy_buf),
+            ..Default::default()
+        };
+        val.detect_and_update("srv", "item:4", 1000);
+        assert_eq!(val.format, DataFormat::Preview);
+        assert!(!val.is_text_editable());
+        assert_eq!(val.mime.as_deref(), Some("snappy → bson"));
+        assert!(val.text.as_deref().unwrap_or("").contains("\"n\": 1"));
+
+        // Base64 wrapping GZIP wrapping JSON (2-layer peel)
+        let mut gz_json = GzEncoder::new(Vec::new(), Compression::fast());
+        gz_json.write_all(br#"{"nested":true}"#).expect("gzip json");
+        let gz_json = gz_json.finish().expect("finish gzip json");
+        let b64_gz_json = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &gz_json);
+        let mut val = RedisBytesValue {
+            bytes: Bytes::from(b64_gz_json),
+            ..Default::default()
+        };
+        val.detect_and_update("srv", "item:5", 1000);
+        assert_eq!(val.format, DataFormat::Base64);
+        assert!(!val.is_text_editable());
+        assert_eq!(val.mime.as_deref(), Some("base64 → gzip → json"));
+        assert!(val.text.as_deref().unwrap_or("").contains("\"nested\": true"));
+
+        // LZ4 wrapping JSON
+        let lz4_json = compress_prepend_size(br#"{"lz4":123}"#);
+        let mut val = RedisBytesValue {
+            bytes: Bytes::from(lz4_json),
+            ..Default::default()
+        };
+        val.detect_and_update("srv", "item:6", 1000);
+        assert_eq!(val.format, DataFormat::Preview);
+        assert!(!val.is_text_editable());
+        assert_eq!(val.mime.as_deref(), Some("lz4 → json"));
+        assert!(val.text.as_deref().unwrap_or("").contains("\"lz4\": 123"));
+    }
+
+    #[test]
+    fn gzip_wrapped_protobuf_decodes_cleanly() {
+        use crate::db::{MatchMode, ProtoConfig, init_database};
+
+        crate::test_support::isolate_config();
+        let _ = init_database();
+        let config = ProtoConfig {
+            server_id: "srv-gz-pb".to_string(),
+            name: "ping-proto".to_string(),
+            match_pattern: "pb:gz:".to_string(),
+            mode: MatchMode::Prefix,
+            includes: None,
+            content: Some("syntax = \"proto3\"; message Ping { string msg = 1; }".to_string()),
+            target_message: Some("Ping".to_string()),
+        };
+        ProtoManager::upsert_proto("test-gz-pb", config).expect("upsert proto");
+
+        // Proto3 wire bytes for Ping { msg: "ok" } wrapped in gzip.
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(&[0x0a, 0x02, b'o', b'k']).expect("gzip proto");
+        let gz = gz.finish().expect("finish gzip proto");
+
+        let mut val = RedisBytesValue {
+            bytes: Bytes::from(gz),
+            ..Default::default()
+        };
+        val.detect_and_update("srv-gz-pb", "pb:gz:1", 1000);
+        assert_eq!(val.format, DataFormat::Preview);
+        assert!(!val.is_text_editable());
+        assert!(val.viewer_failure.is_none());
+        assert_eq!(val.mime.as_deref(), Some("gzip → protobuf"));
+        assert!(val.text.as_deref().unwrap_or("").contains("\"msg\": \"ok\""));
     }
 }

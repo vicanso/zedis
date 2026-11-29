@@ -30,11 +30,11 @@ https://github.com/user-attachments/assets/d7007ecf-bbfd-4e68-bbaf-437091f711e7
 
 **Zedis** is a native Redis and Valkey GUI. [GPUI](https://zed.dev) — the engine behind the Zed editor — draws every frame on the GPU, and `SCAN` is virtual-scrolled, so a million keys stay at 60+ FPS on a small memory footprint.
 
-- 🧠 **Reads your values** — decompresses and decodes on its own: JSON, Protobuf, MessagePack, JWT, images and more, with a viewer for every Redis type and module.
-- 📊 **Observability in the same window** — live metrics, a memory analyzer, hot keys, slow log, `MONITOR` and cluster health.
+- 🧠 **Reads your values** — peels nested Base64 + compression (LZ4 / Snappy / GZIP / ZSTD, including compressed Protobuf) and auto-decodes JSON, Protobuf, MessagePack, CBOR, BSON, JWT, images and custom scripts, plus native viewers for Vector Sets, RediSearch, TimeSeries, Bloom/Cuckoo/CMS/Top-K, Geo and Streams.
+- 📊 **Observability in the same window** — live metrics with threshold alerts, online + offline RDB memory analyzer (`Set TTL (NX)` remediation & Data Dictionary), hot keys, slow log, `MONITOR` (with sampling & read-only replay), `CLIENT LIST` IP/user aggregation with buffer alerts, `MEMORY`/`LATENCY DOCTOR`, built-in benchmark, troubleshooting reports and cluster health.
 - 🔐 **Safe on production** — Prod connections start write-locked, a destructive command there asks for the server's name, secrets are encrypted per machine, and there is no telemetry.
 - 🌐 **Connects to what you actually run** — TLS, SSH, Cluster, Sentinel; Redis and Valkey as first-class; Dragonfly, Garnet, KiviDB, proxies and managed clouds grey out what they lack, with the reason.
-- ⌨️ **For people who live in Redis** — ⌘K, a redis-cli with completion, an AI command assistant, copy and diff across servers, and the same app in the browser.
+- ⌨️ **For people who live in Redis** — ⌘K, a redis-cli with completion + AI assistant, Lua Script Library with `SCRIPT DEBUG` debugger, parameterized Query Workbench, batch TTL jitter to prevent stampedes, copy and diff across servers, self-hosted Web with RBAC, and a built-in read-only MCP server.
 
 Already on Redis Insight, ARDM or Tiny RDM? **Paste the export and every connection lands at once.**
 

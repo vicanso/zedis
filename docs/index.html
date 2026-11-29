@@ -200,8 +200,9 @@
               <span class="proof-step">3</span>
               <h3>See real values</h3>
               <p>
-                JSON / JSONPath, Protobuf, MessagePack, Java / pickle / JWT, compression, images, hex — plus dedicated
-                views for Streams, Pub/Sub, Geo, and more.
+                JSON / JSONPath, Protobuf, MessagePack, CBOR, Java / pickle / JWT, nested compression, images, hex
+                — plus dedicated viewers for Streams, Pub/Sub, RediSearch, TimeSeries, Vector Sets, Geo, Bloom,
+                Bitmap, and HLL.
               </p>
             </article>
           </div>
@@ -220,27 +221,30 @@
             </article>
             <article class="card">
               <div class="icon">🧠</div>
-              <h3>Smart viewers</h3>
+              <h3>Smart &amp; module viewers</h3>
               <p>
-                Auto-decompress LZ4/Snappy/GZIP/ZSTD. JSONPath, Protobuf, Java / pickle / JWT, timestamps, images,
-                custom script viewers &mdash; inside Hash / List / Set / ZSet elements too.
+                Unpack nested LZ4/Snappy/GZIP/ZSTD and Base64 wrappers (incl. Protobuf, MessagePack, CBOR, BSON),
+                JSONPath, Java / pickle / PHP / JWT, bidirectional custom decoders &mdash; inside Hash/List/Set/ZSet
+                too &mdash; plus RediSearch (<code>FT.*</code>), TimeSeries (<code>TS.*</code>), Vector Sets + KNN,
+                Geo, Bloom, Bitmap, and HLL.
               </p>
             </article>
             <article class="card">
               <div class="icon">📊</div>
               <h3>Observability</h3>
               <p>
-                Live metrics + 7-day history with CSV export, memory analyzer (live or offline RDB) with
-                a type / encoding breakdown, MEMORY &amp; LATENCY DOCTOR, HOTKEYS, Slow Log, MONITOR, raw INFO, cluster
-                and replication tools.
+                Live metrics + 7-day history &amp; alerts, memory analyzer (live or offline RDB + TTL histogram +
+                Data Dictionary), client IP/user aggregation &amp; <code>omem</code> triage, built-in Benchmark, Key
+                Timeline, Doctor tools, HOTKEYS, Slow Log, MONITOR + replay, Troubleshooting Report, and Cluster tools.
               </p>
             </article>
             <article class="card">
               <div class="icon">🔑</div>
               <h3>Keys &amp; bulk ops</h3>
               <p>
-                Namespace tree, tags, recycle bin, JSON tree editing, find &amp; replace, export with a prefix
-                filter (binary / JSON / CSV), cross-server copy &amp; diff &mdash; one key or a whole prefix.
+                Namespace tree, tags, recycle bin, JSON tree editing, find &amp; replace, batch TTL with anti-stampede
+                random jitter, prefix export (binary / JSON / CSV / <code>.redis</code>), and rate-limited, resumable
+                cross-server migration with verify &amp; diff.
               </p>
             </article>
             <article class="card">
@@ -273,17 +277,18 @@
               <div class="icon">⌨️</div>
               <h3>Power-user UX</h3>
               <p>
-                ⌘K palette, ⌘P recent keys, ⌘⇧F multi-db search, a redis-cli terminal where <code>?</code> asks an AI
-                assistant, plus batch mode.
+                ⌘K palette, ⌘P recent keys, ⌘⇧F multi-db search, redis-cli terminal (<code>?</code> AI assistant +
+                Batch mode), Lua Script Library with a visual <code>SCRIPT DEBUG</code> step debugger, Redis Functions
+                (<code>FCALL</code>), and Query Workbench.
               </p>
             </article>
             <article class="card">
               <div class="icon">🕸️</div>
               <h3>In the browser too</h3>
               <p>
-                The same app compiled to WebAssembly, self-hosted from one ~26&nbsp;MB Docker image &mdash; host it
-                next to your Redis and the whole team works from a tab. Its MCP server lets Claude Code or Cursor read
-                your Redis &mdash; and only read &mdash; through a read-only account. Early preview.
+                Same app in WebAssembly from a ~26&nbsp;MB Docker image &mdash; multi-user accounts, per-server RBAC
+                &amp; SSO, 15-min Prod write locks, audit logs + chat webhooks, PG/MySQL/Redis shared stores, and a
+                read-only MCP server (10 tools) for Claude Code &amp; Cursor.
               </p>
             </article>
           </div>

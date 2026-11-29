@@ -17,8 +17,9 @@
 
 use super::*;
 use crate::connection::{
-    ExpireCondition, create_key, delete_key, delete_keys, delete_keys_matching, expire_key, expire_key_at, flush_all,
-    flush_db, key_types, persist_key, rename_key, set_hash_fields_ttl, set_keys_ttl, set_ttl_matching,
+    ExpireCondition, TtlTarget, create_key, delete_key, delete_keys, delete_keys_matching, expire_key, expire_key_at,
+    flush_all, flush_db, key_types, persist_key, rename_key, set_hash_fields_ttl, set_keys_ttl_target,
+    set_ttl_matching_target,
 };
 use crate::db::move_local_records;
 use crate::helpers::{format_ttl_chip, parse_duration, parse_human_duration};
@@ -477,22 +478,25 @@ impl ZedisServerState {
         );
     }
 
-    /// Batch-apply a TTL to an explicit key list (multi-select). `ttl_secs =
-    /// Some` issues `EXPIRE`, `None` issues `PERSIST`; `condition` (NX / XX /
-    /// GT / LT, Redis 7.0+ — the caller gates on the version) makes the server
-    /// skip keys that don't qualify. Cluster-safe via `set_ttl_keys_scattered`.
+    /// Batch-apply a TTL to an explicit key list (multi-select). `ttl_range =
+    /// Some((min, max))` issues `EXPIRE` (sampled independently per key when
+    /// `max > min`), `None` issues `PERSIST`; `condition` (NX / XX / GT / LT,
+    /// Redis 7.0+ — the caller gates on the version) makes the server skip
+    /// keys that don't qualify. Cluster-safe via `set_ttl_keys_target_scattered`.
     /// The local TTL cache is updated only for the keys the server actually
-    /// changed, and a conditional run reports its applied / skipped split.
+    /// changed with the exact sampled TTL, and a conditional run reports its
+    /// applied / skipped split.
     pub fn batch_set_ttl_keys(
         &mut self,
         keys: Vec<SharedString>,
-        ttl_secs: Option<u64>,
+        ttl_range: Option<(u64, u64)>,
         condition: Option<ExpireCondition>,
         cx: &mut Context<Self>,
     ) {
         if keys.is_empty() {
             return;
         }
+        let target = ttl_range.map_or(TtlTarget::Persist, |(min, max)| TtlTarget::Seconds { min, max });
         let at = self.at();
         let affected = keys.clone();
         self.spawn_with_arg(
@@ -500,23 +504,24 @@ impl ZedisServerState {
             format!("{} keys", keys.len()),
             move || async move {
                 let keys = keys.into_iter().map(|k| k.to_string()).collect();
-                Ok(set_keys_ttl(&at, keys, ttl_secs, condition).await?)
+                Ok(set_keys_ttl_target(&at, keys, target, condition).await?)
             },
             move |this, result, cx| {
                 if let Ok(applied) = result {
-                    let new_ttl = ttl_secs.map(|s| s as i64).unwrap_or(-1);
                     let key_ttls = Arc::make_mut(&mut this.scan.key_ttls);
                     let mut changed = 0usize;
-                    let mut includes_open_key = false;
-                    for (key, done) in affected.iter().zip(&applied) {
-                        if *done {
-                            key_ttls.insert(key.clone(), new_ttl);
+                    let mut open_key_ttl = None;
+                    for (key, outcome) in affected.iter().zip(&applied) {
+                        if let Some(new_ttl) = outcome {
+                            key_ttls.insert(key.clone(), *new_ttl);
                             changed += 1;
-                            includes_open_key |= this.open.key.as_ref() == Some(key);
+                            if this.open.key.as_ref() == Some(key) {
+                                open_key_ttl = Some((*new_ttl >= 0).then_some(*new_ttl as u64));
+                            }
                         }
                     }
-                    if includes_open_key {
-                        this.follow_batch_ttl(ttl_secs);
+                    if let Some(open_ttl) = open_key_ttl {
+                        this.follow_batch_ttl(open_ttl);
                     }
                     this.scan.renew_tree_id();
                     this.notify_batch_ttl_outcome(condition, changed, affected.len().saturating_sub(changed), cx);
@@ -534,60 +539,56 @@ impl ZedisServerState {
     pub fn batch_set_ttl_folder(
         &mut self,
         folder: SharedString,
-        ttl_secs: Option<u64>,
+        ttl_range: Option<(u64, u64)>,
         condition: Option<ExpireCondition>,
         cx: &mut Context<Self>,
     ) {
         let prefix = self.folder_prefix(&folder);
         let pattern = self.folder_pattern(&folder);
-        self.batch_set_ttl_matching_inner(prefix, pattern, ttl_secs, condition, cx);
+        self.batch_set_ttl_matching_inner(prefix, pattern, ttl_range, condition, cx);
     }
 
-    /// Batch-apply a TTL (or remove it when `ttl_secs` is `None`) to every
+    /// Batch-apply a TTL (or remove it when `ttl_range` is `None`) to every
     /// key matching an arbitrary `SCAN MATCH` glob `pattern`.
     pub fn batch_set_ttl_by_pattern(
         &mut self,
         pattern: SharedString,
-        ttl_secs: Option<u64>,
+        ttl_range: Option<(u64, u64)>,
         condition: Option<ExpireCondition>,
         cx: &mut Context<Self>,
     ) {
         let pattern = pattern.to_string();
-        self.batch_set_ttl_matching_inner(pattern.clone(), pattern, ttl_secs, condition, cx);
+        self.batch_set_ttl_matching_inner(pattern.clone(), pattern, ttl_range, condition, cx);
     }
 
     fn batch_set_ttl_matching_inner(
         &mut self,
         label: String,
         pattern: String,
-        ttl_secs: Option<u64>,
+        ttl_range: Option<(u64, u64)>,
         condition: Option<ExpireCondition>,
         cx: &mut Context<Self>,
     ) {
+        let target = ttl_range.map_or(TtlTarget::Persist, |(min, max)| TtlTarget::Seconds { min, max });
         let at = self.at();
         self.spawn_with_arg(
             ServerTask::UpdateKeyTtl,
             label,
-            move || async move { Ok(set_ttl_matching(&at, &pattern, ttl_secs, condition).await?) },
+            move || async move { Ok(set_ttl_matching_target(&at, &pattern, target, condition).await?) },
             move |this, result, cx| {
                 if let Ok((changed, skipped)) = result {
-                    let new_ttl = ttl_secs.map(|s| s as i64).unwrap_or(-1);
-                    let changed_set: AHashSet<&str> = changed.iter().map(String::as_str).collect();
+                    let changed_count = changed.len();
+                    let changed_map: AHashMap<String, i64> = changed.into_iter().collect();
                     for (k, v) in Arc::make_mut(&mut this.scan.key_ttls).iter_mut() {
-                        if changed_set.contains(&**k) {
+                        if let Some(&new_ttl) = changed_map.get(k.as_ref()) {
                             *v = new_ttl;
                         }
                     }
-                    if this
-                        .open
-                        .key
-                        .as_ref()
-                        .is_some_and(|key| changed_set.contains(key.as_ref()))
-                    {
-                        this.follow_batch_ttl(ttl_secs);
+                    if let Some(&new_ttl) = this.open.key.as_ref().and_then(|key| changed_map.get(key.as_ref())) {
+                        this.follow_batch_ttl((new_ttl >= 0).then_some(new_ttl as u64));
                     }
                     this.scan.renew_tree_id();
-                    this.notify_batch_ttl_outcome(condition, changed.len(), skipped, cx);
+                    this.notify_batch_ttl_outcome(condition, changed_count, skipped, cx);
                 }
                 cx.emit(ServerEvent::KeyTreeUpdated);
                 cx.notify();
