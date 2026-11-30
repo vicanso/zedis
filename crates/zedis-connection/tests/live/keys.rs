@@ -1096,11 +1096,19 @@ pub(super) async fn check_batch_ttl_conditions(id: &str) {
         .expect("persist batch");
     assert_eq!(applied, [true, false], "PERSIST only changes the volatile key");
 
+    // Restore a TTL on `volatile` so NX skips it and only sets `permanent`.
+    cmd("EXPIRE")
+        .arg(&volatile)
+        .arg(1000)
+        .exec_async(&mut c)
+        .await
+        .expect("re-expire volatile");
+
     // Jittered range with NX only sets TTL on the permanent key within [300, 600].
     let outcomes = client
         .set_ttl_keys_target_scattered(
             keys.clone(),
-            zedis_connection::TtlTarget::Seconds { min: 300, max: 600 },
+            TtlTarget::Seconds { min: 300, max: 600 },
             Some(ExpireCondition::Nx),
         )
         .await
@@ -1109,7 +1117,10 @@ pub(super) async fn check_batch_ttl_conditions(id: &str) {
     let assigned = outcomes[1].expect("permanent key should receive a sampled TTL");
     assert!((300..=600).contains(&assigned), "sampled TTL out of bounds: {assigned}");
     let ttl_perm: i64 = cmd("TTL").arg(&permanent).query_async(&mut c).await.expect("ttl perm");
-    assert!((295..=600).contains(&ttl_perm), "server TTL mismatch: {ttl_perm}");
+    assert!(
+        (assigned - 5..=assigned).contains(&ttl_perm),
+        "server TTL {ttl_perm} did not match sampled TTL {assigned}"
+    );
 
     cmd("DEL")
         .arg(&volatile)

@@ -86,8 +86,8 @@ use zedis_connection::{
     DebugCommand, DebugLine, DebugMode, LuaDebugSession, cluster_master_addrs, validate_cluster_debug_keys,
 };
 use zedis_connection::{
-    MonitorFeed, MonitorReplaySpeed, SlotMigrationDialect, SlotMove, bgsave_cancel, client_name, command_stats,
-    copy_key, copy_key_logically, function_delete, function_load, function_stats, is_foreign_payload,
+    MonitorFeed, MonitorReplaySpeed, SlotMigrationDialect, SlotMove, TtlTarget, bgsave_cancel, client_name,
+    command_stats, copy_key, copy_key_logically, function_delete, function_load, function_stats, is_foreign_payload,
     is_zedis_client_name, migrate_slot, new_benchmark_prefix, restore_or_recreate_chunk, run_benchmark_with_prefix,
     run_monitor_replay, slowlog_settings, zedis_client_addrs,
 };
