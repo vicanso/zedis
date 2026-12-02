@@ -25,8 +25,8 @@
 
 use crate::error::Error;
 use crate::{
-    KeyMetadata, LuaScript, LuaScriptManager, ProtoConfig, ProtoManager, ScriptConfig, ScriptManager, WorkbenchManager,
-    WorkbenchSnippet, get_favorites_manager, get_key_metadata_manager,
+    KeyMetadata, LuaScript, LuaScriptManager, ProtoConfig, ProtoManager, ScriptConfig, ScriptManager,
+    get_favorites_manager, get_key_metadata_manager,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -49,7 +49,6 @@ pub struct LocalDataBackup {
     pub favorites: Vec<ServerFavorites>,
     pub script_viewers: Vec<Stored<ScriptConfig>>,
     pub lua_scripts: Vec<Stored<LuaScript>>,
-    pub workbench_snippets: Vec<Stored<WorkbenchSnippet>>,
     pub protos: Vec<Stored<ProtoConfig>>,
 }
 
@@ -85,7 +84,6 @@ pub struct ImportSummary {
     pub favorites: usize,
     pub script_viewers: usize,
     pub lua_scripts: usize,
-    pub workbench_snippets: usize,
     pub protos: usize,
     /// Rows the store rejected (a proto that no longer compiles, …); logged
     /// individually.
@@ -94,12 +92,7 @@ pub struct ImportSummary {
 
 impl ImportSummary {
     pub fn total(&self) -> usize {
-        self.key_metadata
-            + self.favorites
-            + self.script_viewers
-            + self.lua_scripts
-            + self.workbench_snippets
-            + self.protos
+        self.key_metadata + self.favorites + self.script_viewers + self.lua_scripts + self.protos
     }
 }
 
@@ -125,11 +118,6 @@ pub fn export_local_data(app_version: &str, exported_at: i64) -> Result<LocalDat
         .map(|(id, value)| Stored { id, value })
         .collect();
     lua_scripts.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut workbench_snippets: Vec<Stored<WorkbenchSnippet>> = WorkbenchManager::list_with_id()
-        .into_iter()
-        .map(|(id, value)| Stored { id, value })
-        .collect();
-    workbench_snippets.sort_by(|a, b| a.id.cmp(&b.id));
     // The listing is the in-memory index, which leaves `content` out to keep
     // every definition out of memory; the definition itself — the one part
     // of a binding that cannot be recreated — is read from the store. A
@@ -149,7 +137,6 @@ pub fn export_local_data(app_version: &str, exported_at: i64) -> Result<LocalDat
         favorites,
         script_viewers,
         lua_scripts,
-        workbench_snippets,
         protos,
     })
 }
@@ -197,10 +184,6 @@ pub fn import_local_data(backup: &LocalDataBackup) -> Result<ImportSummary> {
     for item in &backup.lua_scripts {
         LuaScriptManager::upsert(&item.id, item.value.clone())?;
         summary.lua_scripts += 1;
-    }
-    for item in &backup.workbench_snippets {
-        WorkbenchManager::upsert(&item.id, item.value.clone())?;
-        summary.workbench_snippets += 1;
     }
     for item in &backup.protos {
         let mut value = item.value.clone();
@@ -370,8 +353,11 @@ mod tests {
             ..Default::default()
         };
         assert!(import_local_data(&newer).is_err());
-        // A minimal document from before any optional section existed.
-        let old: LocalDataBackup = serde_json::from_str(r#"{"format":1}"#).expect("parse");
+        // A minimal document from before any optional section existed, and an
+        // archive exported with removed `workbench_snippets`, both import cleanly.
+        let old: LocalDataBackup =
+            serde_json::from_str(r#"{"format":1,"workbench_snippets":[{"id":"s1","value":{"name":"x"}}]}"#)
+                .expect("parse");
         let summary = import_local_data(&old).expect("import");
         assert_eq!(summary.total(), 0);
     }

@@ -317,12 +317,18 @@ impl ZedisAppState {
         };
 
         let db = link.db.unwrap_or_else(|| self.open_db_for(&found.id));
-        let view = link
+        let resolved = link
             .view
             .as_deref()
-            .and_then(|v| ServerView::from_name(&v.trim().to_ascii_lowercase()))
-            .filter(|v| v.in_this_build())
-            .unwrap_or(ServerView::Editor);
+            .and_then(ServerView::from_name_with_metrics_tab)
+            .filter(|(v, _)| v.in_this_build());
+        let (view, pending_tab) = match resolved {
+            Some((view, tab)) => (view, tab),
+            None => (ServerView::Editor, None),
+        };
+        if let Some(tab) = pending_tab {
+            self.set_pending_metrics_tab(Some(tab));
+        }
 
         if let Some(key) = link.key.filter(|k| !k.is_empty()) {
             self.set_multi_search_pending_key(found.id.clone(), db, key);

@@ -116,13 +116,9 @@ pub(super) fn on_server_tool(this: &mut Zedis, e: &ServerToolsAction, window: &m
         ServerToolsAction::Persistence => ServerView::Persistence,
         ServerToolsAction::KeyspaceNotifications => ServerView::KeyspaceNotifications,
         ServerToolsAction::Topology => ServerView::Topology,
-        ServerToolsAction::ServerLoad => ServerView::ServerLoad,
         ServerToolsAction::Hotkeys => ServerView::Hotkeys,
         ServerToolsAction::TimeSeriesExplorer => ServerView::TimeSeriesExplorer,
         ServerToolsAction::ValueSearch => ServerView::ValueSearch,
-        ServerToolsAction::ServerInfo => ServerView::ServerInfo,
-        ServerToolsAction::Benchmark => ServerView::Benchmark,
-        ServerToolsAction::Workbench => ServerView::Workbench,
         // FLUSHDB / FLUSHALL: a confirm dialog over whatever view
         // is active, never a route. The menu entry is already
         // disabled on a read-only connection and

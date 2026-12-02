@@ -1361,14 +1361,6 @@ impl ZedisServerState {
         self.open.value = Some(value);
     }
 
-    /// Populate topology metadata for UI tests that exercise cluster or
-    /// sentinel-specific controls without a live server connection.
-    #[cfg(test)]
-    pub(crate) fn set_nodes_description_for_test(&mut self, description: RedisClientDescription) {
-        self.facts
-            .set_topology((description.slot_map.masters.len(), 0), description);
-    }
-
     /// Seed loaded keys into the scan snapshot so key-tree UI tests can exercise
     /// real tree rebuilds without a live Redis server.
     #[cfg(test)]

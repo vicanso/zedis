@@ -21,8 +21,6 @@
 //! spot scripts that keep getting flushed out of Redis's cache.
 //! Server cache status is probed via `SCRIPT EXISTS` / `SCRIPT LOAD`.
 
-#[cfg(not(target_family = "wasm"))]
-mod debugger;
 mod render;
 
 use crate::{
@@ -39,7 +37,7 @@ use crate::{
     },
 };
 use ahash::AHashMap;
-use gpui::{AnyView, ClipboardItem, Entity, SharedString, Subscription, Task, Window, prelude::*};
+use gpui::{ClipboardItem, Entity, SharedString, Subscription, Task, Window, prelude::*};
 use gpui_kit::component::{
     input::{EditorState, InputState, TabSize, TextareaState},
     notification::Notification,
@@ -140,9 +138,6 @@ pub struct ZedisLuaScriptLibrary {
     cache_status: AHashMap<String, bool>,
     filter: Entity<InputState>,
     edit_form: Option<EditForm>,
-    /// The Lua debugger, drawn in place of the list while it is open. A
-    /// view rather than its type, which exists on the desktop only.
-    debugger: Option<AnyView>,
     error: Option<SharedString>,
     running: Option<String>,
     saving: bool,
@@ -157,9 +152,6 @@ impl ZedisLuaScriptLibrary {
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe(&server_state, |this, _state, event, cx| {
             if let ServerEvent::ServerSelected(_) = event {
-                // Its session belongs to the server it was opened on;
-                // dropping it closes that connection and aborts the script.
-                this.debugger = None;
                 this.run_forms.clear();
                 this.run_expanded.clear();
                 this.code_viewers.clear();
@@ -188,7 +180,6 @@ impl ZedisLuaScriptLibrary {
             cache_status: AHashMap::new(),
             filter,
             edit_form: None,
-            debugger: None,
             error: None,
             running: None,
             saving: false,
@@ -831,30 +822,4 @@ impl ZedisLuaScriptLibrary {
             .cloned()
             .collect()
     }
-
-    /// Open the Lua debugger on a saved script, in place of the list.
-    #[cfg(not(target_family = "wasm"))]
-    fn open_debugger(&mut self, id: &str, window: &mut Window, cx: &mut gpui::Context<Self>) {
-        if !self.server_state.read(cx).can(Capability::EvalScript) {
-            return;
-        }
-        let script = match LuaScriptManager::get(id) {
-            Ok(script) => script,
-            Err(e) => {
-                self.error = Some(e.to_string().into());
-                cx.notify();
-                return;
-            }
-        };
-        let library = cx.entity().downgrade();
-        let server_state = self.server_state.clone();
-        let view = cx.new(|cx| debugger::LuaDebugger::new(library, server_state, &script, window, cx));
-        self.debugger = Some(view.into());
-        cx.notify();
-    }
-
-    /// The browser has no debugger (`debugs_lua_scripts`), so nothing draws
-    /// the button that would call this.
-    #[cfg(target_family = "wasm")]
-    fn open_debugger(&mut self, _id: &str, _window: &mut Window, _cx: &mut gpui::Context<Self>) {}
 }

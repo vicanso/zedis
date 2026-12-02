@@ -12,193 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Pure benchmark configuration, percentile calculation, latency histogram
-//! bucketing, and run-to-run comparison math.
+//! Pure latency percentile, histogram bucketing, and replay summary math.
 //!
-//! Kept in `zedis-core` so all statistical aggregation and comparison logic
-//! is testable without GPUI or a live Redis connection.
+//! Kept in `zedis-core` so statistical aggregation is testable without GPUI
+//! or a live Redis connection.
 
 pub use web_time::Instant;
-
-pub const MIN_CONCURRENCY: usize = 1;
-pub const MAX_CONCURRENCY: usize = 64;
-pub const DEFAULT_CONCURRENCY: usize = 8;
-
-pub const MIN_PAYLOAD_SIZE: usize = 1;
-pub const MAX_PAYLOAD_SIZE: usize = 1_048_576;
-pub const DEFAULT_PAYLOAD_SIZE: usize = 256;
-
-pub const MIN_KEYSPACE_SIZE: usize = 1;
-pub const MAX_KEYSPACE_SIZE: usize = 1_000_000;
-pub const DEFAULT_KEYSPACE_SIZE: usize = 10_000;
-
-pub const MIN_DURATION_SECS: u64 = 1;
-pub const MAX_DURATION_SECS: u64 = 60;
-pub const DEFAULT_DURATION_SECS: u64 = 5;
-
-pub const MIN_PIPELINE: usize = 1;
-pub const MAX_PIPELINE: usize = 64;
-pub const DEFAULT_PIPELINE: usize = 1;
-
-pub const PIPELINE_CHOICES: [usize; 5] = [1, 4, 8, 16, 64];
-
-pub const DEFAULT_KEY_PREFIX: &str = "zedis:bench:";
-
-/// Supported command presets for the built-in benchmark.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum BenchmarkPreset {
-    #[default]
-    Set,
-    Get,
-    Incr,
-    Lpush,
-    Hset,
-    Zadd,
-}
-
-impl BenchmarkPreset {
-    pub const ALL: [BenchmarkPreset; 6] = [
-        BenchmarkPreset::Set,
-        BenchmarkPreset::Get,
-        BenchmarkPreset::Incr,
-        BenchmarkPreset::Lpush,
-        BenchmarkPreset::Hset,
-        BenchmarkPreset::Zadd,
-    ];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            BenchmarkPreset::Set => "SET",
-            BenchmarkPreset::Get => "GET",
-            BenchmarkPreset::Incr => "INCR",
-            BenchmarkPreset::Lpush => "LPUSH",
-            BenchmarkPreset::Hset => "HSET",
-            BenchmarkPreset::Zadd => "ZADD",
-        }
-    }
-
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_uppercase().as_str() {
-            "SET" => Some(BenchmarkPreset::Set),
-            "GET" => Some(BenchmarkPreset::Get),
-            "INCR" => Some(BenchmarkPreset::Incr),
-            "LPUSH" => Some(BenchmarkPreset::Lpush),
-            "HSET" => Some(BenchmarkPreset::Hset),
-            "ZADD" => Some(BenchmarkPreset::Zadd),
-            _ => None,
-        }
-    }
-
-    /// Whether the preset sends or reads a configurable byte payload (`INCR`
-    /// operates on 64-bit integer counters and ignores payload size).
-    pub const fn uses_payload(self) -> bool {
-        !matches!(self, BenchmarkPreset::Incr)
-    }
-}
-
-fn normalize_prefix_base(raw: &str) -> &str {
-    let trimmed = raw.trim().trim_end_matches(':');
-    if trimmed.is_empty() { "zedis:bench" } else { trimmed }
-}
-
-/// User-configurable parameters for a benchmark run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BenchmarkConfig {
-    pub preset: BenchmarkPreset,
-    pub concurrency: usize,
-    pub payload_size: usize,
-    pub keyspace_size: usize,
-    pub duration_secs: u64,
-    pub pipeline: usize,
-    pub key_prefix: String,
-    pub keep_keys: bool,
-}
-
-impl Default for BenchmarkConfig {
-    fn default() -> Self {
-        Self {
-            preset: BenchmarkPreset::Set,
-            concurrency: DEFAULT_CONCURRENCY,
-            payload_size: DEFAULT_PAYLOAD_SIZE,
-            keyspace_size: DEFAULT_KEYSPACE_SIZE,
-            duration_secs: DEFAULT_DURATION_SECS,
-            pipeline: DEFAULT_PIPELINE,
-            key_prefix: DEFAULT_KEY_PREFIX.to_string(),
-            keep_keys: false,
-        }
-    }
-}
-
-impl BenchmarkConfig {
-    /// Returns the normalized base prefix with a single trailing colon (e.g.
-    /// `"zedis:bench:"` or `"test:"`).
-    pub fn normalized_key_prefix(&self) -> String {
-        format!("{}:", normalize_prefix_base(&self.key_prefix))
-    }
-
-    /// Builds the throwaway key prefix scoped to `run_id`
-    /// (`"<normalized_prefix><run_id>:"`, e.g. `"test:abc123:"`).
-    pub fn scoped_run_prefix(&self, run_id: &str) -> String {
-        let base = normalize_prefix_base(&self.key_prefix);
-        let id = run_id.trim().trim_matches(':');
-        format!("{base}:{id}:")
-    }
-
-    /// Returns a copy with every parameter clamped to its safe operating range.
-    pub fn sanitized(&self) -> Self {
-        Self {
-            preset: self.preset,
-            concurrency: self.concurrency.clamp(MIN_CONCURRENCY, MAX_CONCURRENCY),
-            payload_size: self.payload_size.clamp(MIN_PAYLOAD_SIZE, MAX_PAYLOAD_SIZE),
-            keyspace_size: self.keyspace_size.clamp(MIN_KEYSPACE_SIZE, MAX_KEYSPACE_SIZE),
-            duration_secs: self.duration_secs.clamp(MIN_DURATION_SECS, MAX_DURATION_SECS),
-            pipeline: self.pipeline.clamp(MIN_PIPELINE, MAX_PIPELINE),
-            key_prefix: self.normalized_key_prefix(),
-            keep_keys: self.keep_keys,
-        }
-    }
-
-    /// Short human-readable summary of the configuration (e.g.
-    /// `SET · c=8 · P=1 · 256B · 10000 keys · 5s`).
-    pub fn summary_label(&self) -> String {
-        let cfg = self.sanitized();
-        if cfg.preset.uses_payload() {
-            format!(
-                "{} · c={} · P={} · {}B · {} keys · {}s",
-                cfg.preset.label(),
-                cfg.concurrency,
-                cfg.pipeline,
-                cfg.payload_size,
-                cfg.keyspace_size,
-                cfg.duration_secs
-            )
-        } else {
-            format!(
-                "{} · c={} · P={} · {} keys · {}s",
-                cfg.preset.label(),
-                cfg.concurrency,
-                cfg.pipeline,
-                cfg.keyspace_size,
-                cfg.duration_secs
-            )
-        }
-    }
-
-    /// Preview line shown in the dangerous-command confirmation dialog.
-    pub fn command_preview(&self, prefix: &str) -> String {
-        let cfg = self.sanitized();
-        format!(
-            "redis-benchmark -t {} -c {} -P {} -d {} -r {} --duration {}s (prefix {}*)",
-            cfg.preset.label().to_ascii_lowercase(),
-            cfg.concurrency,
-            cfg.pipeline,
-            cfg.payload_size,
-            cfg.keyspace_size,
-            cfg.duration_secs,
-            prefix
-        )
-    }
-}
 
 /// One bucket in the latency distribution histogram.
 #[derive(Debug, Clone, PartialEq)]
@@ -211,7 +30,7 @@ pub struct LatencyBucket {
     pub pct: f64,
 }
 
-/// One time-series sample captured during a benchmark run.
+/// One time-series sample captured during a replay run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThroughputPoint {
     pub elapsed_ms: u64,
@@ -219,17 +38,7 @@ pub struct ThroughputPoint {
     pub p99_us: u64,
 }
 
-/// Live progress snapshot emitted periodically while a benchmark is running.
-#[derive(Debug, Clone, PartialEq)]
-pub struct BenchmarkProgress {
-    pub elapsed_ms: u64,
-    pub duration_ms: u64,
-    pub total_ops: u64,
-    pub current_ops_per_sec: f64,
-    pub current_p99_us: u64,
-}
-
-/// Final aggregated metrics for a completed (or cancelled) benchmark run.
+/// Final aggregated metrics for a completed (or cancelled) replay run.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BenchmarkSummary {
     pub total_ops: u64,
@@ -245,24 +54,6 @@ pub struct BenchmarkSummary {
     pub max_us: u64,
     pub buckets: Vec<LatencyBucket>,
     pub timeline: Vec<ThroughputPoint>,
-    pub cleaned_keys: u64,
-    pub cancelled: bool,
-}
-
-/// Relative delta (`(candidate - baseline) / baseline * 100.0`) between two
-/// benchmark summaries.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct BenchmarkComparison {
-    /// Positive means candidate achieved higher throughput.
-    pub ops_per_sec_delta_pct: f64,
-    /// Negative means candidate achieved lower average latency.
-    pub avg_us_delta_pct: f64,
-    /// Negative means candidate achieved lower p50 latency.
-    pub p50_us_delta_pct: f64,
-    /// Negative means candidate achieved lower p95 latency.
-    pub p95_us_delta_pct: f64,
-    /// Negative means candidate achieved lower p99 latency.
-    pub p99_us_delta_pct: f64,
 }
 
 const SUB_MS_HISTOGRAM_BOUNDS_US: &[(Option<u64>, &str)] = &[
@@ -367,8 +158,6 @@ pub struct BenchmarkRawOutcome {
     pub errors: u64,
     pub elapsed_ms: u64,
     pub timeline: Vec<ThroughputPoint>,
-    pub cleaned_keys: u64,
-    pub cancelled: bool,
 }
 
 /// Compute percentiles, throughput, and histogram buckets from raw latency
@@ -414,27 +203,6 @@ pub fn summarize_benchmark(raw: BenchmarkRawOutcome) -> BenchmarkSummary {
         max_us,
         buckets,
         timeline: raw.timeline,
-        cleaned_keys: raw.cleaned_keys,
-        cancelled: raw.cancelled,
-    }
-}
-
-fn delta_pct(baseline: f64, candidate: f64) -> f64 {
-    if baseline.abs() < f64::EPSILON {
-        0.0
-    } else {
-        ((candidate - baseline) / baseline) * 100.0
-    }
-}
-
-/// Compare `candidate` against `baseline`, returning percentage changes.
-pub fn compare_summaries(baseline: &BenchmarkSummary, candidate: &BenchmarkSummary) -> BenchmarkComparison {
-    BenchmarkComparison {
-        ops_per_sec_delta_pct: delta_pct(baseline.ops_per_sec, candidate.ops_per_sec),
-        avg_us_delta_pct: delta_pct(baseline.avg_us, candidate.avg_us),
-        p50_us_delta_pct: delta_pct(baseline.p50_us as f64, candidate.p50_us as f64),
-        p95_us_delta_pct: delta_pct(baseline.p95_us as f64, candidate.p95_us as f64),
-        p99_us_delta_pct: delta_pct(baseline.p99_us as f64, candidate.p99_us as f64),
     }
 }
 
@@ -447,80 +215,9 @@ pub fn format_latency_us(us: u64) -> String {
     }
 }
 
-/// Format a floating-point microsecond latency value (`142.5 µs` or `1.28 ms`).
-pub fn format_latency_f64_us(us: f64) -> String {
-    if us < 1_000.0 {
-        format!("{us:.1} µs")
-    } else {
-        format!("{:.2} ms", us / 1_000.0)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn preset_roundtrips_and_payload_flag() {
-        for preset in BenchmarkPreset::ALL {
-            assert_eq!(BenchmarkPreset::from_name(preset.label()), Some(preset));
-            assert_eq!(
-                BenchmarkPreset::from_name(&preset.label().to_ascii_lowercase()),
-                Some(preset)
-            );
-        }
-        assert_eq!(BenchmarkPreset::from_name("unknown"), None);
-        assert!(BenchmarkPreset::Set.uses_payload());
-        assert!(BenchmarkPreset::Get.uses_payload());
-        assert!(!BenchmarkPreset::Incr.uses_payload());
-    }
-
-    #[test]
-    fn config_sanitizes_out_of_range_knobs() {
-        let raw = BenchmarkConfig {
-            preset: BenchmarkPreset::Hset,
-            concurrency: 0,
-            payload_size: 99_999_999,
-            keyspace_size: 0,
-            duration_secs: 500,
-            pipeline: 0,
-            key_prefix: "  ".to_string(),
-            keep_keys: true,
-        };
-        let clean = raw.sanitized();
-        assert_eq!(clean.concurrency, MIN_CONCURRENCY);
-        assert_eq!(clean.payload_size, MAX_PAYLOAD_SIZE);
-        assert_eq!(clean.keyspace_size, MIN_KEYSPACE_SIZE);
-        assert_eq!(clean.duration_secs, MAX_DURATION_SECS);
-        assert_eq!(clean.pipeline, MIN_PIPELINE);
-        assert_eq!(clean.key_prefix, DEFAULT_KEY_PREFIX);
-        assert!(clean.keep_keys);
-    }
-
-    #[test]
-    fn scoped_run_prefix_normalizes_custom_and_empty_prefixes() {
-        let default_cfg = BenchmarkConfig::default();
-        assert_eq!(default_cfg.scoped_run_prefix("run42"), "zedis:bench:run42:");
-
-        let without_colon = BenchmarkConfig {
-            key_prefix: "test".to_string(),
-            ..BenchmarkConfig::default()
-        };
-        assert_eq!(without_colon.scoped_run_prefix("run42"), "test:run42:");
-        assert_eq!(without_colon.sanitized().key_prefix, "test:");
-
-        let with_colon = BenchmarkConfig {
-            key_prefix: "app:staging::".to_string(),
-            ..BenchmarkConfig::default()
-        };
-        assert_eq!(with_colon.scoped_run_prefix("run42"), "app:staging:run42:");
-
-        let empty = BenchmarkConfig {
-            key_prefix: " ::: ".to_string(),
-            ..BenchmarkConfig::default()
-        };
-        assert_eq!(empty.scoped_run_prefix("run42"), "zedis:bench:run42:");
-    }
 
     #[test]
     fn percentiles_and_summary_handle_empty_and_populated_samples() {
@@ -530,8 +227,6 @@ mod tests {
             errors: 0,
             elapsed_ms: 0,
             timeline: Vec::new(),
-            cleaned_keys: 0,
-            cancelled: false,
         });
         assert_eq!(empty.total_ops, 0);
         assert_eq!(empty.ops_per_sec, 0.0);
@@ -551,8 +246,6 @@ mod tests {
                 ops_per_sec: 200.0,
                 p99_us: 9_900,
             }],
-            cleaned_keys: 100,
-            cancelled: false,
         });
         assert_eq!(summary.total_ops, 400);
         assert_eq!(summary.total_batches, 100);
@@ -565,32 +258,6 @@ mod tests {
         assert_eq!(summary.p99_us, 9_900);
         let bucket_sum: u64 = summary.buckets.iter().map(|b| b.count).sum();
         assert_eq!(bucket_sum, 100);
-    }
-
-    #[test]
-    fn comparison_computes_expected_percentage_deltas() {
-        let base = summarize_benchmark(BenchmarkRawOutcome {
-            latencies_us: vec![200, 400, 600],
-            total_ops: 1_000,
-            errors: 0,
-            elapsed_ms: 1_000,
-            timeline: Vec::new(),
-            cleaned_keys: 10,
-            cancelled: false,
-        });
-        let cand = summarize_benchmark(BenchmarkRawOutcome {
-            latencies_us: vec![100, 200, 300],
-            total_ops: 1_500,
-            errors: 0,
-            elapsed_ms: 1_000,
-            timeline: Vec::new(),
-            cleaned_keys: 10,
-            cancelled: false,
-        });
-        let cmp = compare_summaries(&base, &cand);
-        assert!((cmp.ops_per_sec_delta_pct - 50.0).abs() < 1e-6);
-        assert!((cmp.avg_us_delta_pct - (-50.0)).abs() < 1e-6);
-        assert!((cmp.p50_us_delta_pct - (-50.0)).abs() < 1e-6);
     }
 
     #[test]

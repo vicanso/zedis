@@ -445,7 +445,7 @@ pub fn entry_to_csv(entry: &ReadableEntry) -> String {
 /// collection stays well under server argument limits.
 const SCRIPT_CMD_BATCH: usize = 500;
 
-/// Quote one CLI token for `redis-cli` / Zedis Workbench (`sdssplitargs`
+/// Quote one CLI token for `redis-cli` / Zedis Terminal (`sdssplitargs`
 /// syntax): bare ASCII words stay unquoted for readability; anything with
 /// spaces, quotes, backslashes, or control bytes is double-quoted.
 fn quote_redis_arg(arg: &str) -> String {

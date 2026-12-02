@@ -323,16 +323,6 @@ pub fn i18n_troubleshoot<'a>(cx: &'a App, key: &'a str) -> SharedString {
     t!(format!("troubleshoot.{key}"), locale = locale).into()
 }
 
-pub fn i18n_benchmark<'a>(cx: &'a App, key: &'a str) -> SharedString {
-    let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
-    t!(format!("benchmark.{key}"), locale = locale).into()
-}
-
-pub fn i18n_workbench<'a>(cx: &'a App, key: &'a str) -> SharedString {
-    let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
-    t!(format!("workbench.{key}"), locale = locale).into()
-}
-
 /// Localized name of a server panel — every panel section carries a `title`
 /// key, so the placeholder page, the capability dialog and the status-bar
 /// chips can all name a panel the same way.
@@ -352,13 +342,9 @@ pub fn server_view_title(cx: &App, view: ServerView) -> SharedString {
         ServerView::Persistence => i18n_persistence(cx, "title"),
         ServerView::KeyspaceNotifications => i18n_keyspace_notifications(cx, "title"),
         ServerView::Topology => i18n_topology(cx, "title"),
-        ServerView::ServerLoad => i18n_server_load(cx, "title"),
         ServerView::Hotkeys => i18n_hotkeys(cx, "title"),
         ServerView::TimeSeriesExplorer => i18n_timeseries(cx, "explorer_title"),
         ServerView::ValueSearch => i18n_value_search(cx, "title"),
-        ServerView::ServerInfo => i18n_server_info(cx, "title"),
-        ServerView::Benchmark => i18n_benchmark(cx, "title"),
-        ServerView::Workbench => i18n_workbench(cx, "title"),
     }
 }
 

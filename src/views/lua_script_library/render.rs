@@ -16,9 +16,7 @@ use super::{TEMPLATES, ZedisLuaScriptLibrary};
 use crate::assets::CustomIconName;
 use crate::connection::{Capability, KillTarget, floors, max_keys_index, script_sha1};
 use crate::db::{LuaScript, LuaScriptManager};
-use crate::helpers::{
-    debugs_lua_scripts, get_mono_font_family, kills_runaway_scripts, parse_lines, reads_clipboard_on_demand,
-};
+use crate::helpers::{get_mono_font_family, kills_runaway_scripts, parse_lines, reads_clipboard_on_demand};
 use crate::states::{
     ServerView, ZedisGlobalStore, account_is_read_only, back_to_editor_tooltip, i18n_common, i18n_lua_scripts,
 };
@@ -66,14 +64,6 @@ impl Render for ZedisLuaScriptLibrary {
         }
         let muted = cx.theme().muted_foreground;
         let header = self.render_header(cx).into_any_element();
-
-        if let Some(debugger) = self.debugger.clone() {
-            return v_flex()
-                .size_full()
-                .overflow_hidden()
-                .child(debugger)
-                .into_any_element();
-        }
 
         if self.edit_form.is_some() {
             let form_panel = self.render_form_panel(cx).into_any_element();
@@ -327,7 +317,6 @@ impl ZedisLuaScriptLibrary {
         let id_run_btn = id.clone();
         let id_dup = id.clone();
         let id_warm = id.clone();
-        let id_debug = id.clone();
         let script_for_edit = script.clone();
         let id_for_edit = id.clone();
         let name_for_delete = SharedString::from(script.name.clone());
@@ -581,17 +570,6 @@ impl ZedisLuaScriptLibrary {
                                     cx.listener(move |this, _, w, cx| this.toggle_run(id_run_toggle.clone(), w, cx)),
                                 ),
                         )
-                        .when(debugs_lua_scripts(), |this| {
-                            this.child(
-                                Button::new(("lua-debug", card_hash))
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::Inspector)
-                                    .label(i18n_lua_scripts(cx, "debug"))
-                                    .tooltip(i18n_lua_scripts(cx, "debug_tooltip"))
-                                    .on_click(cx.listener(move |this, _, w, cx| this.open_debugger(&id_debug, w, cx))),
-                            )
-                        })
                     })
                     .when(may_edit, |this| {
                         this.child(

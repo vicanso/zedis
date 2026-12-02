@@ -13,20 +13,24 @@
 // limitations under the License.
 
 mod alerts_dialog;
+mod command_stats;
+mod raw_info;
 
 use crate::assets::CustomIconName;
 use crate::connection::{ServerCommand, get_server};
 use crate::helpers::saves_files;
 use crate::helpers::{build_csv, client_counts, format_unix_millis_with, pacing};
-use crate::states::{RedisMetrics, ServerView, get_metrics_cache, load_persisted_metrics};
 use crate::states::{
-    ZedisGlobalStore, ZedisServerState, back_to_editor_tooltip, content_area_width, i18n_common, i18n_metrics,
+    GlobalEvent, MetricsTab, RedisMetrics, Route, ServerView, ZedisGlobalStore, ZedisServerState,
+    back_to_editor_tooltip, content_area_width, get_metrics_cache, i18n_common, i18n_metrics, i18n_server_info,
+    i18n_server_load, load_persisted_metrics,
 };
 use crate::views::{
     ChartParams, ChartSeries, ServerReport, ValueLabel, export_to_file, make_line_chart, make_series_chart,
     open_server_report_dialog,
 };
 use alerts_dialog::open_server_alerts_dialog;
+use command_stats::ZedisServerLoad;
 use gpui::{
     App, Entity, Pixels, SharedString, Subscription, Task, Window, div, linear_color_stop, linear_gradient, prelude::*,
     px,
@@ -35,16 +39,21 @@ use gpui_kit::base::plot::label::{TEXT_SIZE, measure_text_width};
 use gpui_kit::component::h_flex;
 use gpui_kit::component::{
     ActiveTheme, IconName, Selectable, Sizable, StyledExt,
-    button::{Button, ButtonVariants},
+    button::{Button, ButtonGroup, ButtonVariants},
     label::Label,
     scroll::ScrollableElement,
     v_flex,
 };
+use raw_info::ZedisServerInfo;
 use rust_i18n::t;
 use std::sync::Arc;
 use zedis_ui::{ZedisSkeletonLoading, panel_header};
 
 pub(crate) const METRICS_ALERTS_BTN_ID: &str = "metrics-alerts-btn";
+const METRICS_TAB_OVERVIEW_ID: &str = "metrics-tab-overview";
+const METRICS_TAB_COMMAND_STATS_ID: &str = "metrics-tab-command-stats";
+const METRICS_TAB_RAW_INFO_ID: &str = "metrics-tab-raw-info";
+const METRICS_TABS: [MetricsTab; 3] = [MetricsTab::Overview, MetricsTab::CommandStats, MetricsTab::RawInfo];
 
 const TIME_FORMAT: &str = "%H:%M:%S";
 const CHART_CARD_HEIGHT: Pixels = px(300.);
@@ -158,6 +167,9 @@ pub struct ZedisMetrics {
     title: SharedString,
     server_state: Entity<ZedisServerState>,
     server_id: String,
+    active_tab: MetricsTab,
+    command_stats: Option<Entity<ZedisServerLoad>>,
+    raw_info: Option<Entity<ZedisServerInfo>>,
     range: MetricsRange,
     latest_metrics: Option<RedisMetrics>,
     metrics_chart_data: MetricsChartData,
@@ -387,26 +399,70 @@ fn convert_metrics_to_chart_data(history_metrics: Vec<RedisMetrics>, time_format
 }
 
 impl ZedisMetrics {
-    pub fn new(server_state: Entity<ZedisServerState>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let server_id = server_state.read(cx).server_id().to_string();
         let title = Self::title_for(&server_state, cx);
         let metrics_history = get_metrics_cache().list_metrics(&server_id);
         let latest_metrics = metrics_history.last().copied();
         let metrics_chart_data = convert_metrics_to_chart_data(metrics_history, TIME_FORMAT);
+        let global_state = cx.global::<ZedisGlobalStore>().state();
+        let initial_tab = global_state
+            .update(cx, |state, _| state.take_pending_metrics_tab())
+            .unwrap_or_default();
+        let command_stats = (initial_tab == MetricsTab::CommandStats)
+            .then(|| cx.new(|cx| ZedisServerLoad::new(server_state.clone(), window, cx)));
+        let raw_info = (initial_tab == MetricsTab::RawInfo)
+            .then(|| cx.new(|cx| ZedisServerInfo::new(server_state.clone(), window, cx)));
+        let subscriptions = vec![cx.subscribe(&global_state, |_this, _global, event, cx| {
+            if let GlobalEvent::RouteChanged(Route::Server {
+                view: ServerView::Metrics,
+                ..
+            }) = event
+            {
+                cx.notify();
+            }
+        })];
 
         let mut this = Self {
             title,
             server_state,
             server_id,
+            active_tab: initial_tab,
+            command_stats,
+            raw_info,
             range: MetricsRange::Live,
             latest_metrics,
             metrics_chart_data,
             tick_margin: 1,
             heartbeat_task: None,
-            _subscriptions: vec![],
+            _subscriptions: subscriptions,
         };
         this.start_heartbeat(cx);
         this
+    }
+
+    /// Switch between Overview, Command Stats, and Raw INFO, dropping inactive
+    /// child panels so `INFO commandstats` polling stops when leaving that tab.
+    fn set_tab(&mut self, tab: MetricsTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_tab == tab {
+            return;
+        }
+        self.active_tab = tab;
+        if tab == MetricsTab::CommandStats {
+            let state = self.server_state.clone();
+            self.command_stats
+                .get_or_insert_with(|| cx.new(|cx| ZedisServerLoad::new(state, window, cx)));
+        } else {
+            self.command_stats = None;
+        }
+        if tab == MetricsTab::RawInfo {
+            let state = self.server_state.clone();
+            self.raw_info
+                .get_or_insert_with(|| cx.new(|cx| ZedisServerInfo::new(state, window, cx)));
+        } else {
+            self.raw_info = None;
+        }
+        cx.notify();
     }
 
     /// `name - type(masters)`, or `--` while the tab has no connection yet.
@@ -894,6 +950,14 @@ impl ZedisMetrics {
 
 impl Render for ZedisMetrics {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(pending) = cx.global::<ZedisGlobalStore>().read(cx).pending_metrics_tab() {
+            let consumed = cx.update_global::<ZedisGlobalStore, _>(|store, cx| {
+                store.update(cx, |state, _| state.take_pending_metrics_tab())
+            });
+            if let Some(tab) = consumed.or(Some(pending)) {
+                self.set_tab(tab, window, cx);
+            }
+        }
         let window_width = window.viewport_size().width;
         let columns = if window_width > px(1200.) { 2 } else { 1 };
         // As many x labels as a chart is wide enough for: a fixed ten ran
@@ -903,11 +967,32 @@ impl Render for ZedisMetrics {
         let label_width = measure_text_width(&widest, px(TEXT_SIZE), window);
         let chart_width = chart_plot_width(content_area_width(window, cx).as_f32(), columns);
         self.tick_margin = tick_margin_for(dates.len(), label_width, chart_width);
-        if self.latest_metrics.is_none() {
-            return ZedisSkeletonLoading::new()
-                .text(i18n_common(cx, "loading"))
-                .into_any_element();
-        }
+        let active_tab = self.active_tab;
+        let tab_label = |tab: MetricsTab, cx: &App| match tab {
+            MetricsTab::Overview => i18n_metrics(cx, "tab_overview"),
+            MetricsTab::CommandStats => i18n_server_load(cx, "title"),
+            MetricsTab::RawInfo => i18n_server_info(cx, "title"),
+        };
+        let tab_id = |tab: MetricsTab| match tab {
+            MetricsTab::Overview => METRICS_TAB_OVERVIEW_ID,
+            MetricsTab::CommandStats => METRICS_TAB_COMMAND_STATS_ID,
+            MetricsTab::RawInfo => METRICS_TAB_RAW_INFO_ID,
+        };
+        let tabs = ButtonGroup::new("metrics-tabs")
+            .compact()
+            .small()
+            .outline()
+            .children(METRICS_TABS.into_iter().map(|tab| {
+                Button::new(tab_id(tab))
+                    .label(tab_label(tab, cx))
+                    .selected(active_tab == tab)
+            }))
+            .on_click(cx.listener(|this, clicks: &Vec<usize>, window, cx| {
+                if let Some(&tab) = clicks.first().and_then(|ix| METRICS_TABS.get(*ix)) {
+                    this.set_tab(tab, window, cx);
+                }
+            }));
+
         let has_chart_data = !self.metrics_chart_data.dates.is_empty();
         let memory_report = self
             .server_state
@@ -936,6 +1021,7 @@ impl Render for ZedisMetrics {
                 h_flex()
                     .items_center()
                     .gap_2()
+                    .flex_wrap()
                     .child(
                         Button::new("metrics-back")
                             .ghost()
@@ -948,96 +1034,131 @@ impl Render for ZedisMetrics {
                                 });
                             }),
                     )
-                    .child(Label::new(self.title.clone()).font_semibold()),
+                    .child(Label::new(self.title.clone()).font_semibold())
+                    .child(tabs),
             )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .flex_wrap()
-                    .when(memory_report, |this| {
-                        this.child(
-                            Button::new("metrics-memory-report")
-                                .ghost()
+            .when(active_tab == MetricsTab::Overview, |this| {
+                this.child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .when(memory_report, |this| {
+                            this.child(
+                                Button::new("metrics-memory-report")
+                                    .ghost()
+                                    .small()
+                                    .icon(CustomIconName::MemoryStick)
+                                    .tooltip(i18n_metrics(cx, "memory_report_tooltip"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        open_server_report_dialog(
+                                            this.server_state.clone(),
+                                            ServerReport::Memory,
+                                            window,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                        })
+                        .child({
+                            let btn = Button::new(METRICS_ALERTS_BTN_ID)
                                 .small()
-                                .icon(CustomIconName::MemoryStick)
-                                .tooltip(i18n_metrics(cx, "memory_report_tooltip"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    open_server_report_dialog(
-                                        this.server_state.clone(),
-                                        ServerReport::Memory,
-                                        window,
-                                        cx,
-                                    )
-                                })),
-                        )
-                    })
-                    .child({
-                        let btn = Button::new(METRICS_ALERTS_BTN_ID)
-                            .small()
-                            .icon(IconName::Bell)
-                            .label(alerts_label)
-                            .tooltip(i18n_metrics(cx, "alerts_button_tooltip"));
-                        let btn = if active_alert_count > 0 {
-                            btn.danger()
-                        } else if alerts_enabled {
-                            btn.outline()
-                        } else {
-                            btn.ghost()
-                        };
-                        btn.on_click(cx.listener(|this, _, window, cx| {
-                            open_server_alerts_dialog(this.server_state.clone(), window, cx);
-                        }))
-                    })
-                    .when(saves_files(), |this| {
-                        this.child(
-                            Button::new("metrics-export-csv")
-                                .ghost()
+                                .icon(IconName::Bell)
+                                .label(alerts_label)
+                                .tooltip(i18n_metrics(cx, "alerts_button_tooltip"));
+                            let btn = if active_alert_count > 0 {
+                                btn.danger()
+                            } else if alerts_enabled {
+                                btn.outline()
+                            } else {
+                                btn.ghost()
+                            };
+                            btn.on_click(cx.listener(|this, _, window, cx| {
+                                open_server_alerts_dialog(this.server_state.clone(), window, cx);
+                            }))
+                        })
+                        .when(saves_files(), |this| {
+                            this.child(
+                                Button::new("metrics-export-csv")
+                                    .ghost()
+                                    .small()
+                                    .icon(CustomIconName::Download)
+                                    .tooltip(i18n_metrics(cx, "export_tooltip"))
+                                    .on_click(cx.listener(|this, _, _window, cx| this.export_csv(cx))),
+                            )
+                        })
+                        .child(h_flex().gap_1().children(MetricsRange::ALL.into_iter().map(|range| {
+                            let selected = self.range == range;
+                            Button::new(range.button_id())
                                 .small()
-                                .icon(CustomIconName::Download)
-                                .tooltip(i18n_metrics(cx, "export_tooltip"))
-                                .on_click(cx.listener(|this, _, _window, cx| this.export_csv(cx))),
+                                .ghost()
+                                .selected(selected)
+                                .label(i18n_metrics(cx, range.label_key()))
+                                .on_click(cx.listener(move |this, _, _window, cx| this.set_range(range, cx)))
+                        }))),
+                )
+            });
+
+        let body: gpui::AnyElement = match active_tab {
+            MetricsTab::Overview => {
+                if self.latest_metrics.is_none() {
+                    ZedisSkeletonLoading::new()
+                        .text(i18n_common(cx, "loading"))
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scrollbar()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .p_3()
+                                .grid()
+                                .gap_2()
+                                .grid_cols(columns)
+                                .items_start()
+                                .justify_start()
+                                .child(self.render_stat_cards(columns, cx))
+                                .when(has_chart_data, |this| {
+                                    this.child(self.render_cpu_usage_chart(cx))
+                                        .child(self.render_memory_usage_chart(cx))
+                                        .child(self.render_fragmentation_chart(cx))
+                                        .child(self.render_latency_chart(cx))
+                                        .child(self.render_connected_clients_chart(cx))
+                                        .child(self.render_net_kbps_chart(cx))
+                                        .child(self.render_total_commands_processed_chart(cx))
+                                        .child(self.render_key_hit_rate_chart(cx))
+                                        .child(self.render_evicted_keys_chart(cx))
+                                }),
                         )
-                    })
-                    .child(h_flex().gap_1().children(MetricsRange::ALL.into_iter().map(|range| {
-                        let selected = self.range == range;
-                        Button::new(range.button_id())
-                            .small()
-                            .ghost()
-                            .selected(selected)
-                            .label(i18n_metrics(cx, range.label_key()))
-                            .on_click(cx.listener(move |this, _, _window, cx| this.set_range(range, cx)))
-                    }))),
-            );
+                        .into_any_element()
+                }
+            }
+            MetricsTab::CommandStats => self
+                .command_stats
+                .get_or_insert_with(|| {
+                    let state = self.server_state.clone();
+                    cx.new(|cx| ZedisServerLoad::new(state, window, cx))
+                })
+                .clone()
+                .into_any_element(),
+            MetricsTab::RawInfo => self
+                .raw_info
+                .get_or_insert_with(|| {
+                    let state = self.server_state.clone();
+                    cx.new(|cx| ZedisServerInfo::new(state, window, cx))
+                })
+                .clone()
+                .into_any_element(),
+        };
 
         v_flex()
             .size_full()
             .child(header)
-            .child(
-                div().flex_1().min_h_0().w_full().overflow_y_scrollbar().child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .p_3()
-                        .grid()
-                        .gap_2()
-                        .grid_cols(columns)
-                        .items_start()
-                        .justify_start()
-                        .child(self.render_stat_cards(columns, cx))
-                        .when(has_chart_data, |this| {
-                            this.child(self.render_cpu_usage_chart(cx))
-                                .child(self.render_memory_usage_chart(cx))
-                                .child(self.render_fragmentation_chart(cx))
-                                .child(self.render_latency_chart(cx))
-                                .child(self.render_connected_clients_chart(cx))
-                                .child(self.render_net_kbps_chart(cx))
-                                .child(self.render_total_commands_processed_chart(cx))
-                                .child(self.render_key_hit_rate_chart(cx))
-                                .child(self.render_evicted_keys_chart(cx))
-                        }),
-                ),
-            )
+            .child(v_flex().flex_1().min_h_0().w_full().child(body))
             .into_any_element()
     }
 }
@@ -1249,6 +1370,63 @@ mod tests {
                 .save_config(server_id, enabled, rules)
                 .expect("save alert config");
             assert!(get_alert_rules_manager().is_enabled(server_id, None));
+        })
+        .expect("window open");
+    }
+
+    #[gpui::test]
+    fn switching_metrics_tabs_manages_child_panel_lifecycles(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::new_for_test("metrics-tab-test-srv"));
+        let mut metrics_entity = None;
+        let handle = cx.open_window(size(px(960.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| ZedisMetrics::new(server_state.clone(), window, cx));
+            metrics_entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let metrics_entity = metrics_entity.expect("metrics view created");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(metrics_entity.read(cx).active_tab, MetricsTab::Overview);
+            assert!(metrics_entity.read(cx).command_stats.is_none());
+            assert!(metrics_entity.read(cx).raw_info.is_none());
+
+            window.click(METRICS_TAB_COMMAND_STATS_ID, cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(metrics_entity.read(cx).active_tab, MetricsTab::CommandStats);
+            assert!(metrics_entity.read(cx).command_stats.is_some());
+            assert!(metrics_entity.read(cx).raw_info.is_none());
+
+            window.click(METRICS_TAB_RAW_INFO_ID, cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(metrics_entity.read(cx).active_tab, MetricsTab::RawInfo);
+            assert!(
+                metrics_entity.read(cx).command_stats.is_none(),
+                "leaving CommandStats drops its PanelPoll"
+            );
+            assert!(metrics_entity.read(cx).raw_info.is_some());
+
+            window.click(METRICS_TAB_OVERVIEW_ID, cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(metrics_entity.read(cx).active_tab, MetricsTab::Overview);
+            assert!(metrics_entity.read(cx).command_stats.is_none());
+            assert!(metrics_entity.read(cx).raw_info.is_none());
         })
         .expect("window open");
     }

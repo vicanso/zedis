@@ -27,10 +27,9 @@ use crate::{
     states::{
         ConnectionErrorKind, ConnectionHealth, ErrorMessage, RedisKeySpaceStats, ReplicaInfo, SOFT_WRAP_MAX_BYTES,
         ServerEvent, ServerToolsAction, ServerView, ViewMode, ZedisGlobalStore, ZedisServerState, content_area_width,
-        get_session_option, i18n_acl, i18n_benchmark, i18n_common, i18n_config_editor, i18n_functions, i18n_hotkeys,
-        i18n_key_tree, i18n_keyspace_notifications, i18n_lua_scripts, i18n_monitor, i18n_persistence, i18n_search,
-        i18n_server_info, i18n_server_load, i18n_sidebar, i18n_status_bar, i18n_timeseries, i18n_topology,
-        i18n_value_search, i18n_workbench, save_session_option,
+        get_session_option, i18n_acl, i18n_common, i18n_config_editor, i18n_functions, i18n_hotkeys, i18n_key_tree,
+        i18n_keyspace_notifications, i18n_lua_scripts, i18n_monitor, i18n_persistence, i18n_search, i18n_sidebar,
+        i18n_status_bar, i18n_timeseries, i18n_topology, i18n_value_search, save_session_option,
     },
     views::confirm_dangerous_command,
 };
@@ -846,15 +845,12 @@ mod tests {
             [
                 vec![
                     "Live monitor",
-                    "Command stats",
                     "Hot keys",
                     "Keyspace notifications",
                     "Time series explorer",
                     "Pub/Sub mode",
-                    "Server info (INFO)",
-                    "Benchmark"
                 ],
-                vec!["Value search", "Lua scripts", "Query workbench"],
+                vec!["Value search", "Lua scripts"],
                 vec![
                     "Recycle bin…",
                     "Import keys…",

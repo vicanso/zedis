@@ -36,6 +36,15 @@ pub enum Route {
     },
 }
 
+/// Active sub-tab inside [`ServerView::Metrics`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MetricsTab {
+    #[default]
+    Overview,
+    CommandStats,
+    RawInfo,
+}
+
 /// A connection-scoped page, rendered against the active `selected_server`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ServerView {
@@ -54,23 +63,14 @@ pub enum ServerView {
     Persistence,
     KeyspaceNotifications,
     Topology,
-    ServerLoad,
     /// `HOTKEYS` tracking (Redis 8.6) — top keys by CPU time / network bytes.
     Hotkeys,
     ValueSearch,
-    /// Raw `INFO everything` browser — every field, filterable, for the
-    /// long tail the structured panels don't surface.
-    ServerInfo,
     /// `TS.MRANGE` explorer — many time series at once, selected by label
     /// rather than by key. The single-key chart answers "what did this do";
     /// this answers "what did all of these do", which is the question a
     /// label-organised series set exists for.
     TimeSeriesExplorer,
-    /// Built-in interactive Redis benchmark (`GET`, `SET`, `INCR`, `LPUSH`,
-    /// `HSET`, `ZADD` with pipelining, latency histogram, and run comparison).
-    Benchmark,
-    /// Multi-tab parameterized Redis query workbench with saved snippets.
-    Workbench,
 }
 
 impl Route {
@@ -133,13 +133,9 @@ impl ServerView {
             ServerView::Persistence => "persistence",
             ServerView::KeyspaceNotifications => "keyspacenotifications",
             ServerView::Topology => "topology",
-            ServerView::ServerLoad => "serverload",
             ServerView::Hotkeys => "hotkeys",
             ServerView::ValueSearch => "valuesearch",
-            ServerView::ServerInfo => "serverinfo",
             ServerView::TimeSeriesExplorer => "timeseriesexplorer",
-            ServerView::Benchmark => "benchmark",
-            ServerView::Workbench => "workbench",
         }
     }
     /// The probed commands this panel cannot function without — when one is
@@ -150,9 +146,7 @@ impl ServerView {
     /// by server type) list nothing here and degrade section by section.
     pub const fn required_commands(self) -> &'static [ServerCommand] {
         match self {
-            ServerView::Metrics | ServerView::Persistence | ServerView::ServerLoad | ServerView::ServerInfo => {
-                &[ServerCommand::Info]
-            }
+            ServerView::Metrics | ServerView::Persistence => &[ServerCommand::Info],
             ServerView::Slowlog => &[ServerCommand::SlowlogGet],
             ServerView::Hotkeys => &[ServerCommand::HotkeysGet],
             ServerView::Clients => &[ServerCommand::ClientList],
@@ -167,9 +161,7 @@ impl ServerView {
             | ServerView::MemoryAnalysis
             | ServerView::Search
             | ServerView::LuaScripts
-            | ServerView::Topology
-            | ServerView::Benchmark
-            | ServerView::Workbench => &[],
+            | ServerView::Topology => &[],
         }
     }
 
@@ -185,10 +177,7 @@ impl ServerView {
     /// the editor, and opening the first one threw the rest away. Such a
     /// panel resets itself when the server or database under it changes.
     pub const fn survives_navigation(self) -> bool {
-        matches!(
-            self,
-            ServerView::MemoryAnalysis | ServerView::ValueSearch | ServerView::Benchmark | ServerView::Workbench
-        )
+        matches!(self, ServerView::MemoryAnalysis | ServerView::ValueSearch)
     }
 
     /// Whether this build has the panel.
@@ -213,15 +202,22 @@ impl ServerView {
             "persistence" => ServerView::Persistence,
             "keyspacenotifications" => ServerView::KeyspaceNotifications,
             "topology" => ServerView::Topology,
-            "serverload" => ServerView::ServerLoad,
             "hotkeys" => ServerView::Hotkeys,
             "valuesearch" => ServerView::ValueSearch,
-            "serverinfo" => ServerView::ServerInfo,
             "timeseriesexplorer" => ServerView::TimeSeriesExplorer,
-            "benchmark" => ServerView::Benchmark,
-            "workbench" => ServerView::Workbench,
             _ => return None,
         })
+    }
+
+    /// Resolve a persisted or deep-link view name, mapping legacy `serverload`
+    /// and `serverinfo` routes to [`ServerView::Metrics`] with the matching tab.
+    pub fn from_name_with_metrics_tab(s: &str) -> Option<(ServerView, Option<MetricsTab>)> {
+        let normalized = s.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "serverload" => Some((ServerView::Metrics, Some(MetricsTab::CommandStats))),
+            "serverinfo" => Some((ServerView::Metrics, Some(MetricsTab::RawInfo))),
+            other => Self::from_name(other).map(|view| (view, None)),
+        }
     }
 }
 
@@ -248,21 +244,27 @@ mod tests {
             "persistence",
             "keyspacenotifications",
             "topology",
-            "serverload",
             "hotkeys",
             "valuesearch",
-            "serverinfo",
             "timeseriesexplorer",
-            "benchmark",
-            "workbench",
         ] {
             let view = ServerView::from_name(name).expect(name);
             assert_eq!(view.as_str(), name);
             assert!(view.in_this_build(), "{name}");
             // A result the user ran is kept across navigation; a panel that
             // only shows what the server says now is rebuilt.
-            let ran_by_the_user = matches!(name, "memoryanalysis" | "valuesearch" | "benchmark" | "workbench");
+            let ran_by_the_user = matches!(name, "memoryanalysis" | "valuesearch");
             assert_eq!(view.survives_navigation(), ran_by_the_user, "{name}");
         }
+        assert_eq!(
+            ServerView::from_name_with_metrics_tab("serverload"),
+            Some((ServerView::Metrics, Some(MetricsTab::CommandStats)))
+        );
+        assert_eq!(
+            ServerView::from_name_with_metrics_tab("serverinfo"),
+            Some((ServerView::Metrics, Some(MetricsTab::RawInfo)))
+        );
+        assert_eq!(ServerView::from_name_with_metrics_tab("workbench"), None);
+        assert_eq!(ServerView::from_name_with_metrics_tab("benchmark"), None);
     }
 }

@@ -58,7 +58,7 @@ pub use persistence::{
     update_app_state_and_save, update_app_state_and_save_debounced, update_app_state_and_save_quiet,
     update_app_state_and_save_quiet_debounced,
 };
-pub use route::{Route, ServerView};
+pub use route::{MetricsTab, Route, ServerView};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub enum FontSize {
@@ -136,12 +136,8 @@ pub enum ServerToolsAction {
     Persistence,
     KeyspaceNotifications,
     Topology,
-    ServerLoad,
     Hotkeys,
     ValueSearch,
-    ServerInfo,
-    Benchmark,
-    Workbench,
     TimeSeriesExplorer,
     /// Opens the local recycle-bin dialog (soft-deleted keys) instead of a
     /// sub-route — handled specially in `main.rs`.
@@ -430,6 +426,9 @@ pub struct ZedisAppState {
     /// Runtime only.
     #[serde(skip)]
     multi_search_pending_key: Option<(String, usize, String)>,
+    /// One-shot handoff to open a specific sub-tab on `ServerView::Metrics`.
+    #[serde(skip)]
+    pending_metrics_tab: Option<MetricsTab>,
     max_truncate_length: Option<usize>,
     redis_connection_timeout: Option<Duration>,
     redis_response_timeout: Option<Duration>,
@@ -632,14 +631,17 @@ impl ZedisAppState {
         state.route = match Route::app_from_name(&state.route_token) {
             Some(route) => route,
             None => {
-                let view = ServerView::from_name(state.route_token.trim().to_ascii_lowercase().as_str());
+                let parsed = ServerView::from_name_with_metrics_tab(&state.route_token);
                 let conn = state.selected_server.as_ref().filter(|(id, _)| get_server(id).is_ok());
-                match (view, conn) {
-                    (Some(view), Some((id, db))) => Route::Server {
-                        id: SharedString::from(id.clone()),
-                        db: *db,
-                        view,
-                    },
+                match (parsed, conn) {
+                    (Some((view, tab)), Some((id, db))) => {
+                        state.pending_metrics_tab = tab;
+                        Route::Server {
+                            id: SharedString::from(id.clone()),
+                            db: *db,
+                            view,
+                        }
+                    }
                     _ => Route::Home,
                 }
             }
@@ -718,6 +720,9 @@ impl ZedisAppState {
     /// plus `ServerSelected` (only when the connection actually changed, so
     /// returning to the same server from an app page doesn't reload it).
     fn apply_route(&mut self, route: Route, cx: &mut Context<Self>) {
+        if route.server_view() != Some(ServerView::Metrics) {
+            self.pending_metrics_tab = None;
+        }
         self.route_token = route.as_str().to_string();
         self.route = route.clone();
         if let Some((id, db)) = route.server() {
@@ -767,8 +772,50 @@ impl ZedisAppState {
         if self.route.server_view() == Some(view) {
             self.go_to_view(ServerView::Editor, cx);
         } else {
+            if view == ServerView::Metrics {
+                self.pending_metrics_tab = None;
+            }
             self.go_to_view(view, cx);
         }
+    }
+    pub fn pending_metrics_tab(&self) -> Option<MetricsTab> {
+        self.pending_metrics_tab
+    }
+    pub fn set_pending_metrics_tab(&mut self, tab: Option<MetricsTab>) {
+        self.pending_metrics_tab = tab;
+    }
+    pub fn take_pending_metrics_tab(&mut self) -> Option<MetricsTab> {
+        self.pending_metrics_tab.take()
+    }
+    /// Navigate directly to a specific [`MetricsTab`] inside [`ServerView::Metrics`],
+    /// always emitting `GlobalEvent::RouteChanged` so an active `ZedisMetrics` panel
+    /// switches tabs immediately when already on `ServerView::Metrics`.
+    pub fn go_to_metrics_tab(&mut self, tab: MetricsTab, cx: &mut Context<Self>) {
+        let conn = self.route.server().or_else(|| {
+            self.selected_server
+                .as_ref()
+                .filter(|(id, _)| get_server(id).is_ok())
+                .map(|(id, db)| (SharedString::from(id.clone()), *db))
+        });
+        let Some((id, db)) = conn else {
+            warn!(
+                view = ServerView::Metrics.as_str(),
+                "no active server for view; ignoring"
+            );
+            return;
+        };
+        self.pending_metrics_tab = Some(tab);
+        self.query = None;
+        self.apply_route(
+            Route::Server {
+                id,
+                db,
+                view: ServerView::Metrics,
+            },
+            cx,
+        );
+        cx.notify();
+        self.persist_nav(cx);
     }
     /// Startup activation: (re)apply `route` once the views have subscribed,
     /// always announcing a server route's connection — `try_new` assembled the

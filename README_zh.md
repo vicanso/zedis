@@ -31,10 +31,10 @@ https://github.com/user-attachments/assets/d7007ecf-bbfd-4e68-bbaf-437091f711e7
 **Zedis** 是原生的 Redis / Valkey GUI。[GPUI](https://zed.dev)（Zed 编辑器的渲染引擎）在 GPU 上画每一帧，`SCAN` 结果虚拟滚动，百万 key 也能保持 60+ FPS 和很低的内存占用。
 
 - 🧠 **看得懂你的数据** —— 自动剥离两层 Base64 与压缩包装（LZ4 / Snappy / GZIP / ZSTD，含压缩 Protobuf），自动解码 JSON、Protobuf、MessagePack、CBOR、BSON、JWT、图片及自定义脚本，并为 Vector Sets、RediSearch、TimeSeries、Bloom/Cuckoo/CMS/Top-K、Geo 与 Streams 提供专用查看器。
-- 📊 **可观测性就在同一个窗口** —— 实时指标与阈值告警、在线 + 离线 RDB 内存分析（含 `Set TTL (NX)` 治理与数据字典）、热点 key、慢日志、`MONITOR`（带采样与只读回放）、`CLIENT LIST` 按 IP / 用户聚合与缓冲异常标记、`MEMORY`/`LATENCY DOCTOR`、内置压测、排查报告与集群健康。
+- 📊 **可观测性就在同一个窗口** —— 实时指标与阈值告警、在线 + 离线 RDB 内存分析（含 `Set TTL (NX)` 治理与数据字典）、热点 key、慢日志、`MONITOR`（带采样与只读回放）、`CLIENT LIST` 按 IP / 用户聚合与缓冲异常标记、`MEMORY`/`LATENCY DOCTOR`、排查报告与集群健康。
 - 🔐 **生产环境锁得住** —— Prod 连接默认锁写，破坏性命令要输入服务器名，密码和私钥按机器加密，没有任何遥测。
 - 🌐 **连你真正在跑的东西** —— TLS、SSH、Cluster、Sentinel；Redis 与 Valkey 同为一等公民；Dragonfly、Garnet、KiviDB、代理和云托管缺什么会灰显并说明原因。
-- ⌨️ **给天天盯着 Redis 的人** —— ⌘K、带补全与 AI 助手的 redis-cli、Lua 脚本库与 `SCRIPT DEBUG` 调试器、参数化查询工作台、防雪崩批量 TTL 抖动、跨服务器复制与对比，以及带 RBAC 的自托管 Web 版与内置只读 MCP 服务。
+- ⌨️ **给天天盯着 Redis 的人** —— ⌘K、带补全与 AI 助手的 redis-cli、Lua 脚本库、防雪崩批量 TTL 抖动、跨服务器复制与对比，以及带 RBAC 的自托管 Web 版与内置只读 MCP 服务。
 
 已经在用 Redis Insight、ARDM 或 Tiny RDM？**粘贴导出文件，所有连接一次迁入。**
 

@@ -123,13 +123,6 @@ impl ZedisStatusBar {
                     )
                 })
                 .flatten(),
-            tool(
-                i18n_server_load(cx, "title"),
-                Icon::new(CustomIconName::Zap),
-                ServerToolsAction::ServerLoad,
-                ServerView::ServerLoad.required_commands(),
-                false,
-            ),
             // HOTKEYS tracking — Redis 8.6; absent from the menu elsewhere.
             tool(
                 i18n_hotkeys(cx, "title"),
@@ -167,20 +160,6 @@ impl ZedisStatusBar {
                 Icon::new(CustomIconName::Rss),
                 ServerToolsAction::PubsubMode,
                 &[],
-                false,
-            ),
-            tool(
-                i18n_server_info(cx, "title"),
-                Icon::new(IconName::Info),
-                ServerToolsAction::ServerInfo,
-                ServerView::ServerInfo.required_commands(),
-                false,
-            ),
-            tool(
-                i18n_benchmark(cx, "title"),
-                Icon::new(CustomIconName::Zap),
-                ServerToolsAction::Benchmark,
-                ServerView::Benchmark.required_commands(),
                 false,
             ),
         ]
@@ -226,13 +205,6 @@ impl ZedisStatusBar {
                 i18n_lua_scripts(cx, "title"),
                 Icon::new(IconName::SquareTerminal),
                 ServerToolsAction::LuaScripts,
-                &[],
-                false,
-            ),
-            tool(
-                i18n_workbench(cx, "title"),
-                Icon::new(IconName::SquareTerminal),
-                ServerToolsAction::Workbench,
                 &[],
                 false,
             ),

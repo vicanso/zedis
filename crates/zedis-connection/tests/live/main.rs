@@ -83,15 +83,11 @@ use zedis_connection::{
     CopyLoss, SearchableType, ValueSearchSpec, copy_preflight, multi_search_exact, multi_search_scan, scan_values_round,
 };
 use zedis_connection::{
-    DebugCommand, DebugLine, DebugMode, LuaDebugSession, cluster_master_addrs, validate_cluster_debug_keys,
-};
-use zedis_connection::{
     MonitorFeed, MonitorReplaySpeed, SlotMigrationDialect, SlotMove, TtlTarget, bgsave_cancel, client_name,
     command_stats, copy_key, copy_key_logically, function_delete, function_load, function_stats, is_foreign_payload,
-    is_zedis_client_name, migrate_slot, new_benchmark_prefix, restore_or_recreate_chunk, run_benchmark_with_prefix,
-    run_monitor_replay, slowlog_settings, zedis_client_addrs,
+    is_zedis_client_name, migrate_slot, restore_or_recreate_chunk, run_monitor_replay, slowlog_settings,
+    zedis_client_addrs,
 };
-use zedis_core::benchmark::{BenchmarkConfig, BenchmarkPreset};
 use zedis_core::json::JsonPathOp;
 use zedis_core::keysizes::KeysizesUnit;
 use zedis_core::search_params::{ParamKind, encode_param};

@@ -31,7 +31,7 @@ pub struct DeepLink {
     pub db: Option<usize>,
     /// Optional key name to select/reveal in the editor.
     pub key: Option<String>,
-    /// Optional server view name (e.g. `editor`, `metrics`, `slowlog`, `monitor`, `benchmark`).
+    /// Optional server view name (e.g. `editor`, `metrics`, `slowlog`, `monitor`).
     pub view: Option<String>,
 }
 

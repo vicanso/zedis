@@ -32,7 +32,6 @@ pub mod time;
 
 mod acl;
 mod audit;
-mod benchmark;
 /// Native-only: dialing, the local key store and the local files.
 ///
 /// Excluded from the browser build, where Redis is reached through the HTTP
@@ -44,7 +43,6 @@ native_only!(
     async_connection,
     diagnostics,
     master_key,
-    raw_connection,
     ssh_cluster_connection,
     ssh_stream,
     ssh_tunnel,
@@ -72,12 +70,10 @@ mod keyspace;
 mod latency;
 mod list_ops;
 mod logical_copy;
-/// The Lua debugger holds a connection for its whole session (desktop only).
-#[cfg(not(target_family = "wasm"))]
-mod lua_debug;
 mod lua_script;
 mod manager;
 mod module_ops;
+mod monitor_replay;
 mod multi_search;
 mod panel_ops;
 mod probabilistic;
@@ -116,12 +112,6 @@ pub use async_connection::{
     set_redis_response_timeout,
 };
 pub use audit::{is_administration_command, redact_command_line, redact_secrets};
-pub use benchmark::{
-    BenchmarkRunResult, MAX_REPLAY_IDLE_GAP_MS, MonitorReplayEntry, MonitorReplayReport, MonitorReplaySpeed,
-    benchmark_key_name, new_benchmark_prefix, new_benchmark_prefix_for, parse_monitor_replay_entry,
-    partition_replay_commands, partition_replay_entries, replay_step_delay, run_benchmark, run_benchmark_with_prefix,
-    run_monitor_replay, run_monitor_replay_paced,
-};
 pub use bitmap::{BitOpKind, BitmapInfo, bit_field, bit_op, bitmap_info, set_bit};
 pub use bridge::{
     BRIDGE_MAX_REQUEST_BYTES, BRIDGE_MAX_VALUE_BYTES, BridgeAccount, BridgeAccountChange, BridgeAccountError,
@@ -211,11 +201,6 @@ pub use list_ops::{
 pub use logical_copy::{
     CopyLoss, CopyPreflight, copy_key_logically, copy_preflight, is_foreign_payload, restore_or_recreate_chunk,
 };
-#[cfg(not(target_family = "wasm"))]
-pub use lua_debug::{
-    DebugCommand, DebugEnd, DebugLine, DebugMode, DebugStep, LuaDebugSession, LuaLocal, cluster_key_slot,
-    cluster_master_addrs, validate_cluster_debug_keys,
-};
 pub use lua_script::{
     ScriptRunOutcome, max_keys_index, run_script, script_exists, script_flush, script_load, script_sha1, script_show,
 };
@@ -227,6 +212,11 @@ pub use master_key::disable_keychain;
 pub use module_ops::{
     TS_AGGREGATORS, TS_DUPLICATE_POLICIES, TsAlter, TsCreate, TsInfo, TsMRange, TsRule, TsSeries, TsWindow,
     has_positive_matcher, ts_add, ts_alter, ts_create, ts_create_rule, ts_delete_rule, ts_mrange, ts_window,
+};
+pub use monitor_replay::{
+    MAX_REPLAY_IDLE_GAP_MS, MonitorReplayEntry, MonitorReplayReport, MonitorReplaySpeed, parse_monitor_replay_entry,
+    partition_replay_commands, partition_replay_entries, replay_step_delay, run_monitor_replay,
+    run_monitor_replay_paced,
 };
 pub use multi_search::{MultiSearchHit, MultiSearchServerResult, multi_search_exact, multi_search_scan};
 pub use panel_ops::{

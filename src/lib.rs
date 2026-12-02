@@ -26,7 +26,7 @@ extern crate gpui_kit as gpui;
 compile_error!("`gpui-fast` is a desktop build: zedis-web names the default engine's web platform");
 
 use crate::connection::{get_server, get_servers};
-use crate::db::{LuaScriptManager, ProtoManager, WorkbenchManager};
+use crate::db::{LuaScriptManager, ProtoManager};
 #[cfg(not(target_family = "wasm"))]
 use crate::db::{ScriptManager, init_database, open_failure_kind};
 #[cfg(not(target_family = "wasm"))]
@@ -346,9 +346,6 @@ pub fn init_caches() {
     if let Err(e) = LuaScriptManager::init() {
         error!(error = %e, "init lua scripts fail");
     }
-    if let Err(e) = WorkbenchManager::init() {
-        error!(error = %e, "init workbench snippets fail");
-    }
 }
 
 /// The normal startup once the local database is usable: theme, fonts, global
@@ -630,15 +627,18 @@ pub fn launch(cx: &mut App, app_state: ZedisAppState) {
                         // --server implies the editor (a deep link should
                         // land on that server, not whatever page was
                         // persisted); otherwise the restored route's view.
-                        let view = match (cli_route_override(), cli_server.is_some()) {
+                        let (view, cli_metrics_tab) = match (cli_route_override(), cli_server.is_some()) {
                             (Some(CliRoute::App(route)), _) => {
                                 state.activate(route, cx);
                                 return;
                             }
-                            (Some(CliRoute::View(view)), _) => Some(view),
-                            (None, true) => Some(ServerView::Editor),
-                            (None, false) => state.route().server_view(),
+                            (Some(CliRoute::View(view, tab)), _) => (Some(view), tab),
+                            (None, true) => (Some(ServerView::Editor), None),
+                            (None, false) => (state.route().server_view(), None),
                         };
+                        if let Some(tab) = cli_metrics_tab {
+                            state.set_pending_metrics_tab(Some(tab));
+                        }
                         let route = match (view, target) {
                             (Some(view), Some((id, db))) => Route::Server {
                                 id: id.into(),

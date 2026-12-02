@@ -396,14 +396,6 @@ impl TunnelDial {
     }
 }
 
-/// The entry's endpoint through its SSH tunnel as a plain byte stream, TLS
-/// negotiated when the entry asks for it — for a connection that reads the
-/// server's replies itself (`raw_connection.rs`). Must run on the tokio
-/// runtime, like everything russh does.
-pub(crate) async fn open_tunnel_stream(config: &RedisServer) -> Result<Box<dyn TunnelIo>> {
-    TunnelDial::new(config)?.open().await
-}
-
 async fn open_single_ssh_tunnel_connection_inner(
     config: &RedisServer,
     push_tx: Option<smol::channel::Sender<redis::PushInfo>>,

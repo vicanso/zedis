@@ -24,8 +24,6 @@
 use crate::conn::RedisAsyncConn;
 use crate::error::Error;
 use crate::manager::{RedisClient, get_connection_manager};
-#[cfg(not(target_family = "wasm"))]
-use crate::raw_connection::RawConnection;
 
 /// One database of one configured server, by id — and, when the caller
 /// has just had a confirm dialog answered, the answer, so that the bridge
@@ -76,10 +74,10 @@ impl ServerDb {
     pub async fn run_monitor_replay(
         &self,
         entries: &[String],
-        speed: crate::benchmark::MonitorReplaySpeed,
+        speed: crate::monitor_replay::MonitorReplaySpeed,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<crate::benchmark::MonitorReplayReport, Error> {
-        crate::benchmark::run_monitor_replay(self, entries, speed, cancel).await
+    ) -> Result<crate::monitor_replay::MonitorReplayReport, Error> {
+        crate::monitor_replay::run_monitor_replay(self, entries, speed, cancel).await
     }
 
     /// The pooled connection the operations of this crate run on. Crate
@@ -104,23 +102,5 @@ impl ServerDb {
     pub(crate) async fn dedicated_connection(&self) -> Result<RedisAsyncConn, Error> {
         let conn = Box::pin(get_connection_manager().open_dedicated_connection(&self.server_id, self.db)).await?;
         Ok(conn.with_confirmation(self.confirm.clone()))
-    }
-
-    /// A connection of the caller's own whose replies it reads itself
-    /// Opens a [`RawConnection`] for the Lua debugger: on standalone/Sentinel
-    /// connections, dials the single node; on cluster connections, dials the
-    /// master node owning `slot` or matching `cluster_node_addr` (or the first
-    /// master node when neither is specified).
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) async fn raw_connection_for_debug(
-        &self,
-        slot: Option<u16>,
-        cluster_node_addr: Option<&str>,
-    ) -> Result<Option<RawConnection>, Error> {
-        let client = self.client().await?;
-        let Some(node) = client.debug_node_config(slot, cluster_node_addr) else {
-            return Ok(None);
-        };
-        Ok(Some(RawConnection::open(&node, self.db).await?))
     }
 }

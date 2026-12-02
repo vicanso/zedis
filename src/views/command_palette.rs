@@ -21,8 +21,8 @@ use crate::connection::get_servers;
 use crate::db::get_favorites_manager;
 use crate::helpers::{ShortcutsAction, fuzzy_score_prepared, overlay_backdrop_color, prepare_fuzzy_query, saves_files};
 use crate::states::{
-    Route, ServerToolsAction, ServerView, SettingsAction, ZedisGlobalStore, ZedisServerState, command_status_label,
-    i18n_command_palette, i18n_features, i18n_shortcuts,
+    MetricsTab, Route, ServerToolsAction, ServerView, SettingsAction, ZedisGlobalStore, ZedisServerState,
+    command_status_label, i18n_command_palette, i18n_features, i18n_shortcuts,
 };
 use crate::states::{i18n_status_bar, i18n_trash, i18n_troubleshoot};
 // The application's own chores: About is a window and the rest are about an
@@ -68,6 +68,8 @@ enum PaletteCommand {
     Server(String),
     /// Navigate to a route.
     Route(Route),
+    /// Jump to a sub-tab inside [`ServerView::Metrics`].
+    MetricsTab(MetricsTab),
     /// Jump to a loaded key on the active server (select it + open the
     /// editor). Only built for a non-empty query in a server context.
     Key(gpui::SharedString),
@@ -438,7 +440,7 @@ impl ZedisCommandPalette {
         };
         // (i18n key, target, available) — order defines empty-query
         // display order.
-        let commands: [(&str, Option<Route>, bool); 22] = [
+        let commands: [(&str, Option<Route>, bool); 18] = [
             ("cmd_home", Some(Route::Home), true),
             ("cmd_editor", view_route(ServerView::Editor), true),
             ("cmd_metrics", view_route(ServerView::Metrics), true),
@@ -446,7 +448,6 @@ impl ZedisCommandPalette {
             ("cmd_memory", view_route(ServerView::MemoryAnalysis), true),
             ("cmd_clients", view_route(ServerView::Clients), true),
             ("cmd_monitor", view_route(ServerView::Monitor), true),
-            ("cmd_server_load", view_route(ServerView::ServerLoad), true),
             ("cmd_hotkeys", view_route(ServerView::Hotkeys), true),
             (
                 "cmd_timeseries_explorer",
@@ -459,8 +460,6 @@ impl ZedisCommandPalette {
                 view_route(ServerView::KeyspaceNotifications),
                 true,
             ),
-            ("cmd_server_info", view_route(ServerView::ServerInfo), true),
-            ("cmd_benchmark", view_route(ServerView::Benchmark), true),
             ("cmd_topology", view_route(ServerView::Topology), supports_topology),
             ("cmd_config", view_route(ServerView::Config), true),
             ("cmd_acl", view_route(ServerView::Acl), supports_acl),
@@ -468,7 +467,6 @@ impl ZedisCommandPalette {
             ("cmd_search", view_route(ServerView::Search), supports_search),
             ("cmd_functions", view_route(ServerView::Functions), supports_functions),
             ("cmd_lua_scripts", view_route(ServerView::LuaScripts), true),
-            ("cmd_workbench", view_route(ServerView::Workbench), true),
         ];
         for (key, route, available) in commands {
             if !available {
@@ -500,6 +498,27 @@ impl ZedisCommandPalette {
                 prescore: None,
                 command: PaletteCommand::Route(route),
             });
+        }
+        if conn.is_some() {
+            let hint = self
+                .server_state
+                .read(cx)
+                .panel_block(ServerView::Metrics)
+                .map(|(command, status)| command_status_label(cx, command, status))
+                .unwrap_or_default();
+            for (key, tab) in [
+                ("cmd_server_load", MetricsTab::CommandStats),
+                ("cmd_server_info", MetricsTab::RawInfo),
+            ] {
+                let label = i18n_command_palette(cx, key);
+                items.push(PaletteItem {
+                    label: label.clone(),
+                    hint: hint.clone(),
+                    search: label.to_string(),
+                    prescore: None,
+                    command: PaletteCommand::MetricsTab(tab),
+                });
+            }
         }
         let settings_label = i18n_command_palette(cx, "cmd_settings");
         items.push(PaletteItem {
@@ -716,6 +735,9 @@ impl ZedisCommandPalette {
                     } else {
                         state.go_to(route, cx);
                     }
+                }
+                PaletteCommand::MetricsTab(tab) => {
+                    state.go_to_metrics_tab(tab, cx);
                 }
                 // Handled above (early return); arms kept for exhaustiveness.
                 PaletteCommand::ShowShortcuts => {}
@@ -1078,6 +1100,15 @@ mod tests {
                         .iter()
                         .any(|item| matches!(item.command, PaletteCommand::Tool(listed) if listed == action)),
                     "{action:?}"
+                );
+            }
+            // Command stats & Raw INFO jump straight to their Metrics sub-tab.
+            for tab in [MetricsTab::CommandStats, MetricsTab::RawInfo] {
+                assert!(
+                    items
+                        .iter()
+                        .any(|item| matches!(item.command, PaletteCommand::MetricsTab(listed) if listed == tab)),
+                    "{tab:?}"
                 );
             }
         });

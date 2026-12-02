@@ -26,8 +26,7 @@ use crate::connection::{Capability, CommandStat, ServerDb, command_stats, config
 use crate::error::Error;
 use crate::helpers::{get_mono_font_family, pacing};
 use crate::states::{
-    ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, back_to_editor_tooltip, escalate_dangerous_body,
-    i18n_common, i18n_server_load,
+    ServerEvent, ZedisGlobalStore, ZedisServerState, escalate_dangerous_body, i18n_common, i18n_server_load,
 };
 use crate::views::panel_poll::{PanelPoll, summary_chip};
 use crate::views::unavailable_chip;
@@ -35,7 +34,7 @@ use gpui::{
     App, ClipboardItem, Context, Entity, ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px,
 };
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputState},
@@ -47,7 +46,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::time::Duration;
 use web_time::Instant;
-use zedis_ui::{ZedisDialog, panel_header};
+use zedis_ui::ZedisDialog;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -107,7 +106,7 @@ struct CmdRow {
     dcalls: u64,
 }
 
-pub struct ZedisServerLoad {
+pub(super) struct ZedisServerLoad {
     server_state: Entity<ZedisServerState>,
     cmd_rows: Vec<CmdRow>,
     cmd_error: Option<SharedString>,
@@ -128,7 +127,7 @@ pub struct ZedisServerLoad {
 }
 
 impl ZedisServerLoad {
-    pub fn new(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| {
             InputState::new(window, cx)
                 .clean_on_escape()
@@ -467,7 +466,19 @@ impl ZedisServerLoad {
                 muted,
             ))
             .child(div().flex_1())
-            .child(Label::new(sample_hint).text_xs().text_color(muted))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        Label::new(i18n_server_load(cx, "help_hint"))
+                            .text_xs()
+                            .text_color(muted),
+                    )
+                    .when(!sample_hint.is_empty(), |this| {
+                        this.child(Label::new(sample_hint).text_xs().text_color(muted))
+                    }),
+            )
             .into_any_element()
     }
 
@@ -812,43 +823,16 @@ impl Render for ZedisServerLoad {
         let summary = self.render_summary(&filter_text, cx);
         let toolbar = self.render_toolbar(cx);
 
-        v_flex()
-            .size_full()
-            .child(
-                panel_header()
-                    .gap_2()
-                    .child(
-                        Button::new("server-load-back")
-                            .ghost()
-                            .small()
-                            .icon(IconName::ArrowLeft)
-                            .tooltip(back_to_editor_tooltip(cx))
-                            .on_click(|_, _w, cx| {
-                                cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                                    store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-                                });
-                            }),
-                    )
-                    .child(Label::new(i18n_server_load(cx, "title")).font_semibold())
-                    .child(div().flex_1())
-                    .child(
-                        Label::new(i18n_server_load(cx, "help_hint"))
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
-                    ),
-            )
-            .child(summary)
-            .child(toolbar)
-            .child(
-                div()
-                    .id("server-load-body")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .child(body),
-            )
+        v_flex().size_full().child(summary).child(toolbar).child(
+            div()
+                .id("server-load-body")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .child(body),
+        )
     }
 }
 

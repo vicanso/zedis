@@ -782,8 +782,8 @@ mod ui_tests {
         cx.run_until_parked();
         send(cx, handle, &root, ServerToolsAction::Monitor);
         assert_eq!(stored(cx, |s| s.route().server_view()), Some(ServerView::Monitor));
-        send(cx, handle, &root, ServerToolsAction::ServerInfo);
-        assert_eq!(stored(cx, |s| s.route().server_view()), Some(ServerView::ServerInfo));
+        send(cx, handle, &root, ServerToolsAction::Persistence);
+        assert_eq!(stored(cx, |s| s.route().server_view()), Some(ServerView::Persistence));
         send(cx, handle, &root, ServerToolsAction::PubsubMode);
         assert_eq!(stored(cx, |s| s.route().server_view()), Some(ServerView::Editor));
     }

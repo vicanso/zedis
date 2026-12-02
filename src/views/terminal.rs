@@ -63,7 +63,6 @@ mod execution;
 mod transcript;
 
 use completion::ReverseSearchState;
-pub(crate) use execution::{first_write_line, refusal, strip_redis_cli_prefix};
 use transcript::{Block, render_transcript, reply_format_label, trim_output_scrollback};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -100,7 +99,7 @@ pub struct ZedisTerminal {
     /// `EXEC` reply can be shown beside them. `None` outside a transaction.
     multi_queue: Option<Vec<String>>,
     cmd_input_state: Entity<TextareaState>,
-    /// Multi-line "Workbench" editor: one command per line, run as a
+    /// Multi-line batch editor: one command per line, run as a
     /// batch with Cmd/Ctrl+Enter. Reuses the same execute path as the
     /// single-line REPL (which already iterates `command.lines()`).
     batch_input_state: Entity<EditorState>,

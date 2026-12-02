@@ -15,7 +15,6 @@
 mod about;
 mod account;
 mod acl_manager;
-mod benchmark;
 mod bitmap_editor;
 mod bytes_editor;
 mod change_log_dialog;
@@ -77,8 +76,6 @@ mod search_manager;
 mod secondary_window;
 #[cfg(not(target_family = "wasm"))]
 mod sentinel_dialogs;
-mod server_info;
-mod server_load;
 mod server_report_dialog;
 mod servers;
 mod set_editor;
@@ -102,13 +99,11 @@ mod update_prompt;
 mod value_diff;
 mod value_search;
 mod vector_set_editor;
-mod workbench;
 mod zset_editor;
 
 pub use about::open_about_window;
 pub use account::open_account;
 pub use acl_manager::ZedisAclManager;
-pub use benchmark::ZedisBenchmark;
 pub use bitmap_editor::{BitmapEvent, ZedisBitmapEditor};
 pub(crate) use bitmap_editor::{bitmap_eligible, looks_like_bitmap};
 pub(crate) use bytes_editor::past_write_limit;
@@ -181,8 +176,6 @@ pub use recent_keys_palette::ZedisRecentKeysPalette;
 #[cfg(not(target_family = "wasm"))]
 pub use script_editor::ZedisScriptEditor;
 pub use search_manager::ZedisSearchManager;
-pub use server_info::ZedisServerInfo;
-pub use server_load::ZedisServerLoad;
 pub use servers::ZedisServers;
 pub(crate) use servers::confirm_remove_server;
 pub use set_editor::ZedisSetEditor;
@@ -197,7 +190,6 @@ pub use slowlog_editor::ZedisSlowlogEditor;
 pub use status_bar::ZedisStatusBar;
 pub use stream_editor::ZedisStreamEditor;
 pub use terminal::ZedisTerminal;
-pub(crate) use terminal::{first_write_line, refusal, strip_redis_cli_prefix};
 pub use timeseries_editor::ZedisTimeSeriesEditor;
 pub use title_bar::ZedisTitleBar;
 pub use topology::ZedisTopology;
@@ -208,7 +200,6 @@ pub use update_prompt::update_prompt;
 pub use value_diff::{DiffCloseCallback, ZedisValueDiff};
 pub use value_search::ZedisValueSearch;
 pub use vector_set_editor::ZedisVectorSetEditor;
-pub use workbench::ZedisWorkbench;
 pub use zset_editor::ZedisZsetEditor;
 pub(crate) use zset_editor::open_zmpop_dialog;
 

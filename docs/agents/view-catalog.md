@@ -13,13 +13,13 @@ Zedis 的界面由五层容器组成：
 1. **常驻应用外壳（App Shell）**：多工作区标签栏（`Zedis` / `ContentTab`）、顶部标题栏（`ZedisTitleBar`）、左侧连接侧边栏（`ZedisSidebar`）、底部状态栏（`ZedisStatusBar`）及工作区路由容器（`ZedisContent`）。
 2. **顶层路由（`Route`）**：
    - `Route::Home`：连接管理卡片页（`ZedisServers`）
-   - `Route::Server { server_id, db, view: ServerView }`：单连接工作区（含默认 `ServerView::Editor` 及 20+ 个服务端工具面板）
+   - `Route::Server { server_id, db, view: ServerView }`：单连接工作区（含默认 `ServerView::Editor` 及 17 个服务端工具面板）
    - `Route::Settings` / `Route::Protos` / `Route::Scripts`：应用设置、Protobuf 映射与自定义脚本解码器
 3. **键值内嵌子编辑器（Value Sub-Editors）**：挂载在 `ZedisEditor` 内，按数据类型与编码分派（`ZedisBytesEditor`、`ZedisJsonTree`、`ZedisKvTable` 及其 Hash/List/Set/ZSet/Stream 面板，以及 Geo、TimeSeries、VectorSet、Bitmap、Probabilistic、HyperLogLog、ValueDiff 等专用视图）。
 4. **全局快捷浮层（Global Overlays）**：命令面板（`⌘K`）、最近打开键面板（`⌘P`）、跨库键搜索（`⌘⇧F`）、快捷键速查表（`⌘/`）。
 5. **独立窗口与模态弹窗（Secondary Windows & Dialogs）**：桌面端迁移/比对/设置/关于独立窗口（Web 端自动降级为模态框），以及键操作、安全确认、时间线、回收站等模态弹窗。
 
-> **状态存活策略**：在切换 `ServerView` 工具面板时，`ZedisKeyTree` + `ZedisEditor` + `ZedisTerminal` 始终保活（不丢失展开树节点、未保存草稿与终端会话）；声明了 `survives_navigation()` 的重型任务面板（`MemoryAnalysis`、`ValueSearch`、`Benchmark`、`Workbench`）在返回编辑器再切回时也保留运行进度与结果。
+> **状态存活策略**：在切换 `ServerView` 工具面板时，`ZedisKeyTree` + `ZedisEditor` + `ZedisTerminal` 始终保活（不丢失展开树节点、未保存草稿与终端会话）；声明了 `survives_navigation()` 的重型任务面板（`MemoryAnalysis`、`ValueSearch`）在返回编辑器再切回时也保留运行进度与结果。
 
 ---
 
@@ -52,29 +52,25 @@ Zedis 的界面由五层容器组成：
 | #23 | **P1** | 单键实时时间线与变更监控弹窗 | `ZedisKeyTimelineDialog` | `src/views/key_timeline_dialog.rs` | 模态弹窗 | ✅ 已完成 |
 | #24 | **P1** | 会话内集合修改审计弹窗 | `ZedisChangeLogDialog` | `src/views/change_log_dialog.rs` | 模态弹窗 | ✅ 已完成 |
 | #25 | **P1** | 全局快捷键速查浮层 (`⌘/`) | `ZedisShortcutsOverlay` | `src/views/shortcuts_overlay.rs` | 全局浮层 | ✅ 已完成 |
-| #26 | **P2** | 实时监控指标大盘与阈值告警 | `ZedisMetrics`, `ZedisServerAlertsDialog` | `src/views/metrics.rs`, `metrics/alerts_dialog.rs`, `charts.rs` | `ServerView` 面板 | ✅ 已完成 |
+| #26 | **P2** | 实时监控指标大盘（含命令统计 / 原始 `INFO` 页签）与阈值告警 | `ZedisMetrics`, `ZedisServerAlertsDialog`, `ZedisServerLoad`, `ZedisServerInfo` | `src/views/metrics.rs`, `metrics/{alerts_dialog,command_stats,raw_info}.rs`, `charts.rs` | `ServerView` 面板 | ✅ 已完成 |
 | #27 | **P2** | 慢查询、Valkey 命令日志与延迟诊断 | `ZedisSlowlogEditor` | `src/views/slowlog_editor.rs` + `slowlog_editor/*` | `ServerView` 面板 | ✅ 已完成 |
 | #28 | **P2** | 在线内存采样与离线 RDB 深度分析 | `ZedisMemoryAnalysis`, `ZedisDataDictionaryDialog` | `src/views/memory_analysis.rs` + `memory_analysis/*` | `ServerView` 面板 | ✅ 已完成 |
-| #29 | **P2** | 多标签查询工作台与代码片段库 | `ZedisWorkbench` | `src/views/workbench.rs` + `workbench/*` | `ServerView` 面板 | ✅ 已完成 |
-| #30 | **P2** | 客户端连接管理与暂停/查杀 | `ZedisClientsManager`, `client_dialogs` | `src/views/clients_manager.rs`, `client_dialogs.rs` | `ServerView` 面板 | ✅ 已完成 |
-| #31 | **P2** | 实时命令流监控与流量回放 (Monitor) | `ZedisMonitor`, `MonitorReplayDialog` | `src/views/monitor.rs` + `monitor/*` | `ServerView` 面板 | ✅ 已完成 |
-| #32 | **P2** | 键值内容全文检索 (Value Search) | `ZedisValueSearch` | `src/views/value_search.rs` + `value_search/*` | `ServerView` 面板 | ✅ 已完成 |
-| #33 | **P2** | Pub/Sub 实时消息订阅与发布面板 | `ZedisPubsubEditor`, `ZedisPubsubChannelsDialog` | `src/views/pubsub_editor.rs`, `pubsub_channels_dialog.rs` | 内嵌替换面板 | ✅ 已完成 |
-| #34 | **P2** | 服务端原始 `INFO` 浏览器与快照对比 | `ZedisServerInfo` | `src/views/server_info.rs` | `ServerView` 面板 | ✅ 已完成 |
-| #35 | **P2** | 服务端命令吞吐负载分析 (Commandstats) | `ZedisServerLoad` | `src/views/server_load.rs` | `ServerView` 面板 | ✅ 已完成 |
-| #36 | **P2** | Redis 8.6+ 热点键追踪面板 (Hotkeys) | `ZedisHotkeys` | `src/views/hotkeys.rs` | `ServerView` 面板 | ✅ 已完成 |
-| #37 | **P2** | 一键故障排查报告与 Doctor 诊断报告 | `ZedisTroubleshootReport`, `ZedisServerReportDialog` | `src/views/troubleshoot_report.rs`, `server_report_dialog.rs` | 模态弹窗 | ✅ 已完成 |
-| #38 | **P2** | 服务端命令能力探测矩阵弹窗 | `open_features_dialog` | `src/views/features_dialog.rs` | 模态弹窗 | ✅ 已完成 |
+| #29 | **P2** | 客户端连接管理与暂停/查杀 | `ZedisClientsManager`, `client_dialogs` | `src/views/clients_manager.rs`, `client_dialogs.rs` | `ServerView` 面板 | ✅ 已完成 |
+| #30 | **P2** | 实时命令流监控与流量回放 (Monitor) | `ZedisMonitor`, `MonitorReplayDialog` | `src/views/monitor.rs` + `monitor/*` | `ServerView` 面板 | ✅ 已完成 |
+| #31 | **P2** | 键值内容全文检索 (Value Search) | `ZedisValueSearch` | `src/views/value_search.rs` + `value_search/*` | `ServerView` 面板 | ✅ 已完成 |
+| #32 | **P2** | Pub/Sub 实时消息订阅与发布面板 | `ZedisPubsubEditor`, `ZedisPubsubChannelsDialog` | `src/views/pubsub_editor.rs`, `pubsub_channels_dialog.rs` | 内嵌替换面板 | ✅ 已完成 |
+| #33 | **P2** | Redis 8.6+ 热点键追踪面板 (Hotkeys) | `ZedisHotkeys` | `src/views/hotkeys.rs` | `ServerView` 面板 | ✅ 已完成 |
+| #34 | **P2** | 一键故障排查报告与 Doctor 诊断报告 | `ZedisTroubleshootReport`, `ZedisServerReportDialog` | `src/views/troubleshoot_report.rs`, `server_report_dialog.rs` | 模态弹窗 | ✅ 已完成 |
+| #35 | **P2** | 服务端命令能力探测矩阵弹窗 | `open_features_dialog` | `src/views/features_dialog.rs` | 模态弹窗 | ✅ 已完成 |
 | #39 | **P3** | 运行时参数配置编辑器与跨库对比 | `ZedisConfigEditor` | `src/views/config_editor.rs`, `config_doc.rs` | `ServerView` 面板 | ✅ 已完成 |
 | #40 | **P3** | ACL 权限用户管理、权限模拟与安全日志 | `ZedisAclManager` | `src/views/acl_manager.rs` | `ServerView` 面板 | ✅ 已完成 |
 | #41 | **P3** | RDB / AOF 持久化状态与后台落盘控制 | `ZedisPersistence` | `src/views/persistence.rs` | `ServerView` 面板 | ✅ 已完成 |
 | #42 | **P3** | 集群 / 哨兵 / 主从拓扑管理与在线重分片 | `ZedisTopology` | `src/views/topology.rs` + `topology/*`, `sentinel_dialogs.rs` | `ServerView` 面板 | ✅ 已完成 |
 | #43 | **P3** | RediSearch 全文与向量索引管理器 (`FT.*`) | `ZedisSearchManager` | `src/views/search_manager.rs` + `search_manager/*` | `ServerView` 面板 | ✅ 已完成 |
-| #44 | **P3** | Lua 脚本库与交互式单步调试器 | `ZedisLuaScriptLibrary`, `LuaDebugger` | `src/views/lua_script_library.rs` + `lua_script_library/*` | `ServerView` 面板 | ✅ 已完成 |
+| #44 | **P3** | Lua 脚本库 | `ZedisLuaScriptLibrary` | `src/views/lua_script_library.rs` + `lua_script_library/*` | `ServerView` 面板 | ✅ 已完成 |
 | #45 | **P3** | Redis 7+ Functions 函数库管理器 | `ZedisFunctionEditor` | `src/views/function_editor.rs` | `ServerView` 面板 | ✅ 已完成 |
 | #46 | **P3** | 键空间事件实时订阅器 (Keyspace Notifications) | `ZedisKeyspaceNotifications` | `src/views/keyspace_notifications.rs` | `ServerView` 面板 | ✅ 已完成 |
-| #47 | **P3** | 内置基准压测工具 (Benchmark) | `ZedisBenchmark` | `src/views/benchmark.rs` + `benchmark/*` | `ServerView` 面板 | ✅ 已完成 |
-| #48 | **P3** | 数据导入 / 导出 / 跨实例迁移与增量跟随 | `ZedisMigrationWindow`, `ZedisKeyExport` | `src/views/migration_window.rs` + `key_export.rs`, `export.rs` | 独立窗口 / 弹窗 | ✅ 已完成 |
+| #47 | **P3** | 数据导入 / 导出 / 跨实例迁移与增量跟随 | `ZedisMigrationWindow`, `ZedisKeyExport` | `src/views/migration_window.rs` + `key_export.rs`, `export.rs` | 独立窗口 / 弹窗 | ✅ 已完成 |
 | #49 | **P3** | 跨数据库全量键比对工具 (Compare DBs) | `ZedisCompareWindow` | `src/views/compare_window.rs` | 独立窗口 / 弹窗 | ✅ 已完成 |
 | #50 | **P4** | 专有数据结构视图与应用级设置/管理窗口组 | Geo / TimeSeries / VectorSet / Bitmap / Bloom / HLL / LCS / Settings / Protos / Scripts / Account / About | `src/views/geo_map.rs`, `setting_editor.rs`, `account.rs` 等 | 子视图 / 独立窗口 | ✅ 已完成 |
 
@@ -160,8 +156,8 @@ Zedis 的界面由五层容器组成：
     - 客户端暂停解除胶囊：当检测到服务端处于 `CLIENT PAUSE` 时亮起，一键发送 `CLIENT UNPAUSE`；
     - **只读开关 / 生产 15 分钟写锁按钮（ADR 14）**：普通连接一键切换只读；生产环境默认写锁定，点击经安全确认后解锁 15 分钟并实时显示倒计时，支持随时重新上锁；
     - **Tools 分类总菜单（4 大二级子菜单 + 顶层项）**：
-      - *Observability（可观测性）*：Metrics、Slowlog/Perf、Memory Analysis、Clients、Monitor、Server Load、Hotkeys、TimeSeries Explorer；
-      - *Query & Scripting（查询与脚本）*：Workbench、Value Search、RediSearch、Lua Scripts、Functions、Pub/Sub；
+      - *Observability（可观测性）*：Metrics（含 Command Stats / Raw INFO 页签）、Slowlog/Perf、Memory Analysis、Clients、Monitor、Hotkeys、TimeSeries Explorer；
+      - *Query & Scripting（查询与脚本）*：Value Search、RediSearch、Lua Scripts、Functions、Pub/Sub；
       - *Keys & Data（键与数据）*：Import Keys、Export Keys、Compare DBs、Recycle Bin；
       - *Administration（运维管理）*：Persistence、Keyspace Notifications、Config、ACL、`FLUSHDB`、`FLUSHALL`；
       - *顶层直达*：Topology（集群/哨兵/主从拓扑）、`Server Capabilities… · N limited`（能力受限计数提示）、`Troubleshooting Report…`（一键排障报告）；
@@ -419,7 +415,7 @@ Zedis 的界面由五层容器组成：
 
 | 排名 | 视图与源码 | 触发方式 | 完整功能与交互亮点 | UI 优化关注点 |
 | :---: | :--- | :--- | :--- | :--- |
-| **#16** | **高危操作与生产写锁确认**<br>`danger_confirm.rs` (`confirm_dangerous_command`, `confirm_delete_key`, `TypedConfirm`) | 执行 `FLUSHDB`、`FLUSHALL`、`CONFIG SET`、`SCRIPT DEBUG SYNC`、解锁生产 15m 写锁、删键等 | 统一危险分级网关：普通环境使用红色 `.danger()` 确认框（删键时自动感知是否已开启回收站软删除并调整提示语）；**生产环境高危命令自动升级为 `TypedConfirm`**，要求手动完整输入服务器名称方可解锁确认按钮。 | 核查所有确认弹窗标题是否严格遵循简洁动宾问句（如 `Delete "user:1"?`），去除冗余礼貌套话。 |
+| **#16** | **高危操作与生产写锁确认**<br>`danger_confirm.rs` (`confirm_dangerous_command`, `confirm_delete_key`, `TypedConfirm`) | 执行 `FLUSHDB`、`FLUSHALL`、`CONFIG SET`、解锁生产 15m 写锁、删键等 | 统一危险分级网关：普通环境使用红色 `.danger()` 确认框（删键时自动感知是否已开启回收站软删除并调整提示语）；**生产环境高危命令自动升级为 `TypedConfirm`**，要求手动完整输入服务器名称方可解锁确认按钮。 | 核查所有确认弹窗标题是否严格遵循简洁动宾问句（如 `Delete "user:1"?`），去除冗余礼貌套话。 |
 | **#17** | **TTL 与绝对过期时间弹窗**<br>`ttl_dialog.rs` (`ZedisTtlDialog`)<br>`expire_at_dialog.rs` (`ZedisExpireAtDialog`) | 编辑器顶栏 TTL 下拉菜单、键树右键菜单 | `ZedisTtlDialog` 支持人性化时长表达式（如 `1h 30m`、纯秒数、`-1` 永不过期）及快捷预设胶囊；`ZedisExpireAtDialog` 支持输入日期时间或 Unix 时间戳执行 `EXPIREAT`，并实时换算展示距今剩余相对时长。 | 预设时长胶囊确认使用 `.outline().selected(...)` 而非 `.primary()`。 |
 | **#18** | **键颜色标签与备注弹窗**<br>`key_tag_dialog.rs` (`open_key_tag_dialog`, `open_batch_key_tag_dialog`) | 键树单选/多选右键菜单 | 提供 8 色高辨识度调色板圆点 + 本地备注输入框（持久化于本地 `redb`，重命名键时自动跟随迁移；支持对多选键一键批量打色标）。 | 检查 8 色圆点在键盘 Tab 导航下的选中指示环（不能仅靠颜色区分选中态）。 |
 | **#19** | **键值差异比对视图**<br>`value_diff.rs` (`ZedisValueDiff`) | 本地历史快照对比、CAS 保存冲突对比、跨服务器同名键对比 | 临时接管编辑器主视口：后台线程异步计算全文补丁，通过虚拟化 `Diff` 组件支持 `Split | Unified` 双排/单排切换（持久化偏好）、词级（Word-level）内联高亮、JSON 语法着色、折叠未变更上下文、`F7`/`⇧F7` 跳上下处差异；对 `ReJSON-RL` 键还在底部额外展示虚拟化的 **RFC 7396 `JSON.MERGE` 补丁预览**。 | 检查顶栏 `Exit Diff` 返回动作与 `Split | Unified` 切换按钮的对齐和快捷键提示。 |
@@ -495,21 +491,6 @@ Zedis 的界面由五层容器组成：
 
 ---
 
-### #29 多标签查询工作台与代码片段库 (`ZedisWorkbench`) ✅ 已完成
-
-- **源码位置**：`src/views/workbench.rs`、`workbench/tab.rs`、`workbench/results.rs`、`workbench/snippets.rs`
-- **入口与快捷键**：`ServerView::Workbench`（Tools → Query & Scripting → Workbench；声明 `survives_navigation`）。
-- **使用频率理由**：相比底部单会话 CLI 终端，Workbench 专为需要保存复用排障脚本、带动态参数模板与逐条对照多语句输出的研发场景设计。
-- **布局结构**：顶部面板头 + 工作台内部多脚本标签栏 → 左侧可折叠 **Saved Snippets（本地持久化代码片段库）** 边栏 + 右侧上下分割区（上方带语法高亮的多行脚本编辑器 + 自动提取的 `{{param}}` 参数填空栏 + 运行工具条；下方逐语句结构化结果卡片流）。
-- **完整功能与交互**：
-  - **参数化脚本模板**：在编辑器中编写任意包含 `{{user_id}}`、`{{prefix}}` 占位符的多行 Redis 命令脚本，编辑器下方自动生成对应的参数输入框，修改参数值即可反复安全执行，无需改动脚本正文。
-  - **代码片段管理（`snippets.rs`）**：将常用排障命令组保存至本地 `redb`（含标题、描述、脚本正文及默认参数值），一键插入或新开标签。
-  - **隔离执行与多视图结果卡片（`results.rs`）**：支持 `Run Selection`（仅运行选中行）与 `Run All` / `Stop`，同样接入生产写锁与高危命令确认；下方按每条语句生成独立结果卡片，展示原始命令、成功/错误徽标、单条耗时（ms）、`Text | Table | JSON` 独立视图切换及单卡/全部复制。
-- **UI 优化关注点**：
-  - **【高优】提升结果卡片文本可选中性**：`workbench/results.rs#L222` 目前使用裸 `Label` 渲染命令返回文本，无法用鼠标框选局部字段复制；建议升级为紧凑只读 `Editor` 或支持可选择文本块，并将顶栏迁移至统一 `panel_header`。
-
----
-
 ### #30 客户端连接管理与暂停/查杀 (`ZedisClientsManager`, `client_dialogs`) ✅ 已完成
 
 - **源码位置**：`src/views/clients_manager.rs`（1,458 行）、`src/views/client_dialogs.rs`
@@ -536,8 +517,8 @@ Zedis 的界面由五层容器组成：
 | **#31** | **实时命令流监控与流量回放**<br>`monitor.rs` + `summary.rs`, `replay.rs` (`ZedisMonitor`, `MonitorReplayDialog`) | `ServerView::Monitor`（**仅桌面端**） | 在集群所有主节点开启专属 `MONITOR` 流（10,000 行环形缓冲，生产环境弹出性能损耗确认；当命令速率 `>5,000/s` 时自动熔断断开底层连接防拖垮服务端与 UI）；**默认自动过滤隐藏 Zedis 自身连接池发出的探针命令**（通过 `CLIENT LIST` 识别自身端口）；支持多词过滤、点击首参数直跳键编辑器；内置 **有界采样分析模式**（限定采 `5s/10s/30s` 或 `1k/5k/10k` 条后自动停止，切换 `Summary | Lines` 查看高频命令、热点前缀与最吵客户端排行）；支持 **只读流量回放器（`MonitorReplayDialog`）**，将捕获到的真实读请求按 `1x / 2x / Max` 倍速回放到测试环境并生成延迟对比报告。 | 已采用 `panel_header`，重点检查采样模式切换条与 `Summary` 三栏统计表在窄窗下的横向留白。 |
 | **#32** | **键值内容全文检索**<br>`value_search.rs`（1,497 行）+ `preview.rs` (`ZedisValueSearch`) | `ServerView::ValueSearch`（声明 `survives_navigation`） | 带严格安全护栏的**值内子串搜索**（覆盖 `String / Hash / List / Set / ZSet`）：强制填写键名前缀（如 `session:`）拒绝全库裸扫，可调扫描键数上限、耗时预算与命中数上限，自动跳过 `>1MB` 或 `>10,000` 元素的超大集合；预算耗尽后支持点击 **Continue** 从上次游标无缝续扫；左栏虚拟化列表展示命中键与精确命中位置（字段名 / 索引 `[idx]` / 成员），右栏内嵌只读 `Editor` / `ZedisJsonTree` 实时预览与一键在主编辑器打开，支持导出 CSV。 | `value_search.rs` 达 1,497 行（触及拆分红线）；移除根容器全局等宽字体（`#L1178`）并迁移至统一 `panel_header`。 |
 | **#33** | **Pub/Sub 实时消息订阅与发布**<br>`pubsub_editor.rs`, `pubsub_channels_dialog.rs` | 键树菜单 `Pub/Sub Mode` 或 Tools → Query → Pub/Sub | 接管右侧编辑区：顶栏输入空格分隔的通配频道执行 `PSUBSCRIBE`，或开启 **Redis 7+ `Sharded` 分片频道模式** 执行 `SSUBSCRIBE`；实时跳动显示 `"已订阅 5m · 最后消息 12s 前"` 心跳状态；点击 `Channels…` 弹出活跃频道探测器（`ZedisPubsubChannelsDialog`，调用 `PUBSUB CHANNELS`/`NUMSUB` 或 `SHARDCHANNELS` 一键勾选订阅）；中部 1,000 条自动解码消息表；底部 `PUBLISH` / `SPUBLISH` 消息发送栏，支持导出 CSV/JSON。 | 检查底部发布输入栏与底部全局 `ZedisStatusBar` 相邻时的双边框与内边距节奏。 |
-| **#34** | **服务端原始 `INFO` 浏览器与快照对比**<br>`server_info.rs` (`ZedisServerInfo`) | `ServerView::ServerInfo` | 拉取集群各主节点 `INFO everything`，按 `节点 · 分节 / 字段名 / 值` 三列展示并支持实时关键字过滤；核心亮点是内置 **会话级快照对比（Take Snapshot & Compare）**：调优前后各拍一张快照，一键切换至差异模式展示新增/变更/移除的指标及 `旧值 → 新值` 变化，支持导出 CSV。 | 已使用 `panel_header`，整体克制干净，仅需核查快照对比模式下 `old → new` 颜色在亮色主题下的对比度。 |
-| **#35** | **服务端命令吞吐负载分析**<br>`server_load.rs` (`ZedisServerLoad`) | `ServerView::ServerLoad` | 定时轮询 `INFO commandstats` 计算真实区间增量速率（每秒调用 `calls/s`、平均单次微秒耗时 `avg µs`、累计调用次数、占总 CPU 耗时百分比条）；默认智能隐藏区间 0 调用的静默命令及 Zedis 自身心跳命令；提供 `Top 25 / Top 50 / All` 档位切换、列头点击排序、复制 CSV 及 `CONFIG RESETSTAT` 重置统计。 | 顶栏迁移至 `panel_header`，检查百分比进度条列与右侧等宽数字列的固定槽位对齐。 |
+| **#34** | **服务端原始 `INFO` 浏览器与快照对比（Metrics 子页签）**<br>`metrics/raw_info.rs` (`ZedisServerInfo`) | `ServerView::Metrics` → `Raw INFO`（旧 `serverinfo` 路由自动映射） | 拉取集群各主节点 `INFO everything`，按 `节点 · 分节 / 字段名 / 值` 三列展示并支持实时关键字过滤；核心亮点是内置 **会话级快照对比（Take Snapshot & Compare）**：调优前后各拍一张快照，一键切换至差异模式展示新增/变更/移除的指标及 `旧值 → 新值` 变化，支持导出 CSV。 | 整体克制干净，仅需核查快照对比模式下 `old → new` 颜色在亮色主题下的对比度。 |
+| **#35** | **服务端命令吞吐负载分析（Metrics 子页签）**<br>`metrics/command_stats.rs` (`ZedisServerLoad`) | `ServerView::Metrics` → `Command Stats`（旧 `serverload` 路由自动映射） | 定时轮询 `INFO commandstats` 计算真实区间增量速率（每秒调用 `calls/s`、平均单次微秒耗时 `avg µs`、累计调用次数、占总 CPU 耗时百分比条）；默认智能隐藏区间 0 调用的静默命令及 Zedis 自身心跳命令；提供 `Top 25 / Top 50 / All` 档位切换、列头点击排序、复制 CSV 及 `CONFIG RESETSTAT` 重置统计。 | 检查百分比进度条列与右侧等宽数字列的固定槽位对齐。 |
 | **#36** | **Redis 8.6+ 热点键追踪面板**<br>`hotkeys.rs` (`ZedisHotkeys`) | `ServerView::Hotkeys`（需 Redis 8.6+ `HOTKEYS` 命令支持） | 封装 Redis 8.6 原生服务端热点追踪：选择追踪维度（`CPU` 耗时、`NET` 网络字节流量）与 `Top 10 / 20 / 50`，一键在单机或集群所有主节点开启 `HOTKEYS START`、实时轮询合并展示双栏排行榜（名次、占比条、累计值、百分比、行尾「打开键 / 复制键名」可键盘导航动作按钮）、`STOP` 停止采集、`RESET` 清空，并自动将非空采样结果写入排障报告（ADR 19）。 | ✅ 已完成：移除根容器全局等宽字体，保留标准 `table_hover` 行悬停高亮，并在行尾补齐可键盘聚焦激活的「打开键」与「复制」按钮及 `#[gpui::test]`。 |
 | **#37** | **一键故障排查报告与 Doctor 弹窗**<br>`troubleshoot_report.rs`, `server_report_dialog.rs` | Tools → `Troubleshooting Report…`；Metrics/Latency 页 Doctor 按钮 | `ZedisTroubleshootReport`（ADR 19）一键并发采集全套隐私安全排障快照：实例拓扑概览、多节点 `INFO` 横向对比表、`MEMORY DOCTOR`、`LATENCY LATEST`、**脱敏慢日志**（仅保留命令名与首参数键名，绝不导出业务 Value）、关键 `CONFIG` 参数，并自动拼入当前会话跑过的内存分析与热点键结论，支持 Markdown 预览及导出 Markdown / 独立单文件 HTML；`ZedisServerReportDialog` 展示原生 `MEMORY DOCTOR` + 可排序 `MEMORY STATS` 表或 `LATENCY DOCTOR`。 | 检查独立 HTML 与弹窗内 Markdown 表格在超宽节点列时的横向滚动体验。 |
 | **#38** | **服务端命令能力探测矩阵弹窗**<br>`features_dialog.rs` (`open_features_dialog`) | 状态栏 Tools → `Server Capabilities…` 或命令面板 | 展示连接建立时只读探针检测到的服务端引擎风味（Redis / Valkey / Dragonfly / Garnet 等）及全部受控 `ServerCommand` 的可用状态，**自动将受限/缺失（`Denied` / `Missing`）命令置顶显示**，提供 `Re-probe` 按钮在运维修改 ACL 权限后即时刷新能力状态。 | 核查状态徽章除颜色外均有明确文字说明（`Available` / `Denied by ACL` / `Unsupported`）。 |
@@ -629,15 +610,14 @@ Zedis 的界面由五层容器组成：
 
 ---
 
-### #44 – #49 脚本开发、事件订阅、压测与跨库迁移/比对工具 ✅ 已完成
+### #44 – #49 脚本开发、事件订阅与跨库迁移/比对工具 ✅ 已完成
 
 | 排名 | 视图与源码 | 入口与平台门控 | 完整功能与交互说明 | UI 优化关注点 |
 | :---: | :--- | :--- | :--- | :--- |
-| **#44** | **Lua 脚本库与交互式单步调试器**<br>`lua_script_library.rs` + `render.rs`, `debugger.rs` | `ServerView::LuaScripts`（调试器仅桌面端） | 管理本地 `redb`（或 Web 团队共享）Lua 脚本库：预计算 SHA1、探测服务端 `SCRIPT EXISTS` 缓存状态并支持一键预热（`SCRIPT LOAD`）、清空缓存（`SCRIPT FLUSH`）、终止慢脚本（`SCRIPT KILL`）、累计调用与 `EVALSHA` 命中率统计、4 套常用脚手架模板、带 `KEYS[n]` 数量校验与默认参数保存的 `EVALSHA` / `EVALSHA_RO`（7.0+）执行器、剪贴板 JSON 导入导出；桌面端内置 **交互式 Lua 单步调试器（`LuaDebugger`）**：支持 `SCRIPT DEBUG YES`（非阻塞 Fork 会话）与高危确认的 `SYNC` 模式、点击行号设断点、单步/步过/继续/中止、集群哈希槽一致性校验与目标主节点选择、实时局部变量表（`locals`）及 `Eval` / `redis.call` 调试控制台。 | **【中优】** 修复 `lua_script_library/render.rs#L346` 代码预览区使用 `.disabled(true)` 导致代码文字半透明发灰的问题，应改为清晰只读 `Editor`。 |
+| **#44** | **Lua 脚本库**<br>`lua_script_library.rs` + `render.rs` | `ServerView::LuaScripts` | 管理本地 `redb`（或 Web 团队共享）Lua 脚本库：预计算 SHA1、探测服务端 `SCRIPT EXISTS` 缓存状态并支持一键预热（`SCRIPT LOAD`）、清空缓存（`SCRIPT FLUSH`）、终止慢脚本（`SCRIPT KILL`）、累计调用与 `EVALSHA` 命中率统计、4 套常用脚手架模板、带 `KEYS[n]` 数量校验与默认参数保存的 `EVALSHA` / `EVALSHA_RO`（7.0+）执行器、剪贴板 JSON 导入导出。 | **【中优】** 修复 `lua_script_library/render.rs#L346` 代码预览区使用 `.disabled(true)` 导致代码文字半透明发灰的问题，应改为清晰只读 `Editor`。 |
 | **#45** | **Redis 7+ Functions 函数库管理器**<br>`function_editor.rs`（1,446 行） | `ServerView::Functions`（需 Redis 7.0+） | 基于 `FUNCTION LIST WITHCODE` 与 `FUNCTION STATS`（运行中函数横幅 + 一键 `FUNCTION KILL`）管理服务端持久化函数库：可展开查看库源码、带 `#!lua name=` 头部语法校验与 4 套模板的新建/覆盖加载编辑器（`FUNCTION LOAD [REPLACE]`）、单函数内联 `FCALL` / `FCALL_RO` 试运行面板、`FUNCTION DELETE`、`FUNCTION FLUSH` 以及基于 Base64 剪贴板的 `FUNCTION DUMP` / `FUNCTION RESTORE` 跨实例迁移。 | `function_editor.rs` 已达 1,446 行，后续优化时可将新建/编辑表单与试运行器拆入 `function_editor/` 子模块。 |
 | **#46** | **键空间事件实时订阅器**<br>`keyspace_notifications.rs`（1,534 行） | `ServerView::KeyspaceNotifications`（**仅桌面端**；亦可从键树目录右键 `Watch This Prefix` 带前缀直达） | 订阅 `__keyspace@*__:*` 与 `__keyevent@*__:*` 实时捕获服务端发生的改键、删键、自然过期与内存驱逐事件；自动检查服务端 `notify-keyspace-events` 配置，未开启时提供一键配置预设按钮（如开启全事件或仅监听过期/驱逐事件）；支持按事件类型胶囊（`set / del / expired / evicted` 等）、DB 胶囊、消息源（`Both | Keyevent | Keyspace`）与键名关键字实时过滤，显示每秒事件速率 `events/s`，支持暂停、导出 CSV，点击任意事件直接打开该键或调起单键时间线 `ZedisKeyTimelineDialog`。 | `keyspace_notifications.rs` 达 1,534 行（超 1,500 行红线），建议拆分订阅后台流与表格渲染，并将顶栏对齐至 `panel_header`。 |
-| **#47** | **内置基准压测工具**<br>`benchmark.rs` + `benchmark/render.rs` | `ServerView::Benchmark`（声明 `survives_navigation`） | 内置可视化 `redis-benchmark`：支持 `SET / GET / INCR / LPUSH / HSET / ZADD` 压测预设、流水线深度（`P=1..64`）、目标 DB、并发数、载荷字节数、随机键空间大小与持续时长；所有测试写入隔离在 `zedis:bench:<id>:` 命名空间下，结束或中途取消/销毁窗口时自动清理测试键（除非勾选保留）；运行中实时刷新吞吐与 P99 横幅；完成后展示 8 张核心指标卡（支持固定某次运行为 **Baseline 基准线**，跨实例跑压测时自动计算百分比增减 `Δ%`）、延迟分布直方图 + 吞吐时序折线图、跨连接共享的进程级历史记录表及 CSV 导出。 | **【高优】修正返回按钮位置反常问题**：`benchmark/render.rs#L93` 将 `Back` 返回按钮放在了顶栏**最右侧**，与全应用其余 20 个面板全部在最左侧返回的设计相悖；同时移除 `#L392` 硬编码 `.rounded(px(4.))`。 |
-| **#48** | **数据导入 / 导出 / 跨实例迁移与增量跟随**<br>`migration_window.rs`（1,832 行）+ `sections.rs`, `key_export.rs`, `export.rs` | Tools → Keys & Data → Import / Export，键树右键导出，比对页一键同步 | **桌面端独立窗口 `ZedisMigrationWindow`（760×680）**：三合一引擎——导出至本地文件（`.zedis-dump` 二进制保真包、`.json`、`.csv`、`.redis` 命令脚本）、从文件导入、或 **跨服务器直连在线迁移**；支持仅已加载键或流式多模式 `SCAN` + 类型过滤、`Skip | Overwrite | Abort` 三种冲突策略、执行前 **Dry-Run 冲突预检**、最大速率限流阀（`keys/s` 保护线上网卡与主线程）、基于本地 `redb` 的 **断点续传任务检查点**、复制完成后自动抽样校验（`verify_copied_keys`）与一键跳往全量比对，以及全量复制结束后基于键空间通知的 **实时增量跟随模式（Follow Mode）**。Web 端自动适配为基于内存分块的 `ZedisKeyExport` 模态框（上限 64 MB 下载或桥接端直传）。 | **全库最大单文件（1,832 行）**：强烈建议在优化迁移向导分步表单视觉层级时，按 Export / Import / Copy / Follow 拆分为清晰子模块。 |
+| **#47** | **数据导入 / 导出 / 跨实例迁移与增量跟随**<br>`migration_window.rs`（1,832 行）+ `sections.rs`, `key_export.rs`, `export.rs` | Tools → Keys & Data → Import / Export，键树右键导出，比对页一键同步 | **桌面端独立窗口 `ZedisMigrationWindow`（760×680）**：三合一引擎——导出至本地文件（`.zedis-dump` 二进制保真包、`.json`、`.csv`、`.redis` 命令脚本）、从文件导入、或 **跨服务器直连在线迁移**；支持仅已加载键或流式多模式 `SCAN` + 类型过滤、`Skip | Overwrite | Abort` 三种冲突策略、执行前 **Dry-Run 冲突预检**、最大速率限流阀（`keys/s` 保护线上网卡与主线程）、基于本地 `redb` 的 **断点续传任务检查点**、复制完成后自动抽样校验（`verify_copied_keys`）与一键跳往全量比对，以及全量复制结束后基于键空间通知的 **实时增量跟随模式（Follow Mode）**。Web 端自动适配为基于内存分块的 `ZedisKeyExport` 模态框（上限 64 MB 下载或桥接端直传）。 | **全库最大单文件（1,832 行）**：强烈建议在优化迁移向导分步表单视觉层级时，按 Export / Import / Copy / Follow 拆分为清晰子模块。 |
 | **#49** | **跨数据库全量键比对工具**<br>`compare_window.rs` (`ZedisCompareWindow`) | Tools → Keys & Data → Compare DBs（桌面独立窗口 / Web 弹窗） | 对任意两个 `(server, db)` 在指定前缀与扫描上限（默认 `10,000` 键）下执行三阶段实时比对（扫描源库 → 扫描目标库 → 逐键摘要比对）；结果分为 **`Only in Source`（仅源库有）**、**`Only in Target`（仅目标库有）**、**`Differing`（值不一致或类型不匹配）** 三个可排序/搜索标签页；支持复制差异键名清单，或点击 **`Copy to Target (N)`** 一键带着差异键列表拉起迁移窗口执行覆盖同步。 | 检查源库与目标库选择器左右对称排版，以及三结果页签的数字角标样式与全局 `Tab` 组件对齐。 |
 
 ---
@@ -730,17 +710,17 @@ Zedis 的界面由五层容器组成：
 
 2. **清理面板根容器上的全局等宽字体设置（违反规范 3）** ✅ 已完成
    - UI 标题、说明正文、空状态引导与按钮文案均恢复使用系统/UI 字体，仅键名、值内容、Redis 命令、指标数字与快捷键保留使用 `get_mono_font_family()`。
-   - 已全部清理并保留数据区局部等宽：`metrics.rs`、`slowlog_editor.rs`、`memory_analysis/render.rs`、`clients_manager.rs`、`value_search.rs`、`hotkeys.rs`、`acl_manager.rs`、`timeseries_explorer.rs`、`bitmap_editor.rs`、`hll_editor.rs`、`probabilistic_editor.rs`、`server_info.rs`、`pubsub_editor.rs`、`keyspace_notifications.rs`、`server_load.rs`、`topology.rs`、`search_manager.rs`、`geo_map/render.rs`、`timeseries_editor.rs`、`vector_set_editor.rs`。
+   - 已全部清理并保留数据区局部等宽：`metrics.rs`、`slowlog_editor.rs`、`memory_analysis/render.rs`、`clients_manager.rs`、`value_search.rs`、`hotkeys.rs`、`acl_manager.rs`、`timeseries_explorer.rs`、`bitmap_editor.rs`、`hll_editor.rs`、`probabilistic_editor.rs`、`metrics/raw_info.rs`、`pubsub_editor.rs`、`keyspace_notifications.rs`、`metrics/command_stats.rs`、`topology.rs`、`search_manager.rs`、`geo_map/render.rs`、`timeseries_editor.rs`、`vector_set_editor.rs`。
 
 3. **统一全部 `ServerView` 面板的顶栏组件 `zedis_ui::panel_header()`（违反规范 1 & 4）** ✅ 已完成
-   - 已将全部 `ServerView` 面板与子视图（含 `Clients`、`SearchManager`、`ValueSearch`、`Config`、`ACL`、`Persistence`、`KeyspaceNotifications`、`Hotkeys`、`ServerLoad`、`Workbench`、`TimeSeriesExplorer`、`Benchmark`、`Metrics`、`Topology`、`LuaScriptLibrary`、`LuaDebugger`、`Functions`）统一迁移至 `zedis_ui::panel_header()`。
+   - 已将全部 `ServerView` 面板与子视图（含 `Clients`、`SearchManager`、`ValueSearch`、`Config`、`ACL`、`Persistence`、`KeyspaceNotifications`、`Hotkeys`、`TimeSeriesExplorer`、`Metrics`、`Topology`、`LuaScriptLibrary`、`Functions`）统一迁移至 `zedis_ui::panel_header()`。
 
 4. **修正 Hover / Selected 表面对比度倒挂与硬编码圆角（违反规范 3 & 5）** ✅ 已完成
    - 修复 `ZedisKeyTree`（`key_tree/delegate.rs#L190`）暗色模式下悬停蓝色高亮强于选中态的问题，统一收敛到主题语义色 `list_hover` < `list_active`；
-   - 清理 `key_timeline_dialog.rs`、`benchmark/render.rs`、`memory_analysis/schema_dialog.rs`、`kv_table/entry_panel.rs`、`migration_window/sections.rs`、`compare_window.rs`、`key_export.rs` 中全部硬编码 `.rounded(px(...))`，统一对齐 `theme.radius` / `theme.radius_lg`。
+   - 清理 `key_timeline_dialog.rs`、`memory_analysis/schema_dialog.rs`、`kv_table/entry_panel.rs`、`migration_window/sections.rs`、`compare_window.rs`、`key_export.rs` 中全部硬编码 `.rounded(px(...))`，统一对齐 `theme.radius` / `theme.radius_lg`。
 
 5. **将多行值预览与命令结果中的裸 `Label` 升级为只读 `Editor`（违反规范 7）** ✅ 已完成
-   - 已全部升级为只读 `Editor`：`ZedisKvTable`、`ZedisKeyTimelineDialog`、`ZedisLuaScriptLibrary`、`ZedisWorkbench` 语句结果卡片（`results.rs`）及 `LcsDialog` 结果区（`lcs_dialog.rs`）。
+   - 已全部升级为只读 `Editor`：`ZedisKvTable`、`ZedisKeyTimelineDialog`、`ZedisLuaScriptLibrary` 及 `LcsDialog` 结果区（`lcs_dialog.rs`）。
 
 6. **升级最后两张遗留配置页表格并清除硬编码英文（违反规范 1, 5, 9）** ✅ 已完成
    - 已更新 `proto_editor.rs` 与 `script_editor.rs`：按 `content_area_width` 自适应列宽、为每行操作按钮赋予带行索引 `(id, row_ix)` 唯一 `ElementId`，并将残留英文校验错误提示纳入全部 8 国语言包。

@@ -21,7 +21,7 @@ use crate::db::{DbOpenFailure, init_database, quarantine_database};
 use crate::helpers::{DeepLink, is_zedis_deep_link};
 #[cfg(not(target_family = "wasm"))]
 use crate::states::ZedisAppState;
-use crate::states::{GlobalEvent, NotificationAction, Route, ServerView, ZedisGlobalStore};
+use crate::states::{GlobalEvent, MetricsTab, NotificationAction, Route, ServerView, ZedisGlobalStore};
 #[cfg(not(target_family = "wasm"))]
 use crate::{init_caches, launch};
 use gpui::App;
@@ -269,7 +269,7 @@ pub(crate) fn cli_arg_value(flag: &str) -> Option<String> {
 /// server view still needs the `(id, db)` the startup composer resolves.
 pub(crate) enum CliRoute {
     App(Route),
-    View(ServerView),
+    View(ServerView, Option<MetricsTab>),
 }
 
 /// Startup view override: `--route <name>` (`home`, `editor`, `metrics`, …).
@@ -281,8 +281,8 @@ pub(crate) fn cli_route_override() -> Option<CliRoute> {
     if let Some(route) = Route::app_from_name(&raw) {
         return Some(CliRoute::App(route));
     }
-    match ServerView::from_name(raw.trim().to_ascii_lowercase().as_str()) {
-        Some(view) => Some(CliRoute::View(view)),
+    match ServerView::from_name_with_metrics_tab(&raw) {
+        Some((view, tab)) => Some(CliRoute::View(view, tab)),
         None => {
             warn!(route = %raw, "unrecognized --route value; ignoring");
             None

@@ -29,8 +29,7 @@ use crate::error::Error;
 use crate::helpers::saves_files;
 use crate::helpers::{KvDelta, build_csv, get_mono_font_family, kv_diff, now_clock};
 use crate::states::{
-    InfoSnapshot, ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, back_to_editor_tooltip,
-    content_area_width, i18n_common, i18n_server_info,
+    InfoSnapshot, ServerEvent, ZedisGlobalStore, ZedisServerState, content_area_width, i18n_common, i18n_server_info,
 };
 use crate::views::export_to_file;
 use gpui::{Entity, SharedString, Task, Window, div, prelude::*, px};
@@ -46,7 +45,7 @@ use gpui_kit::component::{
 };
 use std::rc::Rc;
 use tracing::{error, info};
-use zedis_ui::{CellStyle, CellStyleProvider, TextColumn, ZedisTextTable, fitted_table, help_popover, panel_header};
+use zedis_ui::{CellStyle, CellStyleProvider, TextColumn, ZedisTextTable, fitted_table, help_popover};
 
 use crate::assets::CustomIconName;
 
@@ -169,7 +168,7 @@ fn build_table(window: &mut Window, cx: &mut gpui::App) -> ZedisTextTable {
 /// The comparison snapshot is NOT stored here: tool views are dropped on
 /// route change, so it lives on [`ZedisServerState`] ([`InfoSnapshot`])
 /// and survives navigating away and back within a connection session.
-pub struct ZedisServerInfo {
+pub(super) struct ZedisServerInfo {
     server_state: Entity<ZedisServerState>,
     filter_input_state: Entity<InputState>,
     table_state: Entity<TableState<ZedisTextTable>>,
@@ -197,7 +196,7 @@ pub struct ZedisServerInfo {
 }
 
 impl ZedisServerInfo {
-    pub fn new(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = Vec::new();
         let filter_input_state = cx.new(|cx| {
             InputState::new(window, cx)
@@ -443,29 +442,6 @@ impl ZedisServerInfo {
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let nav = h_flex()
-            .gap_2()
-            .items_center()
-            .child(
-                Button::new("server-info-back")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ArrowLeft)
-                    .tooltip(back_to_editor_tooltip(cx))
-                    .on_click(|_, _w, cx| {
-                        cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                            store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-                        });
-                    }),
-            )
-            .child(Icon::new(IconName::Info))
-            .child(Label::new(i18n_server_info(cx, "title")).text_color(cx.theme().foreground))
-            .child(help_popover(
-                "server-info-help",
-                i18n_common(cx, "help_tooltip"),
-                i18n_server_info(cx, "help"),
-            ));
-
         let stat_item = |cx: &mut Context<Self>, key: &'static str, value: SharedString| {
             h_flex()
                 .id(SharedString::from(format!("server-info-stat-{key}")))
@@ -478,8 +454,13 @@ impl ZedisServerInfo {
                 .child(Label::new(value).text_sm().font_weight(gpui::FontWeight::MEDIUM))
         };
         let stats = h_flex()
-            .gap_4()
+            .gap_3()
             .items_center()
+            .child(help_popover(
+                "server-info-help",
+                i18n_common(cx, "help_tooltip"),
+                i18n_server_info(cx, "help"),
+            ))
             .when(self.display_total > 0, |this| {
                 this.child(stat_item(
                     cx,
@@ -531,14 +512,17 @@ impl ZedisServerInfo {
                     })),
             );
 
-        // One row where it fits; where it does not, the filter and the
-        // buttons drop to a second row — the slow log header's shape. The
-        // bar used to be a fixed 40px that scrolled sideways, and nothing
-        // said so: at 980px the filter box was cut in two and Snapshot,
-        // Export and Refresh were past the window's edge.
-        panel_header()
+        h_flex()
+            .w_full()
+            .flex_wrap()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .items_center()
             .justify_between()
-            .child(h_flex().flex_none().gap_4().items_center().child(nav).child(stats))
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(stats.flex_none())
             .child(controls.flex_none())
     }
 
