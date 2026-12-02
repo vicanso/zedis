@@ -31,8 +31,9 @@ use gpui::{
     App, ClipboardItem, Entity, EventEmitter, SharedString, Subscription, WeakEntity, Window, prelude::*, relative,
     rems,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Sizable, h_flex,
+    ActiveTheme, Icon, Sizable, h_flex,
     label::Label,
     list::ListItem,
     menu::{PopupMenu, PopupMenuItem},

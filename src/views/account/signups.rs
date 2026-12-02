@@ -192,7 +192,7 @@ impl ZedisAccount {
                             .gap_2()
                             .child(
                                 submit(SIGNUP_APPROVE_ID, i18n_account(cx, "signup_approve"), form.busy)
-                                    .icon(gpui_kit::assets::IconName::Check)
+                                    .icon(IconName::Check)
                                     .disabled(form.busy || taken)
                                     .on_click(cx.listener(|this, _, _, cx| this.approve_signup(cx))),
                             )

@@ -739,7 +739,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                 this.foot_actions(move |_window, _cx| {
                     vec![
                         Button::new("remove-edit-btn")
-                            .icon(CustomIconName::FileXCorner)
+                            .icon(IconName::FileXCorner)
                             .label(remove_label.clone())
                             .on_click({
                                 let remove_entity = remove_entity.clone();

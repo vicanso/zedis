@@ -192,7 +192,7 @@ impl ZedisAccount {
             .child(
                 h_flex().child(
                     submit(CREATE_INVITE_ID, i18n_account(cx, "invite_create"), form.busy)
-                        .icon(gpui_kit::assets::IconName::Plus)
+                        .icon(IconName::Plus)
                         .on_click(cx.listener(|this, _, _, cx| this.create_invite(cx))),
                 ),
             )

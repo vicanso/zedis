@@ -16,7 +16,6 @@ mod alerts_dialog;
 mod command_stats;
 mod raw_info;
 
-use crate::assets::CustomIconName;
 use crate::connection::{ServerCommand, get_server};
 use crate::helpers::saves_files;
 use crate::helpers::{build_csv, client_counts, format_unix_millis_with, pacing};
@@ -35,10 +34,11 @@ use gpui::{
     App, Entity, Pixels, SharedString, Subscription, Task, Window, div, linear_color_stop, linear_gradient, prelude::*,
     px,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::base::plot::label::{TEXT_SIZE, measure_text_width};
 use gpui_kit::component::h_flex;
 use gpui_kit::component::{
-    ActiveTheme, IconName, Selectable, Sizable, StyledExt,
+    ActiveTheme, Selectable, Sizable, StyledExt,
     button::{Button, ButtonGroup, ButtonVariants},
     label::Label,
     scroll::ScrollableElement,
@@ -1048,7 +1048,7 @@ impl Render for ZedisMetrics {
                                 Button::new("metrics-memory-report")
                                     .ghost()
                                     .small()
-                                    .icon(CustomIconName::MemoryStick)
+                                    .icon(IconName::MemoryStick)
                                     .tooltip(i18n_metrics(cx, "memory_report_tooltip"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         open_server_report_dialog(
@@ -1082,7 +1082,7 @@ impl Render for ZedisMetrics {
                                 Button::new("metrics-export-csv")
                                     .ghost()
                                     .small()
-                                    .icon(CustomIconName::Download)
+                                    .icon(IconName::Download)
                                     .tooltip(i18n_metrics(cx, "export_tooltip"))
                                     .on_click(cx.listener(|this, _, _window, cx| this.export_csv(cx))),
                             )

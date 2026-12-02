@@ -25,7 +25,6 @@ use crate::helpers::{
 use crate::states::i18n_shortcuts;
 use crate::views::update_prompt;
 use crate::{
-    assets::CustomIconName,
     connection::{get_server, signed_in_to_bridge},
     states::{
         GlobalEvent, LocaleAction, Route, SelectThemeAction, SettingsAction, ThemeAction, ZedisGlobalStore,
@@ -39,9 +38,10 @@ use gpui::{
 #[cfg(target_family = "wasm")]
 use gpui::{Image, ImageFormat, img, px};
 use gpui_kit::TestSupportExt;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, StyledExt, TITLE_BAR_HEIGHT, ThemeMode,
-    ThemeRegistry, TitleBar,
+    ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, TITLE_BAR_HEIGHT, ThemeMode, ThemeRegistry,
+    TitleBar,
     button::{Button, ButtonVariants},
     h_flex,
     label::Label,
@@ -150,7 +150,7 @@ impl ZedisTitleBar {
             .separator()
             .label(i18n_sidebar(cx, "preferences"))
             .submenu_with_icon(
-                Some(Icon::new(CustomIconName::SwatchBook)),
+                Some(Icon::new(IconName::SwatchBook)),
                 i18n_sidebar(cx, "theme"),
                 window,
                 cx,
@@ -192,7 +192,7 @@ impl ZedisTitleBar {
             // Language: pick the UI locale. Native names so each stays
             // recognizable regardless of the current language; active one checked.
             .submenu_with_icon(
-                Some(Icon::new(CustomIconName::Languages)),
+                Some(Icon::new(IconName::Languages)),
                 i18n_sidebar(cx, "language"),
                 window,
                 cx,
@@ -220,7 +220,7 @@ impl ZedisTitleBar {
         // App actions, shown with their shortcuts (Zed-style flat items).
         let this = this.separator().menu_with_icon(
             i18n_sidebar(cx, "command_palette"),
-            Icon::new(CustomIconName::Command),
+            Icon::new(IconName::Command),
             Box::new(PaletteAction::Toggle),
         );
         // Multi-database search (⌘⇧F): the only global overlay without a
@@ -234,7 +234,7 @@ impl ZedisTitleBar {
         let this = this
             .menu_with_icon(
                 i18n_sidebar(cx, "keyboard_shortcuts"),
-                Icon::new(CustomIconName::Keyboard),
+                Icon::new(IconName::Keyboard),
                 Box::new(ShortcutsAction::Toggle),
             )
             .separator();
@@ -245,18 +245,18 @@ impl ZedisTitleBar {
         if signed_in_to_bridge() {
             this.menu_with_icon(
                 format!("{}…", i18n_sidebar(cx, "account")),
-                Icon::new(gpui_kit::assets::IconName::CircleUser),
+                Icon::new(IconName::CircleUser),
                 Box::new(MemuAction::Account),
             )
             .menu_with_icon(
                 i18n_sidebar(cx, "sign_out"),
-                Icon::new(CustomIconName::Power),
+                Icon::new(IconName::Power),
                 Box::new(MemuAction::SignOut),
             )
         } else {
             this.menu_with_icon(
                 i18n_sidebar(cx, "quit"),
-                Icon::new(CustomIconName::Power),
+                Icon::new(IconName::Power),
                 Box::new(MemuAction::Quit),
             )
         }
@@ -281,12 +281,12 @@ impl ZedisTitleBar {
                 |submenu, _window, _cx| {
                     submenu
                         .menu_element_with_icon(
-                            Icon::new(CustomIconName::SwatchBook),
+                            Icon::new(IconName::SwatchBook),
                             Box::new(SettingsAction::Protos),
                             move |_window, cx| Label::new(i18n_sidebar(cx, "proto_settings")),
                         )
                         .menu_element_with_icon(
-                            Icon::new(CustomIconName::Binary),
+                            Icon::new(IconName::Binary),
                             Box::new(SettingsAction::Scripts),
                             move |_window, cx| Label::new(i18n_sidebar(cx, "script_settings")),
                         )
@@ -301,18 +301,18 @@ impl ZedisTitleBar {
             .when(!is_app_store_build(), |this| {
                 this.menu_with_icon(
                     i18n_sidebar(cx, "check_updates"),
-                    Icon::new(CustomIconName::RefreshCw),
+                    Icon::new(IconName::RefreshCw),
                     Box::new(UpdateAction::Check),
                 )
             })
             .menu_with_icon(
                 i18n_sidebar(cx, "open_logs"),
-                Icon::new(CustomIconName::HardDrive),
+                Icon::new(IconName::HardDrive),
                 Box::new(MemuAction::OpenLogs),
             )
             .menu_with_icon(
                 i18n_sidebar(cx, "export_diagnostics"),
-                Icon::new(CustomIconName::Download),
+                Icon::new(IconName::Download),
                 Box::new(DiagnosticsAction::Export),
             )
             .menu_with_icon(
@@ -336,7 +336,7 @@ impl ZedisTitleBar {
         )
         .menu_with_icon(
             i18n_sidebar(cx, "proto_settings"),
-            Icon::new(CustomIconName::SwatchBook),
+            Icon::new(IconName::SwatchBook),
             Box::new(SettingsAction::Protos),
         )
         .separator()
@@ -483,7 +483,7 @@ impl Render for ZedisTitleBar {
                     .items_center()
                     .gap_1p5()
                     .tooltip(move |window, cx| Tooltip::new(full_tip.clone()).build(window, cx))
-                    .child(Icon::new(CustomIconName::Database).small().text_color(icon_color))
+                    .child(Icon::new(IconName::Database).small().text_color(icon_color))
                     .child(
                         Label::new(info.name)
                             .max_w(TITLE_SERVER_NAME_MAX_WIDTH)
@@ -546,7 +546,7 @@ impl Render for ZedisTitleBar {
                     .outline()
                     .small()
                     .selected(prompt_open)
-                    .icon(CustomIconName::Download)
+                    .icon(IconName::Download)
                     .label(label)
                     // Spinner while the click re-checks; the answer opens
                     // the popover. Not disabled while downloading: a click

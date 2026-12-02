@@ -174,9 +174,9 @@ pub(super) fn build_table(
         }
         let flags = cells.get(FLAGS_COLUMN).map(|f| f.as_ref()).unwrap_or("");
         let icon = if flags.contains('S') {
-            Some(Icon::new(CustomIconName::HardDrive))
+            Some(Icon::new(IconName::HardDrive))
         } else if flags.contains('N') {
-            Some(Icon::new(CustomIconName::Laptop))
+            Some(Icon::new(IconName::Laptop))
         } else {
             None
         };
@@ -285,7 +285,7 @@ pub(super) fn build_table(
                 .justify_center()
                 .child(
                     Button::new(("kill-client", row_ix))
-                        .icon(Icon::new(CustomIconName::FileXCorner))
+                        .icon(Icon::new(IconName::FileXCorner))
                         .xsmall()
                         .tooltip(i18n_clients_manager(cx, "kill_tooltip"))
                         .on_click(move |_, window, cx: &mut gpui::App| {

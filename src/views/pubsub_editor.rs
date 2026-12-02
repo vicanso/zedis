@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::assets::CustomIconName;
 use crate::connection::ServerCommand;
 use crate::connection::{Capability, ChannelMessage, ChannelSubscription, ServerDb, SubscribeKind};
 use crate::error::Error;
@@ -28,6 +27,7 @@ use crate::helpers::{build_csv, format_duration, get_mono_font_family, now_datet
 use crate::states::{ZedisGlobalStore, ZedisServerState, detect_and_decode, i18n_common, i18n_pubsub_editor};
 use crate::views::{ChannelPick, export_to_file, open_pubsub_channels_dialog, unavailable_chip};
 use gpui::{Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, WindowExt,
     button::Button,
@@ -533,7 +533,7 @@ impl ZedisPubsubEditor {
             Some(status) => unavailable_chip(cx, ServerCommand::PubsubChannels, status).into_any_element(),
             None => Button::new("pubsub-channels-btn")
                 .outline()
-                .icon(Icon::new(CustomIconName::ListCheck))
+                .icon(Icon::new(IconName::ListCheck))
                 .label(i18n_pubsub_editor(cx, "channels"))
                 .tooltip(i18n_pubsub_editor(cx, "channels_tooltip"))
                 .disabled(self.subscribing)
@@ -557,7 +557,7 @@ impl ZedisPubsubEditor {
             Button::new("pubsub-subscribe-btn")
                 .outline()
                 // Spinner replaces the icon while loading (see CLAUDE.md).
-                .icon(Icon::new(CustomIconName::Rss))
+                .icon(Icon::new(IconName::Rss))
                 .loading(self.subscribing)
                 .disabled(self.subscribing)
                 .label(i18n_pubsub_editor(cx, "subscribe"))
@@ -614,7 +614,7 @@ impl ZedisPubsubEditor {
                     .child(
                         Button::new("pubsub-export-btn")
                             .outline()
-                            .icon(Icon::new(CustomIconName::Download))
+                            .icon(Icon::new(IconName::Download))
                             .label(i18n_common(cx, "export"))
                             .disabled(!has_messages)
                             .dropdown_menu(move |menu, _window, cx| {
@@ -642,7 +642,7 @@ impl ZedisPubsubEditor {
             .child(
                 Button::new("pubsub-clear-btn")
                     .outline()
-                    .icon(Icon::new(CustomIconName::Eraser))
+                    .icon(Icon::new(IconName::Eraser))
                     .label(i18n_pubsub_editor(cx, "clear"))
                     .disabled(!has_messages)
                     .on_click(cx.listener(|this, _, _window, cx| {

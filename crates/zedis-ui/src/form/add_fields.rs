@@ -16,10 +16,11 @@
 
 use super::{ZedisForm, row};
 use gpui::{App, Context, SharedString, Window, prelude::*};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::form::Field;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{Disableable, IconName, Sizable, h_flex};
+use gpui_kit::component::{Disableable, Sizable, h_flex};
 use indexmap::IndexMap;
 
 /// Key prefix used in the submitted `IndexMap` for single-column dynamic add-field rows.

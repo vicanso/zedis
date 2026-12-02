@@ -293,7 +293,7 @@ impl ZedisStatusBar {
                                 .warning()
                                 .small()
                                 .compact()
-                                .icon(Icon::new(CustomIconName::Clock3))
+                                .icon(Icon::new(IconName::Clock3))
                                 .label(label)
                                 .tooltip(tooltip)
                                 .on_click(cx.listener(|this, _, _window, cx| {
@@ -330,10 +330,10 @@ impl ZedisStatusBar {
                             .small()
                             .tooltip(tooltip)
                             .when(self.readonly, |this| {
-                                this.icon(Icon::new(CustomIconName::Lock).text_color(status_text))
+                                this.icon(Icon::new(IconName::Lock).text_color(status_text))
                             })
                             .when(!self.readonly, |this| {
-                                this.icon(Icon::new(CustomIconName::LockOpen).text_color(status_text))
+                                this.icon(Icon::new(IconName::LockOpen).text_color(status_text))
                             })
                             .when_some(minutes_left.filter(|_| windowed), |this, minutes| {
                                 this.label(
@@ -395,7 +395,7 @@ impl ZedisStatusBar {
                                 i18n_status_bar(cx, "scan_more_keys")
                             })
                             .mr_1()
-                            .icon(Icon::new(CustomIconName::ChevronsDown).text_color(status_text))
+                            .icon(Icon::new(IconName::ChevronsDown).text_color(status_text))
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.server_state.update(cx, |state, cx| {
                                     state.scan_next(cx);
@@ -417,7 +417,7 @@ impl ZedisStatusBar {
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .child(Icon::new(CustomIconName::Network).text_color(status_text).mr_1())
+                                    .child(Icon::new(IconName::Network).text_color(status_text).mr_1())
                                     .child(Label::new(server_state.nodes.clone()).text_color(status_text))
                                     .when_some(nodes_unit, |this, (unit, color)| {
                                         this.child(Label::new(unit).text_xs().text_color(color).ml_1())

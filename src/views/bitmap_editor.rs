@@ -27,7 +27,6 @@
 //! / `BITPOS`, and a thin `BITFIELD` box runs raw sub-commands. The grid
 //! is capped at [`CAP_BITS`]; `BITCOUNT` / `BITPOS` stay whole-key.
 
-use crate::assets::CustomIconName;
 use crate::helpers::canvas_surface_background;
 use crate::{
     connection::{BitOpKind, BitmapInfo, Capability, ServerDb, bit_field, bit_op, bitmap_info, set_bit},
@@ -38,8 +37,9 @@ use gpui::{
     Point, SharedString, Subscription, Task, Window, bounds, canvas, div, fill, point, prelude::*, px, quad, size,
     transparent_black,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, IconName, Selectable, Sizable, StyledExt,
+    ActiveTheme, Selectable, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
@@ -604,7 +604,7 @@ impl Render for ZedisBitmapEditor {
                     Button::new("bitmap-edit")
                         .small()
                         .ghost()
-                        .icon(CustomIconName::FilePenLine)
+                        .icon(IconName::FilePenLine)
                         .selected(editing)
                         .tooltip(i18n_bitmap(cx, "edit_bits"))
                         .on_click(cx.listener(|this, _, _window, cx| {

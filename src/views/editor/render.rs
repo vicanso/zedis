@@ -339,11 +339,7 @@ impl ZedisEditor {
             .rounded(theme.radius)
             .border_1()
             .border_color(theme.border)
-            .child(
-                Icon::new(CustomIconName::Lock)
-                    .xsmall()
-                    .text_color(theme.muted_foreground),
-            )
+            .child(Icon::new(IconName::Lock).xsmall().text_color(theme.muted_foreground))
             .child(Label::new(message).text_xs().text_color(theme.muted_foreground))
             .child(div().flex_1())
             .when(page_count > 1, |this| {
@@ -753,7 +749,7 @@ impl ZedisEditor {
             .child(
                 Button::new("link-down-reconnect")
                     .primary()
-                    .icon(Icon::new(CustomIconName::RotateCw))
+                    .icon(Icon::new(IconName::RotateCw))
                     .label(i18n_editor(cx, "reconnect"))
                     .loading(retrying)
                     .on_click(cx.listener(|this, _, _window, cx| {
@@ -1006,7 +1002,7 @@ impl ZedisEditor {
                     ))
                     .child(tip_row(
                         "multi",
-                        Icon::new(CustomIconName::SquareCheck),
+                        Icon::new(IconName::SquareCheck),
                         i18n_editor(
                             cx,
                             if has_file_dialogs() {

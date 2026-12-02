@@ -316,12 +316,12 @@ impl ZedisKeyTree {
         // reaches the server — the scan runs unfiltered — so the box says
         // "regex" instead of pretending to be one of the three.
         let icon = if regex_mode {
-            Icon::new(CustomIconName::Regex)
+            Icon::new(IconName::Regex)
         } else {
             match query_mode {
-                QueryMode::All => Icon::new(IconName::Asterisk), // * for all keys
-                QueryMode::Prefix => Icon::new(CustomIconName::ChevronUp), // ~ for prefix
-                QueryMode::Exact => Icon::new(CustomIconName::Equal), // = for exact match
+                QueryMode::All => Icon::new(IconName::Asterisk),     // * for all keys
+                QueryMode::Prefix => Icon::new(IconName::ChevronUp), // ~ for prefix
+                QueryMode::Exact => Icon::new(IconName::Equal),      // = for exact match
             }
         };
         let server_id_for_favorites: SharedString = server_id.clone().into();
@@ -521,7 +521,7 @@ fn add_key_button(readonly: bool, cx: &Context<ZedisKeyTree>) -> Button {
             this.tooltip(with_hot_key("new_key", &i18n_key_tree(cx, "add_key_tooltip")))
         })
         .outline()
-        .icon(CustomIconName::FilePlusCorner)
+        .icon(IconName::FilePlusCorner)
         .on_click(cx.listener(|this, _, window, cx| {
             this.handle_add_key(window, cx);
         }))

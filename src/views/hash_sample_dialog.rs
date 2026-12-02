@@ -20,8 +20,9 @@ use crate::states::{ZedisServerState, dialog_button_props, i18n_common, i18n_has
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, IconName, Sizable, WindowExt,
+    ActiveTheme, Sizable, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState},

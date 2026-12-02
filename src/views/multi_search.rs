@@ -30,7 +30,6 @@
 //! jumping to one hit the palette reopens on the same list so the user can
 //! pick a different result without re-searching.
 
-use crate::assets::CustomIconName;
 use crate::components::KeyTypeBadge;
 use crate::connection::{
     MultiSearchServerResult, get_server, get_server_groups, get_servers, multi_search_exact, multi_search_scan,
@@ -45,8 +44,9 @@ use gpui::{
     ClipboardItem, Context, Entity, FocusHandle, Hsla, KeyDownEvent, SharedString, Subscription, Task, Window, div,
     prelude::*, px, uniform_list,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, IconName, Selectable, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Disableable, Selectable, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     h_flex,
@@ -921,7 +921,7 @@ impl Render for ZedisMultiSearch {
                             Button::new("multi-search-export-csv")
                                 .small()
                                 .ghost()
-                                .icon(CustomIconName::Download)
+                                .icon(IconName::Download)
                                 .label(i18n_common(cx, "export_csv"))
                                 .on_click(cx.listener(|this, _, _w, cx| this.export_csv(cx))),
                         )

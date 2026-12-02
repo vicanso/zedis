@@ -30,7 +30,6 @@
 
 use crate::views::unavailable_chip;
 use crate::{
-    assets::CustomIconName,
     connection::{
         AclDryRun, AclLogEntry, AclUser, Capability, ServerCommand, ServerDb, acl_del_user, acl_dryrun, acl_file,
         acl_genpass, acl_get_user, acl_list, acl_load, acl_log, acl_log_reset, acl_save, acl_set_user, acl_whoami,
@@ -44,11 +43,12 @@ use crate::{
     },
 };
 use gpui::{Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::table::{DataTable, TableState};
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, WindowExt,
+    ActiveTheme, Disableable, Icon, Selectable, Sizable, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
@@ -681,7 +681,7 @@ impl gpui::Render for ZedisAclManager {
                             Button::new("acl-save")
                                 .outline()
                                 .small()
-                                .icon(Icon::new(CustomIconName::Save))
+                                .icon(Icon::new(IconName::Save))
                                 .label(i18n_acl(cx, AclOp::Save.label_key()))
                                 .tooltip(i18n_acl(cx, "save_tooltip"))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -692,7 +692,7 @@ impl gpui::Render for ZedisAclManager {
                             Button::new("acl-load")
                                 .outline()
                                 .small()
-                                .icon(Icon::new(CustomIconName::Undo2))
+                                .icon(Icon::new(IconName::Undo2))
                                 .label(i18n_acl(cx, AclOp::Load.label_key()))
                                 .tooltip(i18n_acl(cx, "load_tooltip"))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -722,7 +722,7 @@ impl gpui::Render for ZedisAclManager {
                         Button::new("acl-refresh")
                             .outline()
                             .small()
-                            .icon(Icon::new(CustomIconName::RotateCw))
+                            .icon(Icon::new(IconName::RotateCw))
                             .tooltip(if on_users {
                                 i18n_acl(cx, "refresh_tooltip")
                             } else {
@@ -960,7 +960,7 @@ impl ZedisAclManager {
                                     Button::new(("acl-edit", idx))
                                         .ghost()
                                         .small()
-                                        .icon(CustomIconName::FilePenLine)
+                                        .icon(IconName::FilePenLine)
                                         .tooltip(i18n_acl(cx, "edit_tooltip"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             // Looked up at the click: the list may have
@@ -977,7 +977,7 @@ impl ZedisAclManager {
                                         .ghost()
                                         .small()
                                         .disabled(is_default)
-                                        .icon(CustomIconName::FileXCorner)
+                                        .icon(IconName::FileXCorner)
                                         .tooltip(i18n_acl(cx, "delete_tooltip"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.confirm_delete(user_for_delete.clone().into(), window, cx);

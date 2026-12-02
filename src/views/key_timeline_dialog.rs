@@ -25,7 +25,6 @@
 //! Keeps a bounded in-memory ring buffer (`MAX_SNAPSHOTS = 50`) and renders a
 //! unified line diff between any selected snapshot and its predecessor.
 
-use crate::assets::CustomIconName;
 use crate::connection::{
     ChannelSubscription, KeyTimelineProbe, ServerDb, SubscribeKind, capture_key_timeline_snapshot, config_get_one,
 };
@@ -37,8 +36,9 @@ use crate::helpers::{
 use crate::states::{ZedisGlobalStore, ZedisServerState, dialog_button_props, i18n_common, i18n_editor, i18n_monitor};
 use crate::views::export_to_file;
 use gpui::{App, ClipboardItem, Entity, Hsla, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, WindowExt,
+    ActiveTheme, Disableable, Icon, Selectable, Sizable, WindowExt,
     button::Button,
     h_flex,
     input::{Editor, EditorState, InputEvent},
@@ -252,7 +252,7 @@ impl Render for TimelineDialogActions {
                 Button::new(KEY_TIMELINE_SNAP_BTN_ID)
                     .outline()
                     .small()
-                    .icon(CustomIconName::RotateCw)
+                    .icon(IconName::RotateCw)
                     .loading(capturing)
                     .disabled(capturing)
                     .label(i18n_editor(cx, "key_timeline_snapshot_now"))
@@ -294,7 +294,7 @@ impl Render for TimelineDialogActions {
                     Button::new(KEY_TIMELINE_EXPORT_BTN_ID)
                         .outline()
                         .small()
-                        .icon(Icon::new(CustomIconName::Download))
+                        .icon(Icon::new(IconName::Download))
                         .disabled(!has_snapshots)
                         .label(i18n_editor(cx, "key_timeline_export_md"))
                         .on_click(cx.listener(|this, _, _window, cx| {

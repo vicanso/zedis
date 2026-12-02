@@ -19,6 +19,7 @@
 //! the crate rule that platform/app values arrive from the caller.
 
 use gpui::{Anchor, ScrollHandle, SharedString, div, prelude::*, px, rems};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, Sizable,
     button::{Button, ButtonVariants},
@@ -26,11 +27,6 @@ use gpui_kit::component::{
     scroll::{Scrollbar, ScrollbarMode},
     text::{TextView, TextViewStyle},
 };
-
-/// The `?` glyph icon. Referenced by its embedded-asset path rather than the
-/// app's `CustomIconName` enum (which this crate can't see); the SVG is
-/// resolved through the asset source the app registers globally with gpui.
-const QUESTION_ICON: &str = "icons/circle-question-mark.svg";
 
 /// Compact Markdown styling for help popovers: the library sizes headings
 /// up to ~28px, which overwhelms a small popover; shrink them to a gentle
@@ -72,7 +68,7 @@ pub fn help_popover(
             Button::new(trigger_id)
                 .ghost()
                 .xsmall()
-                .icon(Icon::empty().path(QUESTION_ICON))
+                .icon(Icon::new(IconName::CircleQuestionMark))
                 .tooltip(tooltip),
         )
         .max_w(px(400.))

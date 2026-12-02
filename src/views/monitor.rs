@@ -22,7 +22,6 @@
 mod replay;
 mod summary;
 
-use crate::assets::CustomIconName;
 use crate::connection::{Capability, MonitorFeeds, ServerDb, get_server, open_monitor_feeds, zedis_client_addrs};
 use crate::error::Error;
 use crate::helpers::channel;
@@ -34,9 +33,10 @@ use crate::states::{
 };
 use crate::views::{BridgeMonitor, bridge_monitor, confirm_dangerous_command, open_key_in_editor};
 use gpui::{App, Entity, Render, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, WindowExt,
+    ActiveTheme, Disableable, Icon, Selectable, Sizable, WindowExt,
     button::{Button, ButtonGroup},
     checkbox::Checkbox,
     dialog::DialogButtonProps,
@@ -900,7 +900,7 @@ impl Render for ZedisMonitor {
                                         });
                                     }),
                             )
-                            .child(Icon::new(CustomIconName::Activity))
+                            .child(Icon::new(IconName::Activity))
                             .child(Label::new(i18n_monitor(cx, "title")).text_color(cx.theme().foreground))
                             .child(
                                 Label::new(count_label)
@@ -983,7 +983,7 @@ impl Render for ZedisMonitor {
                                         Button::new("monitor-goto-hotkeys")
                                             .ghost()
                                             .xsmall()
-                                            .icon(Icon::new(CustomIconName::Flame))
+                                            .icon(Icon::new(IconName::Flame))
                                             .label(i18n_hotkeys(cx, "title"))
                                             .on_click(|_, _w, cx| {
                                                 cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
@@ -999,7 +999,7 @@ impl Render for ZedisMonitor {
                                         Button::new("monitor-goto-slowlog")
                                             .ghost()
                                             .xsmall()
-                                            .icon(Icon::new(CustomIconName::Snail))
+                                            .icon(Icon::new(IconName::Snail))
                                             .label(i18n_slowlog_editor(cx, "panel_title"))
                                             .on_click(|_, _w, cx| {
                                                 cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
@@ -1040,7 +1040,7 @@ impl Render for ZedisMonitor {
                                     Button::new("start-monitor")
                                         .outline()
                                         .small()
-                                        .icon(Icon::new(CustomIconName::Zap))
+                                        .icon(Icon::new(IconName::Zap))
                                         .label(i18n_monitor(cx, "start"))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.confirm_start(None, window, cx);
@@ -1050,7 +1050,7 @@ impl Render for ZedisMonitor {
                                     Button::new("sample-monitor")
                                         .outline()
                                         .small()
-                                        .icon(Icon::new(CustomIconName::Clock3))
+                                        .icon(Icon::new(IconName::Clock3))
                                         .label(i18n_monitor(cx, "sample"))
                                         .tooltip(i18n_monitor(cx, "sample_tooltip"))
                                         .dropdown_menu(move |menu, _window, cx| {
@@ -1097,7 +1097,7 @@ impl Render for ZedisMonitor {
                                     Button::new("stop-monitor")
                                         .outline()
                                         .small()
-                                        .icon(Icon::new(CustomIconName::X))
+                                        .icon(Icon::new(IconName::X))
                                         .label(i18n_monitor(cx, "stop"))
                                         .on_click(cx.listener(|this, _, _window, cx| {
                                             this.handle_stop(cx);
@@ -1109,7 +1109,7 @@ impl Render for ZedisMonitor {
                                     Button::new("monitor-export")
                                         .outline()
                                         .small()
-                                        .icon(Icon::new(CustomIconName::Download))
+                                        .icon(Icon::new(IconName::Download))
                                         .label(i18n_common(cx, "export"))
                                         .dropdown_menu(move |menu, _window, cx| {
                                             let menu = if total > 0 {
@@ -1144,7 +1144,7 @@ impl Render for ZedisMonitor {
                                 Button::new("monitor-replay-btn")
                                     .outline()
                                     .small()
-                                    .icon(Icon::new(CustomIconName::Zap))
+                                    .icon(Icon::new(IconName::Zap))
                                     .label(i18n_monitor(cx, "replay_button"))
                                     .tooltip(i18n_monitor(cx, "replay_tooltip"))
                                     .disabled(total == 0 || self.monitoring || self.replay_running)
@@ -1156,7 +1156,7 @@ impl Render for ZedisMonitor {
                                 Button::new("clear-monitor")
                                     .outline()
                                     .small()
-                                    .icon(Icon::new(CustomIconName::Eraser))
+                                    .icon(Icon::new(IconName::Eraser))
                                     .label(i18n_monitor(cx, "clear"))
                                     .disabled(total == 0)
                                     .on_click(cx.listener(|this, _, _window, cx| {

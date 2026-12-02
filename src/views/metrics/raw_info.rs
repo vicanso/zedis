@@ -33,9 +33,10 @@ use crate::states::{
 };
 use crate::views::export_to_file;
 use gpui::{Entity, SharedString, Task, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
+    ActiveTheme, Disableable, Icon, Selectable, Sizable,
     button::Button,
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -46,8 +47,6 @@ use gpui_kit::component::{
 use std::rc::Rc;
 use tracing::{error, info};
 use zedis_ui::{CellStyle, CellStyleProvider, TextColumn, ZedisTextTable, fitted_table, help_popover};
-
-use crate::assets::CustomIconName;
 
 const SECTION_COL_WIDTH: f32 = 220.;
 const FIELD_COL_WIDTH: f32 = 300.;
@@ -491,7 +490,7 @@ impl ZedisServerInfo {
                     Button::new("server-info-export")
                         .outline()
                         .small()
-                        .icon(Icon::new(CustomIconName::Download))
+                        .icon(Icon::new(IconName::Download))
                         .label(i18n_common(cx, "export"))
                         .disabled(self.visible_count == 0)
                         .on_click(cx.listener(|this, _, _window, cx| {
@@ -503,7 +502,7 @@ impl ZedisServerInfo {
                 Button::new("server-info-refresh")
                     .outline()
                     .small()
-                    .icon(Icon::new(CustomIconName::RotateCw))
+                    .icon(Icon::new(IconName::RotateCw))
                     .loading(self.loading)
                     .disabled(self.loading)
                     .label(i18n_server_info(cx, "refresh"))

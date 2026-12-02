@@ -27,7 +27,6 @@
 //! (tied to the route) and re-fetches when the user re-enters it.
 
 use crate::{
-    assets::CustomIconName,
     connection::{
         AggregateOptions, AggregateResult, Capability, CreateFieldSpec, CreateIndexOptions, FieldKind, FieldSchema,
         IndexInfo, ReducerFn, ReducerSpec, SearchOptions, SearchResult, ServerDb, SpellingSuggestion, escape_tag_value,
@@ -42,8 +41,9 @@ use crate::{
     views::open_key_in_editor,
 };
 use gpui::{Action, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
+    ActiveTheme, Disableable, Icon, Selectable, Sizable,
     button::{Button, ButtonVariants, DropdownButton},
     h_flex,
     input::{Input, InputEvent, InputState},

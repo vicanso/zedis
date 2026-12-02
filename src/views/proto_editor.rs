@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::assets::CustomIconName;
 use crate::connection::get_servers;
 use crate::db::{ProtoConfig, ProtoManager};
 use crate::error::Error;
@@ -22,11 +21,11 @@ use crate::states::{GlobalEvent, ZedisGlobalStore};
 use crate::states::{ZedisServerState, content_area_width, i18n_common};
 use crate::views::open_file;
 use gpui::{App, Entity, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::radio::RadioGroup;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
-use gpui_kit::component::{IconName, Sizable, h_flex};
 use gpui_kit::component::{
     IndexPath,
     alert::Alert,
@@ -36,6 +35,7 @@ use gpui_kit::component::{
     text::TextView,
     v_flex,
 };
+use gpui_kit::component::{Sizable, h_flex};
 use rust_i18n::t;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -131,7 +131,7 @@ impl TableDelegate for ProtoTableDelegate {
                     .gap_2()
                     .child(
                         Button::new(("edit-proto-btn", row_ix))
-                            .icon(CustomIconName::FilePenLine)
+                            .icon(IconName::FilePenLine)
                             .ghost()
                             .small()
                             .tooltip(i18n_common(cx, "edit"))
@@ -141,7 +141,7 @@ impl TableDelegate for ProtoTableDelegate {
                     )
                     .child(
                         Button::new(("delete-proto-btn", row_ix))
-                            .icon(CustomIconName::X)
+                            .icon(IconName::X)
                             .ghost()
                             .small()
                             .tooltip(i18n_common(cx, "delete"))
@@ -773,7 +773,7 @@ impl ZedisProtoEditor {
                     .child(
                         Button::new("proto-editor-btn-save")
                             .primary()
-                            .icon(CustomIconName::Save)
+                            .icon(IconName::Save)
                             .label(i18n_proto_editor(cx, "save"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.handle_save(window, cx);
@@ -809,7 +809,7 @@ impl ZedisProtoEditor {
                 h_flex().w_full().justify_end().p_2().child(
                     Button::new("add-proto-bottom-btn")
                         .primary()
-                        .icon(CustomIconName::FilePlusCorner)
+                        .icon(IconName::FilePlusCorner)
                         .label(i18n_proto_editor(cx, "add"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.reset_form(window, cx);

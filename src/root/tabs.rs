@@ -410,7 +410,7 @@ impl Zedis {
                 let tab_icon = if is_home {
                     Icon::new(IconName::LayoutDashboard).xsmall().text_color(icon_color)
                 } else {
-                    Icon::new(CustomIconName::Database).xsmall().text_color(icon_color)
+                    Icon::new(IconName::Database).xsmall().text_color(icon_color)
                 };
 
                 div()

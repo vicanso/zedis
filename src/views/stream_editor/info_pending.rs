@@ -17,14 +17,14 @@
 
 use super::ZedisStreamEditor;
 use crate::{
-    assets::CustomIconName,
     connection::Capability,
     helpers::{fast_contains_ignore_case, format_duration},
     states::{StreamInfoData, i18n_stream_editor},
 };
 use gpui::{App, Context, SharedString, Window, div, prelude::*, px, rems};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Selectable, Sizable,
+    ActiveTheme, Icon, Selectable, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     input::Input,
@@ -366,7 +366,7 @@ impl ZedisStreamEditor {
                                 .child(
                                     Button::new("stream-trim")
                                         .small()
-                                        .icon(Icon::new(CustomIconName::ListX))
+                                        .icon(Icon::new(IconName::ListX))
                                         .label(i18n_stream_editor(cx, "trim"))
                                         .tooltip(i18n_stream_editor(cx, "trim_tooltip"))
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -437,7 +437,7 @@ impl ZedisStreamEditor {
                             Button::new(("stream-create-consumer", idx))
                                 .small()
                                 .ghost()
-                                .icon(Icon::new(CustomIconName::UserRoundPlus))
+                                .icon(Icon::new(IconName::UserRoundPlus))
                                 .tooltip(i18n_stream_editor(cx, "create_consumer_tooltip"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.create_consumer_dialog(create_consumer_group.clone(), window, cx);
@@ -476,7 +476,7 @@ impl ZedisStreamEditor {
                             Button::new(("stream-autoclaim", idx))
                                 .small()
                                 .ghost()
-                                .icon(Icon::new(CustomIconName::ListCheck))
+                                .icon(Icon::new(IconName::ListCheck))
                                 .tooltip(i18n_stream_editor(cx, "autoclaim_tooltip"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.autoclaim_dialog(autoclaim_group.clone(), consumers.clone(), window, cx);
@@ -805,7 +805,7 @@ impl ZedisStreamEditor {
                                 Button::new(("stream-ackdel", row_ix))
                                     .xsmall()
                                     .ghost()
-                                    .icon(Icon::new(CustomIconName::ListX))
+                                    .icon(Icon::new(IconName::ListX))
                                     .tooltip(i18n_stream_editor(cx, "ackdel_tooltip"))
                                     .on_click(cx.listener(move |this, _, _window, cx| {
                                         this.server_state.update(cx, |state, cx| {
@@ -824,7 +824,7 @@ impl ZedisStreamEditor {
                                 Button::new(("stream-nack", row_ix))
                                     .xsmall()
                                     .ghost()
-                                    .icon(Icon::new(CustomIconName::Undo2))
+                                    .icon(Icon::new(IconName::Undo2))
                                     .tooltip(i18n_stream_editor(cx, "nack_tooltip"))
                                     .on_click(cx.listener(move |this, _, _window, cx| {
                                         this.server_state.update(cx, |state, cx| {
@@ -866,7 +866,7 @@ impl ZedisStreamEditor {
                         Button::new(("stream-pending-more", row_ix))
                             .xsmall()
                             .ghost()
-                            .icon(Icon::new(CustomIconName::ChevronsDown))
+                            .icon(Icon::new(IconName::ChevronsDown))
                             .label(label)
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 this.server_state.update(cx, |state, cx| {

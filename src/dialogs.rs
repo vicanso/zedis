@@ -25,7 +25,8 @@ pub(crate) use desktop::{install_host_key_prompt, open_crash_dialog};
 use crate::helpers::{ConfigRecovery, with_hot_key};
 use crate::states::{ZedisGlobalStore, i18n_hints};
 use gpui::{App, SharedString, Window, prelude::*};
-use gpui_kit::component::{IconName, v_flex};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::v_flex;
 use rust_i18n::t;
 use zedis_ui::ZedisDialog;
 

@@ -32,12 +32,12 @@ Aligned during the `/grill-with-docs` session (`2026-12-02`) to simplify Zedis's
    - Map legacy route/deep-link names `"serverload"` and `"serverinfo"` to `ServerView::Metrics` + corresponding initial `MetricsTab`, and keep `⌘K` entries jumping directly to the matching tab.
 5. **Sync docs & locales** across `locales/*.toml`, `README{,_zh}.md`, `docs/{FEATURES,WEB}{,_zh}.md`, `docs/{,zh/}index.html`, and `docs/agents/`.
 
-### Phase 2: Icon & `crates/zedis-ui` Consolidation *(Next)*
+### Phase 2: Icon & `crates/zedis-ui` Consolidation *(Done)*
 - Retire `CustomIconName` (`src/assets.rs`) and 52 duplicate `assets/icons/*.svg` files in favor of `gpui_kit::assets::IconName`.
 - Delete `ZedisHintBanner` (`crates/zedis-ui/src/hint.rs`) and replace callers with `gpui_kit::component::alert::Alert`.
 - Delete unused `CardVariant::Action` dead code in `crates/zedis-ui/src/card.rs`; delegate `ZedisStatChip` styling to `Tag` and adopt `SelectableText` in `ZedisAboutPage`.
 
-### Phase 3: View Visual Primitives Migration (`src/views/`)
+### Phase 3: View Visual Primitives Migration (`src/views/`) *(Next)*
 - Replace hand-styled inline notices with `Alert`, hand-styled progress bars with `Progress`, hand-styled empty/disconnected states with `Empty`, hand-styled pills/dots with `Tag` / `Badge`, manual 1px hairlines with `Separator` / `ZedisDivider`, keycaps with `Kbd::label` / `Kbd`, destructive menu items with `PopupMenuItem::danger`, bounded popovers with `Popover::boundary`, and copyable diagnostic text with `gpui_kit::base::SelectableText`.
 
 ### Phase 4: Rich Interactive Components & Interaction/A11y Polish
@@ -68,6 +68,6 @@ Aligned during the `/grill-with-docs` session (`2026-12-02`) to simplify Zedis's
 | Phase | Scope | Status |
 |---|---|---|
 | Phase 1 | Subtract Workbench, Benchmark (+ extract `MonitorReplay`), Lua Debugger; merge `ServerLoad` & `ServerInfo` into `Metrics` sub-tabs | Done |
-| Phase 2 | Retire `CustomIconName` + `ZedisHintBanner` + `CardVariant::Action`; delegate `ZedisStatChip` to `Tag` | Pending |
+| Phase 2 | Retire `CustomIconName` + `ZedisHintBanner` + `CardVariant::Action`; delegate `ZedisStatChip` to `Tag` | Done |
 | Phase 3 | Migrate `src/views/` visual primitives (`Alert`, `Empty`, `Progress`, `Tag`/`Badge`, `Separator`, `Kbd`, `SelectableText`, `PopupMenuItem::danger`, `Popover::boundary`) | Pending |
 | Phase 4 | Migrate rich interactive widgets (`TimeField`, `Diff`, `DescriptionList`, `Input::list`) & clean interaction/a11y debt | Pending |

@@ -19,7 +19,6 @@
 //! or as one HTML file to send. Key names and sizes, never a value: a slow
 //! log entry keeps its command and first argument only.
 
-use crate::assets::CustomIconName;
 use crate::connection::{
     NodeReply, Part, RedisServer, ServerDb, SlowLogEntry, TroubleshootingSnapshot, get_server, is_subcommand,
     redact_secrets, troubleshooting_snapshot,
@@ -29,9 +28,10 @@ use crate::states::{ZedisGlobalStore, ZedisServerState, i18n_sidebar, i18n_troub
 use crate::views::status_bar::product_line;
 use crate::views::{export_filename_with, export_to_file};
 use gpui::{App, ClipboardItem, Entity, SharedString, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, IconName, Sizable, WindowExt, button::Button, h_flex, label::Label,
-    notification::Notification, scroll::ScrollableElement, spinner::Spinner, text::TextView,
+    ActiveTheme, Disableable, Sizable, WindowExt, button::Button, h_flex, label::Label, notification::Notification,
+    scroll::ScrollableElement, spinner::Spinner, text::TextView,
 };
 use rust_i18n::t;
 use zedis_core::report::{Block, Report, Section, info_fields};
@@ -204,7 +204,7 @@ impl Render for ReportActions {
                     Button::new(SAVE_MARKDOWN_ID)
                         .outline()
                         .small()
-                        .icon(CustomIconName::Download)
+                        .icon(IconName::Download)
                         .label(i18n_troubleshoot(cx, markdown_key))
                         .disabled(waiting)
                         .on_click(cx.listener(|this, _, _, cx| this.save(false, cx))),
@@ -213,7 +213,7 @@ impl Render for ReportActions {
                     Button::new(SAVE_HTML_ID)
                         .outline()
                         .small()
-                        .icon(CustomIconName::Download)
+                        .icon(IconName::Download)
                         .label(i18n_troubleshoot(cx, html_key))
                         .disabled(waiting)
                         .on_click(cx.listener(|this, _, _, cx| this.save(true, cx))),
@@ -232,7 +232,7 @@ pub fn open_troubleshoot_report(server_state: Entity<ZedisServerState>, window: 
     // The footer is the report's actions alone: the dialog closes from its
     // corner or with Escape, as the capability matrix does.
     ZedisDialog::new(i18n_troubleshoot(cx, "title"))
-        .icon(gpui_kit::assets::IconName::FileText)
+        .icon(IconName::FileText)
         .w(px(DIALOG_WIDTH))
         .child(move || body.clone())
         .footer_child(move || actions.clone())

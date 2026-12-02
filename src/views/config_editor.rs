@@ -17,7 +17,6 @@ use crate::views::unavailable_chip;
 
 mod render;
 use crate::{
-    assets::CustomIconName,
     connection::{
         Capability, DangerKind, ServerCommand, ServerDb, config_get_all, config_load, config_rewrite, config_set,
         floors, get_server, get_servers,
@@ -31,8 +30,9 @@ use crate::{
     views::{CopyDialogPurpose, ZedisCopyKeyDialog, config_doc::load_config_docs, confirm_dangerous_command},
 };
 use gpui::{App, Entity, FocusHandle, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Sizable, WindowExt,
+    ActiveTheme, Icon, Sizable, WindowExt,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     h_flex,
@@ -1093,7 +1093,7 @@ impl ZedisConfigEditor {
                                 Button::new(SharedString::from(format!("config-edit-{key}")))
                                     .xsmall()
                                     .ghost()
-                                    .icon(Icon::new(CustomIconName::FilePenLine))
+                                    .icon(Icon::new(IconName::FilePenLine))
                                     .tooltip(i18n_config_editor(cx, "edit_tooltip"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.editing_key = Some(edit_key.clone());

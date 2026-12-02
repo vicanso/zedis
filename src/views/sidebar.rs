@@ -17,7 +17,7 @@ mod menu;
 pub(crate) use menu::open_new_group_dialog;
 
 use crate::{
-    assets::{Assets, CustomIconName},
+    assets::Assets,
     connection::get_servers,
     constants::{EDITOR_KEY_BAR_HEIGHT, STATUS_BAR_HEIGHT},
     helpers::{
@@ -33,11 +33,12 @@ use gpui::{
     SharedString, Subscription, Window, div, img, prelude::*, relative, rems,
 };
 use gpui_kit::TestSupportExt;
+use gpui_kit::assets::IconName;
 use gpui_kit::base::Button as BaseButton;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Sizable, StyledExt, ThemeStyled,
+    ActiveTheme, Icon, Sizable, StyledExt, ThemeStyled,
     button::{Button, ButtonVariants},
     h_flex,
     label::Label,
@@ -648,7 +649,7 @@ fn expanded_server_button(row: &ResolvedServerRow<'_>, window: &mut Window, cx: 
             .child(
                 div()
                     .flex_none()
-                    .child(Icon::new(CustomIconName::Database).small().text_color(icon_color)),
+                    .child(Icon::new(IconName::Database).small().text_color(icon_color)),
             )
             .child(
                 Label::new(row.name.clone())

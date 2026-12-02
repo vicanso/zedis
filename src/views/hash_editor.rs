@@ -24,7 +24,6 @@
 //! - Incremental loading of large HASHes with pagination
 
 use crate::{
-    assets::CustomIconName,
     components::KvTableColumn,
     components::ZedisKvFetcher,
     helpers::{format_duration, ttl_secs},
@@ -32,6 +31,7 @@ use crate::{
     views::{ZedisKvTable, kv_table::define_kv_editor, open_hash_sample_dialog},
 };
 use gpui::{App, Entity, SharedString, Window, prelude::*};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Selectable,
     button::{Button, ButtonVariants},
@@ -412,7 +412,7 @@ impl ZedisHashEditor {
                 let mut buttons = vec![
                     Button::new("hash-sample-btn")
                         .ghost()
-                        .icon(CustomIconName::SwatchBook)
+                        .icon(IconName::SwatchBook)
                         .tooltip(i18n_hash_editor(cx, "sample_fields_tooltip"))
                         .on_click(move |_, window, cx| {
                             open_hash_sample_dialog(sample_state.clone(), window, cx);
@@ -425,7 +425,7 @@ impl ZedisHashEditor {
                         Button::new("hash-expiring-filter-btn")
                             .ghost()
                             .selected(active)
-                            .icon(CustomIconName::Clock3)
+                            .icon(IconName::Clock3)
                             .tooltip(i18n_hash_editor(cx, "expiring_filter_tooltip"))
                             .on_click(move |_, _window, cx| {
                                 state_for_click.update(cx, |state, cx| {

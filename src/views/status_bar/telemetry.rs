@@ -51,7 +51,7 @@ pub(super) fn format_latency(latency: Option<Duration>, cx: &Context<ZedisStatus
 /// Inputs for a clickable status-bar metric chip (icon + value → tool page).
 struct MetricChip {
     id: &'static str,
-    icon: CustomIconName,
+    icon: IconName,
     label: SharedString,
     label_color: Hsla,
     icon_color: Hsla,
@@ -84,22 +84,18 @@ impl ZedisStatusBar {
         let (health_color, health_icon, health_label) = match server_state.health {
             ConnectionHealth::Connected => (
                 healthy_color(cx.theme().is_dark()),
-                CustomIconName::Link,
+                IconName::Link,
                 i18n_status_bar(cx, "conn_connected"),
             ),
             ConnectionHealth::Reconnecting => (
                 cx.theme().yellow,
-                CustomIconName::Unlink,
+                IconName::Unlink,
                 i18n_status_bar(cx, "conn_reconnecting"),
             ),
-            ConnectionHealth::Offline => (
-                cx.theme().red,
-                CustomIconName::Unlink,
-                i18n_status_bar(cx, "conn_offline"),
-            ),
+            ConnectionHealth::Offline => (cx.theme().red, IconName::Unlink, i18n_status_bar(cx, "conn_offline")),
             ConnectionHealth::Unknown => (
                 cx.theme().muted_foreground,
-                CustomIconName::Link,
+                IconName::Link,
                 i18n_status_bar(cx, "conn_connecting"),
             ),
         };
@@ -237,7 +233,7 @@ impl ZedisStatusBar {
                         disabled_reason: chip_block(ServerView::Metrics),
                         id: "zedis-status-bar-server-metrics",
                         unit: None,
-                        icon: CustomIconName::Activity,
+                        icon: IconName::Activity,
                         label: latency_text,
                         label_color: latency_color,
                         icon_color: if server_state.active_alert_count > 0 {
@@ -256,7 +252,7 @@ impl ZedisStatusBar {
                         disabled_reason: chip_block(ServerView::MemoryAnalysis),
                         id: "zedis-status-bar-server-memory-analysis",
                         unit: None,
-                        icon: CustomIconName::MemoryStick,
+                        icon: IconName::MemoryStick,
                         label: server_state.used_memory.clone(),
                         label_color: status_text,
                         icon_color: status_text,
@@ -272,7 +268,7 @@ impl ZedisStatusBar {
                             disabled_reason: chip_block(ServerView::Clients),
                             id: "zedis-status-bar-clients",
                             unit: unit("unit_clients"),
-                            icon: CustomIconName::AudioWaveform,
+                            icon: IconName::AudioWaveform,
                             label: server_state.clients.clone(),
                             label_color: status_text,
                             icon_color: status_text,
@@ -290,7 +286,7 @@ impl ZedisStatusBar {
                             disabled_reason: chip_block(ServerView::Slowlog),
                             id: "zedis-status-bar-server-slow-logs",
                             unit: unit("unit_slow"),
-                            icon: CustomIconName::Snail,
+                            icon: IconName::Snail,
                             label: server_state.slow_log_tips.clone(),
                             label_color: status_text,
                             icon_color: status_text,

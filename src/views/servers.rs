@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::assets::CustomIconName;
 // The Test button is the desktop's: the browser's entries are dialled by the
 // bridge, which tests an edit itself before keeping it (ADR 9).
 #[cfg(not(target_family = "wasm"))]
@@ -39,12 +38,13 @@ use gpui::{
     Action, Anchor, AnyElement, App, ClipboardItem, Entity, ExternalPaths, FocusHandle, Focusable, Hsla, SharedString,
     Subscription, Window, div, prelude::*, px,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     label::Label,
 };
@@ -419,7 +419,7 @@ impl ZedisServers {
             .justify_center()
             .gap_3()
             .child(
-                Icon::new(CustomIconName::DatabaseZap)
+                Icon::new(IconName::DatabaseZap)
                     .with_size(px(56.))
                     .text_color(muted.alpha(0.5)),
             )

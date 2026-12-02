@@ -24,7 +24,6 @@
 //! [`MAX_EXPORT_BYTES`] rather than at whatever the tab can take.
 
 use super::export::{CopyPreset, ExportSource, export_filename_with, export_to_file_global, open_file};
-use crate::assets::CustomIconName;
 use crate::connection::{
     ConflictMode, ConflictPreview, ImportFormat, ReadLimits, ReadableDocument, ReadableEntry, ReadableWriteStatus,
     RestoreStatus, ServerDb, dump_keys_chunk, get_server, get_servers, parse_readable_entries, preview_key_conflicts,
@@ -33,6 +32,7 @@ use crate::connection::{
 use crate::helpers::{PickFailure, PickedFile};
 use crate::states::{ZedisGlobalStore, i18n_common, i18n_copy, i18n_migration};
 use gpui::{AnyElement, App, Entity, SharedString, Subscription, Task, Window, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable,
     button::{Button, ButtonVariants},
@@ -547,7 +547,7 @@ impl ZedisKeyExport {
             .outline()
             // The spinner takes the icon's place; without one, loading shows
             // nothing at all.
-            .icon(Icon::new(CustomIconName::Download))
+            .icon(Icon::new(IconName::Download))
             .label(label)
             .loading(running_this)
             .disabled(self.is_running() || filtered_count == 0)

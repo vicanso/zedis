@@ -309,7 +309,7 @@ impl ZedisAccount {
                     .child(
                         Button::new(AUDIT_SEARCH_ID)
                             .outline()
-                            .icon(gpui_kit::assets::IconName::Search)
+                            .icon(IconName::Search)
                             .label(i18n_account(cx, "audit_search"))
                             .loading(form.busy)
                             .disabled(form.busy)

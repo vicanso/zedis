@@ -86,7 +86,7 @@ impl ZedisEditor {
                 .unwrap_or(false);
         let mut row = h_flex().flex_none().items_center().gap_1();
         if value_readonly {
-            row = row.child(Icon::new(CustomIconName::Lock).xsmall().text_color(muted));
+            row = row.child(Icon::new(IconName::Lock).xsmall().text_color(muted));
         }
         Some(
             row.child(
@@ -148,7 +148,7 @@ impl ZedisEditor {
                     .small()
                     .disabled(actions_locked)
                     .tooltip(i18n_editor(cx, "key_timeline_tooltip"))
-                    .icon(CustomIconName::Activity)
+                    .icon(IconName::Activity)
                     .on_click(cx.listener(|this, _event, window, cx| {
                         open_key_timeline_dialog(this.server_state.clone(), window, cx);
                     })),
@@ -301,7 +301,7 @@ impl ZedisEditor {
                     .when(!value_modified, |this| this.outline())
                     .label(i18n_common(cx, "save"))
                     .tooltip(tooltip)
-                    .icon(CustomIconName::Save)
+                    .icon(IconName::Save)
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.save(window, cx);
                     }))
@@ -366,7 +366,7 @@ impl ZedisEditor {
                 .disabled(self.readonly || actions_locked)
                 .tooltip(ttl_tooltip)
                 .label(ttl.clone())
-                .icon(CustomIconName::Clock3)
+                .icon(IconName::Clock3)
                 .on_click(cx.listener(move |this, _event, window, cx| {
                     this.enter_ttl_edit_mode(window, cx);
                 }));
@@ -383,7 +383,7 @@ impl ZedisEditor {
                     .dropdown_menu(move |menu, _, _cx| {
                         let menu = menu
                             .menu_element_with_icon(
-                                CustomIconName::Clock3,
+                                IconName::Clock3,
                                 Box::new(EditorAction::EditTtlDuration),
                                 move |_, cx| Label::new(i18n_editor(cx, "ttl_mode_duration")),
                             )
@@ -394,7 +394,7 @@ impl ZedisEditor {
                             );
                         if has_expiry {
                             menu.separator().menu_element_with_icon(
-                                CustomIconName::Clock3,
+                                IconName::Clock3,
                                 Box::new(EditorAction::PersistTtl),
                                 move |_, cx| Label::new(i18n_editor(cx, "ttl_mode_persist")),
                             )
@@ -421,7 +421,7 @@ impl ZedisEditor {
                         this.label(format!("{}s", auto_refresh_interval_sec))
                     })
                     .tooltip(reload_tooltip)
-                    .icon(CustomIconName::RotateCw)
+                    .icon(IconName::RotateCw)
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.reload(cx);
                     })),

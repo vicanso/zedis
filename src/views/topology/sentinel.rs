@@ -282,7 +282,7 @@ impl ZedisTopology {
             Button::new("topo-snt-refresh")
                 .outline()
                 .small()
-                .icon(Icon::new(CustomIconName::RotateCw))
+                .icon(Icon::new(IconName::RotateCw))
                 .tooltip(i18n_topology(cx, "refresh_tooltip"))
                 .on_click(cx.listener(|this, _, _w, cx| this.refresh(cx))),
         );

@@ -63,21 +63,21 @@ impl RowMenu {
                     locale = locale
                 );
                 menu = menu.menu_element_with_icon(
-                    CustomIconName::ListX,
+                    IconName::ListX,
                     Box::new(KeyTreeAction::DeleteMultipleKeys),
                     move |_, _cx| Label::new(text.clone()),
                 );
             }
             if Capability::SetTtl.allowed(readonly) {
                 menu = menu.menu_element_with_icon(
-                    CustomIconName::Clock3,
+                    IconName::Clock3,
                     Box::new(KeyTreeAction::SetTtlMultipleKeys),
                     move |_, cx| Label::new(i18n_key_tree(cx, "set_ttl_tooltip")),
                 );
             }
             if Capability::PersistTtl.allowed(readonly) {
                 menu = menu.menu_element_with_icon(
-                    CustomIconName::Clock3,
+                    IconName::Clock3,
                     Box::new(KeyTreeAction::PersistMultipleKeys),
                     move |_, cx| Label::new(i18n_key_tree(cx, "persist_tooltip")),
                 );
@@ -85,35 +85,35 @@ impl RowMenu {
         } else if is_folder {
             if Capability::RefreshFolder.allowed(readonly) {
                 menu = menu.menu_element_with_icon(
-                    CustomIconName::RotateCw,
+                    IconName::RotateCw,
                     Box::new(KeyTreeAction::RefreshFolder(id.clone())),
                     move |_, cx| Label::new(i18n_key_tree(cx, "refresh_folder_tooltip")),
                 );
             }
             if ServerView::KeyspaceNotifications.in_this_build() {
                 menu = menu.menu_element_with_icon(
-                    CustomIconName::AudioWaveform,
+                    IconName::AudioWaveform,
                     Box::new(KeyTreeAction::WatchFolderPrefix(id.clone())),
                     move |_, cx| Label::new(i18n_key_tree(cx, "watch_prefix")),
                 );
             }
             if Capability::DeleteFolder.allowed(readonly) {
                 menu = menu.menu_element_with_icon(
-                    CustomIconName::X,
+                    IconName::X,
                     Box::new(KeyTreeAction::DeleteFolder(id.clone())),
                     move |_, cx| Label::new(i18n_key_tree(cx, "delete_folder_tooltip")),
                 );
             }
             if Capability::SetTtl.allowed(readonly) {
                 menu = menu.menu_element_with_icon(
-                    CustomIconName::Clock3,
+                    IconName::Clock3,
                     Box::new(KeyTreeAction::SetTtlFolder(id.clone())),
                     move |_, cx| Label::new(i18n_key_tree(cx, "set_ttl_tooltip")),
                 );
             }
             if Capability::PersistTtl.allowed(readonly) {
                 menu = menu.menu_element_with_icon(
-                    CustomIconName::Clock3,
+                    IconName::Clock3,
                     Box::new(KeyTreeAction::PersistFolder(id.clone())),
                     move |_, cx| Label::new(i18n_key_tree(cx, "persist_tooltip")),
                 );
@@ -121,7 +121,7 @@ impl RowMenu {
         } else {
             if Capability::DeleteKey.allowed(readonly) {
                 menu = menu.menu_element_with_icon(
-                    CustomIconName::X,
+                    IconName::X,
                     Box::new(KeyTreeAction::DeleteKey(id.clone())),
                     move |_, cx| Label::new(i18n_key_tree(cx, "delete_key_tooltip")),
                 );
@@ -130,14 +130,14 @@ impl RowMenu {
             // key (#226).
             if Capability::SetTtl.allowed(readonly) {
                 menu = menu.menu_element_with_icon(
-                    CustomIconName::Clock3,
+                    IconName::Clock3,
                     Box::new(KeyTreeAction::SetTtlKey(id.clone())),
                     move |_, cx| Label::new(i18n_key_tree(cx, "set_ttl_tooltip")),
                 );
             }
             if may_expire && Capability::PersistTtl.allowed(readonly) {
                 menu = menu.menu_element_with_icon(
-                    CustomIconName::Clock3,
+                    IconName::Clock3,
                     Box::new(KeyTreeAction::PersistKey(id.clone())),
                     move |_, cx| Label::new(i18n_key_tree(cx, "persist_title")),
                 );
@@ -165,21 +165,21 @@ impl RowMenu {
                     locale = locale
                 );
                 menu = menu.menu_element_with_icon(
-                    CustomIconName::Save,
+                    IconName::Save,
                     Box::new(KeyTreeAction::ExportSelectedKeys),
                     move |_, _cx| Label::new(text.clone()),
                 );
             } else if is_folder {
                 let folder_id = id.clone();
                 menu = menu.menu_element_with_icon(
-                    CustomIconName::Save,
+                    IconName::Save,
                     Box::new(KeyTreeAction::ExportFolder(folder_id)),
                     move |_, cx| Label::new(i18n_key_tree(cx, "export_folder_tooltip")),
                 );
             } else {
                 let key_id = id.clone();
                 menu = menu.menu_element_with_icon(
-                    CustomIconName::Save,
+                    IconName::Save,
                     Box::new(KeyTreeAction::ExportKey(key_id)),
                     move |_, cx| Label::new(i18n_key_tree(cx, "export_key_tooltip")),
                 );
@@ -219,14 +219,14 @@ impl RowMenu {
                     locale = locale
                 );
                 menu = menu.menu_element_with_icon(
-                    CustomIconName::SwatchBook,
+                    IconName::SwatchBook,
                     Box::new(KeyTreeAction::BatchTagSelectedKeys),
                     move |_, _cx| Label::new(text.clone()),
                 );
             } else if !is_folder && multi_selection_count == 0 {
                 let tag_key = id.clone();
                 menu = menu.menu_element_with_icon(
-                    CustomIconName::FilePenLine,
+                    IconName::FilePenLine,
                     Box::new(KeyTreeAction::EditKeyTag(tag_key)),
                     move |_, cx| Label::new(i18n_key_tag(cx, "edit_menu_label")),
                 );
@@ -270,7 +270,7 @@ impl RowMenu {
             if !is_folder {
                 if Capability::RenameKey.allowed(readonly) {
                     menu = menu.menu_element_with_icon(
-                        CustomIconName::FilePenLine,
+                        IconName::FilePenLine,
                         Box::new(KeyTreeAction::RenameKey(id.clone())),
                         move |_, cx| Label::new(i18n_key_tree(cx, "rename_key_tooltip")),
                     );

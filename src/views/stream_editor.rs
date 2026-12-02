@@ -29,8 +29,9 @@ use crate::{
     views::{ZedisKvTable, kv_table::FOOTER_HEIGHT},
 };
 use gpui::{App, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, IconName, Selectable, Sizable,
+    ActiveTheme, Selectable, Sizable,
     button::Button,
     h_flex,
     input::{InputEvent, InputState},

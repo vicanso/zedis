@@ -91,7 +91,7 @@ impl ZedisStatusBar {
             .px_1p5()
             .text_color(muted)
             .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-            .child(Icon::new(CustomIconName::Binary).small().text_color(muted))
+            .child(Icon::new(IconName::Binary).small().text_color(muted))
             .child(Label::new(data_format).text_xs().text_color(muted))
             .into_any_element()
     }
@@ -134,7 +134,7 @@ impl ZedisStatusBar {
             .small()
             .compact()
             .text_color(cx.theme().muted_foreground)
-            .icon(Icon::new(CustomIconName::Binary))
+            .icon(Icon::new(IconName::Binary))
             .label(mode.as_str())
             // A menu, not a switch: the caret says so.
             .dropdown_caret(true)

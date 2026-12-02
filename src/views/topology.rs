@@ -42,7 +42,6 @@
 //! the body run through `escalate_dangerous_body` so production-tagged
 //! servers get the escalated warning.
 
-use crate::assets::CustomIconName;
 #[cfg(not(target_family = "wasm"))]
 use crate::connection::SentinelMaster;
 use crate::connection::{
@@ -64,9 +63,11 @@ use crate::views::unavailable_chip;
 #[cfg(not(target_family = "wasm"))]
 use crate::views::{ZedisSentinelMonitorDialog, ZedisSentinelSetDialog};
 use gpui::{Entity, Hsla, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, WindowExt,
+    alert::Alert,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputState},
@@ -75,7 +76,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use tracing::info;
-use zedis_ui::{ZedisDialog, hint_banner, panel_header};
+use zedis_ui::{ZedisDialog, panel_header};
 
 // One module per mode, and per tab of the cluster mode — the three modes
 // never render together (ADR 6), so they never needed to share a file.
@@ -396,7 +397,7 @@ impl ZedisTopology {
                 Button::new("topo-refresh")
                     .outline()
                     .small()
-                    .icon(Icon::new(CustomIconName::RotateCw))
+                    .icon(Icon::new(IconName::RotateCw))
                     .tooltip(i18n_topology(cx, "refresh_tooltip"))
                     .on_click(cx.listener(|this, _, _window, cx| this.refresh(cx))),
             )
@@ -508,7 +509,7 @@ impl Render for ZedisTopology {
                         Button::new("topo-header-refresh")
                             .outline()
                             .small()
-                            .icon(Icon::new(CustomIconName::RotateCw))
+                            .icon(Icon::new(IconName::RotateCw))
                             .tooltip(i18n_topology(cx, "refresh_tooltip"))
                             .on_click(cx.listener(|this, _, _w, cx| this.refresh(cx))),
                     )
@@ -526,8 +527,8 @@ impl Render for ZedisTopology {
             TopologyMode::Unknown => None,
         };
         let first_visit_hint = banner_key.filter(|_| self.show_first_visit_hint).map(|banner_key| {
-            hint_banner("topology-first-visit", i18n_hints(cx, banner_key))
-                .close_tooltip(i18n_common(cx, "close"))
+            Alert::info("topology-first-visit", i18n_hints(cx, banner_key))
+                .small()
                 .on_close(cx.listener(|this, _, _window, cx| {
                     this.show_first_visit_hint = false;
                     update_app_state_and_save_quiet(cx, "dismiss_hint_topology", |state, _| {

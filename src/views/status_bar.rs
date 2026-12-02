@@ -14,7 +14,6 @@
 
 use crate::states::{command_status_label, i18n_features, i18n_trash, i18n_troubleshoot};
 use crate::{
-    assets::CustomIconName,
     connection::{
         CommandStatus, DangerKind, KillTarget, RedisClientDescription, ServerCommand, ServerFeatures, ServerFlavor,
         WRITE_UNLOCK_SECS, get_server,
@@ -37,9 +36,10 @@ use gpui::{
     Anchor, App, Entity, Hsla, MouseButton, Pixels, SharedString, Subscription, Task, TextAlign, Window, div,
     prelude::*, rems,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, IndexPath, Sizable, StyledExt,
+    ActiveTheme, Disableable, Icon, IndexPath, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     h_flex,
     label::Label,

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::assets::CustomIconName;
 use crate::connection::{CommandStatus, ServerCommand};
 use crate::connection::{
     HeatMetric, HeatProbe, KeyMemoryUsage, ServerDb, key_size_distributions, maxmemory_policy, probe_pattern_fields,
@@ -39,6 +38,8 @@ use crate::{helpers::PickFailure, views::open_file};
 use gpui::{
     ClipboardItem, Entity, Pixels, SharedString, Subscription, Task, Window, div, prelude::*, px, relative, rems,
 };
+use gpui_kit::assets::IconName;
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::DropdownMenu;
@@ -46,7 +47,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, IndexPath, Selectable, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Disableable, Icon, IndexPath, Selectable, Sizable, StyledExt, WindowExt,
     button::Button,
     h_flex,
     label::Label,
@@ -65,7 +66,7 @@ use zedis_core::keysizes::{KeysizesDist, KeysizesUnit};
 use zedis_core::rdb::RdbParser;
 use zedis_core::schema::{DataDictionary, SchemaAccumulator};
 use zedis_ui::ZedisTextTable;
-use zedis_ui::{ZedisDivider, fitted_table, help_popover, hint_banner, panel_header};
+use zedis_ui::{ZedisDivider, fitted_table, help_popover, panel_header};
 
 mod export;
 mod remediation;

@@ -27,7 +27,6 @@
 //! aggregation, bucketed to ~[`TARGET_POINTS`]) for the line itself, so
 //! a multi-million-sample series never ships every point to the UI.
 
-use crate::assets::CustomIconName;
 use crate::connection::{Capability, ServerCommand};
 use crate::helpers::{format_unix_millis_with, get_mono_font_family};
 use crate::{
@@ -40,8 +39,9 @@ use crate::{
     views::{ChartParams, ValueLabel, make_line_chart, value_range},
 };
 use gpui::{Context, Entity, SharedString, Task, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, IconName, Selectable, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Selectable, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
@@ -262,7 +262,7 @@ impl ZedisTimeSeriesEditor {
                             Button::new(("ts-delete-rule", index))
                                 .xsmall()
                                 .ghost()
-                                .icon(CustomIconName::X)
+                                .icon(IconName::X)
                                 .tooltip(i18n_timeseries(cx, "rule_delete_title"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.confirm_delete_rule(destination.clone(), window, cx);
@@ -656,7 +656,7 @@ impl Render for ZedisTimeSeriesEditor {
                             Button::new("ts-alter")
                                 .small()
                                 .ghost()
-                                .icon(CustomIconName::FilePenLine)
+                                .icon(IconName::FilePenLine)
                                 .tooltip(i18n_timeseries(cx, "alter_title"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.alter_dialog(&info, window, cx);
@@ -668,7 +668,7 @@ impl Render for ZedisTimeSeriesEditor {
                             Button::new("ts-create-rule")
                                 .small()
                                 .ghost()
-                                .icon(CustomIconName::GitCompareArrows)
+                                .icon(IconName::GitCompareArrows)
                                 .tooltip(i18n_timeseries(cx, "rule_title"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.create_rule_dialog(window, cx);

@@ -114,7 +114,7 @@ impl ZedisSearchManager {
                                 Button::new("search-refresh")
                                     .outline()
                                     .small()
-                                    .icon(Icon::new(CustomIconName::RotateCw))
+                                    .icon(Icon::new(IconName::RotateCw))
                                     .tooltip(i18n_search(cx, "refresh_tooltip"))
                                     .on_click(cx.listener(|this, _, _w, cx| this.refresh_indexes(cx))),
                             )
@@ -442,7 +442,7 @@ impl ZedisSearchManager {
                     Button::new(SharedString::from(format!("schema-tagvals-{}", field.name)))
                         .ghost()
                         .xsmall()
-                        .icon(CustomIconName::List)
+                        .icon(IconName::List)
                         .selected(open)
                         .tooltip(i18n_search(cx, "tag_values_tooltip"))
                         .on_click(cx.listener(move |this, _, _window, cx| {

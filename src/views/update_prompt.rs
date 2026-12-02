@@ -27,8 +27,9 @@
 use crate::helpers::{UpdateAction, card_background, get_mono_font_family};
 use crate::states::{ZedisGlobalStore, i18n_update};
 use gpui::{Anchor, AnyElement, App, Pixels, SharedString, div, prelude::*, rems};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Sizable, StyledExt,
+    ActiveTheme, Icon, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     h_flex,
     label::Label,

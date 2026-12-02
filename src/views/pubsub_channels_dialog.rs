@@ -24,14 +24,14 @@
 //! the dialog gotcha in CLAUDE.md), opened through
 //! [`open_pubsub_channels_dialog`].
 
-use crate::assets::CustomIconName;
 use crate::connection::{MAX_PUBSUB_CHANNELS, PubsubChannelsSnapshot, ServerDb, pubsub_channels};
 use crate::error::Error;
 use crate::helpers::get_mono_font_family;
 use crate::states::{ZedisGlobalStore, ZedisServerState, i18n_common, i18n_pubsub_editor};
 use gpui::{App, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName,
+    ActiveTheme, Disableable, Icon,
     button::Button,
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -262,7 +262,7 @@ impl Render for ZedisPubsubChannelsDialog {
                         Button::new("pubsub-channels-refresh")
                             .outline()
                             // Spinner replaces the icon while loading (see CLAUDE.md).
-                            .icon(Icon::new(CustomIconName::RefreshCw))
+                            .icon(Icon::new(IconName::RefreshCw))
                             .label(i18n_pubsub_editor(cx, "channels_refresh"))
                             .loading(self.loading)
                             .disabled(self.loading)
@@ -341,7 +341,7 @@ pub fn open_pubsub_channels_dialog(
     let title = i18n_pubsub_editor(cx, title_key);
     let view = cx.new(|cx| ZedisPubsubChannelsDialog::new(server_state, sharded, on_pick, window, cx));
     ZedisDialog::new(title)
-        .icon(CustomIconName::Rss)
+        .icon(IconName::Rss)
         .w(px(DIALOG_WIDTH))
         .child(move || view.clone())
         .ok_text(i18n_common(cx, "close"))

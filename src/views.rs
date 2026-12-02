@@ -206,7 +206,8 @@ pub(crate) use zset_editor::open_zmpop_dialog;
 use crate::connection::{CommandStatus, ServerCommand};
 use crate::states::{ServerView, ZedisGlobalStore, ZedisServerState, i18n_features};
 use gpui::{App, Entity, InteractiveElement, IntoElement, ParentElement, SharedString, Styled};
-use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex, label::Label};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{ActiveTheme, Icon, h_flex, label::Label};
 use rust_i18n::t;
 
 /// The per-section "CONFIG SET unavailable — denied for this user (NOPERM)"

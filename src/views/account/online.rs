@@ -20,8 +20,8 @@
 //! refuses anyone else.
 
 use super::*;
-use crate::assets::CustomIconName;
 use crate::connection::{BridgeClient, BridgeClients};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::table::{DataTable, TableState};
 use zedis_ui::{TextColumn, ZedisTextTable, fitted_table};
 
@@ -167,7 +167,7 @@ impl ZedisAccount {
                         Button::new(ONLINE_REFRESH_ID)
                             .outline()
                             .small()
-                            .icon(CustomIconName::RotateCw)
+                            .icon(IconName::RotateCw)
                             .label(i18n_account(cx, "online_refresh"))
                             .loading(form.busy)
                             .disabled(form.busy)

@@ -34,7 +34,6 @@
 
 use crate::helpers::get_mono_font_family;
 use crate::{
-    assets::CustomIconName,
     connection::{
         Capability, ServerDb, VectorNeighbour, VectorSetInfo, VectorSimOptions, floors, vset_info, vset_remove,
         vset_set_attr, vset_sim,
@@ -42,8 +41,9 @@ use crate::{
     states::{ZedisServerState, dialog_button_props, i18n_common, i18n_vector_set},
 };
 use gpui::{App, ClipboardItem, Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
@@ -520,7 +520,7 @@ impl ZedisVectorSetEditor {
                     Button::new("vector-set-edit-attrs")
                         .xsmall()
                         .ghost()
-                        .icon(Icon::new(CustomIconName::FilePenLine))
+                        .icon(Icon::new(IconName::FilePenLine))
                         .tooltip(i18n_vector_set(cx, "attrs_edit_tooltip"))
                         .disabled(self.searching)
                         .on_click(cx.listener(|this, _, window, cx| this.open_attrs_dialog(window, cx))),

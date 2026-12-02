@@ -201,7 +201,7 @@ impl Render for ZedisConfigEditor {
                                 Button::new("config-rewrite")
                                     .small()
                                     .outline()
-                                    .icon(Icon::new(CustomIconName::Save))
+                                    .icon(Icon::new(IconName::Save))
                                     .label(i18n_config_editor(cx, "rewrite"))
                                     .tooltip(tooltip)
                                     .on_click(cx.listener(|this, _, window, cx| this.open_rewrite_dialog(window, cx))),
@@ -212,7 +212,7 @@ impl Render for ZedisConfigEditor {
                         Button::new("config-reload")
                             .small()
                             .ghost()
-                            .icon(Icon::new(CustomIconName::RotateCw))
+                            .icon(Icon::new(IconName::RotateCw))
                             .tooltip(i18n_common(cx, "reload"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.editing_key = None;
@@ -224,7 +224,7 @@ impl Render for ZedisConfigEditor {
                         Button::new("config-compare")
                             .small()
                             .ghost()
-                            .icon(Icon::new(CustomIconName::GitCompareArrows))
+                            .icon(Icon::new(IconName::GitCompareArrows))
                             .tooltip(i18n_config_editor(cx, "compare_tooltip"))
                             .on_click(cx.listener(|this, _, window, cx| this.open_compare_dialog(window, cx))),
                     )

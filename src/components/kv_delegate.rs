@@ -17,8 +17,9 @@ use crate::states::{
     DataFormat, KeyType, KvElement, RedisValue, ZedisGlobalStore, ZedisServerState, i18n_common, i18n_kv_table,
 };
 use gpui::{App, ClipboardItem, Edges, Entity, Pixels, SharedString, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, IconName, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     h_flex,

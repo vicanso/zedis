@@ -20,7 +20,6 @@
 //! TTL the key had when it was deleted; a key that meanwhile exists again
 //! on the server fails with a BUSYKEY-specific message.
 
-use crate::assets::CustomIconName;
 use crate::connection::{Capability, ServerDb, restore_key};
 use crate::db::TrashMeta;
 use crate::error::Error;
@@ -30,6 +29,7 @@ use crate::states::{
     trash_store,
 };
 use gpui::{App, Entity, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable,
     button::{Button, ButtonVariants},
@@ -395,7 +395,7 @@ impl Render for ZedisTrashDialog {
                             .label(i18n_trash(cx, "restore_all"))
                             // Spinner replaces the icon — without one, loading
                             // shows no feedback at all (see CLAUDE.md).
-                            .icon(Icon::new(CustomIconName::RotateCw))
+                            .icon(Icon::new(IconName::RotateCw))
                             .loading(self.restoring)
                             .disabled(self.restoring || entries.is_empty() || !can_restore)
                             .on_click(cx.listener(|this, _, _window, cx| {

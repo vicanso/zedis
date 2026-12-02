@@ -35,8 +35,9 @@ use crate::{
 #[cfg(not(target_family = "wasm"))]
 use gpui::Task;
 use gpui::{App, ClipboardItem, Entity, SharedString, Subscription, Window, div, prelude::*, px, rems};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Selectable, Sizable, WindowExt,
+    ActiveTheme, Icon, Selectable, Sizable, WindowExt,
     button::{Button, ButtonGroup, ButtonVariants},
     h_flex,
     highlighter::Language,

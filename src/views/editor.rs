@@ -16,7 +16,6 @@ use crate::views::ZedisPubsubEditor;
 use crate::views::placeholders::Placeholders;
 // The link panel's Diagnose button opens the desktop's diagnostics window.
 use crate::{
-    assets::CustomIconName,
     components::KeyTypeBadge,
     connection::HeatMetric,
     connection::{
@@ -50,8 +49,9 @@ use bytes::Bytes;
 use gpui::{
     ClipboardItem, Entity, FocusHandle, Focusable, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
     alert::Alert,
     button::{Button, ButtonVariants, DropdownButton},
     h_flex,

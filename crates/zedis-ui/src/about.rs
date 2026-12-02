@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use gpui::{ClipboardItem, Image, Render, SharedString, Window, img, prelude::*, px};
+use gpui::{ClipboardItem, Image, Render, SharedString, Window, div, img, prelude::*, px};
+use gpui_kit::assets::IconName;
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Sizable, StyledExt, button::Button, h_flex, label::Label, link::Link,
-    scroll::ScrollableElement, v_flex,
+    ActiveTheme, Icon, Sizable, StyledExt, button::Button, h_flex, label::Label, link::Link, scroll::ScrollableElement,
+    v_flex,
 };
 use std::sync::Arc;
 
@@ -194,12 +196,14 @@ impl Render for ZedisAboutPage {
                                     .text_color(cx.theme().success),
                             ),
                     )
-                    .children(info.lines().enumerate().map(|(ix, line)| {
-                        Label::new(line.to_string())
-                            .id(("about-sysinfo-line", ix))
+                    .child(
+                        div()
+                            .w_full()
+                            .pr_16()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                    })),
+                            .child(SelectableText::new("about-sysinfo", info.clone())),
+                    ),
             );
         }
 
@@ -215,7 +219,7 @@ mod tests {
     use gpui_kit::test::{TestQueryExt, TestWindowExt};
 
     #[gpui::test]
-    fn about_page_exposes_distinct_label_nodes_for_info_and_sysinfo_lines(cx: &mut TestAppContext) {
+    fn about_page_exposes_distinct_label_nodes_and_selectable_sysinfo(cx: &mut TestAppContext) {
         cx.update(gpui_kit::component::init);
         let config = AboutConfig {
             name: "Zedis".into(),
@@ -250,9 +254,6 @@ mod tests {
                 "Native Redis GUI",
                 "Apache-2.0 License",
                 "Copied",
-                "OS: macOS",
-                "Arch: aarch64",
-                "Version: 0.18.0",
             ] {
                 assert!(
                     values.contains(&expected),
@@ -261,9 +262,11 @@ mod tests {
             }
             assert_eq!(
                 labels.len(),
-                8,
-                "every About line and system-info line must register a distinct node: {values:?}"
+                5,
+                "every About line and copy status must register a distinct node: {values:?}"
             );
+            let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+            assert_eq!(clipboard.as_deref(), Some("OS: macOS\nArch: aarch64\nVersion: 0.18.0"));
         })
         .expect("the window is open");
     }

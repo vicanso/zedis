@@ -90,7 +90,7 @@ impl ZedisAccount {
             .child(
                 h_flex().child(
                     submit(CHANGE_PASSWORD_ID, i18n_account(cx, "change_password"), form.busy)
-                        .icon(gpui_kit::assets::IconName::KeyRound)
+                        .icon(IconName::KeyRound)
                         .on_click(cx.listener(|this, _, _, cx| this.change_password(cx))),
                 ),
             )

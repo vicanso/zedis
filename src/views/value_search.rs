@@ -58,8 +58,9 @@ use crate::views::placeholders::Placeholders;
 use gpui::{
     App, ClipboardItem, Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px, uniform_list,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
     input::{EditorState, Input, InputEvent, InputState},

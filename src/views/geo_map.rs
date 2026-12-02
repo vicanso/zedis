@@ -27,7 +27,6 @@
 //! and a side list that cross-highlights with the canvas. Invalid /
 //! non-geo members are listed separately. Capped at [`GEO_CAP`] points.
 
-use crate::assets::CustomIconName;
 use crate::helpers::{canvas_surface_background, geo_node_colors, get_mono_font_family};
 use crate::{
     connection::{
@@ -40,8 +39,9 @@ use gpui::{
     MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Subscription, Task, Window,
     bounds, canvas, div, fill, point, prelude::*, px, quad, size, transparent_black, uniform_list,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, IconName, Sizable, StyledExt,
+    ActiveTheme, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -979,7 +979,7 @@ impl ZedisGeoMap {
                     Button::new("geo-dist")
                         .small()
                         .ghost()
-                        .icon(CustomIconName::Equal)
+                        .icon(IconName::Equal)
                         .tooltip(i18n_geo_map(cx, "dist_title"))
                         .on_click(cx.listener(|this, _, window, cx| this.distance_dialog(window, cx))),
                 )

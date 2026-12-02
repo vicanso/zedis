@@ -22,7 +22,6 @@
 use crate::helpers::{kills_runaway_scripts, reads_clipboard_on_demand};
 use crate::views::{bridge_danger, confirm_dangerous_command, unavailable_chip};
 use crate::{
-    assets::CustomIconName,
     connection::{
         Capability, FunctionLibrary, FunctionMeta, FunctionRestorePolicy, FunctionStats, KillTarget, ServerDb,
         function_delete, function_dump, function_fcall, function_flush, function_list, function_load, function_restore,
@@ -38,8 +37,9 @@ use crate::{
 use ahash::{AHashMap, AHashSet};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use gpui::{ClipboardItem, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Editor, EditorState, Input, InputState, TabSize},
@@ -865,7 +865,7 @@ impl ZedisFunctionEditor {
                         Button::new("functions-refresh")
                             .outline()
                             .small()
-                            .icon(Icon::new(CustomIconName::RotateCw))
+                            .icon(Icon::new(IconName::RotateCw))
                             .tooltip(i18n_functions(cx, "refresh_tooltip"))
                             .on_click(cx.listener(|this, _, _w, cx| this.fetch(cx))),
                     ),
@@ -1050,7 +1050,7 @@ impl ZedisFunctionEditor {
                             Button::new(("fn-edit", id_hash))
                                 .outline()
                                 .small()
-                                .icon(CustomIconName::FilePenLine)
+                                .icon(IconName::FilePenLine)
                                 .label(i18n_functions(cx, "edit"))
                                 .disabled(self.submitting)
                                 .on_click(cx.listener(move |this, _, w, cx| {

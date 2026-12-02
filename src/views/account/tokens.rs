@@ -118,7 +118,7 @@ impl ZedisAccount {
                     )
                     .child(
                         submit(ISSUE_TOKEN_ID, i18n_account(cx, "token_issue"), form.busy)
-                            .icon(gpui_kit::assets::IconName::Plus)
+                            .icon(IconName::Plus)
                             .on_click(cx.listener(|this, _, _, cx| this.issue_own_token(cx))),
                     ),
             )

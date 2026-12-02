@@ -116,7 +116,7 @@ impl ZedisStatusBar {
                 .then(|| {
                     tool(
                         i18n_monitor(cx, "title"),
-                        Icon::new(CustomIconName::Radar),
+                        Icon::new(IconName::Radar),
                         ServerToolsAction::Monitor,
                         ServerView::Monitor.required_commands(),
                         false,
@@ -126,7 +126,7 @@ impl ZedisStatusBar {
             // HOTKEYS tracking — Redis 8.6; absent from the menu elsewhere.
             tool(
                 i18n_hotkeys(cx, "title"),
-                Icon::new(CustomIconName::Flame),
+                Icon::new(IconName::Flame),
                 ServerToolsAction::Hotkeys,
                 ServerView::Hotkeys.required_commands(),
                 false,
@@ -138,7 +138,7 @@ impl ZedisStatusBar {
                 .then(|| {
                     tool(
                         i18n_keyspace_notifications(cx, "title"),
-                        Icon::new(CustomIconName::AudioWaveform),
+                        Icon::new(IconName::AudioWaveform),
                         ServerToolsAction::KeyspaceNotifications,
                         ServerView::KeyspaceNotifications.required_commands(),
                         false,
@@ -148,7 +148,7 @@ impl ZedisStatusBar {
             // RedisTimeSeries only.
             tool(
                 i18n_timeseries(cx, "explorer_title"),
-                Icon::new(CustomIconName::Activity),
+                Icon::new(IconName::Activity),
                 ServerToolsAction::TimeSeriesExplorer,
                 ServerView::TimeSeriesExplorer.required_commands(),
                 false,
@@ -157,7 +157,7 @@ impl ZedisStatusBar {
             // to its observability siblings.
             tool(
                 i18n_key_tree(cx, "pubsub_mode"),
-                Icon::new(CustomIconName::Rss),
+                Icon::new(IconName::Rss),
                 ServerToolsAction::PubsubMode,
                 &[],
                 false,
@@ -217,7 +217,7 @@ impl ZedisStatusBar {
         // The recycle bin — the local database's, or the bridge's.
         data.extend(tool(
             i18n_trash(cx, "menu"),
-            Icon::new(CustomIconName::FileXCorner),
+            Icon::new(IconName::FileXCorner),
             ServerToolsAction::Trash,
             &[],
             false,
@@ -227,7 +227,7 @@ impl ZedisStatusBar {
         // knows where it lives.
         data.extend(tool(
             i18n_status_bar(cx, "import_keys_menu"),
-            Icon::new(CustomIconName::Upload),
+            Icon::new(IconName::Upload),
             ServerToolsAction::ImportKeys,
             &[],
             true,
@@ -236,7 +236,7 @@ impl ZedisStatusBar {
         if saves_files() {
             data.extend(tool(
                 i18n_status_bar(cx, "export_keys_menu"),
-                Icon::new(CustomIconName::Download),
+                Icon::new(IconName::Download),
                 ServerToolsAction::ExportKeys,
                 &[],
                 false,
@@ -245,7 +245,7 @@ impl ZedisStatusBar {
         // A window on the desktop, a dialog in the browser.
         data.extend(tool(
             i18n_status_bar(cx, "compare_keys_menu"),
-            Icon::new(CustomIconName::GitCompareArrows),
+            Icon::new(IconName::GitCompareArrows),
             ServerToolsAction::CompareKeys,
             &[],
             false,
@@ -274,7 +274,7 @@ impl ZedisStatusBar {
                 .flatten(),
             tool(
                 i18n_persistence(cx, "title"),
-                Icon::new(CustomIconName::HardDrive),
+                Icon::new(IconName::HardDrive),
                 ServerToolsAction::Persistence,
                 ServerView::Persistence.required_commands(),
                 false,
@@ -289,14 +289,14 @@ impl ZedisStatusBar {
         let flush: Vec<ToolEntry> = [
             tool(
                 i18n_status_bar(cx, "flush_db_menu"),
-                Icon::new(CustomIconName::Eraser),
+                Icon::new(IconName::Eraser),
                 ServerToolsAction::FlushDb,
                 &[ServerCommand::FlushDb],
                 true,
             ),
             tool(
                 i18n_status_bar(cx, "flush_all_menu"),
-                Icon::new(CustomIconName::DatabaseZap),
+                Icon::new(IconName::DatabaseZap),
                 ServerToolsAction::FlushAll,
                 &[ServerCommand::FlushAll],
                 true,
@@ -316,13 +316,13 @@ impl ZedisStatusBar {
                 None,
             ),
             (
-                Icon::new(CustomIconName::Braces),
+                Icon::new(IconName::Braces),
                 i18n_status_bar(cx, "group_scripting"),
                 scripting,
                 None,
             ),
             (
-                Icon::new(CustomIconName::Database),
+                Icon::new(IconName::Database),
                 i18n_status_bar(cx, "group_data"),
                 data,
                 None,
@@ -374,13 +374,13 @@ impl ZedisStatusBar {
         if *supports_topology && ServerView::Topology.in_this_build() {
             menu = menu.menu_with_icon(
                 topology_label,
-                Icon::new(CustomIconName::Network),
+                Icon::new(IconName::Network),
                 Box::new(ServerToolsAction::Topology),
             );
         }
         menu.menu_with_icon(
             capabilities_label,
-            Icon::new(CustomIconName::ListCheck),
+            Icon::new(IconName::ListCheck),
             Box::new(ServerToolsAction::Capabilities),
         )
         // Everything the server says about itself, read once, to paste into
@@ -390,7 +390,7 @@ impl ZedisStatusBar {
             i18n_troubleshoot(cx, "menu"),
             // Two `IconName`s are in scope here: the component set's has no
             // FileText.
-            Icon::new(gpui_kit::assets::IconName::FileText),
+            Icon::new(IconName::FileText),
             Box::new(ServerToolsAction::TroubleshootingReport),
         )
     }

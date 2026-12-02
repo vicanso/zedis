@@ -21,7 +21,6 @@ mod aggregate;
 mod model;
 mod table;
 
-use crate::assets::CustomIconName;
 use crate::connection::{
     Capability, PauseMode, RedisServer, ServerDb, client_kill_by, client_kill_id, client_list, client_pause,
     client_unpause, floors,
@@ -35,8 +34,9 @@ use crate::states::{
 use crate::views::{KillFilterSupport, ZedisClientKillFilterDialog, ZedisClientPauseDialog, unavailable_chip};
 use aggregate::build_agg_table;
 use gpui::{App, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, IndexPath, Selectable, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Disableable, Icon, IndexPath, Selectable, Sizable, StyledExt, WindowExt,
     alert::Alert,
     button::{Button, ButtonGroup, ButtonVariants},
     empty::{Empty, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
@@ -719,7 +719,7 @@ impl gpui::Render for ZedisClientsManager {
                                         });
                                     }),
                             )
-                            .child(Icon::new(CustomIconName::AudioWaveform))
+                            .child(Icon::new(IconName::AudioWaveform))
                             .child(Label::new(i18n_clients_manager(cx, "title")).text_color(cx.theme().foreground))
                             .child(
                                 Label::new(count_label)
@@ -784,7 +784,7 @@ impl gpui::Render for ZedisClientsManager {
                                         Button::new("batch-kill-clients")
                                             .outline()
                                             .small()
-                                            .icon(Icon::new(CustomIconName::FileXCorner))
+                                            .icon(Icon::new(IconName::FileXCorner))
                                             .tooltip(i18n_clients_manager(cx, "batch_kill_tooltip"))
                                             .disabled(killable == 0)
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -827,7 +827,7 @@ impl gpui::Render for ZedisClientsManager {
                                 Button::new("refresh-clients")
                                     .outline()
                                     .small()
-                                    .icon(Icon::new(CustomIconName::RotateCw))
+                                    .icon(Icon::new(IconName::RotateCw))
                                     .tooltip(i18n_clients_manager(cx, "refresh_tooltip"))
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         this.fetch_clients(cx);
@@ -851,7 +851,7 @@ impl gpui::Render for ZedisClientsManager {
                                         .media(
                                             EmptyMedia::new()
                                                 .with_variant(EmptyMediaVariant::Icon)
-                                                .child(Icon::new(CustomIconName::AudioWaveform)),
+                                                .child(Icon::new(IconName::AudioWaveform)),
                                         )
                                         .title(EmptyTitle::new().child(i18n_clients_manager(cx, "no_clients"))),
                                 ),

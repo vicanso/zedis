@@ -15,7 +15,6 @@
 //! The `Zedis` root view: sidebar, workspace tabs (one connection each),
 //! title bar, and the global action handlers. `main.rs` only launches it.
 
-use crate::assets::CustomIconName;
 #[cfg(not(target_family = "wasm"))]
 use crate::connection::servers_toml_redacted;
 use crate::connection::{DangerKind, clear_expired_cache, get_server, get_servers};
@@ -65,8 +64,9 @@ use gpui::{
 use std::collections::HashMap;
 // Only the custom-drawn title bar path uses this (Linux/FreeBSD keep
 // server-side decorations — see the cfg at the open_window call).
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, InteractiveElementExt, Sizable, StyledExt, Theme, ThemeMode, WindowExt,
+    ActiveTheme, Disableable, Icon, InteractiveElementExt, Sizable, StyledExt, Theme, ThemeMode, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
     label::Label,

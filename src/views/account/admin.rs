@@ -412,7 +412,7 @@ impl ZedisAccount {
                     .gap_2()
                     .child(
                         submit(SAVE_ACCOUNT_ID, i18n_common(cx, "save"), form.busy)
-                            .icon(gpui_kit::assets::IconName::Check)
+                            .icon(IconName::Check)
                             .on_click(cx.listener(|this, _, _, cx| this.save_selected(cx))),
                     )
                     .child(

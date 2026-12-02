@@ -16,7 +16,6 @@ use crate::connection::get_server;
 use crate::views::placeholders::Placeholders;
 use crate::views::{ExportSource, open_key_export};
 use crate::{
-    assets::CustomIconName,
     components::KeyTypeBadge,
     connection::{Capability, ServerCommand, account_is_read_only_on},
     constants::EDITOR_KEY_BAR_HEIGHT,
@@ -46,8 +45,9 @@ use gpui::{
     Action, Anchor, App, AppContext, ClipboardItem, Entity, FocusHandle, Focusable, FontWeight, Hsla, ScrollStrategy,
     SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, IndexPath, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Disableable, Icon, IndexPath, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants, DropdownButton},
     checkbox::Checkbox,
     h_flex,

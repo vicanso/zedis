@@ -24,7 +24,6 @@
 //! 3. Config banner + Enable presets for `notify-keyspace-events`.
 //! 4. Pause (drop inbound), export filtered rows as CSV, rate hint.
 
-use crate::assets::CustomIconName;
 use crate::connection::{
     Capability, ChannelSubscription, DangerKind, ServerDb, SubscribeKind, config_get_one, config_set, get_server,
 };
@@ -41,8 +40,9 @@ use crate::views::{
 };
 use ahash::AHashSet;
 use gpui::{App, Edges, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState},

@@ -24,7 +24,6 @@
 //! Confirm dialogs go through `escalate_dangerous_body` so PROD-tagged
 //! servers get the escalated warning.
 
-use crate::assets::CustomIconName;
 use crate::connection::{Capability, ServerDb, config_get_named, floors, get_server};
 use crate::helpers::{format_duration, format_unix_secs, get_mono_font_family, unix_ts};
 use crate::states::{
@@ -33,8 +32,9 @@ use crate::states::{
 };
 use crate::views::unavailable_chip;
 use gpui::{Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
     label::Label,
@@ -299,7 +299,7 @@ impl ZedisPersistence {
                 Button::new("persistence-refresh")
                     .outline()
                     .small()
-                    .icon(Icon::new(CustomIconName::RotateCw))
+                    .icon(Icon::new(IconName::RotateCw))
                     .tooltip(i18n_persistence(cx, "refresh_tooltip"))
                     .on_click(cx.listener(|this, _, _w, cx| this.refresh(cx))),
             )

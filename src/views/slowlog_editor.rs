@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::assets::CustomIconName;
 use crate::connection::ServerCommand;
 /// Redis Slow Log viewer.
 ///
@@ -40,12 +39,13 @@ use ahash::AHashMap;
 use gpui::{
     AnyElement, Edges, Entity, SharedString, Subscription, Task, WeakEntity, Window, div, prelude::*, px, relative,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Selectable, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Icon, Selectable, Sizable, StyledExt, WindowExt,
     button::Button,
     h_flex,
     label::Label,
@@ -492,7 +492,7 @@ impl gpui::Render for ZedisSlowlogEditor {
                                         });
                                     }),
                             )
-                            .child(Icon::new(CustomIconName::Snail))
+                            .child(Icon::new(IconName::Snail))
                             .child(Label::new(i18n_slowlog_editor(cx, "panel_title")).text_color(cx.theme().foreground))
                             // Tab switcher: SlowLog ↔ Top Commands ↔ Latency.
                             .child(
@@ -562,7 +562,7 @@ impl gpui::Render for ZedisSlowlogEditor {
                                             Button::new("slowlog-goto-monitor")
                                                 .ghost()
                                                 .xsmall()
-                                                .icon(Icon::new(CustomIconName::Activity))
+                                                .icon(Icon::new(IconName::Activity))
                                                 .label(i18n_monitor(cx, "title"))
                                                 .on_click(|_, _w, cx| {
                                                     cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
@@ -578,7 +578,7 @@ impl gpui::Render for ZedisSlowlogEditor {
                                             Button::new("slowlog-goto-hotkeys")
                                                 .ghost()
                                                 .xsmall()
-                                                .icon(Icon::new(CustomIconName::Flame))
+                                                .icon(Icon::new(IconName::Flame))
                                                 .label(i18n_hotkeys(cx, "title"))
                                                 .on_click(|_, _w, cx| {
                                                     cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {

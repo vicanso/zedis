@@ -13,13 +13,13 @@
 // limitations under the License.
 
 use crate::{
-    assets::CustomIconName,
     components::KvTableColumn,
     components::ZedisKvFetcher,
     states::{KeyType, KvElement, RedisValue, ZedisServerState, i18n_kv_table, i18n_set_editor},
     views::{ZedisKvTable, kv_table::define_kv_editor, open_set_ismember_dialog},
 };
 use gpui::{App, Entity, SharedString, Window, prelude::*};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use tracing::info;
 use zedis_ui::ZedisFormFieldType;
@@ -204,7 +204,7 @@ impl ZedisSetEditor {
                 vec![
                     Button::new("set-ismember-btn")
                         .ghost()
-                        .icon(CustomIconName::ListCheck)
+                        .icon(IconName::ListCheck)
                         .tooltip(i18n_set_editor(cx, "check_members_tooltip"))
                         .on_click(move |_, window, cx| {
                             open_set_ismember_dialog(state_for_click.clone(), window, cx);

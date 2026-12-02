@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use super::{TEMPLATES, ZedisLuaScriptLibrary};
-use crate::assets::CustomIconName;
 use crate::connection::{Capability, KillTarget, floors, max_keys_index, script_sha1};
 use crate::db::{LuaScript, LuaScriptManager};
 use crate::helpers::{get_mono_font_family, kills_runaway_scripts, parse_lines, reads_clipboard_on_demand};
@@ -22,10 +21,11 @@ use crate::states::{
 };
 use crate::views::unavailable_chip;
 use gpui::{AnyElement, ClipboardItem, Context, Render, SharedString, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 #[cfg(target_family = "wasm")]
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Editor, EditorState, Input, Textarea},
@@ -237,7 +237,7 @@ impl ZedisLuaScriptLibrary {
                         Button::new("lua-refresh")
                             .outline()
                             .small()
-                            .icon(Icon::new(CustomIconName::RotateCw))
+                            .icon(Icon::new(IconName::RotateCw))
                             .tooltip(i18n_lua_scripts(cx, "refresh_tooltip"))
                             .on_click(cx.listener(|this, _, _w, cx| this.reload(cx))),
                     ),
@@ -584,7 +584,7 @@ impl ZedisLuaScriptLibrary {
                             Button::new(("lua-edit", card_hash))
                                 .outline()
                                 .small()
-                                .icon(CustomIconName::FilePenLine)
+                                .icon(IconName::FilePenLine)
                                 .label(i18n_lua_scripts(cx, "edit"))
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     let pair = (id_for_edit.clone(), LuaScript::clone(&script_for_edit));

@@ -42,8 +42,9 @@ use crate::states::{ZedisGlobalStore, i18n_account, i18n_common};
 use admin::AdminForm;
 use audit::AuditForm;
 use gpui::{AnyElement, App, Entity, FocusHandle, SharedString, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, IconName, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Disableable, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     clipboard::Clipboard,
     h_flex,

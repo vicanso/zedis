@@ -21,7 +21,6 @@
 //! (`CONFIG RESETSTAT`) use saturating_sub so they read as zero rather
 //! than a spike.
 
-use crate::assets::CustomIconName;
 use crate::connection::{Capability, CommandStat, ServerDb, command_stats, config_resetstat};
 use crate::error::Error;
 use crate::helpers::{get_mono_font_family, pacing};
@@ -33,6 +32,7 @@ use crate::views::unavailable_chip;
 use gpui::{
     App, ClipboardItem, Context, Entity, ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
@@ -586,7 +586,7 @@ impl ZedisServerLoad {
                 Button::new("sl-refresh")
                     .outline()
                     .small()
-                    .icon(Icon::new(CustomIconName::RotateCw))
+                    .icon(Icon::new(IconName::RotateCw))
                     .tooltip(i18n_server_load(cx, "refresh_tooltip"))
                     .on_click(cx.listener(|this, _, _w, cx| this.request_refresh(cx))),
             )

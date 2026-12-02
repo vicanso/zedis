@@ -18,8 +18,9 @@ use crate::connection::{ServerDb, set_ismember};
 use crate::helpers::get_mono_font_family;
 use crate::states::{ZedisGlobalStore, ZedisServerState, dialog_button_props, i18n_common, i18n_set_editor};
 use gpui::{App, AppContext, Context, Entity, SharedString, Task, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Sizable, WindowExt, h_flex,
+    ActiveTheme, Icon, Sizable, WindowExt, h_flex,
     input::{Textarea, TextareaState},
     label::Label,
     notification::Notification,

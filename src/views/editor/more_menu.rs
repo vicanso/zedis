@@ -97,11 +97,9 @@ impl MoreActions {
             ..
         } = self;
         if bitmap_item {
-            menu = menu.menu_element_with_icon(
-                CustomIconName::Binary,
-                Box::new(EditorAction::ViewBitmap),
-                move |_, cx| Label::new(i18n_bitmap(cx, "bitmap")),
-            );
+            menu = menu.menu_element_with_icon(IconName::Binary, Box::new(EditorAction::ViewBitmap), move |_, cx| {
+                Label::new(i18n_bitmap(cx, "bitmap"))
+            });
         }
         if export_item {
             // A page downloads at once, so its item opens
@@ -111,18 +109,15 @@ impl MoreActions {
             } else {
                 "export_value_download"
             };
-            menu = menu.menu_element_with_icon(
-                CustomIconName::Download,
-                Box::new(EditorAction::ExportValue),
-                move |_, cx| Label::new(i18n_editor(cx, export_label)),
-            );
+            menu =
+                menu.menu_element_with_icon(IconName::Download, Box::new(EditorAction::ExportValue), move |_, cx| {
+                    Label::new(i18n_editor(cx, export_label))
+                });
         }
         if import_item {
-            menu = menu.menu_element_with_icon(
-                CustomIconName::Upload,
-                Box::new(EditorAction::ImportValue),
-                move |_, cx| Label::new(i18n_editor(cx, "import_value_tooltip")),
-            );
+            menu = menu.menu_element_with_icon(IconName::Upload, Box::new(EditorAction::ImportValue), move |_, cx| {
+                Label::new(i18n_editor(cx, "import_value_tooltip"))
+            });
         }
         if find_replace_item {
             let label: SharedString = format!(
@@ -136,26 +131,22 @@ impl MoreActions {
             });
         }
         if json_items {
+            menu = menu.menu_element_with_icon(IconName::Braces, Box::new(EditorAction::FormatJson), move |_, cx| {
+                Label::new(i18n_editor(cx, "format_json"))
+            });
             menu = menu.menu_element_with_icon(
-                CustomIconName::Braces,
-                Box::new(EditorAction::FormatJson),
-                move |_, cx| Label::new(i18n_editor(cx, "format_json")),
-            );
-            menu = menu.menu_element_with_icon(
-                CustomIconName::ListChecvronsDownUp,
+                IconName::ListChevronsDownUp,
                 Box::new(EditorAction::MinifyJson),
                 move |_, cx| Label::new(i18n_editor(cx, "minify_json")),
             );
         }
         if change_log_item {
-            menu = menu.menu_element_with_icon(
-                CustomIconName::ListCheck,
-                Box::new(EditorAction::ChangeLog),
-                move |_, cx| Label::new(i18n_editor(cx, "change_log")),
-            );
+            menu = menu.menu_element_with_icon(IconName::ListCheck, Box::new(EditorAction::ChangeLog), move |_, cx| {
+                Label::new(i18n_editor(cx, "change_log"))
+            });
         }
         menu = menu.menu_element_with_icon(
-            CustomIconName::Activity,
+            IconName::Activity,
             Box::new(EditorAction::WatchTimeline),
             move |_, cx| Label::new(i18n_editor(cx, "key_timeline_title")),
         );
@@ -202,7 +193,7 @@ impl MoreActions {
         if diff_item {
             let snap = diff_history.clone();
             menu = menu.submenu_with_icon(
-                Some(Icon::new(CustomIconName::GitCompareArrows)),
+                Some(Icon::new(IconName::GitCompareArrows)),
                 i18n_editor(cx, "diff_button"),
                 window,
                 cx,
@@ -256,7 +247,7 @@ impl MoreActions {
         if !key_ops.is_empty() {
             let ops = key_ops.clone();
             menu = menu.submenu_with_icon(
-                Some(Icon::new(CustomIconName::Zap)),
+                Some(Icon::new(IconName::Zap)),
                 i18n_key_ops(cx, "menu_tooltip"),
                 window,
                 cx,
@@ -272,11 +263,9 @@ impl MoreActions {
             );
         }
         if rename_item {
-            menu = menu.menu_element_with_icon(
-                CustomIconName::FilePenLine,
-                Box::new(EditorAction::Rename),
-                move |_, cx| Label::new(i18n_editor(cx, "rename")),
-            );
+            menu = menu.menu_element_with_icon(IconName::FilePenLine, Box::new(EditorAction::Rename), move |_, cx| {
+                Label::new(i18n_editor(cx, "rename"))
+            });
         }
         if copy_item {
             menu = menu.menu_element_with_icon(IconName::Copy, Box::new(EditorAction::CopyTo), move |_, cx| {
@@ -290,17 +279,15 @@ impl MoreActions {
         }
         if diff_with_server_item {
             menu = menu.menu_element_with_icon(
-                CustomIconName::GitCompareArrows,
+                IconName::GitCompareArrows,
                 Box::new(EditorAction::DiffWithServer),
                 move |_, cx| Label::new(i18n_editor(cx, "diff_with_server")),
             );
         }
         if lcs_item {
-            menu = menu.menu_element_with_icon(
-                CustomIconName::Equal,
-                Box::new(EditorAction::StringLcs),
-                move |_, cx| Label::new(i18n_editor(cx, "lcs_menu")),
-            );
+            menu = menu.menu_element_with_icon(IconName::Equal, Box::new(EditorAction::StringLcs), move |_, cx| {
+                Label::new(i18n_editor(cx, "lcs_menu"))
+            });
         }
         if delete_item {
             menu = menu.menu_element_with_icon(IconName::CircleX, Box::new(EditorAction::Delete), move |_, cx| {

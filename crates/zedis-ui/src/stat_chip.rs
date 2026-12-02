@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use gpui::{App, ElementId, SharedString, Window, prelude::*};
-use gpui_kit::component::{ActiveTheme, StyledExt, h_flex, label::Label};
+use gpui::{App, ElementId, SharedString, Window, div, prelude::*};
+use gpui_kit::component::{ActiveTheme, StyledExt, label::Label, tag::Tag};
 
 /// Compact key-value statistic chip with a muted label and emphasized figure.
 #[derive(IntoElement)]
@@ -45,17 +45,21 @@ impl RenderOnce for ZedisStatChip {
         let id = self
             .id
             .unwrap_or_else(|| ElementId::Name(format!("stat-chip-{}", self.label).into()));
-        h_flex()
-            .id(id)
-            .gap_1()
-            .items_center()
-            .px_2()
-            .py_0p5()
-            .rounded(cx.theme().radius)
-            .border_1()
-            .border_color(cx.theme().border)
-            .child(Label::new(self.label).text_xs().text_color(cx.theme().muted_foreground))
-            .child(Label::new(self.value).text_xs().font_semibold())
+        div().id(id).child(
+            Tag::secondary()
+                .outline()
+                .gap_1()
+                .px_2()
+                .py_0p5()
+                .rounded(cx.theme().radius)
+                .child(Label::new(self.label).text_xs().text_color(cx.theme().muted_foreground))
+                .child(
+                    Label::new(self.value)
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(cx.theme().foreground),
+                ),
+        )
     }
 }
 
@@ -63,7 +67,7 @@ impl RenderOnce for ZedisStatChip {
 mod tests {
     use super::*;
     use gpui::{AppContext, Context, Render, Role, TestAppContext, px, size};
-    use gpui_kit::component::{Root, v_flex};
+    use gpui_kit::component::{Root, h_flex, v_flex};
     use gpui_kit::test::{TestQueryExt, TestWindowExt};
 
     struct ChipRow;

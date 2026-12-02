@@ -45,9 +45,9 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
 
         // Completion indicator icon
         let status_icon = if self.done {
-            Icon::new(CustomIconName::CircleCheckBig) // All data loaded
+            Icon::new(IconName::CircleCheckBig) // All data loaded
         } else {
-            Icon::new(CustomIconName::CircleDotDashed) // More data available
+            Icon::new(IconName::CircleDotDashed) // More data available
         };
 
         h_flex()
@@ -67,7 +67,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                         this.child(
                             Button::new("add-value-btn")
                                 .outline()
-                                .icon(CustomIconName::FilePlusCorner)
+                                .icon(IconName::FilePlusCorner)
                                 .tooltip(i18n_kv_table(cx, "add_value_tooltip"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.handle_add_row(window, cx);
@@ -111,7 +111,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                             this.child(
                                 Button::new("kv-table-export-btn")
                                     .ghost()
-                                    .icon(CustomIconName::Download)
+                                    .icon(IconName::Download)
                                     .tooltip(i18n_common(cx, "export_csv"))
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         this.export_csv(cx);
@@ -128,7 +128,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                             Button::new("kv-table-score-filter")
                                 .outline()
                                 .selected(active)
-                                .icon(CustomIconName::Equal)
+                                .icon(IconName::Equal)
                                 .tooltip(i18n_zset_editor(cx, "score_filter"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     open_score_filter_dialog(this.server_state.clone(), window, cx);
@@ -149,7 +149,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                                 .child(
                                     Button::new("kv-table-score-filter-clear")
                                         .ghost()
-                                        .icon(CustomIconName::X)
+                                        .icon(IconName::X)
                                         .tooltip(i18n_zset_editor(cx, "score_filter_clear"))
                                         .on_click(cx.listener(|this, _, _window, cx| {
                                             this.server_state
@@ -165,7 +165,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                         this.child(
                             Button::new("kv-table-key-ops")
                                 .ghost()
-                                .icon(CustomIconName::Zap)
+                                .icon(IconName::Zap)
                                 .tooltip(i18n_key_ops(cx, "menu_tooltip"))
                                 .dropdown_menu(move |menu, _window, _cx| {
                                     let mut menu = menu;
@@ -199,7 +199,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                                 .child(
                                     Button::new("kv-table-remove-selected")
                                         .danger()
-                                        .icon(CustomIconName::FileXCorner)
+                                        .icon(IconName::FileXCorner)
                                         .tooltip(i18n_kv_table(cx, "remove_selected_tooltip"))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.handle_remove_selected(window, cx);
@@ -208,7 +208,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                                 .child(
                                     Button::new("kv-table-clear-selection")
                                         .ghost()
-                                        .icon(CustomIconName::X)
+                                        .icon(IconName::X)
                                         .tooltip(i18n_kv_table(cx, "clear_selection_tooltip"))
                                         .on_click(cx.listener(|this, _, _window, cx| {
                                             this.table_state

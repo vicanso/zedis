@@ -63,7 +63,7 @@ impl FilterMenu {
             .unwrap_or_default();
         let server_state_for_history = server_state_clone.clone();
         menu.submenu_with_icon(
-            Some(Icon::new(CustomIconName::Clock3)),
+            Some(Icon::new(IconName::Clock3)),
             i18n_key_tree(cx, "search_history"),
             window,
             cx,
@@ -80,7 +80,7 @@ impl FilterMenu {
                             });
                     }
                     submenu = submenu.separator().menu_element_with_icon(
-                        CustomIconName::Eraser,
+                        IconName::Eraser,
                         Box::new(KeyTreeAction::Clear),
                         move |_, cx| Label::new(i18n_key_tree(cx, "clear_history")),
                     );
@@ -89,7 +89,7 @@ impl FilterMenu {
             },
         )
         .submenu_with_icon(
-            Some(Icon::new(CustomIconName::Activity)),
+            Some(Icon::new(IconName::Activity)),
             i18n_key_tree(cx, "recent_keys"),
             window,
             cx,
@@ -106,7 +106,7 @@ impl FilterMenu {
                         );
                     }
                     submenu = submenu.separator().menu_element_with_icon(
-                        CustomIconName::Eraser,
+                        IconName::Eraser,
                         Box::new(KeyTreeAction::ClearRecentKeys),
                         move |_, cx| Label::new(i18n_key_tree(cx, "clear_recent_keys")),
                     );
@@ -132,7 +132,7 @@ impl FilterMenu {
                         );
                     }
                     submenu = submenu.separator().menu_element_with_icon(
-                        CustomIconName::Eraser,
+                        IconName::Eraser,
                         Box::new(KeyTreeAction::ClearFavorites),
                         move |_, cx| Label::new(i18n_key_tree(cx, "clear_favorites")),
                     );
@@ -183,7 +183,7 @@ impl FilterMenu {
             ..
         } = self;
         menu.submenu_with_icon(
-            Some(Icon::new(CustomIconName::Binary)),
+            Some(Icon::new(IconName::Binary)),
             i18n_key_tree(cx, "type_filter"),
             window,
             cx,
@@ -271,7 +271,7 @@ impl FilterMenu {
             // it is discoverable next to Type / TTL — not only after the
             // first tag exists and not only under the ⋯ menu.
             .submenu_with_icon(
-                Some(Icon::new(CustomIconName::SwatchBook)),
+                Some(Icon::new(IconName::SwatchBook)),
                 i18n_key_tag(cx, "filter_button_tooltip"),
                 window,
                 cx,
@@ -315,7 +315,7 @@ impl FilterMenu {
             // and every constrained filter would yield an empty tree.
             .when(show_key_tree_ttl, |this| {
                 this.submenu_with_icon(
-                    Some(Icon::new(CustomIconName::Clock3)),
+                    Some(Icon::new(IconName::Clock3)),
                     i18n_key_tree(cx, "ttl_filter"),
                     window,
                     cx,
@@ -357,7 +357,7 @@ impl FilterMenu {
             // Sibling order. TTL orders read the same cache the TTL
             // chips do, so they need it enabled too.
             .submenu_with_icon(
-                Some(Icon::new(CustomIconName::ListChecvronsDownUp)),
+                Some(Icon::new(IconName::ListChevronsDownUp)),
                 i18n_key_tree(cx, "sort"),
                 window,
                 cx,
@@ -403,7 +403,7 @@ impl TreeMoreMenu {
             ..
         } = self;
         menu.menu_element_with_icon(
-            Icon::new(CustomIconName::RotateCw),
+            Icon::new(IconName::RotateCw),
             Box::new(KeyTreeAction::RefreshAll),
             move |_, cx| Label::new(with_hot_key("reload_keys", &i18n_key_tree(cx, "refresh_keys"))),
         )
@@ -412,7 +412,7 @@ impl TreeMoreMenu {
         // mode (e.g. export-restricted compliance) has one switch.
         .when(Capability::CollapseTree.allowed(readonly), |this| {
             this.menu_element_with_icon(
-                Icon::new(CustomIconName::ListChecvronsDownUp),
+                Icon::new(IconName::ListChevronsDownUp),
                 Box::new(KeyTreeAction::CollapseAllKeys),
                 move |_, cx| Label::new(i18n_key_tree(cx, "collapse_keys")),
             )
@@ -422,7 +422,7 @@ impl TreeMoreMenu {
             let icon = if enabled_multiple_selection {
                 Icon::new(IconName::Check)
             } else {
-                Icon::new(CustomIconName::ListCheck)
+                Icon::new(IconName::ListCheck)
             };
             this.menu_element_with_icon(icon, Box::new(KeyTreeAction::ToggleMultiSelectMode), move |_, cx| {
                 Label::new(i18n_key_tree(cx, "toggle_multi_select_mode"))
@@ -432,14 +432,14 @@ impl TreeMoreMenu {
             Capability::DeleteKeys.allowed(readonly) || Capability::SetTtl.allowed(readonly),
             |this| {
                 this.menu_element_with_icon(
-                    Icon::new(CustomIconName::Eraser),
+                    Icon::new(IconName::Eraser),
                     Box::new(KeyTreeAction::PatternBulkOps),
                     move |_, cx| Label::new(i18n_key_tree(cx, "pattern_bulk_ops")),
                 )
             },
         )
         .submenu_with_icon(
-            Some(Icon::new(CustomIconName::RotateCw)),
+            Some(Icon::new(IconName::RotateCw)),
             i18n_key_tree(cx, "auto_refresh"),
             window,
             cx,
@@ -462,7 +462,7 @@ impl TreeMoreMenu {
             },
         )
         .menu_element_with_icon(
-            Icon::new(CustomIconName::Rss),
+            Icon::new(IconName::Rss),
             Box::new(KeyTreeAction::ChangeChannelMode),
             move |_, cx| Label::new(i18n_key_tree(cx, "pubsub_mode")),
         )
@@ -474,7 +474,7 @@ impl TreeMoreMenu {
             if flat_view {
                 Icon::new(IconName::Check)
             } else {
-                Icon::new(CustomIconName::List)
+                Icon::new(IconName::List)
             },
             Box::new(KeyTreeAction::ToggleFlatView),
             move |_, cx| Label::new(i18n_key_tree(cx, "flat_view")),
@@ -483,7 +483,7 @@ impl TreeMoreMenu {
             if regex_mode {
                 Icon::new(IconName::Check)
             } else {
-                Icon::new(CustomIconName::Regex)
+                Icon::new(IconName::Regex)
             },
             Box::new(KeyTreeAction::ToggleRegexMode),
             move |_, cx| Label::new(i18n_key_tree(cx, "regex_mode")),

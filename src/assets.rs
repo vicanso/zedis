@@ -1,15 +1,14 @@
 use anyhow::anyhow;
 use gpui::{App, AssetSource, Result, SharedString};
 #[cfg(not(target_family = "wasm"))]
-use gpui_kit::assets::Assets as ComponentAssets;
-use gpui_kit::component::{Icon, ThemeRegistry};
+use gpui_kit::assets::{Assets as ComponentAssets, icon_assets};
+use gpui_kit::component::ThemeRegistry;
 use rust_embed::RustEmbed;
 use std::borrow::Cow;
 
 #[cfg(not(target_family = "wasm"))]
 #[derive(RustEmbed)]
 #[folder = "assets"]
-#[include = "icons/**/*.svg"]
 #[include = "commands.json"]
 #[include = "config_docs/*.json"]
 #[include = "icon.png"]
@@ -25,7 +24,6 @@ pub struct Assets;
 #[cfg(target_family = "wasm")]
 #[derive(RustEmbed)]
 #[folder = "assets"]
-#[include = "icons/**/*.svg"]
 #[include = "icon.png"]
 #[include = "icon-light.png"]
 #[include = "themes/*.json"]
@@ -36,12 +34,15 @@ impl AssetSource for Assets {
         if path.is_empty() {
             return Ok(None);
         }
-        // The kit's icons are embedded on the desktop; in the browser they
-        // are fetched, by the kit's own source that the web entry composes
-        // in front of this one (ADR 9).
+        // The kit's default icons and the app's extra catalog icons are embedded on desktop;
+        // in the browser they are fetched on demand (ADR 9).
         #[cfg(not(target_family = "wasm"))]
         if let Some(f) = ComponentAssets::get(path) {
             return Ok(Some(f.data));
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(data) = AppIcons.load(path)? {
+            return Ok(Some(data));
         }
 
         Self::get(path)
@@ -62,12 +63,14 @@ impl AssetSource for Assets {
     }
 }
 
-/// The kit's own files under `path`, embedded on the desktop.
+/// The kit's and app-catalog's icon files under `path`, embedded on the desktop.
 #[cfg(not(target_family = "wasm"))]
 fn kit_files(path: &str) -> Vec<SharedString> {
-    ComponentAssets::iter()
+    let mut files: Vec<SharedString> = ComponentAssets::iter()
         .filter_map(|p| p.starts_with(path).then(|| p.into()))
-        .collect()
+        .collect();
+    files.extend(AppIcons.list(path).unwrap_or_default());
+    files
 }
 
 /// None in the browser: the kit's source fetches them, in front of this one.
@@ -95,179 +98,177 @@ pub fn register_themes(cx: &mut App) {
     }
 }
 
-pub enum CustomIconName {
-    Database,
-    DatabaseZap,
-    FileXCorner,
-    FilePenLine,
-    FilePlusCorner,
-    ChevronsDown,
-    ChevronUp,
-    FileCheckCorner,
-    Clock3,
-    Flame,
-    Undo2,
-    UserRoundPlus,
-    Zap,
-    Network,
-    Equal,
-    Activity,
-    RotateCw,
-    CircleCheckBig,
-    CircleDotDashed,
-    X,
-    MemoryStick,
-    AudioWaveform,
-    Binary,
-    List,
-    ListChecvronsDownUp,
-    Lock,
-    LockOpen,
-    Link,
-    Unlink,
-    SwatchBook,
-    Eraser,
-    Save,
-    ListCheck,
-    SquareCheck,
-    ListX,
-    Snail,
-    Rss,
-    Laptop,
-    HardDrive,
-    Radar,
-    SunMoon,
-    Download,
-    Upload,
-    GitCompareArrows,
-    Languages,
-    Command,
-    Keyboard,
-    Regex,
-    RefreshCw,
-    Power,
-    Braces,
-}
-
-impl CustomIconName {
-    pub fn path(self) -> SharedString {
-        match self {
-            CustomIconName::Database => "icons/database.svg",
-            CustomIconName::DatabaseZap => "icons/database-zap.svg",
-            CustomIconName::FileXCorner => "icons/file-x-corner.svg",
-            CustomIconName::FilePenLine => "icons/file-pen-line.svg",
-            CustomIconName::FilePlusCorner => "icons/file-plus-corner.svg",
-            CustomIconName::ChevronsDown => "icons/chevrons-down.svg",
-            CustomIconName::ChevronUp => "icons/chevron-up.svg",
-            CustomIconName::FileCheckCorner => "icons/file-check-corner.svg",
-            CustomIconName::Clock3 => "icons/clock-3.svg",
-            CustomIconName::Flame => "icons/flame.svg",
-            CustomIconName::Undo2 => "icons/undo-2.svg",
-            CustomIconName::UserRoundPlus => "icons/user-round-plus.svg",
-            CustomIconName::Zap => "icons/zap.svg",
-            CustomIconName::Network => "icons/network.svg",
-            CustomIconName::Equal => "icons/equal.svg",
-            CustomIconName::Activity => "icons/activity.svg",
-            CustomIconName::RotateCw => "icons/rotate-cw.svg",
-            CustomIconName::CircleCheckBig => "icons/circle-check-big.svg",
-            CustomIconName::CircleDotDashed => "icons/circle-dot-dashed.svg",
-            CustomIconName::X => "icons/x.svg",
-            CustomIconName::MemoryStick => "icons/memory-stick.svg",
-            CustomIconName::AudioWaveform => "icons/audio-waveform.svg",
-            CustomIconName::Binary => "icons/binary.svg",
-            CustomIconName::ListChecvronsDownUp => "icons/list-chevrons-down-up.svg",
-            CustomIconName::Lock => "icons/lock.svg",
-            CustomIconName::LockOpen => "icons/lock-open.svg",
-            CustomIconName::Link => "icons/link.svg",
-            CustomIconName::Unlink => "icons/unlink.svg",
-            CustomIconName::SwatchBook => "icons/swatch-book.svg",
-            CustomIconName::Eraser => "icons/eraser.svg",
-            CustomIconName::Save => "icons/save.svg",
-            CustomIconName::List => "icons/list.svg",
-            CustomIconName::ListCheck => "icons/list-check.svg",
-            CustomIconName::SquareCheck => "icons/square-check.svg",
-            CustomIconName::ListX => "icons/list-x.svg",
-            CustomIconName::Snail => "icons/snail.svg",
-            CustomIconName::Rss => "icons/rss.svg",
-            CustomIconName::Laptop => "icons/laptop.svg",
-            CustomIconName::HardDrive => "icons/hard-drive.svg",
-            CustomIconName::Radar => "icons/radar.svg",
-            CustomIconName::SunMoon => "icons/sun-moon.svg",
-            CustomIconName::Download => "icons/download.svg",
-            CustomIconName::Upload => "icons/upload.svg",
-            CustomIconName::GitCompareArrows => "icons/git-compare-arrows.svg",
-            CustomIconName::Languages => "icons/languages.svg",
-            CustomIconName::Command => "icons/command.svg",
-            CustomIconName::Keyboard => "icons/keyboard.svg",
-            CustomIconName::Regex => "icons/regex.svg",
-            CustomIconName::RefreshCw => "icons/refresh-cw.svg",
-            CustomIconName::Power => "icons/power.svg",
-            CustomIconName::Braces => "icons/braces.svg",
-        }
-        .into()
-    }
-}
-
-impl From<CustomIconName> for Icon {
-    fn from(val: CustomIconName) -> Self {
-        Icon::empty().path(val.path())
-    }
-}
+#[cfg(not(target_family = "wasm"))]
+icon_assets!(
+    AppIcons,
+    [
+        Activity,
+        AudioWaveform,
+        Binary,
+        Braces,
+        ChevronsDown,
+        CircleCheckBig,
+        CircleDotDashed,
+        CircleQuestionMark,
+        Clock3,
+        Command,
+        Database,
+        DatabaseZap,
+        Download,
+        Equal,
+        Eraser,
+        FilePenLine,
+        FilePlusCorner,
+        FileXCorner,
+        Flame,
+        GitCompareArrows,
+        KeyRound,
+        Keyboard,
+        Languages,
+        Laptop,
+        Link,
+        List,
+        ListCheck,
+        ListChevronsDownUp,
+        ListX,
+        Lock,
+        LockOpen,
+        Power,
+        Radar,
+        Regex,
+        Rss,
+        Save,
+        Snail,
+        SquareCheck,
+        SwatchBook,
+        Unlink,
+        Upload,
+        UserRoundPlus,
+        X,
+        Zap,
+    ]
+);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::assets::IconName;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
 
-    /// On the desktop the kit's icons are embedded too, and a listing names
-    /// them beside the app's own.
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn scan_icon_references(source: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        for line in source.lines() {
+            let code = line.split("//").next().unwrap_or("");
+            let mut rest = code;
+            while let Some(pos) = rest.find("IconName::") {
+                let after = &rest[pos + "IconName::".len()..];
+                let ident: String = after
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                let len = ident.len();
+                if ident.starts_with(|c: char| c.is_ascii_uppercase()) && ident != "ALL" {
+                    names.push(ident);
+                }
+                rest = &after[len..];
+            }
+        }
+        names
+    }
+
+    /// On the desktop both the kit's default icons and the app's extra catalog
+    /// icons are listed and distinct from duplicated SVGs.
     #[test]
     fn a_listing_names_the_kit_s_icons_beside_ours() {
         let listed = Assets.list("icons/").expect("list icons");
         let kit = ComponentAssets::iter()
             .find(|path| path.starts_with("icons/"))
-            .expect("the kit ships icons");
+            .expect("the kit ships default icons");
         assert!(listed.iter().any(|path| path.as_ref() == kit.as_ref()), "missing {kit}");
-        let ours = Assets::iter()
-            .find(|path| path.starts_with("icons/"))
-            .expect("the app ships icons");
+        let extra = IconName::Database.path();
         assert!(
-            listed.iter().any(|path| path.as_ref() == ours.as_ref()),
-            "missing {ours}"
+            listed.iter().any(|path| path.as_ref() == extra.as_ref()),
+            "missing {extra}"
         );
     }
 
-    /// Every `.svg` under `assets/icons` is reachable through the embed
-    /// glob and is really an SVG. A file added with a name the `path()`
-    /// arm does not match renders as nothing at all, which is invisible
-    /// until someone opens that menu.
+    /// Every icon embedded in [`AppIcons`] loads through [`Assets`] and is a valid SVG.
     #[test]
     fn every_bundled_icon_loads() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icons");
-        let mut checked = 0;
-        for entry in std::fs::read_dir(&dir).expect("assets/icons") {
-            let path = entry.expect("dir entry").path();
-            if path.extension().and_then(|e| e.to_str()) != Some("svg") {
-                continue;
-            }
-            let name = path.file_name().and_then(|n| n.to_str()).expect("file name");
-            let asset = format!("icons/{name}");
+        let bundled = AppIcons.list("icons/").expect("list AppIcons");
+        assert!(bundled.len() >= 44, "expected bundled app icons: {}", bundled.len());
+        for path in bundled {
             let loaded = Assets
-                .load(&asset)
-                .unwrap_or_else(|e| panic!("{asset}: {e}"))
-                .unwrap_or_else(|| panic!("{asset} is not bundled"));
+                .load(path.as_ref())
+                .unwrap_or_else(|e| panic!("{path}: {e}"))
+                .unwrap_or_else(|| panic!("{path} is not bundled"));
             assert!(
                 String::from_utf8_lossy(&loaded).contains("<svg"),
-                "{asset} is not an SVG"
+                "{path} is not an SVG"
             );
-            checked += 1;
         }
-        assert!(checked > 40, "the icon set should not have shrunk: {checked}");
+    }
+
+    /// Every `IconName::<Variant>` referenced in app or UI sources must resolve
+    /// via `ComponentAssets` + `AppIcons` so no desktop icon silently disappears.
+    #[test]
+    fn every_referenced_icon_name_loads_from_assets() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut by_variant = HashMap::new();
+        for variant in IconName::ALL {
+            let debug = format!("{variant:?}");
+            by_variant.insert(debug, *variant);
+        }
+
+        let mut files = Vec::new();
+        collect_rs_files(&manifest_dir.join("src"), &mut files);
+        collect_rs_files(&manifest_dir.join("crates/zedis-ui/src"), &mut files);
+        assert!(!files.is_empty());
+
+        for file in files {
+            let Ok(source) = fs::read_to_string(&file) else {
+                continue;
+            };
+            for ident in scan_icon_references(&source) {
+                let variant = by_variant
+                    .get(&ident)
+                    .unwrap_or_else(|| panic!("{}: unknown IconName::{ident}", file.display()));
+                let path = variant.path();
+                let loaded = Assets
+                    .load(path.as_ref())
+                    .unwrap_or_else(|e| panic!("{} (IconName::{ident} -> {path}): {e}", file.display()))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{} (IconName::{ident} -> {path}): missing from AppIcons/ComponentAssets",
+                            file.display()
+                        )
+                    });
+                assert!(
+                    String::from_utf8_lossy(&loaded).contains("<svg"),
+                    "{path} is not an SVG"
+                );
+            }
+        }
     }
 
     /// The two the key tree's flat-list and regex toggles ask for by name.
     #[test]
     fn the_key_tree_toggle_icons_are_registered() {
-        for icon in [CustomIconName::List, CustomIconName::Regex] {
+        for icon in [IconName::List, IconName::Regex] {
             let path = icon.path();
             assert!(
                 Assets.load(path.as_ref()).expect("load").is_some(),

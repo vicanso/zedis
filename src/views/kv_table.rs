@@ -16,7 +16,6 @@ use crate::connection::Capability;
 use crate::helpers::saves_files;
 use crate::helpers::{bytes_to_hex_dump, bytes_to_readable_preview, clearing_an_applied_filter, get_mono_font_family};
 use crate::{
-    assets::CustomIconName,
     components::{
         KvRowAction, KvRowMenu, KvTableColumn, KvTableColumnType, KvTableMode, ZedisKvDelegate, ZedisKvFetcher,
         with_leading_columns,
@@ -36,9 +35,10 @@ use gpui::{
     AnyElement, App, Bounds, Entity, FocusHandle, Pixels, SharedString, Subscription, WeakEntity, Window, canvas, div,
     prelude::*, px,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, WindowExt,
+    ActiveTheme, Disableable, Icon, Selectable, Sizable, WindowExt,
     button::{Button, ButtonGroup, ButtonVariants},
     h_flex,
     input::{Editor, EditorState, Escape, Input, InputEvent, InputState, TabSize},

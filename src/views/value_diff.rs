@@ -49,8 +49,9 @@ use gpui::{
     App, Bounds, Entity, FocusHandle, Focusable, Hsla, Pixels, Rems, SharedString, Task, UniformListScrollHandle,
     Window, canvas, div, font, prelude::*, px, rems, uniform_list,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, IconName, Selectable, Sizable, StyledExt,
+    ActiveTheme, Disableable, Selectable, Sizable, StyledExt,
     button::{Button, ButtonGroup, ButtonVariants},
     diff::{Diff, DiffFile, DiffHunkSeparator, DiffInlineUnit, DiffMode, DiffState},
     h_flex,

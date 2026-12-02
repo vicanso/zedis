@@ -185,7 +185,7 @@ pub(super) fn build_table(
                     Button::new(("ks-open-timeline", row_ix))
                         .ghost()
                         .xsmall()
-                        .icon(Icon::new(CustomIconName::Clock3))
+                        .icon(Icon::new(IconName::Clock3))
                         .tooltip(timeline_tooltip)
                         .on_click(move |_, window, cx| {
                             open_key_timeline_dialog_for_key(

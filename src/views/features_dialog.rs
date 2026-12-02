@@ -28,8 +28,9 @@ use crate::connection::{CommandStatus, ServerCommand};
 use crate::helpers::get_mono_font_family;
 use crate::states::{ZedisGlobalStore, ZedisServerState, i18n_common, i18n_features};
 use gpui::{App, Entity, SharedString, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, WindowExt, button::Button, h_flex, label::Label, scroll::ScrollableElement, v_flex,
+    ActiveTheme, Icon, WindowExt, button::Button, h_flex, label::Label, scroll::ScrollableElement, v_flex,
 };
 use rust_i18n::t;
 use zedis_ui::ZedisDialog;

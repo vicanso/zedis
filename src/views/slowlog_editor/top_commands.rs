@@ -347,7 +347,7 @@ impl ZedisSlowlogEditor {
                         Button::new("slowlog-export")
                             .outline()
                             .small()
-                            .icon(Icon::new(CustomIconName::Download))
+                            .icon(Icon::new(IconName::Download))
                             .label(i18n_common(cx, "export"))
                             .dropdown_menu(move |menu, _window, cx| {
                                 menu.menu(i18n_common(cx, "export_csv"), Box::new(SlowlogAction::ExportCsv))
@@ -362,7 +362,7 @@ impl ZedisSlowlogEditor {
                         Button::new("commandlog-refresh")
                             .outline()
                             .small()
-                            .icon(Icon::new(CustomIconName::RotateCw))
+                            .icon(Icon::new(IconName::RotateCw))
                             .tooltip(i18n_slowlog_editor(cx, "commandlog_refresh_tooltip"))
                             .loading(self.commandlog_loading)
                             .on_click(cx.listener(|this, _, _w, cx| this.fetch_commandlog(cx))),
@@ -383,7 +383,7 @@ impl ZedisSlowlogEditor {
                     Button::new("latency-refresh")
                         .outline()
                         .small()
-                        .icon(Icon::new(CustomIconName::RotateCw))
+                        .icon(Icon::new(IconName::RotateCw))
                         .tooltip(i18n_slowlog_editor(cx, "latency_refresh_tooltip"))
                         .on_click(cx.listener(|this, _, _w, cx| this.fetch_latency(cx))),
                 )

@@ -22,8 +22,9 @@
 use crate::connection::{CommandStatus, ServerCommand};
 use crate::states::{ServerView, ZedisGlobalStore, ZedisServerState, i18n_common, i18n_features, server_view_title};
 use gpui::{Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled, Window, div, prelude::*, rems};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, StyledExt,
+    ActiveTheme, Icon, StyledExt,
     button::{Button, ButtonVariants},
     h_flex,
     label::Label,

@@ -433,7 +433,7 @@ fn load_more_row(ix: IndexPath, entry: &KeyTreeItem, cx: &App) -> ListItem {
             // Same as kv-table headers: body foreground + bold mono
             // (no primary accent). System UI fonts often don't
             // paint BOLD without a real family face.
-            .child(Icon::new(CustomIconName::ChevronsDown).text_color(cx.theme().foreground))
+            .child(Icon::new(IconName::ChevronsDown).text_color(cx.theme().foreground))
             .child(
                 Label::new(label)
                     .text_sm()
@@ -703,7 +703,7 @@ fn inline_delete_button(row: usize, del_id: SharedString, tooltip: SharedString)
     Button::new(("ktree-del", row))
         .ghost()
         .xsmall()
-        .icon(CustomIconName::X)
+        .icon(IconName::X)
         .tooltip(tooltip)
         .on_click(move |_, window, cx| {
             cx.stop_propagation();

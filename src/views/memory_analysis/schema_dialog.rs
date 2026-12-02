@@ -15,13 +15,13 @@
 //! Inferred Keyspace Schema & Data Dictionary dialog.
 
 use super::{format_memory, format_thousands};
-use crate::assets::CustomIconName;
 use crate::helpers::{get_mono_font_family, saves_files};
 use crate::states::{ZedisServerState, i18n_common, i18n_memory_analysis};
 use crate::views::export_to_file;
 use gpui::{App, ClipboardItem, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Sizable, WindowExt, button::Button, h_flex, label::Label, notification::Notification,
+    ActiveTheme, Icon, Sizable, WindowExt, button::Button, h_flex, label::Label, notification::Notification,
     scroll::ScrollableElement, v_flex,
 };
 use zedis_core::schema::{DataDictionary, PatternSchema};
@@ -241,7 +241,7 @@ impl Render for SchemaDialogActions {
                     Button::new(SCHEMA_EXPORT_MD_BTN_ID)
                         .outline()
                         .small()
-                        .icon(Icon::new(CustomIconName::Download))
+                        .icon(Icon::new(IconName::Download))
                         .label(i18n_memory_analysis(cx, "export_data_dictionary_md"))
                         .on_click(cx.listener(|this, _, _window, cx| {
                             let (md, server_state) = {
@@ -260,7 +260,7 @@ impl Render for SchemaDialogActions {
                     Button::new(SCHEMA_EXPORT_JSON_BTN_ID)
                         .outline()
                         .small()
-                        .icon(Icon::new(CustomIconName::Download))
+                        .icon(Icon::new(IconName::Download))
                         .label(i18n_memory_analysis(cx, "export_data_dictionary_json"))
                         .on_click(cx.listener(|this, _, _window, cx| {
                             let (json, server_state) = {

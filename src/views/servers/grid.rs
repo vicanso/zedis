@@ -393,7 +393,7 @@ fn server_card(
                             .ghost()
                             .xsmall()
                             .tooltip(update_tooltip.clone())
-                            .icon(CustomIconName::FilePenLine)
+                            .icon(IconName::FilePenLine)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.add_or_update_server_dialog(&edit_server, window, cx);
@@ -424,7 +424,7 @@ fn server_card(
                             )
                             .when(may_change, |menu| {
                                 menu.menu_element_with_icon(
-                                    Icon::new(CustomIconName::FileXCorner),
+                                    Icon::new(IconName::FileXCorner),
                                     Box::new(ServersCardAction::Delete(del_id)),
                                     |_, cx| Label::new(i18n_servers(cx, "remove_tooltip")),
                                 )
@@ -445,7 +445,7 @@ fn server_card(
     });
 
     ZedisCard::new(("servers-card", index))
-        .icon(Icon::new(CustomIconName::Database))
+        .icon(Icon::new(IconName::Database))
         .title(title)
         .subtitle(subtitle)
         .subtitle_font(subtitle_font.clone())

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::assets::CustomIconName;
 use crate::connection::get_servers;
 use crate::db::{MatchMode, ScriptConfig, ScriptManager};
 use crate::error::Error;
@@ -22,11 +21,12 @@ use crate::states::i18n_script_editor;
 use crate::states::{GlobalEvent, NotificationAction, ZedisServerState, content_area_width, i18n_common};
 use crate::views::{export_filename, export_to_file_global, open_file};
 use gpui::{App, Entity, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::radio::RadioGroup;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
-use gpui_kit::component::{ActiveTheme, Disableable, IconName, Sizable, h_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex};
 use gpui_kit::component::{
     alert::Alert,
     form::{field, v_form},
@@ -125,7 +125,7 @@ impl TableDelegate for ScriptTableDelegate {
                     .gap_2()
                     .child(
                         Button::new(("edit-sv-btn", row_ix))
-                            .icon(CustomIconName::FilePenLine)
+                            .icon(IconName::FilePenLine)
                             .ghost()
                             .small()
                             .tooltip(i18n_common(cx, "edit"))
@@ -135,7 +135,7 @@ impl TableDelegate for ScriptTableDelegate {
                     )
                     .child(
                         Button::new(("delete-sv-btn", row_ix))
-                            .icon(CustomIconName::X)
+                            .icon(IconName::X)
                             .ghost()
                             .small()
                             .tooltip(i18n_common(cx, "delete"))
@@ -698,7 +698,7 @@ impl ZedisScriptEditor {
                     .child(
                         Button::new("sv-btn-save")
                             .primary()
-                            .icon(CustomIconName::Save)
+                            .icon(IconName::Save)
                             .label(i18n_script_editor(cx, "save"))
                             .on_click(cx.listener(|this, _, window, cx| this.handle_save(window, cx))),
                     ),
@@ -812,7 +812,7 @@ impl ZedisScriptEditor {
                         this.child(
                             Button::new("import-sv-btn")
                                 .outline()
-                                .icon(CustomIconName::Upload)
+                                .icon(IconName::Upload)
                                 .label(i18n_script_editor(cx, "import"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.handle_import(window, cx);
@@ -823,7 +823,7 @@ impl ZedisScriptEditor {
                         this.child(
                             Button::new("export-sv-btn")
                                 .outline()
-                                .icon(CustomIconName::Download)
+                                .icon(IconName::Download)
                                 .label(i18n_script_editor(cx, "export"))
                                 .disabled(self.items.is_empty())
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -834,7 +834,7 @@ impl ZedisScriptEditor {
                     .child(
                         Button::new("add-sv-btn")
                             .primary()
-                            .icon(CustomIconName::FilePlusCorner)
+                            .icon(IconName::FilePlusCorner)
                             .label(i18n_script_editor(cx, "add"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.reset_form(window, cx);

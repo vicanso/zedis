@@ -110,7 +110,7 @@ impl ZedisMemoryAnalysis {
                                 Button::new(("reco-set-ttl-nx", ix))
                                     .xsmall()
                                     .outline()
-                                    .icon(CustomIconName::Zap)
+                                    .icon(IconName::Zap)
                                     .label(i18n_memory_analysis(cx, "remediate_set_ttl_nx"))
                                     .on_click(move |_, window, cx| {
                                         open_pattern_ops_dialog_for_ttl(
@@ -166,7 +166,7 @@ impl ZedisMemoryAnalysis {
                     Button::new(id)
                         .xsmall()
                         .outline()
-                        .icon(CustomIconName::Zap)
+                        .icon(IconName::Zap)
                         .label(i18n_memory_analysis(cx, "remediate_memory_purge"))
                         .on_click(move |_, window, cx| {
                             confirm_and_purge_memory(server_state.clone(), window, cx);
@@ -184,7 +184,7 @@ impl ZedisMemoryAnalysis {
                     Button::new(id)
                         .xsmall()
                         .outline()
-                        .icon(CustomIconName::Zap)
+                        .icon(IconName::Zap)
                         .label(i18n_memory_analysis(cx, "remediate_pattern_ops"))
                         .on_click(move |_, window, cx| {
                             open_pattern_ops_dialog_with_pattern(server_state.clone(), pattern.clone(), window, cx);

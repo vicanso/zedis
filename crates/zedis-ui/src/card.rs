@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use gpui::{AnyElement, App, ClickEvent, ElementId, Fill, Hsla, Role, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, ClickEvent, ElementId, Fill, Hsla, SharedString, Window, div, prelude::*, px};
 use gpui_kit::component::{
     ActiveTheme, Icon, Sizable, StyledExt, button::Button, h_flex, label::Label, list::ListItem, tooltip::Tooltip,
     v_flex,
@@ -23,22 +23,6 @@ type ZedisCardOnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static
 
 /// Side of the square the card's icon sits in.
 const ICON_BLOCK: f32 = 24.;
-
-/// Visual role of a card.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum CardVariant {
-    /// A real data entity (a configured server). Solid border,
-    /// three rows: name, tag and actions; the address; when it was
-    /// last used and the description.
-    #[default]
-    Entity,
-    /// An action entry point (e.g. "Add New", "Import"). Dashed
-    /// border + hover background change + center-aligned content so
-    /// it reads as a placeholder/affordance rather than data. In this
-    /// variant `actions`, `hover_only_actions`, `meta` and `trailing` are not
-    /// rendered — the whole card is the single click target.
-    Action,
-}
 
 /// A customizable Card component used to display grouped content.
 ///
@@ -86,8 +70,6 @@ pub struct ZedisCard {
     trailing: Option<AnyElement>,
     /// Custom background fill.
     bg: Option<Fill>,
-    /// Visual role (entity vs action). See [`CardVariant`].
-    variant: CardVariant,
 }
 impl ZedisCard {
     /// Creates a new `Card` with the given element ID.
@@ -106,7 +88,6 @@ impl ZedisCard {
             meta: None,
             trailing: None,
             bg: None,
-            variant: CardVariant::default(),
         }
     }
 
@@ -193,19 +174,6 @@ impl ZedisCard {
         self.bg = Some(bg.into());
         self
     }
-
-    /// Sets the card's visual role. See [`CardVariant`].
-    pub fn variant(mut self, variant: CardVariant) -> Self {
-        self.variant = variant;
-        self
-    }
-
-    /// Shorthand for `.variant(CardVariant::Action)` — dashed border,
-    /// hover background, centered content.
-    pub fn action(mut self) -> Self {
-        self.variant = CardVariant::Action;
-        self
-    }
 }
 
 impl RenderOnce for ZedisCard {
@@ -215,53 +183,6 @@ impl RenderOnce for ZedisCard {
         // card's outer ListItem (cards never nest), so cards do not
         // bleed into each other's hover state.
         const CARD_GROUP: &str = "zedis-card";
-
-        // Action cards read as an affordance, not data: dashed
-        // border, hover background, center-aligned content. Built as
-        // a plain stateful div (not ListItem) because ListItem does
-        // not impl InteractiveElement, so it can't take `.hover(..)`.
-        if self.variant == CardVariant::Action {
-            return div()
-                .id(self.id)
-                .m_2()
-                .p_4()
-                .border(px(1.))
-                .border_dashed()
-                // muted_foreground (secondary-text tone) instead of
-                // the near-invisible hairline `border` color so the
-                // dashes actually read as a placeholder outline.
-                .border_color(cx.theme().muted_foreground)
-                .rounded(cx.theme().radius)
-                .when_some(self.bg, |this, bg| this.bg(bg))
-                .hover(|s| s.bg(cx.theme().list_hover))
-                .when(self.on_click.is_some(), |this| this.role(Role::Button))
-                .when_some(self.on_click, |this, handler| {
-                    this.on_click(move |event, window, cx| handler(event, window, cx))
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap_2()
-                        .w_full()
-                        .when_some(self.icon, |this, icon| this.child(icon))
-                        .when_some(self.title, |this, title| {
-                            this.child(Label::new(title).text_base().text_center())
-                        })
-                        .when_some(self.description, |this, description| {
-                            this.child(
-                                Label::new(description)
-                                    .text_sm()
-                                    .text_center()
-                                    .whitespace_normal()
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                        }),
-                )
-                .into_any_element();
-        }
 
         let hover_only_actions = self.hover_only_actions;
         let muted = cx.theme().muted_foreground;

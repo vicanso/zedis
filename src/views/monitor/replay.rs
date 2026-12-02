@@ -13,18 +13,16 @@
 // limitations under the License.
 
 use super::{RAW_LINE_CELL, ZedisMonitor};
-use crate::assets::CustomIconName;
 use crate::connection::{
     MonitorReplayReport, MonitorReplaySpeed, ServerDb, get_servers, partition_replay_commands, run_monitor_replay_paced,
 };
 use crate::helpers::group_thousands;
 use crate::states::{ZedisGlobalStore, i18n_common, i18n_monitor};
 use gpui::{AnyElement, Context, Render, SharedString, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
 use gpui_kit::component::dialog::DialogButtonProps;
-use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Selectable, Sizable, StyledExt, WindowExt, h_flex, label::Label, v_flex,
-};
+use gpui_kit::component::{ActiveTheme, Icon, Selectable, Sizable, StyledExt, WindowExt, h_flex, label::Label, v_flex};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use zedis_core::benchmark::format_latency_us;
@@ -359,7 +357,7 @@ impl ZedisMonitor {
                     Button::new("monitor-replay-stop-banner")
                         .ghost()
                         .xsmall()
-                        .icon(Icon::new(CustomIconName::X))
+                        .icon(Icon::new(IconName::X))
                         .label(i18n_monitor(cx, "stop"))
                         .on_click(cx.listener(|this, _, _window, cx| {
                             this.stop_replay(cx);

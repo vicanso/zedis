@@ -19,8 +19,9 @@ use crate::{
     states::{WriteGate, ZedisGlobalStore, dialog_button_props, escalate_dangerous_body, i18n_common},
 };
 use gpui::{App, Context, Entity, SharedString, Subscription, Window, div, prelude::*};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, IconName, WindowExt,
+    ActiveTheme, Disableable, WindowExt,
     button::{Button, ButtonVariants},
     dialog::DialogFooter,
     input::{Input, InputState},

@@ -29,7 +29,8 @@ use crate::connection::run_diagnostics;
 use crate::connection::{DiagHint, DiagOutcome, DiagStage, DiagStatus, RedisServer, diag_stages};
 use crate::states::{i18n_common, i18n_servers};
 use gpui::{App, AsyncApp, Div, SharedString, Task, WeakEntity, Window, div, prelude::*, px};
-use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex, label::Label, spinner::Spinner, v_flex};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, label::Label, spinner::Spinner, v_flex};
 use std::time::Duration;
 use zedis_ui::ZedisDialog;
 

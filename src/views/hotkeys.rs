@@ -21,7 +21,6 @@
 //! Start/stop/reset are gated by [`Capability::HotkeysControl`]; the report
 //! itself is a read.
 
-use crate::assets::CustomIconName;
 use crate::connection::{
     Capability, HotkeyEntry, HotkeysReport, ServerDb, hotkeys_report, hotkeys_reset, hotkeys_start, hotkeys_stop,
 };
@@ -34,8 +33,9 @@ use crate::states::{
 use crate::views::panel_poll::{PanelPoll, summary_chip};
 use crate::views::{open_key_in_editor, unavailable_chip};
 use gpui::{App, ClipboardItem, Entity, ScrollHandle, SharedString, Window, div, prelude::*, px};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
     label::Label,
@@ -380,7 +380,7 @@ impl ZedisHotkeys {
                 Button::new("hk-refresh")
                     .outline()
                     .small()
-                    .icon(Icon::new(CustomIconName::RotateCw))
+                    .icon(Icon::new(IconName::RotateCw))
                     .tooltip(i18n_hotkeys(cx, "refresh_tooltip"))
                     .on_click(cx.listener(|this, _, _w, cx| {
                         this.refresh_now();
@@ -628,7 +628,7 @@ impl Render for ZedisHotkeys {
                                 Button::new("hotkeys-goto-monitor")
                                     .ghost()
                                     .xsmall()
-                                    .icon(Icon::new(CustomIconName::Activity))
+                                    .icon(Icon::new(IconName::Activity))
                                     .label(i18n_monitor(cx, "title"))
                                     .on_click(|_, _w, cx| {
                                         cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
@@ -644,7 +644,7 @@ impl Render for ZedisHotkeys {
                                 Button::new("hotkeys-goto-slowlog")
                                     .ghost()
                                     .xsmall()
-                                    .icon(Icon::new(CustomIconName::Snail))
+                                    .icon(Icon::new(IconName::Snail))
                                     .label(i18n_slowlog_editor(cx, "panel_title"))
                                     .on_click(|_, _w, cx| {
                                         cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {

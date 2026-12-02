@@ -23,10 +23,8 @@ use crate::{
     views::{ZedisKvTable, kv_table::define_kv_editor},
 };
 use gpui::{App, Entity, SharedString, Window, prelude::*};
-use gpui_kit::component::{
-    IconName,
-    button::{Button, ButtonVariants},
-};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use pop_move_dialog::open_list_pop_move_dialog;
 use tracing::info;
 use zedis_ui::ZedisFormFieldType;
