@@ -833,7 +833,7 @@ impl ZedisScriptEditor {
                     })
                     .child(
                         Button::new("add-sv-btn")
-                            .primary()
+                            .outline()
                             .icon(IconName::FilePlusCorner)
                             .label(i18n_script_editor(cx, "add"))
                             .on_click(cx.listener(|this, _, window, cx| {

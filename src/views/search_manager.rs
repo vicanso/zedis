@@ -1115,7 +1115,14 @@ impl gpui::Render for ZedisSearchManager {
                 .child(query)
                 .child(options)
                 .children(plan)
-                .child(div().flex_1().w_full().min_h_0().overflow_y_scrollbar().child(results))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .w_full()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .child(results),
+                )
                 .into_any_element()
         };
 
@@ -1123,7 +1130,7 @@ impl gpui::Render for ZedisSearchManager {
             .size_full()
             .overflow_hidden()
             .child(header)
-            .child(div().flex_1().w_full().min_h_0().overflow_hidden().child(body))
+            .child(v_flex().flex_1().w_full().min_h_0().overflow_hidden().child(body))
             .into_any_element()
     }
 }

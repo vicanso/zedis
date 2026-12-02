@@ -1519,7 +1519,6 @@ runtime_only_hint = "実行時のみ —— このサーバーは設定ファイ
 compare_title = "設定を比較"
 compare_failed = "比較に失敗しました"
 no_diff = "差分なし"
-param = "パラメータ"
 exit_diff = "比較を終了"
 group_memory = "メモリと退避"
 group_rdb = "RDB スナップショット永続化"

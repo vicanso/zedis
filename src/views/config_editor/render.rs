@@ -93,9 +93,6 @@ impl Render for ZedisConfigEditor {
         let grouped = self.grouped_configs();
         let (buckets, others) = (&grouped.buckets, &grouped.others);
 
-        // `stripe_bg` is still used by the cross-server diff view below.
-        let stripe_bg = cx.theme().table_even;
-
         // Columns of rows, by the content-width proxy: a row wants its name
         // and a readable stretch of value, so fewer columns than cards did.
         let cols: u16 = cx
@@ -241,100 +238,79 @@ impl Render for ZedisConfigEditor {
                     .child(div().w(px(200.0)).child(Input::new(&self.filter_state).small())),
             )
             .child(if let Some(diff) = &self.diff {
-                let border = cx.theme().border;
-                let muted = cx.theme().muted_foreground;
-                let fg = cx.theme().foreground;
-                let hover_bg = cx.theme().table_hover;
-                let filter = self.filter.to_lowercase();
-                let filtered_diff: Vec<&(SharedString, SharedString, SharedString)> = diff
-                    .rows
-                    .iter()
-                    .filter(|(k, _, _)| filter.is_empty() || k.to_lowercase().contains(&filter))
-                    .collect();
-                if filtered_diff.is_empty() {
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(Label::new(i18n_config_editor(cx, "no_diff")).text_color(muted))
+                let theme = cx.theme();
+                let border = theme.border;
+                let muted = theme.muted_foreground;
+                if diff.state.read(cx).files().is_empty() {
+                    Empty::new()
+                        .size_full()
+                        .header(EmptyHeader::new().title(
+                            EmptyTitle::new().child(Label::new(i18n_config_editor(cx, "no_diff")).text_color(muted)),
+                        ))
                         .into_any_element()
                 } else {
-                    let header_row = h_flex()
-                        .w_full()
-                        .px_3()
-                        .py_1()
-                        .gap_2()
-                        .border_b_1()
-                        .border_color(border)
-                        .child(
-                            div()
-                                .w(px(280.0))
-                                .flex_none()
-                                .child(Label::new(i18n_config_editor(cx, "param")).text_xs().text_color(muted)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(Label::new(diff.local_label.clone()).text_xs().text_color(muted)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(Label::new(diff.other_label.clone()).text_xs().text_color(muted)),
-                        );
-                    let diff_rows = filtered_diff.into_iter().enumerate().map(move |(i, (key, lv, ov))| {
-                        let is_stripe = i % 2 != 0;
+                    let side_title = |mark: &'static str, color: Hsla, text: SharedString| {
                         h_flex()
-                            .id(("config-diff-row", i))
-                            .w_full()
+                            .flex_1()
+                            .min_w_0()
                             .px_3()
                             .py_1()
                             .gap_2()
-                            .border_b_1()
-                            .border_color(border)
-                            .when(is_stripe, |this| this.bg(stripe_bg))
-                            .hover(move |this| this.bg(hover_bg))
                             .child(
                                 div()
-                                    .w(px(280.0))
                                     .flex_none()
-                                    .child(Label::new(key.clone()).text_sm().text_color(fg)),
+                                    .text_xs()
+                                    .font_family(font_family.clone())
+                                    .text_color(color)
+                                    .child(mark),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .child(Label::new(lv.clone()).text_sm().text_ellipsis().text_color(muted)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .child(Label::new(ov.clone()).text_sm().text_ellipsis().text_color(fg)),
-                            )
-                    });
-                    div()
-                        .id("config-diff-body")
-                        .flex_1()
+                            .child(Label::new(text).text_xs().text_color(muted).truncate())
+                    };
+                    let header_row = h_flex()
                         .w_full()
+                        .flex_none()
+                        .border_b_1()
+                        .border_color(border)
+                        .bg(theme.muted.opacity(0.3))
+                        .child(side_title("−", theme.red, diff.local_label.clone()))
+                        .child(Separator::vertical())
+                        .child(side_title("+", theme.green, diff.other_label.clone()));
+                    v_flex()
+                        .flex_1()
                         .min_h_0()
-                        .overflow_y_scroll()
+                        .w_full()
+                        .overflow_hidden()
                         .child(header_row)
-                        .children(diff_rows)
+                        .child(
+                            v_flex().flex_1().min_h_0().w_full().overflow_hidden().child(
+                                Diff::new(&diff.state)
+                                    .line_number(false)
+                                    .header_visible(false)
+                                    .hunk_separator(DiffHunkSeparator::Simple)
+                                    .soft_wrap(true)
+                                    .h_full()
+                                    .w_full(),
+                            ),
+                        )
                         .into_any_element()
                 }
             } else if self.configs.is_empty() && !self.loading {
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(if let Some(err) = &self.error {
-                        Label::new(err.clone()).text_color(cx.theme().red)
-                    } else {
-                        Label::new(i18n_config_editor(cx, "no_data")).text_color(cx.theme().muted_foreground)
-                    })
+                let (icon, message, color) = if let Some(err) = &self.error {
+                    (IconName::TriangleAlert, err.clone(), cx.theme().red)
+                } else {
+                    (
+                        IconName::Inbox,
+                        i18n_config_editor(cx, "no_data"),
+                        cx.theme().muted_foreground,
+                    )
+                };
+                Empty::new()
+                    .size_full()
+                    .header(
+                        EmptyHeader::new()
+                            .media(EmptyMedia::new().child(Icon::new(icon).text_color(color)))
+                            .title(EmptyTitle::new().child(Label::new(message).text_color(color))),
+                    )
                     .into_any_element()
             } else {
                 // View-scoped map: loaded in `new`, not on every scroll/repaint.

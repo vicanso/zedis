@@ -796,7 +796,7 @@ impl gpui::Render for ZedisAclManager {
                 .size_full()
                 .overflow_hidden()
                 .child(header)
-                .child(div().flex_1().w_full().min_h_0().child(log_body))
+                .child(v_flex().flex_1().w_full().min_h_0().child(log_body))
                 .into_any_element();
         }
 

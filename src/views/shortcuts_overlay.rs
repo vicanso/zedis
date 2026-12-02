@@ -21,6 +21,7 @@
 use crate::helpers::{humanize_keystroke, overlay_backdrop_color, shortcut_reference};
 use crate::states::i18n_shortcuts;
 use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Window, div, prelude::*, px};
+use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, StyledExt, h_flex, kbd::Kbd, label::Label, v_flex};
 
@@ -178,6 +179,7 @@ impl Render for ZedisShortcutsOverlay {
             // keeps the hit on this overlay, so the shortcut list scrolls.
             .occlude()
             .track_focus(&self.focus_handle)
+            .focus_trap("shortcuts-overlay-focus-trap", &self.focus_handle)
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, window, cx| {

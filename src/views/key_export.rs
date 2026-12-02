@@ -34,7 +34,7 @@ use crate::states::{ZedisGlobalStore, i18n_common, i18n_copy, i18n_migration};
 use gpui::{AnyElement, App, Entity, SharedString, Subscription, Task, Window, prelude::*, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, Sizable,
+    ActiveTheme, Disableable, Icon, Selectable, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -692,13 +692,10 @@ impl Render for ZedisKeyExport {
                 let id_click = id.clone();
                 let button = Button::new(SharedString::from(format!("key-export-target-{id}")))
                     .small()
+                    .outline()
+                    .selected(is_selected)
                     .label(name.clone())
                     .disabled(is_running);
-                let button = if is_selected {
-                    button.primary()
-                } else {
-                    button.outline()
-                };
                 server_row = server_row.child(
                     button.on_click(cx.listener(move |this, _, _window, cx| this.select_target(id_click.clone(), cx))),
                 );

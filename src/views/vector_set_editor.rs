@@ -42,6 +42,7 @@ use crate::{
 };
 use gpui::{App, ClipboardItem, Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::Button as BaseButton;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
@@ -601,18 +602,20 @@ impl ZedisVectorSetEditor {
         if let Some(err) = self.search_error.clone() {
             return col.child(Label::new(err).text_xs().text_color(cx.theme().danger));
         }
+        let hover_bg = cx.theme().list_hover;
         for (rank, neighbour) in data.neighbours.iter().enumerate() {
             let el = neighbour.element.clone();
             let (element, score) = (&neighbour.element, neighbour.score);
             col = col.child(
-                h_flex()
-                    .id(("vector-set-neighbour", rank))
+                BaseButton::new(("vector-set-neighbour", rank))
                     .w_full()
+                    .justify_start()
                     .gap_3()
                     .items_baseline()
-                    .hover(|s| s.bg(cx.theme().list_active))
+                    .hover(move |s| s.bg(hover_bg))
                     .rounded_md()
                     .px_1()
+                    .py_0p5()
                     .child(
                         div()
                             .min_w(px(28.))
@@ -679,7 +682,6 @@ impl ZedisVectorSetEditor {
     }
 
     fn render_sample(&self, data: &VectorSetData, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
         let mut wrap = h_flex().w_full().flex_wrap().gap_2().child(
             Label::new(i18n_vector_set(cx, "sample"))
                 .text_sm()
@@ -689,14 +691,10 @@ impl ZedisVectorSetEditor {
         for (ix, element) in data.sample.iter().enumerate() {
             let el = element.clone();
             wrap = wrap.child(
-                div()
-                    .id(("vector-set-sample", ix))
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(cx.theme().muted)
-                    .hover(|s| s.bg(cx.theme().list_active))
-                    .child(Label::new(element.clone()).text_xs().text_color(muted))
+                Button::new(("vector-set-sample", ix))
+                    .xsmall()
+                    .outline()
+                    .label(element.clone())
                     .on_click(cx.listener(move |this, _, window, cx| this.search_element(el.clone(), window, cx))),
             );
         }

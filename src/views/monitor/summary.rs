@@ -18,6 +18,7 @@ use crate::states::ZedisGlobalStore;
 use crate::states::{i18n_common, i18n_monitor};
 use crate::views::export_to_file;
 use gpui::{AnyElement, Context, Div, Hsla, SharedString, Task, Window, div, prelude::*, px};
+use gpui_kit::base::Button as BaseButton;
 use gpui_kit::component::{ActiveTheme, StyledExt, h_flex, label::Label, tooltip::Tooltip, v_flex};
 use std::time::Duration;
 use web_time::Instant;
@@ -239,7 +240,10 @@ impl ZedisMonitor {
         let Some(sample) = &self.sample else {
             return div().into_any_element();
         };
-        let muted = cx.theme().muted_foreground;
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let hover_bg = theme.list_hover;
+        let radius = theme.radius;
         let total = sample.tally.total();
         let seconds = sample.elapsed.as_secs_f64().max(0.001);
         let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
@@ -263,14 +267,16 @@ impl ZedisMonitor {
                     let target = name.clone();
                     summary_row(group_thousands(count), share_of(count, total), muted)
                         .child(
-                            div()
-                                .id((id, ix))
+                            BaseButton::new((id, ix))
                                 .flex_1()
                                 .min_w_0()
+                                .justify_start()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .hover(|style| style.underline())
+                                .rounded(radius)
+                                .px_1()
+                                .hover(move |style| style.bg(hover_bg))
                                 .tooltip({
                                     let tip = filter_tooltip.clone();
                                     move |window, cx| Tooltip::new(tip.clone()).build(window, cx)

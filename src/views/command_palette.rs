@@ -34,6 +34,7 @@ use crate::{
     states::i18n_sidebar,
 };
 use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Window, div, prelude::*, px};
+use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, kbd::Kbd, label::Label, v_flex};
 use std::mem::take;
@@ -892,6 +893,7 @@ impl Render for ZedisCommandPalette {
             // Wheel events stay on the palette instead of scrolling the page.
             .occlude()
             .track_focus(&self.focus_handle)
+            .focus_trap("command-palette-focus-trap", &self.focus_handle)
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _window, cx| {

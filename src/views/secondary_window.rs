@@ -17,7 +17,7 @@ use crate::helpers::{MemuAction, with_app_identity};
 use gpui::WindowBounds;
 use gpui::{
     AnyWindowHandle, App, AppContext, DisplayId, Entity, FocusHandle, Focusable, Global, KeyDownEvent, Pixels,
-    SharedString, Window, WindowOptions, div, prelude::*, px,
+    SharedString, Window, WindowOptions, prelude::*, px,
 };
 use gpui_kit::component::{ActiveTheme, Root, StyledExt, h_flex, label::Label, v_flex};
 use std::{any::TypeId, collections::HashMap, rc::Rc};
@@ -167,7 +167,7 @@ impl<V: Render + 'static> Render for SecondaryWindow<V> {
                 _ => cx.propagate(),
             }))
             .children(title_strip)
-            .child(div().flex_1().min_h_0().w_full().child(self.content.clone()))
+            .child(v_flex().flex_1().min_h_0().w_full().child(self.content.clone()))
     }
 }
 
@@ -227,7 +227,7 @@ pub fn open_secondary_window<V, F>(
 mod tests {
     use super::*;
     use crate::test_support::init_ui;
-    use gpui::{TestAppContext, size};
+    use gpui::{TestAppContext, div, size};
     use gpui_kit::test::TestWindowExt;
     use std::cell::Cell;
 

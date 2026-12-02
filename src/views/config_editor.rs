@@ -29,16 +29,19 @@ use crate::{
     },
     views::{CopyDialogPurpose, ZedisCopyKeyDialog, config_doc::load_config_docs, confirm_dangerous_command},
 };
-use gpui::{App, Entity, FocusHandle, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui::{App, Entity, FocusHandle, Hsla, SharedString, Subscription, Task, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Icon, Sizable, WindowExt,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
+    diff::{Diff, DiffFile, DiffHunkSeparator, DiffInlineUnit, DiffMode, DiffState},
+    empty::{Empty, EmptyHeader, EmptyMedia, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
     notification::Notification,
+    separator::Separator,
     spinner::Spinner,
     tag::Tag,
     tooltip::Tooltip,
@@ -53,13 +56,44 @@ use zedis_ui::{ZedisDialog, ZedisSelect, ZedisSelectEvent, help_popover, panel_h
 type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// A computed `CONFIG GET *` diff between the active server and another:
-/// only the parameters whose values differ, plus the two column labels.
+/// only the parameters whose values differ, plus the two column labels and
+/// virtualized split diff state.
 struct ConfigDiff {
     local_label: SharedString,
     other_label: SharedString,
     /// `(parameter, local value, other value)`; a value absent on one side is
     /// an empty string.
     rows: Vec<(SharedString, SharedString, SharedString)>,
+    state: Entity<DiffState>,
+}
+
+fn build_config_diff_files(rows: &[(SharedString, SharedString, SharedString)], filter: &str) -> Vec<DiffFile> {
+    let filter_lower = filter.to_lowercase();
+    let filtered: Vec<&(SharedString, SharedString, SharedString)> = rows
+        .iter()
+        .filter(|(k, _, _)| filter_lower.is_empty() || k.to_lowercase().contains(&filter_lower))
+        .collect();
+    if filtered.is_empty() {
+        return Vec::new();
+    }
+    let clean = |s: &str| s.replace(['\r', '\n'], " ");
+    let n = filtered.len();
+    let mut patch = format!("--- a/config\n+++ b/config\n@@ -1,{n} +1,{n} @@\n");
+    for (k, lv, _) in &filtered {
+        patch.push('-');
+        patch.push_str(k.as_ref());
+        patch.push_str(" = ");
+        patch.push_str(&clean(lv.as_ref()));
+        patch.push('\n');
+    }
+    for (k, _, ov) in &filtered {
+        patch.push('+');
+        patch.push_str(k.as_ref());
+        patch.push_str(" = ");
+        patch.push_str(&clean(ov.as_ref()));
+        patch.push('\n');
+    }
+    DiffFile::parse(&patch).unwrap_or_default()
 }
 
 /// Editing control inferred for a config value. A curated catalog of known
@@ -433,6 +467,13 @@ impl ZedisConfigEditor {
         subscriptions.push(cx.subscribe(&filter_state, |this, state, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.filter = state.read(cx).value().to_string();
+                let filter = this.filter.clone();
+                if let Some(diff) = &this.diff {
+                    let files = build_config_diff_files(&diff.rows, &filter);
+                    diff.state.update(cx, |diff_state, cx| {
+                        diff_state.set_files(files, cx);
+                    });
+                }
                 cx.notify();
             }
         }));
@@ -770,10 +811,18 @@ impl ZedisConfigEditor {
                                 rows.push((key.into(), lv.into(), ov.into()));
                             }
                         }
+                        let files = build_config_diff_files(&rows, &this.filter);
+                        let state = cx.new(|cx| {
+                            DiffState::new(files, cx)
+                                .with_mode(DiffMode::Split)
+                                .with_context_lines(None)
+                                .with_inline_unit(Some(DiffInlineUnit::Word))
+                        });
                         this.diff = Some(ConfigDiff {
                             local_label,
                             other_label,
                             rows,
+                            state,
                         });
                         cx.notify();
                     }
@@ -1138,7 +1187,9 @@ const CONFIG_NAME_WIDTH: f32 = 230.;
 
 #[cfg(test)]
 mod tests {
-    use super::{ConfigKind, GroupedConfigs, config_enum_options, config_group_index, config_kind};
+    use super::{
+        ConfigKind, GroupedConfigs, build_config_diff_files, config_enum_options, config_group_index, config_kind,
+    };
     use gpui::SharedString;
     use std::collections::HashMap;
 
@@ -1247,5 +1298,25 @@ mod tests {
         assert_eq!(with_lrm.len(), 10);
         assert!(with_lrm.starts_with(stable), "the stable eight stay a prefix");
         assert!(with_lrm.ends_with(&["allkeys-lrm", "volatile-lrm"]));
+    }
+
+    #[test]
+    fn build_config_diff_files_filters_and_aligns_rows() {
+        let rows = vec![
+            ("maxmemory".into(), "0".into(), "1024".into()),
+            ("timeout".into(), "0".into(), "300".into()),
+            ("save".into(), "3600\n1".into(), "".into()),
+        ];
+
+        assert!(build_config_diff_files(&rows, "missing").is_empty());
+
+        let one = build_config_diff_files(&rows, "max");
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0].deletions(), one[0].additions()), (1, 1));
+
+        let all = build_config_diff_files(&rows, "");
+        assert_eq!(all.len(), 1);
+        assert_eq!((all[0].deletions(), all[0].additions()), (3, 3));
+        assert!(all[0].source_lines().any(|(_, text)| text.as_ref() == "save = 3600 1"));
     }
 }

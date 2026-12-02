@@ -1519,7 +1519,6 @@ runtime_only_hint = "Только во время работы: у этого с
 compare_title = "Сравнить конфигурацию"
 compare_failed = "Ошибка сравнения"
 no_diff = "Нет различий"
-param = "Параметр"
 exit_diff = "Выйти из сравнения"
 group_memory = "Память и вытеснение"
 group_rdb = "Персистентность RDB-снимков"

@@ -31,12 +31,13 @@ use crate::states::{
     back_to_editor_tooltip, dialog_button_props, escalate_dangerous_body, i18n_common, i18n_persistence,
 };
 use crate::views::unavailable_chip;
-use gpui::{Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui::{Entity, SharedString, Subscription, Task, Window, div, prelude::*, px, rems};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
     alert::Alert,
     button::{Button, ButtonVariants},
+    description_list::DescriptionList,
     h_flex,
     label::Label,
     notification::Notification,
@@ -618,62 +619,57 @@ impl ZedisPersistence {
                             }),
                     ),
             )
-            .child(
+            .child({
+                let mono = get_mono_font_family();
                 v_flex()
                     .border_1()
                     .border_color(theme.border)
                     .rounded(theme.radius_lg)
                     .p_3()
-                    .gap_1()
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
+                        DescriptionList::horizontal()
+                            .columns(1)
+                            .bordered(false)
+                            .small()
+                            .label_width(rems(5.5))
+                            .item(
                                 Label::new(i18n_persistence(cx, "policy_save"))
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .w(px(80.)),
-                            )
-                            .child(
+                                    .into_any_element(),
                                 Label::new(save_display)
                                     .text_xs()
-                                    .font_family(get_mono_font_family())
-                                    .text_color(theme.foreground),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
+                                    .font_family(mono.clone())
+                                    .text_color(theme.foreground)
+                                    .into_any_element(),
+                                1,
+                            )
+                            .item(
                                 Label::new(i18n_persistence(cx, "policy_aof"))
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .w(px(80.)),
-                            )
-                            .child(
+                                    .into_any_element(),
                                 Label::new(aof_line)
                                     .text_xs()
-                                    .font_family(get_mono_font_family())
-                                    .text_color(theme.foreground),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
+                                    .font_family(mono.clone())
+                                    .text_color(theme.foreground)
+                                    .into_any_element(),
+                                1,
+                            )
+                            .item(
                                 Label::new(i18n_persistence(cx, "policy_path"))
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .w(px(80.)),
-                            )
-                            .child(
+                                    .into_any_element(),
                                 Label::new(path_display)
                                     .text_xs()
-                                    .font_family(get_mono_font_family())
-                                    .text_color(theme.foreground),
+                                    .font_family(mono)
+                                    .text_color(theme.foreground)
+                                    .into_any_element(),
+                                1,
                             ),
-                    ),
-            )
+                    )
+            })
             .into_any_element()
     }
 

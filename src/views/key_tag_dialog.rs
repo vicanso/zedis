@@ -34,11 +34,13 @@
 //! existing note** and only rewrites the tag field.
 
 use crate::db::{KeyMetadata, TagColor, get_key_metadata_manager};
-use crate::helpers::theme_color_for_tag;
+use crate::helpers::{contrast_ratio, theme_color_for_tag};
 use crate::states::{ZedisGlobalStore, dialog_button_props, i18n_common, i18n_key_tag};
-use gpui::{Entity, SharedString, Window, div, prelude::*, px};
+use gpui::{Entity, SharedString, Window, prelude::*, px};
+use gpui_kit::assets::IconName;
+use gpui_kit::base::Button as BaseButton;
 use gpui_kit::component::{
-    ActiveTheme, Selectable, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Icon, Selectable, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Textarea, TextareaState},
@@ -131,10 +133,6 @@ impl ZedisKeyTagDialog {
     }
 
     fn render_swatch_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let muted_border = theme.border;
-        let active_border = theme.foreground;
-
         let mut row = h_flex().gap_2().flex_wrap().items_center();
 
         // "None" pill — visually distinct so users have a clear way to
@@ -148,29 +146,9 @@ impl ZedisKeyTagDialog {
         row = row.child(none_btn.on_click(cx.listener(|this, _, _w, cx| this.set_tag(None, cx))));
 
         for (i, color) in TagColor::ALL.iter().copied().enumerate() {
-            let fill = theme_color_for_tag(color, cx);
-            let active = self.selected_tag == Some(color);
-            let border = if active { active_border } else { muted_border };
-            // Pre-resolve the tooltip string from the current locale so
-            // the closure can hand it to gpui's Tooltip builder without
-            // re-entering the i18n machinery on every hover frame.
-            let tooltip_text = i18n_key_tag(cx, color_label_key(color));
-            // Render as a fixed-size circle filled with the tag colour.
-            // Click is on a wrapping interactive div so the visual stays
-            // a pure circle (no button chrome cluttering the row).
-            let swatch_id = ("ktd-swatch", i as u32);
-            row = row.child(
-                div()
-                    .id(swatch_id)
-                    .w(px(22.))
-                    .h(px(22.))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(border)
-                    .bg(fill)
-                    .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
-                    .on_click(cx.listener(move |this, _, _w, cx| this.set_tag(Some(color), cx))),
-            );
+            let swatch = build_swatch_button(("ktd-swatch", i as u32), color, self.selected_tag, cx)
+                .on_click(cx.listener(move |this, _, _w, cx| this.set_tag(Some(color), cx)));
+            row = row.child(swatch);
         }
         row
     }
@@ -203,6 +181,37 @@ impl Render for ZedisKeyTagDialog {
 }
 
 /// i18n key suffix per colour — matches the `[key_tag]` section.
+fn build_swatch_button(
+    swatch_id: (&'static str, u32),
+    color: TagColor,
+    selected: Option<TagColor>,
+    cx: &gpui::App,
+) -> BaseButton {
+    let theme = cx.theme();
+    let fill = theme_color_for_tag(color, cx);
+    let active = selected == Some(color);
+    let border = if active { theme.foreground } else { theme.border };
+    let tooltip_text = i18n_key_tag(cx, color_label_key(color));
+    let check_color = if contrast_ratio(theme.foreground, fill) >= contrast_ratio(theme.background, fill) {
+        theme.foreground
+    } else {
+        theme.background
+    };
+    BaseButton::new(swatch_id)
+        .selected(active)
+        .accessibility_label(tooltip_text.clone())
+        .w(px(22.))
+        .h(px(22.))
+        .rounded_full()
+        .border_2()
+        .border_color(border)
+        .bg(fill)
+        .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+        .when(active, |this| {
+            this.child(Icon::new(IconName::Check).xsmall().text_color(check_color))
+        })
+}
+
 fn color_label_key(color: TagColor) -> &'static str {
     match color {
         TagColor::Red => "color_red",
@@ -352,10 +361,7 @@ impl ZedisBatchKeyTagDialog {
     }
 
     fn render_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let muted_border = theme.border;
-        let active_border = theme.foreground;
-        let muted_fg = theme.muted_foreground;
+        let muted_fg = cx.theme().muted_foreground;
 
         let mut row = h_flex().gap_2().flex_wrap().items_center();
         let none_active = self.selected_tag.is_none();
@@ -367,23 +373,9 @@ impl ZedisBatchKeyTagDialog {
         row = row.child(none_btn.on_click(cx.listener(|this, _, _w, cx| this.set_tag(None, cx))));
 
         for (i, color) in TagColor::ALL.iter().copied().enumerate() {
-            let fill = theme_color_for_tag(color, cx);
-            let active = self.selected_tag == Some(color);
-            let border = if active { active_border } else { muted_border };
-            let tooltip_text = i18n_key_tag(cx, color_label_key(color));
-            let swatch_id = ("bktd-swatch", i as u32);
-            row = row.child(
-                div()
-                    .id(swatch_id)
-                    .w(px(22.))
-                    .h(px(22.))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(border)
-                    .bg(fill)
-                    .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
-                    .on_click(cx.listener(move |this, _, _w, cx| this.set_tag(Some(color), cx))),
-            );
+            let swatch = build_swatch_button(("bktd-swatch", i as u32), color, self.selected_tag, cx)
+                .on_click(cx.listener(move |this, _, _w, cx| this.set_tag(Some(color), cx)));
+            row = row.child(swatch);
         }
 
         v_flex()

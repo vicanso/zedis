@@ -155,15 +155,12 @@ impl ZedisSlowlogEditor {
                 CommandLogKind::LargeRequest => "log_kind_large_request",
                 CommandLogKind::LargeReply => "log_kind_large_reply",
             };
-            let mut button = Button::new(SharedString::from(format!("perf-log-kind-{}", kind.name())))
+            let button = Button::new(SharedString::from(format!("perf-log-kind-{}", kind.name())))
                 .xsmall()
+                .outline()
+                .selected(self.log_kind == kind)
                 .label(i18n_slowlog_editor(cx, label_key))
                 .tooltip(tooltip.clone());
-            button = if self.log_kind == kind {
-                button.primary()
-            } else {
-                button.outline()
-            };
             group = group.child(button.on_click(cx.listener(move |this, _, window, cx| {
                 this.set_log_kind(kind, window, cx);
             })));

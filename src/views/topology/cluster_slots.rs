@@ -477,7 +477,7 @@ impl ZedisTopology {
             .border_color(border)
             .overflow_hidden();
 
-        for (i, (width, color_idx, _label)) in segments.into_iter().enumerate() {
+        for (i, (width, color_idx, label)) in segments.into_iter().enumerate() {
             if width == 0 {
                 continue;
             }
@@ -491,7 +491,8 @@ impl ZedisTopology {
                     .id(SharedString::from(format!("slot-seg-{i}")))
                     .h_full()
                     .flex_grow(width as f32)
-                    .bg(bg),
+                    .bg(bg)
+                    .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx)),
             );
         }
 

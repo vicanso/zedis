@@ -808,7 +808,7 @@ impl ZedisProtoEditor {
             .child(
                 h_flex().w_full().justify_end().p_2().child(
                     Button::new("add-proto-bottom-btn")
-                        .primary()
+                        .outline()
                         .icon(IconName::FilePlusCorner)
                         .label(i18n_proto_editor(cx, "add"))
                         .on_click(cx.listener(|this, _, window, cx| {

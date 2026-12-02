@@ -1518,7 +1518,6 @@ runtime_only_hint = "仅运行时生效 —— 本服务器未使用配置文件
 compare_title = "对比配置"
 compare_failed = "对比失败"
 no_diff = "无差异"
-param = "参数"
 exit_diff = "退出对比"
 group_memory = "内存与淘汰"
 group_rdb = "RDB 快照持久化"

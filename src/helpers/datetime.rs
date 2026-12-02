@@ -247,16 +247,6 @@ pub fn picker_before_matcher(before: Date) -> Matcher {
     Matcher::interval(Some(before), None)
 }
 
-/// A typed time of day: `HH:MM` or `HH:MM:SS`, 24-hour. Deliberately not
-/// forgiving about 12-hour input — "7:30" with no meridiem would be a
-/// twelve-hour guess on a field that sets when a key dies.
-pub fn parse_clock_input(input: &str) -> Option<Time> {
-    let input = input.trim();
-    Time::strptime("%H:%M:%S", input)
-        .or_else(|_| Time::strptime("%H:%M", input))
-        .ok()
-}
-
 /// Time of day (`HH:MM:SS`, optionally with milliseconds) in the
 /// configured zone, for the live panels' clock columns.
 pub fn format_clock(ts: Timestamp, millis: bool) -> String {
@@ -369,18 +359,6 @@ mod tests {
             .offset()
             .seconds() as i64;
         assert_eq!(local, 1_772_636_767 - offset);
-    }
-
-    #[test]
-    fn clock_input_takes_hh_mm_and_hh_mm_ss_only() {
-        assert_eq!(parse_clock_input("14:30"), Some(jiff::civil::time(14, 30, 0, 0)));
-        assert_eq!(parse_clock_input("  14:30:05 "), Some(jiff::civil::time(14, 30, 5, 0)));
-        assert_eq!(parse_clock_input("00:00"), Some(jiff::civil::time(0, 0, 0, 0)));
-        // No meridiem guessing, no bare hours, no nonsense.
-        assert_eq!(parse_clock_input("2:30 PM"), None);
-        assert_eq!(parse_clock_input("14"), None);
-        assert_eq!(parse_clock_input("25:00"), None);
-        assert_eq!(parse_clock_input(""), None);
     }
 
     #[test]

@@ -117,7 +117,7 @@ impl ZedisServers {
                         actions
                             .child(
                                 Button::new(SERVERS_TOOLBAR_ADD_ID)
-                                    .primary()
+                                    .outline()
                                     .small()
                                     .icon(IconName::Plus)
                                     .label(i18n_servers(cx, "toolbar_new"))

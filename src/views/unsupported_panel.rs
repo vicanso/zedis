@@ -25,7 +25,7 @@ use gpui::{Context, Entity, IntoElement, ParentElement, Render, SharedString, St
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Icon, StyledExt,
-    button::{Button, ButtonVariants},
+    button::Button,
     empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     h_flex,
     label::Label,
@@ -129,7 +129,7 @@ impl Render for ZedisUnsupportedPanel {
                         )
                         .child(
                             Button::new("unsupported-panel-back")
-                                .primary()
+                                .outline()
                                 .label(i18n_common(cx, "back_to_editor"))
                                 .on_click(|_, _window, cx| {
                                     cx.global::<ZedisGlobalStore>()

@@ -664,6 +664,7 @@ impl ZedisMultiSearch {
         // a valid id tuple, and exact/scan lists must not share the same id.
         let list_id: SharedString = format!("multi-search-{section_id}").into();
         let row_prefix: SharedString = format!("multi-search-row-{section_id}").into();
+        let copy_tooltip = i18n_common(cx, "copy");
         let list = uniform_list(list_id, hits.len(), move |range, _window, _cx| {
             let mut out = Vec::with_capacity(range.len());
             for ix in range {
@@ -674,6 +675,7 @@ impl ZedisMultiSearch {
                 let row_id: SharedString = format!("{row_prefix}-{ix}").into();
                 let copy_group: SharedString = format!("{row_prefix}-copy-{ix}").into();
                 let copy_key = row.key.clone();
+                let copy_tip = copy_tooltip.clone();
                 // 2nd, 4th, … within this section (same leaf banding as key tree).
                 let is_stripe = ix % 2 == 1;
                 out.push(
@@ -715,6 +717,7 @@ impl ZedisMultiSearch {
                                         .ghost()
                                         .xsmall()
                                         .icon(IconName::Copy)
+                                        .tooltip(copy_tip)
                                         .on_click(move |_, window, cx: &mut gpui::App| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(copy_key.to_string()));
                                             window.push_notification(

@@ -1519,7 +1519,6 @@ runtime_only_hint = "Solo en ejecución: este servidor no usa archivo de configu
 compare_title = "Comparar configuración"
 compare_failed = "Error al comparar"
 no_diff = "Sin diferencias"
-param = "Parámetro"
 exit_diff = "Salir de comparación"
 group_memory = "Memoria y desalojo"
 group_rdb = "Persistencia de snapshot RDB"

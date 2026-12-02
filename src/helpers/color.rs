@@ -147,9 +147,8 @@ pub fn topology_heat_color(ratio: f32) -> Hsla {
     }
 }
 
-/// WCAG 2.x contrast ratio of two opaque colors — what the tests that hold
-/// a text color to 4.5:1 on its ground measure with.
-#[cfg(test)]
+/// WCAG 2.x contrast ratio of two opaque colors — used to choose high-contrast
+/// foreground ink on dynamic swatches and to verify AA 4.5:1 in tests.
 pub fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
     let luminance = |color: Hsla| {
         let gpui::Rgba { r, g, b, .. } = gpui::Rgba::from(color);

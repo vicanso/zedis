@@ -1519,7 +1519,6 @@ runtime_only_hint = "Runtime only — this server has no config file, so changes
 compare_title = "Compare config"
 compare_failed = "Compare failed"
 no_diff = "No differences"
-param = "Parameter"
 exit_diff = "Exit diff"
 group_memory = "Memory & eviction"
 group_rdb = "RDB snapshot persistence"

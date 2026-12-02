@@ -27,10 +27,16 @@
 use crate::connection::{CommandStatus, ServerCommand};
 use crate::helpers::get_mono_font_family;
 use crate::states::{ZedisGlobalStore, ZedisServerState, i18n_common, i18n_features};
-use gpui::{App, Entity, SharedString, Window, div, prelude::*, px};
+use gpui::{App, Entity, SharedString, Window, div, prelude::*, px, rems};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Icon, WindowExt, button::Button, h_flex, label::Label, scroll::ScrollableElement, v_flex,
+    ActiveTheme, Icon, Sizable, WindowExt,
+    button::Button,
+    description_list::{DescriptionItem, DescriptionList},
+    h_flex,
+    label::Label,
+    scroll::ScrollableElement,
+    v_flex,
 };
 use rust_i18n::t;
 use zedis_ui::ZedisDialog;
@@ -101,37 +107,42 @@ pub fn open_features_dialog(server_state: Entity<ZedisServerState>, window: &mut
                 .child(
                     // A definite height, not `max_h`: `Scrollable` + `max_h`
                     // clips instead of scrolling (see CLAUDE.md).
-                    v_flex()
-                        .h(px(320.))
-                        .overflow_y_scrollbar()
-                        .children(rows.iter().enumerate().map(|(ix, (command, reason, status))| {
-                            let slot = div().w(px(18.)).flex_none().flex().justify_center();
-                            let slot = match status {
-                                CommandStatus::Available => {
-                                    slot.text_color(green).child(Icon::new(IconName::Check).text_xs())
-                                }
-                                CommandStatus::Missing => {
-                                    slot.text_color(red).child(Icon::new(IconName::CircleX).text_xs())
-                                }
-                                CommandStatus::Denied => slot
-                                    .text_color(yellow)
-                                    .child(Icon::new(IconName::TriangleAlert).text_xs()),
-                                CommandStatus::Unknown => slot.text_color(muted).child("○"),
-                            };
-                            h_flex()
-                                .id(("feature-row", ix))
-                                .items_center()
-                                .gap_2()
-                                .py_0p5()
-                                .child(slot)
-                                .child(
-                                    Label::new(command.clone())
-                                        .text_sm()
-                                        .font_family(mono.clone())
-                                        .w(px(170.)),
+                    v_flex().h(px(320.)).overflow_y_scrollbar().child(
+                        DescriptionList::horizontal()
+                            .columns(1)
+                            .bordered(false)
+                            .small()
+                            .label_width(rems(14.))
+                            .children(rows.iter().map(|(command, reason, status)| {
+                                let slot = div().w(rems(1.25)).flex_none().flex().justify_center();
+                                let slot = match status {
+                                    CommandStatus::Available => {
+                                        slot.text_color(green).child(Icon::new(IconName::Check).text_xs())
+                                    }
+                                    CommandStatus::Missing => {
+                                        slot.text_color(red).child(Icon::new(IconName::CircleX).text_xs())
+                                    }
+                                    CommandStatus::Denied => slot
+                                        .text_color(yellow)
+                                        .child(Icon::new(IconName::TriangleAlert).text_xs()),
+                                    CommandStatus::Unknown => slot.text_color(muted).child("○"),
+                                };
+                                DescriptionItem::new(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(slot)
+                                        .child(Label::new(command.clone()).text_sm().font_family(mono.clone()))
+                                        .into_any_element(),
                                 )
-                                .child(Label::new(reason.clone()).text_xs().text_color(muted))
-                        })),
+                                .value(
+                                    Label::new(reason.clone())
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .into_any_element(),
+                                )
+                            })),
+                    ),
                 )
         })
         .footer_child(move || {

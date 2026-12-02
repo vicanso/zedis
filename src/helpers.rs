@@ -55,7 +55,6 @@ pub use action::*;
 pub use ai::{AiEndpoint, analyze_report, suggest_command};
 pub use app_identity::with_app_identity;
 pub use build_variant::BuildVariant;
-#[cfg(test)]
 pub use color::contrast_ratio;
 pub use color::{
     canvas_surface_background, card_background, geo_node_colors, healthy_color, hex_address_color,

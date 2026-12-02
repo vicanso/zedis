@@ -20,7 +20,7 @@
 //! type it.
 //!
 //! `DatePicker` is date-only, so the instant is composed here from a picked
-//! calendar date plus a typed `HH:MM[:SS]`, both read in the Settings time
+//! calendar date plus a `TimeField` (`HH:MM:SS`), both read in the Settings time
 //! zone like every other timestamp in the app. The preview line resolves
 //! them the same way the OK button will, so what the dialog says is what
 //! the server gets — including the refusal to accept an instant that has
@@ -28,20 +28,14 @@
 //! that belongs to the delete button, not to a mistyped hour.
 
 use crate::helpers::{
-    format_duration_units, format_unix_secs, from_picker_date, parse_clock_input, picker_before_matcher,
-    to_picker_date, unix_secs_from_parts, unix_secs_to_parts, unix_ts,
+    format_duration_units, format_unix_secs, from_picker_date, picker_before_matcher, to_picker_date,
+    unix_secs_from_parts, unix_secs_to_parts, unix_ts,
 };
 use crate::states::{ZedisGlobalStore, i18n_editor, i18n_expire_at};
-use gpui::{Entity, SharedString, Window, prelude::*, px};
+use gpui::{Entity, SharedString, Subscription, Window, prelude::*, px};
 use gpui_kit::component::date_picker::{DatePicker, DatePickerState};
-use gpui_kit::component::{
-    ActiveTheme, Sizable,
-    button::Button,
-    h_flex,
-    input::{Input, InputState},
-    label::Label,
-    v_flex,
-};
+use gpui_kit::component::time_field::{HourCycle, TimeField, TimeFieldEvent, TimeFieldState, TimePrecision};
+use gpui_kit::component::{ActiveTheme, Sizable, button::Button, h_flex, label::Label, v_flex};
 use jiff::{
     SignedDuration, Timestamp,
     civil::{Date, Time},
@@ -89,7 +83,8 @@ const PRESETS: &[ExpirePreset] = &[
 
 pub struct ZedisExpireAtDialog {
     date_state: Entity<DatePickerState>,
-    time_state: Entity<InputState>,
+    time_state: Entity<TimeFieldState>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl ZedisExpireAtDialog {
@@ -114,11 +109,22 @@ impl ZedisExpireAtDialog {
             state
         });
         let time_state = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("14:30:00")
-                .default_value(time.strftime("%H:%M:%S").to_string())
+            let mut state = TimeFieldState::new(window, cx)
+                .precision(TimePrecision::Second)
+                .hour_cycle(HourCycle::H23);
+            state.set_time(time, window, cx);
+            state
         });
-        Self { date_state, time_state }
+        let subscriptions = vec![
+            cx.subscribe_in(&time_state, window, |_this, _, _: &TimeFieldEvent, _, cx| {
+                cx.notify();
+            }),
+        ];
+        Self {
+            date_state,
+            time_state,
+            _subscriptions: subscriptions,
+        }
     }
 
     /// The picked date, if the calendar has one.
@@ -126,11 +132,11 @@ impl ZedisExpireAtDialog {
         from_picker_date(self.date_state.read(cx).date())
     }
 
-    /// The composed instant, or `None` when the date is missing, the clock
-    /// field does not parse, or the zone has no such wall-clock moment.
+    /// The composed instant, or `None` when the date is missing or the zone has
+    /// no such wall-clock moment.
     pub fn expire_at(&self, cx: &gpui::App) -> Option<i64> {
         let date = self.date(cx)?;
-        let time = parse_clock_input(&self.time_state.read(cx).value())?;
+        let time = self.time_state.read(cx).time();
         unix_secs_from_parts(date, time)
     }
 
@@ -154,7 +160,7 @@ impl ZedisExpireAtDialog {
         self.date_state
             .update(cx, |state, cx| state.set_date(to_picker_date(date), window, cx));
         self.time_state.update(cx, |state, cx| {
-            state.set_value(time.strftime("%H:%M:%S").to_string(), window, cx);
+            state.set_time(time, window, cx);
         });
         cx.notify();
     }
@@ -164,9 +170,11 @@ impl Render for ZedisExpireAtDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let now = unix_ts();
+        let expire_at = self.expire_at(cx);
+        let in_past = matches!(expire_at, Some(at) if at <= now);
         // The preview resolves exactly what OK will send, so a form that
         // reads fine here can never surprise on submit.
-        let (preview, preview_color) = match self.expire_at(cx) {
+        let (preview, preview_color) = match expire_at {
             None => (i18n_expire_at(cx, "invalid"), cx.theme().danger),
             Some(at) if at <= now => (i18n_expire_at(cx, "in_past"), cx.theme().danger),
             Some(at) => {
@@ -213,10 +221,7 @@ impl Render for ZedisExpireAtDialog {
                         v_flex()
                             .gap_1()
                             .child(Label::new(i18n_expire_at(cx, "time")).text_xs().text_color(muted))
-                            // Height pinned: an Input paints `size_full` and
-                            // its state carries `flex_1`, which inflates in a
-                            // column that has room to give.
-                            .child(Input::new(&self.time_state).small().w(px(120.)).h(px(32.))),
+                            .child(TimeField::new(&self.time_state).small().invalid(in_past)),
                     ),
             )
             .child(presets)

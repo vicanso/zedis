@@ -148,7 +148,7 @@ impl ZedisEditor {
                     cx.new(|cx| ZedisBytesEditor::new(self.server_state.clone(), window, cx))
                 })
                 .clone();
-            card = card.child(div().flex_1().min_h_0().w_full().child(editor));
+            card = card.child(v_flex().flex_1().min_h_0().w_full().child(editor));
         } else if let Some(text) = why_not {
             card = card.child(Label::new(text).text_sm().text_color(muted));
         }
@@ -1121,7 +1121,7 @@ impl Render for ZedisEditor {
             // internally — e.g. the side-by-side diff view's panes — have a
             // definite parent height to shrink against. Without this the diff
             // panes grow to their content height and never show a scrollbar.
-            .child(div().flex_1().min_h_0().child(self.render_editor(window, cx)))
+            .child(v_flex().flex_1().min_h_0().child(self.render_editor(window, cx)))
             .on_action(cx.listener(move |this, event: &KeyOpAction, window, cx| {
                 let Some(key) = this.server_state.read(cx).key() else {
                     return;

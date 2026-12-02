@@ -22,6 +22,7 @@ use crate::helpers::{fuzzy_score, get_mono_font_family, overlay_backdrop_color};
 use crate::states::{Route, ServerView, ZedisGlobalStore, ZedisServerState, i18n_recent_keys_palette};
 use crate::views::placeholders::Placeholders;
 use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Window, div, prelude::*, px};
+use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, label::Label, v_flex};
 use std::mem::take;
@@ -282,6 +283,7 @@ impl Render for ZedisRecentKeysPalette {
             // Wheel events stay on the palette instead of scrolling the page.
             .occlude()
             .track_focus(&self.focus_handle)
+            .focus_trap("recent-keys-palette-focus-trap", &self.focus_handle)
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _window, cx| {

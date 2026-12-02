@@ -1519,7 +1519,6 @@ runtime_only_hint = "Apenas em execução — este servidor não usa arquivo de 
 compare_title = "Comparar configuração"
 compare_failed = "Falha na comparação"
 no_diff = "Sem diferenças"
-param = "Parâmetro"
 exit_diff = "Sair da comparação"
 group_memory = "Memória e remoção"
 group_rdb = "Persistência de snapshot RDB"

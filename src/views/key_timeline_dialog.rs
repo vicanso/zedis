@@ -32,14 +32,17 @@ use crate::db::{KeyTimelineManager, StoredKeyTimelineSnapshot};
 use crate::error::Error;
 use crate::helpers::{
     DiffOp, channel, get_mono_font_family, line_diff, now_clock, pacing::KEY_TIMELINE_POLL_INTERVAL, saves_files,
+    whole_patch,
 };
 use crate::states::{ZedisGlobalStore, ZedisServerState, dialog_button_props, i18n_common, i18n_editor, i18n_monitor};
 use crate::views::export_to_file;
 use gpui::{App, ClipboardItem, Entity, Hsla, SharedString, Subscription, Task, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::Button as BaseButton;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable, WindowExt,
     button::Button,
+    diff::{Diff, DiffFile, DiffHunkSeparator, DiffInlineUnit, DiffMode, DiffState},
     h_flex,
     input::{Editor, EditorState, InputEvent},
     label::Label,
@@ -208,6 +211,8 @@ pub struct ZedisKeyTimelineDialog {
     raw_editor: Option<Entity<EditorState>>,
     raw_editor_text: SharedString,
     raw_editor_reverting: bool,
+    diff_state: Option<Entity<DiffState>>,
+    diff_pair_ids: Option<(usize, usize)>,
     _subscriptions: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
 }
@@ -353,6 +358,8 @@ impl ZedisKeyTimelineDialog {
             raw_editor: None,
             raw_editor_text: SharedString::default(),
             raw_editor_reverting: false,
+            diff_state: None,
+            diff_pair_ids: None,
             _subscriptions: Vec::new(),
             _tasks: Vec::new(),
         };
@@ -582,6 +589,8 @@ impl ZedisKeyTimelineDialog {
         self.snapshots.clear();
         self.selected_id = None;
         self.next_id = 1;
+        self.diff_pair_ids = None;
+        self.diff_state = None;
         let _ = KeyTimelineManager::clear_snapshots(&self.server_id, self.db, self.key.as_ref());
     }
 
@@ -645,6 +654,11 @@ impl ZedisKeyTimelineDialog {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
+        let primary = theme.primary;
+        let hover_bg = theme.list_hover;
+        let active_bg = theme.list_active;
+        let base_bg = theme.background;
+        let radius = theme.radius;
         let selected_id = self.selected_id.or_else(|| self.snapshots.front().map(|s| s.id));
         let mono = get_mono_font_family();
 
@@ -655,28 +669,27 @@ impl ZedisKeyTimelineDialog {
                 let id = snap.id;
                 let is_selected = Some(id) == selected_id;
                 let event_color = self.event_color(&snap.event, cx);
-                let row_bg = if is_selected {
-                    theme.list_active
-                } else {
-                    theme.background
-                };
+                let row_bg = if is_selected { active_bg } else { base_bg };
                 let meta = format!("{} · {} · {}", snap.key_type, snap.size_badge(), snap.ttl_badge());
 
-                div()
-                    .id(("timeline-snap-row", id))
+                BaseButton::new(("timeline-snap-row", id))
+                    .selected(is_selected)
                     .w_full()
+                    .justify_start()
                     .px_2p5()
                     .py_2()
-                    .rounded(theme.radius)
+                    .rounded(radius)
                     .bg(row_bg)
                     .border_1()
-                    .border_color(if is_selected { theme.primary } else { border })
+                    .border_color(if is_selected { primary } else { border })
+                    .when(!is_selected, |s| s.hover(move |s| s.bg(hover_bg)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected_id = Some(id);
                         cx.notify();
                     }))
                     .child(
                         v_flex()
+                            .w_full()
                             .gap_1()
                             .child(
                                 h_flex()
@@ -780,6 +793,48 @@ impl ZedisKeyTimelineDialog {
         editor
     }
 
+    fn ensure_diff_state(
+        &mut self,
+        pair_ids: (usize, usize),
+        key_type: &str,
+        prev_text: &str,
+        curr_text: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<DiffState>> {
+        if self.diff_pair_ids == Some(pair_ids)
+            && let Some(state) = &self.diff_state
+        {
+            return Some(state.clone());
+        }
+        let patch = whole_patch("snapshot", prev_text, curr_text);
+        let Ok(mut files) = DiffFile::parse(&patch.text) else {
+            self.diff_pair_ids = Some(pair_ids);
+            self.diff_state = None;
+            return None;
+        };
+        if key_type == "ReJSON-RL" {
+            files = files.into_iter().map(|file| file.with_language("json")).collect();
+        }
+        let state = match &self.diff_state {
+            Some(existing) => {
+                existing.update(cx, |diff_state, cx| {
+                    diff_state.set_files(files, cx);
+                });
+                existing.clone()
+            }
+            None => cx.new(|cx| {
+                DiffState::new(files, cx)
+                    .with_mode(DiffMode::Unified)
+                    .with_context_lines(Some(CONTEXT_LINES))
+                    .with_min_collapsed_lines(4)
+                    .with_inline_unit(Some(DiffInlineUnit::Word))
+            }),
+        };
+        self.diff_pair_ids = Some(pair_ids);
+        self.diff_state = Some(state.clone());
+        Some(state)
+    }
+
     fn render_detail_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
@@ -788,9 +843,6 @@ impl ZedisKeyTimelineDialog {
         let secondary = theme.secondary;
         let red = theme.red;
         let yellow = theme.yellow;
-        let green = theme.green;
-        let primary = theme.primary;
-        let foreground = theme.foreground;
         let mono = get_mono_font_family();
 
         let Some((curr, prev_opt)) = self.selected_and_previous() else {
@@ -824,6 +876,7 @@ impl ZedisKeyTimelineDialog {
         };
 
         let is_raw = curr.exists && (self.show_raw || prev_opt.is_none());
+        let mut uses_own_scroll = is_raw;
         let content_el = if !curr.exists {
             v_flex()
                 .p_3()
@@ -846,8 +899,7 @@ impl ZedisKeyTimelineDialog {
                 .font_family(mono.clone())
                 .into_any_element()
         } else if let Some(prev) = prev_opt {
-            let diff_lines = build_compact_diff(&prev.snapshot_text, &curr.snapshot_text);
-            if diff_lines.is_empty() {
+            if prev.snapshot_text == curr.snapshot_text {
                 let ttl_note = if prev.ttl_secs != curr.ttl_secs {
                     format!("TTL: {} → {}", prev.ttl_badge(), curr.ttl_badge())
                 } else {
@@ -872,24 +924,33 @@ impl ZedisKeyTimelineDialog {
                     }))
                     .into_any_element()
             } else {
-                v_flex()
-                    .p_3()
-                    .gap_0p5()
-                    .children(diff_lines.into_iter().enumerate().map(|(ix, line)| {
-                        let color = match line.kind {
-                            DiffLineKind::Added => green,
-                            DiffLineKind::Removed => red,
-                            DiffLineKind::Folded => primary,
-                            DiffLineKind::Context => foreground,
-                        };
-                        Label::new(line.text)
-                            .id(("timeline-diff-line", ix))
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(color)
-                            .into_any_element()
-                    }))
-                    .into_any_element()
+                let pair_ids = (prev.id, curr.id);
+                let key_type = curr.key_type.clone();
+                let prev_text = prev.snapshot_text.clone();
+                let curr_text = curr.snapshot_text.clone();
+                if let Some(diff_state) =
+                    self.ensure_diff_state(pair_ids, key_type.as_ref(), &prev_text, &curr_text, cx)
+                {
+                    uses_own_scroll = true;
+                    Diff::new(&diff_state)
+                        .header_visible(false)
+                        .hunk_separator(DiffHunkSeparator::LineInfo)
+                        .soft_wrap(true)
+                        .h_full()
+                        .w_full()
+                        .into_any_element()
+                } else {
+                    v_flex()
+                        .p_3()
+                        .gap_1()
+                        .child(
+                            Label::new(i18n_editor(cx, "key_timeline_no_value_diff"))
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(muted),
+                        )
+                        .into_any_element()
+                }
             }
         } else {
             div().into_any_element()
@@ -924,7 +985,7 @@ impl ZedisKeyTimelineDialog {
                     .rounded(radius)
                     .border_1()
                     .border_color(border);
-                if is_raw {
+                if uses_own_scroll {
                     frame.overflow_hidden().child(content_el).into_any_element()
                 } else {
                     frame.overflow_y_scrollbar().child(content_el).into_any_element()

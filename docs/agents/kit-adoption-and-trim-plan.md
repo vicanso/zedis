@@ -40,12 +40,12 @@ Aligned during the `/grill-with-docs` session (`2026-12-02`) to simplify Zedis's
 ### Phase 3: View Visual Primitives Migration (`src/views/`) *(Done)*
 - Replace hand-styled inline notices with `Alert`, hand-styled progress bars with `Progress`, hand-styled empty/disconnected states with `Empty`, hand-styled pills/dots with `Tag` / `Badge`, manual 1px hairlines with `Separator` / `ZedisDivider`, keycaps with `Kbd::label` / `Kbd`, destructive menu items with `PopupMenuItem::danger`, bounded popovers with `Popover::boundary`, and copyable diagnostic text with `gpui_kit::base::SelectableText`.
 
-### Phase 4: Rich Interactive Components & Interaction/A11y Polish *(Next)*
-- Migrate `expire_at_dialog.rs` time parsing -> `TimeField` (`jiff::civil`).
-- Migrate `key_timeline_dialog.rs` and `config_editor/render.rs` `ConfigDiff` -> `Diff`.
-- Migrate `persistence.rs` and `features_dialog.rs` fixed-width KV rows -> `DescriptionList`.
-- Migrate `terminal.rs` command suggestion popup -> `Input::list`.
-- Clean non-virtualized `div().on_click(...)` controls, `.primary()` overuse, bare `div().flex_1().min_h_0()` wrappers around entities, `.focus_trap(...)` on custom overlays, and refresh `docs/agents/ui-design-standards.md` §11 baseline.
+### Phase 4: Rich Interactive Components & Interaction/A11y Polish *(Done)*
+- Migrate `expire_at_dialog.rs` time parsing -> `TimeField` (`jiff::civil`), removing unused `parse_clock_input`.
+- Migrate `key_timeline_dialog.rs` snapshot diff & `config_editor/render.rs` `ConfigDiff` -> virtualized `Diff` (and `Empty` in `config_editor/render.rs`, removing orphaned `config_editor.param` key across all 8 locales).
+- Migrate `persistence.rs` policy card and `features_dialog.rs` capability rows -> `DescriptionList`.
+- Clean targeted interaction/a11y debt: `gpui_kit::base::Button` / `Button` for clickable controls (`key_timeline_dialog.rs`, `key_tag_dialog.rs`, `monitor/summary.rs`, `vector_set_editor.rs`), `.focus_trap(...)` on custom modal overlays (`command_palette.rs`, `recent_keys_palette.rs`, `shortcuts_overlay.rs`), `v_flex().flex_1().min_h_0()` wrappers, missing tooltip (`multi_search.rs`), `list_hover` hover states (`vector_set_editor.rs`, `geo_map.rs`), slot segment tooltips (`topology/cluster_slots.rs`), and `.primary()` reductions (`key_export.rs`, `slowlog_editor/commandlog.rs`, `servers/grid.rs`, `proto_editor.rs`, `script_editor.rs`, `unsupported_panel.rs`).
+- Retain `src/views/terminal.rs` inline command suggestions (documented intentional exception alongside `bytes_editor.rs` JSONPath).
 
 ---
 
@@ -60,6 +60,7 @@ Aligned during the `/grill-with-docs` session (`2026-12-02`) to simplify Zedis's
 | `ZedisKvDelegate` / `KeyTypeBadge::plain` (`src/components/`) | Keep | Virtualized collection/key-tree hot paths at 60+ FPS over millions of keys |
 | `src/root/tabs.rs` workspace tabs | Keep | `TabBar` lacks drag-to-reorder and middle-click close; add keyboard/a11y polish only |
 | `src/views/bytes_editor.rs` JSONPath bar | Keep `Editor` | Uses semantic LSP `JsonPathCompletionProvider` |
+| `src/views/terminal.rs` command suggestions | Keep inline list | Preserves shared Up/Down command history, immediate Enter execution, `Ctrl+R` reverse search, and per-row docs links |
 
 ---
 
@@ -70,4 +71,4 @@ Aligned during the `/grill-with-docs` session (`2026-12-02`) to simplify Zedis's
 | Phase 1 | Subtract Workbench, Benchmark (+ extract `MonitorReplay`), Lua Debugger; merge `ServerLoad` & `ServerInfo` into `Metrics` sub-tabs | Done |
 | Phase 2 | Retire `CustomIconName` + `ZedisHintBanner` + `CardVariant::Action`; delegate `ZedisStatChip` to `Tag` | Done |
 | Phase 3 | Migrate `src/views/` visual primitives (`Alert`, `Empty`, `Progress`, `Tag`/`Badge`, `Separator`, `Kbd`, `SelectableText`, `PopupMenuItem::danger`, `Popover::boundary`) | Done |
-| Phase 4 | Migrate rich interactive widgets (`TimeField`, `Diff`, `DescriptionList`, `Input::list`) & clean interaction/a11y debt | Pending |
+| Phase 4 | Migrate rich interactive widgets (`TimeField`, `Diff`, `DescriptionList`), overlay focus traps, & clean targeted interaction/a11y debt | Done |

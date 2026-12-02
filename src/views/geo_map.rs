@@ -1011,6 +1011,7 @@ impl ZedisGeoMap {
     fn render_side_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let list_active = cx.theme().list_active;
+        let list_hover = cx.theme().list_hover;
         let mut col = v_flex().w(px(220.)).h_full().flex_none().gap_1().child(
             Label::new(i18n_geo_map(cx, "points"))
                 .text_xs()
@@ -1043,7 +1044,7 @@ impl ZedisGeoMap {
                             .px_1()
                             .rounded_md()
                             .when(active, |s| s.bg(list_active))
-                            .hover(move |s| s.bg(list_active))
+                            .hover(move |s| s.bg(list_hover))
                             .on_mouse_move(move |_, _window, cx| {
                                 entity.update(cx, |this, cx| {
                                     if this.hovered != Some(ix) {

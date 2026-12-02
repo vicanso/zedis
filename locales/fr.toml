@@ -1520,7 +1520,6 @@ runtime_only_hint = "Exécution seulement : ce serveur n'a pas de fichier de con
 compare_title = "Comparer la configuration"
 compare_failed = "Échec de la comparaison"
 no_diff = "Aucune différence"
-param = "Paramètre"
 exit_diff = "Quitter la comparaison"
 group_memory = "Mémoire et éviction"
 group_rdb = "Persistance snapshot RDB"

@@ -1519,7 +1519,6 @@ runtime_only_hint = "Nur zur Laufzeit — dieser Server hat keine Konfigurations
 compare_title = "Konfiguration vergleichen"
 compare_failed = "Vergleich fehlgeschlagen"
 no_diff = "Keine Unterschiede"
-param = "Parameter"
 exit_diff = "Vergleich beenden"
 group_memory = "Arbeitsspeicher & Verdrängung"
 group_rdb = "RDB-Snapshot-Persistenz"
