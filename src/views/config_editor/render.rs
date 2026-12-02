@@ -69,11 +69,12 @@ impl ZedisConfigEditor {
                     .child(Label::new(desc).text_xs().text_color(muted))
                     .child(div().flex_1())
                     .child(
-                        div()
-                            .px_2()
+                        Tag::secondary()
+                            .outline()
+                            .small()
                             .rounded_full()
-                            .border_1()
-                            .border_color(border)
+                            .px_2()
+                            .py_0()
                             .child(Label::new(configs.len().to_string()).text_xs().text_color(muted)),
                     ),
             )

@@ -16,7 +16,7 @@ use super::{KvTableColumn, KvTableColumnType, select_offset};
 use crate::states::{
     DataFormat, KeyType, KvElement, RedisValue, ZedisGlobalStore, ZedisServerState, i18n_common, i18n_kv_table,
 };
-use gpui::{App, ClipboardItem, Edges, Entity, Pixels, SharedString, Window, div, prelude::*, px};
+use gpui::{App, ClipboardItem, Edges, Entity, Pixels, SharedString, Window, prelude::*, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Sizable, StyledExt, WindowExt,
@@ -27,6 +27,7 @@ use gpui_kit::component::{
     menu::{PopupMenu, PopupMenuItem},
     notification::Notification,
     table::{Column, ColumnSort, TableDelegate, TableState},
+    tag::Tag,
 };
 use rust_i18n::t;
 use std::{cell::Cell, collections::HashSet, rc::Rc, sync::Arc};
@@ -558,7 +559,6 @@ impl<T: ZedisKvFetcher + 'static> TableDelegate for ZedisKvDelegate<T> {
             .element(row_ix, self.fetcher_col(col_ix))
             .map(|element| element.format())
             .filter(|format| *format != DataFormat::Text);
-        let muted = cx.theme().muted_foreground;
         // The format name is 12px text on a tinted ground: the muted colour
         // itself was 3.7:1 there in light. The foreground at 70% is past 6:1
         // in both themes and still quieter than the value beside it.
@@ -582,12 +582,12 @@ impl<T: ZedisKvFetcher + 'static> TableDelegate for ZedisKvDelegate<T> {
             .overflow_hidden()
             .when_some(format_chip, |this, format| {
                 this.child(
-                    div()
+                    Tag::secondary()
+                        .small()
                         .flex_none()
                         .mr_1()
                         .px_1()
-                        .rounded_sm()
-                        .bg(muted.opacity(0.18))
+                        .py_0()
                         .child(Label::new(format.as_str()).text_xs().text_color(chip_text)),
                 )
             })
@@ -699,6 +699,7 @@ impl<T: ZedisKvFetcher + 'static> TableDelegate for ZedisKvDelegate<T> {
         if removable {
             menu = menu.item(
                 PopupMenuItem::new(i18n_kv_table(cx, "row_delete"))
+                    .danger()
                     .on_click(move |_, window, cx| handler(KvRowAction::Remove(row_ix), window, cx)),
             );
         }

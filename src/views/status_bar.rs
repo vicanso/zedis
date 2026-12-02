@@ -44,6 +44,7 @@ use gpui_kit::component::{
     h_flex,
     label::Label,
     menu::{DropdownMenu, PopupMenu, PopupMenuItem},
+    tag::Tag,
     tooltip::Tooltip,
 };
 use rust_i18n::t;

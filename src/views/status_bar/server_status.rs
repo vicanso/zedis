@@ -198,10 +198,11 @@ impl ZedisStatusBar {
                     .when(!tag_text.is_empty() && tag_chip.is_some(), |this| {
                         let (bg, fg) = tag_chip.unwrap_or_else(|| (gpui::black(), gpui::white()));
                         this.child(
-                            div()
+                            Tag::custom(bg, fg, bg)
+                                .small()
                                 .px_1p5()
+                                .py_0()
                                 .rounded(badge_radius)
-                                .bg(bg)
                                 .child(Label::new(tag_text).text_xs().font_semibold().text_color(fg)),
                         )
                     })
@@ -213,15 +214,19 @@ impl ZedisStatusBar {
                         this.child(
                             div()
                                 .id("zedis-status-bar-replica-badge")
-                                .px_1p5()
-                                .rounded(badge_radius)
-                                .border_1()
-                                .border_color(cx.theme().warning)
                                 .tooltip(move |window, cx| Tooltip::new(replica_tooltip.clone()).build(window, cx))
                                 .child(
-                                    Label::new(i18n_status_bar(cx, "replica_badge"))
-                                        .text_xs()
-                                        .text_color(cx.theme().warning),
+                                    Tag::warning()
+                                        .outline()
+                                        .small()
+                                        .px_1p5()
+                                        .py_0()
+                                        .rounded(badge_radius)
+                                        .child(
+                                            Label::new(i18n_status_bar(cx, "replica_badge"))
+                                                .text_xs()
+                                                .text_color(cx.theme().warning),
+                                        ),
                                 ),
                         )
                     })

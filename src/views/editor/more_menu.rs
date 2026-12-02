@@ -290,9 +290,12 @@ impl MoreActions {
             });
         }
         if delete_item {
-            menu = menu.menu_element_with_icon(IconName::CircleX, Box::new(EditorAction::Delete), move |_, cx| {
-                Label::new(i18n_editor(cx, "delete_key_tooltip"))
-            });
+            menu = menu.item(
+                PopupMenuItem::new(i18n_editor(cx, "delete_key_tooltip"))
+                    .icon(IconName::CircleX)
+                    .action(Box::new(EditorAction::Delete))
+                    .danger(),
+            );
         }
         menu
     }

@@ -49,6 +49,7 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     label::Label,
     notification::Notification,
+    tag::Tag,
     v_flex,
 };
 use tracing::info;
@@ -730,11 +731,12 @@ impl Render for ZedisVectorSetEditor {
             .gap_2()
             .child(Label::new(i18n_vector_set(cx, "title")).font_semibold())
             .child(
-                div()
-                    .px_1p5()
+                Tag::secondary()
+                    .small()
                     .rounded_full()
-                    .bg(cx.theme().muted)
-                    .child(Label::new("VSET").text_xs().text_color(muted)),
+                    .px_1p5()
+                    .py_0()
+                    .child(Label::new("VSET").text_xs().text_color(cx.theme().muted_foreground)),
             );
 
         let body = if let Some(error) = self.error.clone() {

@@ -51,7 +51,6 @@ impl ZedisTopology {
         let danger = theme.danger;
         let warning = theme.warning;
         let hover = theme.table_hover;
-        let chip_bg = theme.secondary;
         let chip_fg = theme.secondary_foreground;
         let radius = theme.radius;
         let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
@@ -62,13 +61,13 @@ impl ZedisTopology {
 
         let chip = |text: SharedString, fg: Hsla| {
             let id = SharedString::from(format!("repl-chip-{text}"));
-            div()
-                .id(id)
-                .px_1p5()
-                .py_0p5()
-                .rounded_sm()
-                .bg(chip_bg)
-                .child(Label::new(text).text_xs().text_color(fg))
+            div().id(id).child(
+                Tag::secondary()
+                    .small()
+                    .px_1p5()
+                    .py_0p5()
+                    .child(Label::new(text).text_xs().text_color(fg)),
+            )
         };
         // A node line: role glyph, address, role tag.
         let node_row = |id: &str, marker: &str, marker_color: Hsla, addr: SharedString, role: SharedString| {

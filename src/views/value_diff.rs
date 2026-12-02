@@ -57,6 +57,7 @@ use gpui_kit::component::{
     h_flex,
     label::Label,
     scroll::{Scrollbar, ScrollbarMode},
+    separator::Separator,
     v_flex,
 };
 use serde_json::Value as JsonValue;
@@ -562,7 +563,7 @@ impl ZedisValueDiff {
             .border_color(theme.border)
             .bg(theme.muted.opacity(0.3))
             .child(title("−", theme.red, self.reference_label(cx)))
-            .child(div().w(px(1.)).h_full().bg(theme.border))
+            .child(Separator::vertical())
             .child(title("+", theme.green, i18n_editor(cx, "diff_current_label")))
     }
 

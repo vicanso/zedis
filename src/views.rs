@@ -205,9 +205,9 @@ pub(crate) use zset_editor::open_zmpop_dialog;
 
 use crate::connection::{CommandStatus, ServerCommand};
 use crate::states::{ServerView, ZedisGlobalStore, ZedisServerState, i18n_features};
-use gpui::{App, Entity, InteractiveElement, IntoElement, ParentElement, SharedString, Styled};
+use gpui::{App, Entity, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, div};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme, Icon, h_flex, label::Label};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, label::Label, tag::Tag};
 use rust_i18n::t;
 
 /// The per-section "CONFIG SET unavailable — denied for this user (NOPERM)"
@@ -225,17 +225,19 @@ pub fn unavailable_chip(cx: &App, command: ServerCommand, status: CommandStatus)
     .to_string()
     .into();
     let warning = cx.theme().warning;
-    h_flex()
+    div()
         .id(SharedString::from(format!("unavailable-chip-{}", command.label())))
-        .items_center()
-        .gap_1()
-        .px_2()
-        .py_0p5()
-        .rounded_sm()
-        .border_1()
-        .border_color(warning)
-        .child(Icon::new(IconName::TriangleAlert).text_xs().text_color(warning))
-        .child(Label::new(text).text_xs().text_color(warning))
+        .child(
+            Tag::warning()
+                .outline()
+                .small()
+                .gap_1()
+                .px_2()
+                .py_0p5()
+                .rounded(cx.theme().radius)
+                .child(Icon::new(IconName::TriangleAlert).text_xs().text_color(warning))
+                .child(Label::new(text).text_xs().text_color(warning)),
+        )
 }
 
 /// Shared "jump to key" used by observability views (Monitor, Keyspace

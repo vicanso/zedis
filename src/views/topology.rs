@@ -73,6 +73,7 @@ use gpui_kit::component::{
     input::{Input, InputState},
     label::Label,
     progress::Progress,
+    tag::Tag,
     v_flex,
 };
 use tracing::info;

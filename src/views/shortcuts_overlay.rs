@@ -22,7 +22,7 @@ use crate::helpers::{humanize_keystroke, overlay_backdrop_color, shortcut_refere
 use crate::states::i18n_shortcuts;
 use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Window, div, prelude::*, px};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
-use gpui_kit::component::{ActiveTheme, StyledExt, h_flex, label::Label, v_flex};
+use gpui_kit::component::{ActiveTheme, StyledExt, h_flex, kbd::Kbd, label::Label, v_flex};
 
 pub struct ZedisShortcutsOverlay {
     open: bool,
@@ -126,8 +126,6 @@ impl Render for ZedisShortcutsOverlay {
         let border = theme.border;
         let muted = theme.muted_foreground;
         let fg = theme.foreground;
-        let chip_bg = theme.muted;
-        let radius = theme.radius;
         let radius_lg = theme.radius_lg;
 
         // Grouped list: a muted section heading, then a row per binding
@@ -159,16 +157,7 @@ impl Render for ZedisShortcutsOverlay {
                         .gap_4()
                         .py_0p5()
                         .child(Label::new(i18n_shortcuts(cx, desc_key)).text_sm().text_color(fg))
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(radius)
-                                .bg(chip_bg)
-                                .border_1()
-                                .border_color(border)
-                                .child(Label::new(humanize_keystroke(&keystroke)).text_xs().text_color(fg)),
-                        ),
+                        .child(Kbd::label(humanize_keystroke(&keystroke)).outline()),
                 );
             }
             list = list.child(section);

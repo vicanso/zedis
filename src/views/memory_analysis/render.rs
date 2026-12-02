@@ -829,15 +829,9 @@ impl ZedisMemoryAnalysis {
     pub(super) fn render_type_breakdown_body(&self, cx: &mut gpui::Context<Self>) -> gpui::AnyElement {
         // Theme colours out of the borrow first: the mode buttons below take
         // `cx` mutably (see CLAUDE.md).
-        let (muted, bar_color, track_color, border, radius) = {
+        let (muted, bar_color, border, radius) = {
             let theme = cx.theme();
-            (
-                theme.muted_foreground,
-                theme.chart_3,
-                theme.muted.opacity(0.4),
-                theme.border,
-                theme.radius_lg,
-            )
+            (theme.muted_foreground, theme.chart_3, theme.border, theme.radius_lg)
         };
         // Nothing to split by on a server that would not answer
         // `OBJECT ENCODING`: the card stays a single list of types.
@@ -935,12 +929,11 @@ impl ZedisMemoryAnalysis {
                                     ),
                                 )
                                 .child(
-                                    div().flex_1().h(px(6.)).rounded_full().bg(track_color).child(
-                                        div()
-                                            .w(relative((row.share_pct / 100.0).clamp(0.0, 1.0) as f32))
-                                            .h_full()
-                                            .rounded_full()
-                                            .bg(bar_color),
+                                    div().flex_1().child(
+                                        Progress::new(("type-share-bar", ix))
+                                            .small()
+                                            .color(bar_color)
+                                            .value((row.share_pct as f32).clamp(0.0, 100.0)),
                                     ),
                                 ),
                         )
@@ -1334,9 +1327,11 @@ impl gpui::Render for ZedisMemoryAnalysis {
 
                 // Unified empty state: nothing sampled yet and not running.
                 if !has_data && !has_ttl_data && !is_running {
-                    body = body.child(div().size_full().flex().items_center().justify_center().child(
-                        Label::new(i18n_memory_analysis(cx, "no_data")).text_color(cx.theme().muted_foreground),
-                    ));
+                    body = body.child(Empty::new().size_full().header(EmptyHeader::new().title(
+                        EmptyTitle::new().child(
+                            Label::new(i18n_memory_analysis(cx, "no_data")).text_color(cx.theme().muted_foreground),
+                        ),
+                    )));
                 }
 
                 // TTL distribution histogram (same scan — no extra round-trip).

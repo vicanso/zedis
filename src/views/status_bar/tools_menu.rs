@@ -37,6 +37,7 @@ struct ToolEntry {
     icon: Icon,
     action: ServerToolsAction,
     disabled: bool,
+    danger: bool,
 }
 
 impl ZedisStatusBar {
@@ -95,6 +96,7 @@ impl ZedisStatusBar {
                         .into()
                 })
             };
+            let danger = matches!(action, ServerToolsAction::FlushDb | ServerToolsAction::FlushAll);
             Some(ToolEntry {
                 label: match &reason {
                     Some(reason) => format!("{label}  ·  {reason}").into(),
@@ -103,6 +105,7 @@ impl ZedisStatusBar {
                 icon,
                 action,
                 disabled: reason.is_some(),
+                danger,
             })
         };
 
@@ -359,12 +362,22 @@ impl ZedisStatusBar {
                     if separator_at == Some(index) {
                         submenu = submenu.separator();
                     }
-                    submenu = submenu.menu_with_icon_and_disabled(
-                        entry.label.clone(),
-                        entry.icon.clone(),
-                        Box::new(entry.action),
-                        entry.disabled,
-                    );
+                    if entry.danger {
+                        submenu = submenu.item(
+                            PopupMenuItem::new(entry.label.clone())
+                                .icon(entry.icon.clone())
+                                .action(Box::new(entry.action))
+                                .disabled(entry.disabled)
+                                .danger(),
+                        );
+                    } else {
+                        submenu = submenu.menu_with_icon_and_disabled(
+                            entry.label.clone(),
+                            entry.icon.clone(),
+                            Box::new(entry.action),
+                            entry.disabled,
+                        );
+                    }
                 }
                 submenu
             });

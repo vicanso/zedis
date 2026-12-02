@@ -62,10 +62,11 @@ impl RowMenu {
                     count = selected_items_count,
                     locale = locale
                 );
-                menu = menu.menu_element_with_icon(
-                    IconName::ListX,
-                    Box::new(KeyTreeAction::DeleteMultipleKeys),
-                    move |_, _cx| Label::new(text.clone()),
+                menu = menu.item(
+                    PopupMenuItem::new(text.clone())
+                        .icon(IconName::ListX)
+                        .action(Box::new(KeyTreeAction::DeleteMultipleKeys))
+                        .danger(),
                 );
             }
             if Capability::SetTtl.allowed(readonly) {
@@ -98,10 +99,11 @@ impl RowMenu {
                 );
             }
             if Capability::DeleteFolder.allowed(readonly) {
-                menu = menu.menu_element_with_icon(
-                    IconName::X,
-                    Box::new(KeyTreeAction::DeleteFolder(id.clone())),
-                    move |_, cx| Label::new(i18n_key_tree(cx, "delete_folder_tooltip")),
+                menu = menu.item(
+                    PopupMenuItem::new(i18n_key_tree(cx, "delete_folder_tooltip"))
+                        .icon(IconName::X)
+                        .action(Box::new(KeyTreeAction::DeleteFolder(id.clone())))
+                        .danger(),
                 );
             }
             if Capability::SetTtl.allowed(readonly) {
@@ -120,10 +122,11 @@ impl RowMenu {
             }
         } else {
             if Capability::DeleteKey.allowed(readonly) {
-                menu = menu.menu_element_with_icon(
-                    IconName::X,
-                    Box::new(KeyTreeAction::DeleteKey(id.clone())),
-                    move |_, cx| Label::new(i18n_key_tree(cx, "delete_key_tooltip")),
+                menu = menu.item(
+                    PopupMenuItem::new(i18n_key_tree(cx, "delete_key_tooltip"))
+                        .icon(IconName::X)
+                        .action(Box::new(KeyTreeAction::DeleteKey(id.clone())))
+                        .danger(),
                 );
             }
             // What a folder and a selection offer, for one

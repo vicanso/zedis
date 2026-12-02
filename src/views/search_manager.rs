@@ -45,6 +45,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable,
     button::{Button, ButtonVariants, DropdownButton},
+    empty::{Empty, EmptyHeader, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,

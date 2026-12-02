@@ -40,6 +40,7 @@ use gpui_kit::component::{
     label::Label,
     notification::Notification,
     spinner::Spinner,
+    tag::Tag,
     tooltip::Tooltip,
     v_flex,
 };

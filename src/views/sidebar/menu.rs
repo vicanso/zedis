@@ -16,7 +16,7 @@ use super::ZedisSidebar;
 use crate::helpers::SidebarServerAction;
 use crate::states::{ZedisGlobalStore, i18n_common, i18n_servers, i18n_sidebar};
 use gpui::{App, Context, DismissEvent, Pixels, SharedString, WeakEntity, Window, px};
-use gpui_kit::component::menu::PopupMenu;
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use zedis_ui::{ZedisFormField, ZedisFormOptions};
 
 /// The new group dialog's one field.
@@ -115,7 +115,11 @@ impl ServerMenu {
             ),
             None => menu,
         };
-        menu.menu(i18n_sidebar(cx, "server_delete"), action(SidebarServerAction::Delete))
+        menu.item(
+            PopupMenuItem::new(i18n_sidebar(cx, "server_delete"))
+                .action(action(SidebarServerAction::Delete))
+                .danger(),
+        )
     }
 }
 

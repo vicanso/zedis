@@ -29,13 +29,16 @@ use crate::views::{ChannelPick, export_to_file, open_pubsub_channels_dialog, una
 use gpui::{Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, WindowExt,
+    ActiveTheme, Disableable, Icon, Sizable, WindowExt,
+    alert::Alert,
     button::Button,
     checkbox::Checkbox,
+    empty::{Empty, EmptyHeader, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
     menu::{DropdownMenu, PopupMenuItem},
+    separator::Separator,
     table::{DataTable, TableState},
     v_flex,
 };
@@ -610,34 +613,31 @@ impl ZedisPubsubEditor {
             .child(subscribe_btn)
             // Exports save a file: not where the build has no save dialog.
             .when(saves_files(), |this| {
-                this.child(div().w(px(1.)).h_5().flex_shrink_0().bg(cx.theme().border))
-                    .child(
-                        Button::new("pubsub-export-btn")
-                            .outline()
-                            .icon(Icon::new(IconName::Download))
-                            .label(i18n_common(cx, "export"))
-                            .disabled(!has_messages)
-                            .dropdown_menu(move |menu, _window, cx| {
-                                let csv = exporter.clone();
-                                let json = exporter.clone();
-                                menu.item(PopupMenuItem::new(i18n_common(cx, "export_csv")).on_click(
-                                    move |_, _window, cx| {
-                                        if let Some(editor) = csv.upgrade() {
-                                            editor.update(cx, |this, cx| this.export_csv(cx));
-                                        }
-                                    },
-                                ))
-                                .item(
-                                    PopupMenuItem::new(i18n_common(cx, "export_json")).on_click(
-                                        move |_, _window, cx| {
-                                            if let Some(editor) = json.upgrade() {
-                                                editor.update(cx, |this, cx| this.export_json(cx));
-                                            }
-                                        },
-                                    ),
-                                )
-                            }),
-                    )
+                this.child(Separator::vertical().h_5().flex_shrink_0()).child(
+                    Button::new("pubsub-export-btn")
+                        .outline()
+                        .icon(Icon::new(IconName::Download))
+                        .label(i18n_common(cx, "export"))
+                        .disabled(!has_messages)
+                        .dropdown_menu(move |menu, _window, cx| {
+                            let csv = exporter.clone();
+                            let json = exporter.clone();
+                            menu.item(PopupMenuItem::new(i18n_common(cx, "export_csv")).on_click(
+                                move |_, _window, cx| {
+                                    if let Some(editor) = csv.upgrade() {
+                                        editor.update(cx, |this, cx| this.export_csv(cx));
+                                    }
+                                },
+                            ))
+                            .item(
+                                PopupMenuItem::new(i18n_common(cx, "export_json")).on_click(move |_, _window, cx| {
+                                    if let Some(editor) = json.upgrade() {
+                                        editor.update(cx, |this, cx| this.export_json(cx));
+                                    }
+                                }),
+                            )
+                        }),
+                )
             })
             .child(
                 Button::new("pubsub-clear-btn")
@@ -712,7 +712,7 @@ impl Render for ZedisPubsubEditor {
                     div()
                         .px_3()
                         .py_1()
-                        .child(Label::new(error).text_xs().text_color(cx.theme().danger)),
+                        .child(Alert::error("pubsub-subscribe-error", error).small()),
                 )
             })
             .child(
@@ -721,9 +721,16 @@ impl Render for ZedisPubsubEditor {
                     .w_full()
                     .min_h_0()
                     .when(is_empty, |this| {
-                        this.child(div().size_full().flex().items_center().justify_center().child(
-                            Label::new(i18n_pubsub_editor(cx, "no_messages")).text_color(cx.theme().muted_foreground),
-                        ))
+                        this.child(
+                            Empty::new().size_full().header(
+                                EmptyHeader::new().title(
+                                    EmptyTitle::new().child(
+                                        Label::new(i18n_pubsub_editor(cx, "no_messages"))
+                                            .text_color(cx.theme().muted_foreground),
+                                    ),
+                                ),
+                            ),
+                        )
                     })
                     .when(!is_empty, |this| {
                         this.child(

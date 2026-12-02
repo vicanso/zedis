@@ -47,6 +47,9 @@ use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     label::Label,
+    menu::PopupMenuItem,
+    separator::Separator,
+    tag::Tag,
 };
 use gpui_kit::component::{h_flex, v_flex};
 use rust_i18n::t;

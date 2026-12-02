@@ -37,7 +37,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable,
+    alert::Alert,
     button::Button,
+    empty::{Empty, EmptyHeader, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
@@ -608,13 +610,10 @@ impl Render for ZedisServerInfo {
             .when_some(snapshot_banner, |this, banner| this.child(banner))
             .when_some(self.error.clone(), |this, message| {
                 this.child(
-                    h_flex()
-                        .px_4()
-                        .py_2()
-                        .gap_2()
-                        .items_start()
-                        .child(Icon::new(IconName::CircleX).text_color(cx.theme().danger))
-                        .child(Label::new(message).text_sm().text_color(cx.theme().danger)),
+                    div()
+                        .px_3()
+                        .pt_2()
+                        .child(Alert::error("raw-info-error", message).small()),
                 )
             })
             .child(
@@ -630,14 +629,9 @@ impl Render for ZedisServerInfo {
                         } else {
                             i18n_server_info(cx, "no_data")
                         };
-                        this.child(
-                            div()
-                                .size_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(Label::new(message).text_color(cx.theme().muted_foreground)),
-                        )
+                        this.child(Empty::new().size_full().header(EmptyHeader::new().title(
+                            EmptyTitle::new().child(Label::new(message).text_color(cx.theme().muted_foreground)),
+                        )))
                     })
                     .when(!is_empty, |this| {
                         this.child(

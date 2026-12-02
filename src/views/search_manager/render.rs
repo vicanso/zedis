@@ -1293,9 +1293,14 @@ impl ZedisSearchManager {
         let mut rows: Vec<gpui::AnyElement> = Vec::with_capacity(r.hits.len());
         if r.hits.is_empty() {
             rows.push(
-                div()
+                Empty::new()
+                    .flex_none()
                     .p_4()
-                    .child(Label::new(i18n_search(cx, "no_results")).text_color(muted))
+                    .header(
+                        EmptyHeader::new().title(
+                            EmptyTitle::new().child(Label::new(i18n_search(cx, "no_results")).text_color(muted)),
+                        ),
+                    )
                     .into_any_element(),
             );
             // FT.SPELLCHECK's answer for the query: the closest terms the

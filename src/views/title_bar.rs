@@ -46,6 +46,7 @@ use gpui_kit::component::{
     h_flex,
     label::Label,
     menu::{DropdownMenu, PopupMenu, PopupMenuItem},
+    tag::Tag,
     tooltip::Tooltip,
 };
 #[cfg(target_family = "wasm")]
@@ -504,12 +505,12 @@ impl Render for ZedisTitleBar {
                     );
                 if let Some(label) = info.prod_label {
                     row = row.child(
-                        div()
+                        Tag::custom(prod_chip.0, prod_chip.1, prod_chip.0)
+                            .small()
                             .flex_none()
                             .px_1p5()
                             .py_0p5()
                             .rounded(radius * 0.5)
-                            .bg(prod_chip.0)
                             .child(Label::new(label).text_xs().font_semibold().text_color(prod_chip.1)),
                     );
                 }

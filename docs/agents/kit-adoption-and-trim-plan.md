@@ -37,10 +37,10 @@ Aligned during the `/grill-with-docs` session (`2026-12-02`) to simplify Zedis's
 - Delete `ZedisHintBanner` (`crates/zedis-ui/src/hint.rs`) and replace callers with `gpui_kit::component::alert::Alert`.
 - Delete unused `CardVariant::Action` dead code in `crates/zedis-ui/src/card.rs`; delegate `ZedisStatChip` styling to `Tag` and adopt `SelectableText` in `ZedisAboutPage`.
 
-### Phase 3: View Visual Primitives Migration (`src/views/`) *(Next)*
+### Phase 3: View Visual Primitives Migration (`src/views/`) *(Done)*
 - Replace hand-styled inline notices with `Alert`, hand-styled progress bars with `Progress`, hand-styled empty/disconnected states with `Empty`, hand-styled pills/dots with `Tag` / `Badge`, manual 1px hairlines with `Separator` / `ZedisDivider`, keycaps with `Kbd::label` / `Kbd`, destructive menu items with `PopupMenuItem::danger`, bounded popovers with `Popover::boundary`, and copyable diagnostic text with `gpui_kit::base::SelectableText`.
 
-### Phase 4: Rich Interactive Components & Interaction/A11y Polish
+### Phase 4: Rich Interactive Components & Interaction/A11y Polish *(Next)*
 - Migrate `expire_at_dialog.rs` time parsing -> `TimeField` (`jiff::civil`).
 - Migrate `key_timeline_dialog.rs` and `config_editor/render.rs` `ConfigDiff` -> `Diff`.
 - Migrate `persistence.rs` and `features_dialog.rs` fixed-width KV rows -> `DescriptionList`.
@@ -69,5 +69,5 @@ Aligned during the `/grill-with-docs` session (`2026-12-02`) to simplify Zedis's
 |---|---|---|
 | Phase 1 | Subtract Workbench, Benchmark (+ extract `MonitorReplay`), Lua Debugger; merge `ServerLoad` & `ServerInfo` into `Metrics` sub-tabs | Done |
 | Phase 2 | Retire `CustomIconName` + `ZedisHintBanner` + `CardVariant::Action`; delegate `ZedisStatChip` to `Tag` | Done |
-| Phase 3 | Migrate `src/views/` visual primitives (`Alert`, `Empty`, `Progress`, `Tag`/`Badge`, `Separator`, `Kbd`, `SelectableText`, `PopupMenuItem::danger`, `Popover::boundary`) | Pending |
+| Phase 3 | Migrate `src/views/` visual primitives (`Alert`, `Empty`, `Progress`, `Tag`/`Badge`, `Separator`, `Kbd`, `SelectableText`, `PopupMenuItem::danger`, `Popover::boundary`) | Done |
 | Phase 4 | Migrate rich interactive widgets (`TimeField`, `Diff`, `DescriptionList`, `Input::list`) & clean interaction/a11y debt | Pending |

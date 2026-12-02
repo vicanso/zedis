@@ -489,7 +489,6 @@ impl ZedisSlowlogEditor {
             );
 
         let share_bar_color = cx.theme().chart_2;
-        let share_track_color = cx.theme().muted.opacity(0.4);
         let view_label = i18n_slowlog_editor(cx, "agg_view_rows");
         let body_rows: Vec<gpui::AnyElement> = rows
             .iter()
@@ -535,12 +534,11 @@ impl ZedisSlowlogEditor {
                                     .child(Label::new(format!("{:.1}%", agg.share_pct)).text_xs().text_color(muted)),
                             )
                             .child(
-                                div().flex_1().h(px(6.)).rounded_full().bg(share_track_color).child(
-                                    div()
-                                        .w(relative((agg.share_pct / 100.0).clamp(0.0, 1.0) as f32))
-                                        .h_full()
-                                        .rounded_full()
-                                        .bg(share_bar_color),
+                                div().flex_1().child(
+                                    Progress::new(("top-cmd-share-bar", id_hash))
+                                        .small()
+                                        .color(share_bar_color)
+                                        .value((agg.share_pct as f32).clamp(0.0, 100.0)),
                                 ),
                             ),
                     )

@@ -825,33 +825,13 @@ impl ZedisEditor {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let fg = theme.foreground;
-        let chip_bg = theme.muted;
         let border = theme.border;
-        let radius = theme.radius;
         let card_bg = card_background(cx);
         let mono = get_mono_font_family();
 
         // Chip-first rows: fixed min width on the keystroke so labels
         // start on one vertical line inside each column.
-        let kbd_chip = |shortcut: String| {
-            div()
-                .min_w(px(52.))
-                .px_1p5()
-                .py_0p5()
-                .rounded(radius)
-                .bg(chip_bg)
-                .border_1()
-                .border_color(border)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    Label::new(shortcut)
-                        .text_xs()
-                        .font_family(mono.clone())
-                        .text_color(fg.alpha(0.9)),
-                )
-        };
+        let kbd_chip = |shortcut: String| Kbd::label(shortcut).outline().min_w(px(52.)).font_family(mono.clone());
         let hint_column = |cx: &mut Context<Self>, hints: &[&str]| {
             let mut column = v_flex().flex_1().min_w(px(168.)).gap_1p5();
             for id in hints {

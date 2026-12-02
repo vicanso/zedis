@@ -56,8 +56,9 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants, DropdownButton},
     h_flex,
     input::{Input, InputEvent, InputState},
+    kbd::Kbd,
     label::Label,
-    menu::DropdownMenu,
+    menu::{DropdownMenu, PopupMenuItem},
     notification::Notification,
     spinner::Spinner,
     tooltip::Tooltip,
@@ -1131,15 +1132,17 @@ mod tests {
         assert!(!offers_new_key(cx, true), "a read-only one is not");
     }
 
-    /// Every shortcut chip, shortcut description, and tree tip on the no-key
-    /// screen must register a distinct `Role::Label` node — duplicate global
-    /// element IDs panic GPUI debug builds when OS Accessibility is active and
-    /// drop the duplicate labels in release builds.
+    /// Every shortcut description and tree tip on the no-key screen must
+    /// register a distinct `Role::Label` node (duplicate global element IDs
+    /// panic GPUI debug builds when OS Accessibility is active and drop the
+    /// duplicate labels in release builds), while `Kbd::label` shortcut chips
+    /// expose their rendered text through `test_support::texts`.
     #[gpui::test]
     fn the_no_key_screen_exposes_unique_label_nodes_for_all_hints_and_tips(cx: &mut TestAppContext) {
         use crate::helpers::hot_key_label;
         use crate::states::i18n_shortcuts;
         use gpui::Role;
+        use gpui_kit::base::test_support::texts;
         use gpui_kit::test::TestQueryExt;
 
         init_ui(cx);
@@ -1152,6 +1155,8 @@ mod tests {
             window.render_frame(cx);
             let labels = window.find_all_by_role(Role::Label);
             let values: Vec<&str> = labels.iter().filter_map(|node| node.value()).collect();
+            let observed_texts = texts(window);
+            let kbd_values: Vec<&str> = observed_texts.iter().map(|node| node.text()).collect();
             let expected_hints: Vec<String> = FIND_HINTS
                 .iter()
                 .chain(&ACT_HINTS)
@@ -1159,8 +1164,8 @@ mod tests {
                 .collect();
             for chord in &expected_hints {
                 assert!(
-                    values.contains(&chord.as_str()),
-                    "missing shortcut chip {chord:?} in Role::Label nodes: {values:?}"
+                    kbd_values.contains(&chord.as_str()),
+                    "missing shortcut chip {chord:?} in observed text nodes: {kbd_values:?}"
                 );
             }
             for id in FIND_HINTS.iter().chain(&ACT_HINTS) {
@@ -1172,8 +1177,8 @@ mod tests {
                     );
                 }
             }
-            // Title + hint + Shortcuts heading + 2 * expected_hints + Tips heading + 4 tips
-            let min_expected = 4 + expected_hints.len() * 2 + 4;
+            // Title + hint + Shortcuts heading + expected_hints descriptions + Tips heading + 4 tips
+            let min_expected = 4 + expected_hints.len() + 4;
             assert!(
                 labels.len() >= min_expected,
                 "expected at least {min_expected} distinct Role::Label nodes, got {}: {values:?}",

@@ -79,10 +79,11 @@ impl FilterMenu {
                                 Label::new(keyword.clone())
                             });
                     }
-                    submenu = submenu.separator().menu_element_with_icon(
-                        IconName::Eraser,
-                        Box::new(KeyTreeAction::Clear),
-                        move |_, cx| Label::new(i18n_key_tree(cx, "clear_history")),
+                    submenu = submenu.separator().item(
+                        PopupMenuItem::new(i18n_key_tree(cx, "clear_history"))
+                            .icon(IconName::Eraser)
+                            .action(Box::new(KeyTreeAction::Clear))
+                            .danger(),
                     );
                 }
                 submenu
@@ -105,10 +106,11 @@ impl FilterMenu {
                             move |_, _cx| Label::new(key_clone.clone()).text_ellipsis(),
                         );
                     }
-                    submenu = submenu.separator().menu_element_with_icon(
-                        IconName::Eraser,
-                        Box::new(KeyTreeAction::ClearRecentKeys),
-                        move |_, cx| Label::new(i18n_key_tree(cx, "clear_recent_keys")),
+                    submenu = submenu.separator().item(
+                        PopupMenuItem::new(i18n_key_tree(cx, "clear_recent_keys"))
+                            .icon(IconName::Eraser)
+                            .action(Box::new(KeyTreeAction::ClearRecentKeys))
+                            .danger(),
                     );
                 }
                 submenu
@@ -131,10 +133,11 @@ impl FilterMenu {
                             move |_, _cx| Label::new(key_clone.clone()).text_ellipsis(),
                         );
                     }
-                    submenu = submenu.separator().menu_element_with_icon(
-                        IconName::Eraser,
-                        Box::new(KeyTreeAction::ClearFavorites),
-                        move |_, cx| Label::new(i18n_key_tree(cx, "clear_favorites")),
+                    submenu = submenu.separator().item(
+                        PopupMenuItem::new(i18n_key_tree(cx, "clear_favorites"))
+                            .icon(IconName::Eraser)
+                            .action(Box::new(KeyTreeAction::ClearFavorites))
+                            .danger(),
                     );
                 }
                 submenu

@@ -36,9 +36,7 @@ use crate::states::{
 use crate::views::{ChartParams, ValueLabel, format_timestamp_ms, make_line_chart};
 use crate::views::{ServerReport, export_to_file, open_server_report_dialog};
 use ahash::AHashMap;
-use gpui::{
-    AnyElement, Edges, Entity, SharedString, Subscription, Task, WeakEntity, Window, div, prelude::*, px, relative,
-};
+use gpui::{AnyElement, Edges, Entity, SharedString, Subscription, Task, WeakEntity, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -50,6 +48,7 @@ use gpui_kit::component::{
     h_flex,
     label::Label,
     menu::DropdownMenu,
+    progress::Progress,
     table::{DataTable, TableState},
     v_flex,
 };

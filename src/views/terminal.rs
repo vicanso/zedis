@@ -45,6 +45,7 @@ use gpui_kit::component::{
         Copy, Editor, EditorState, Input, InputEvent, InputState, MoveDown, MoveUp, Position, SelectAll, Textarea,
         TextareaState,
     },
+    kbd::Kbd,
     label::Label,
     notification::Notification,
     v_flex,
@@ -612,9 +613,7 @@ impl Render for ZedisTerminal {
                                     // The input's own `secondary` Enter: ⌘ on a
                                     // Mac keyboard, Ctrl elsewhere — one of the
                                     // two, not both spelled out.
-                                    Label::new(humanize_keystroke("secondary-enter"))
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground),
+                                    Kbd::label(humanize_keystroke("secondary-enter")).outline(),
                                 )
                                 .child(div().flex_1())
                                 .child(

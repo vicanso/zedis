@@ -35,9 +35,11 @@ use gpui::{App, Context, Entity, SharedString, Task, Window, div, prelude::*, px
 use gpui_kit::component::{
     ActiveTheme, Disableable, Sizable, StyledExt,
     button::Button,
+    empty::{Empty, EmptyHeader, EmptyTitle},
     h_flex,
     input::{Input, InputState},
     label::Label,
+    tag::Tag,
     v_flex,
 };
 use rust_i18n::t;
@@ -305,10 +307,11 @@ impl Render for ZedisProbabilisticEditor {
             .gap_2()
             .child(Label::new(title).font_semibold())
             .child(
-                div()
-                    .px_1p5()
+                Tag::secondary()
+                    .small()
                     .rounded_full()
-                    .bg(cx.theme().muted)
+                    .px_1p5()
+                    .py_0()
                     .child(Label::new(self.kind.prefix()).text_xs().text_color(muted)),
             );
 
@@ -319,12 +322,17 @@ impl Render for ZedisProbabilisticEditor {
                 .into_any_element()
         } else if let Some(data) = self.data.as_ref() {
             if data.info.is_empty() && data.top_items.is_empty() && data.quantiles.is_empty() {
-                div()
+                Empty::new()
+                    .flex_none()
                     .p_4()
-                    .child(
-                        Label::new(i18n_probabilistic(cx, "no_data"))
-                            .text_sm()
-                            .text_color(muted),
+                    .header(
+                        EmptyHeader::new().title(
+                            EmptyTitle::new().child(
+                                Label::new(i18n_probabilistic(cx, "no_data"))
+                                    .text_sm()
+                                    .text_color(muted),
+                            ),
+                        ),
                     )
                     .into_any_element()
             } else {

@@ -22,6 +22,7 @@ use crate::error::Error;
 use crate::helpers::get_mono_font_family;
 use crate::states::{ZedisServerState, dialog_button_props, i18n_common, i18n_metrics, i18n_slowlog_editor};
 use gpui::{App, Entity, SharedString, Window, div, prelude::*, px};
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
     ActiveTheme,
     label::Label,
@@ -153,7 +154,8 @@ impl Render for ZedisServerReportDialog {
                     .p_3()
                     .rounded(cx.theme().radius)
                     .bg(cx.theme().muted)
-                    .child(Label::new(node.text.clone()).text_sm()),
+                    .text_sm()
+                    .child(SelectableText::new(("report-node-text", ix), node.text.clone())),
             );
         }
         if has_stats {

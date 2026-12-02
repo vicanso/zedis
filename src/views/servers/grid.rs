@@ -69,7 +69,7 @@ impl ZedisServers {
                             .text_color(cx.theme().foreground),
                     )
                     .child(
-                        div().px_1p5().rounded_full().bg(cx.theme().muted).child(
+                        Tag::secondary().small().rounded_full().px_1p5().py_0().child(
                             Label::new(SharedString::from(all_servers.len().to_string()))
                                 .text_xs()
                                 .text_color(muted_fg),
@@ -234,7 +234,7 @@ pub(super) fn group_section(
                 // chips, adapts to light/dark via theme
                 // tokens.
                 .child(
-                    div().px_1p5().rounded_full().bg(cx.theme().muted).child(
+                    Tag::secondary().small().rounded_full().px_1p5().py_0().child(
                         Label::new(group_count)
                             .text_xs()
                             .text_color(cx.theme().muted_foreground),
@@ -242,7 +242,7 @@ pub(super) fn group_section(
                 )
                 // Divider line trailing the group label out to the
                 // right edge (design).
-                .child(div().flex_1().h_px().bg(cx.theme().border))
+                .child(Separator::horizontal().flex_1())
                 .on_click(cx.listener(move |_this, _, _window, cx| {
                     let key = toggle_key.clone();
                     update_app_state_and_save(cx, "toggle_server_group_collapsed", move |state, _| {
@@ -406,7 +406,7 @@ fn server_card(
                         .xsmall()
                         .tooltip(i18n_key_tree(cx, "more_tooltip"))
                         .icon(IconName::Ellipsis)
-                        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _window, _cx| {
+                        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _window, cx| {
                             let clone_id = more_id.clone();
                             let exp_id = more_id.clone();
                             let del_id = more_id.clone();
@@ -423,10 +423,11 @@ fn server_card(
                                 |_, cx| Label::new(i18n_servers(cx, "export_tooltip")),
                             )
                             .when(may_change, |menu| {
-                                menu.menu_element_with_icon(
-                                    Icon::new(IconName::FileXCorner),
-                                    Box::new(ServersCardAction::Delete(del_id)),
-                                    |_, cx| Label::new(i18n_servers(cx, "remove_tooltip")),
+                                menu.item(
+                                    PopupMenuItem::new(i18n_servers(cx, "remove_tooltip"))
+                                        .icon(IconName::FileXCorner)
+                                        .action(Box::new(ServersCardAction::Delete(del_id)))
+                                        .danger(),
                                 )
                             })
                         }),

@@ -46,6 +46,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
     label::Label,
+    tag::Tag,
     v_flex,
 };
 use rust_i18n::t;
@@ -223,13 +224,14 @@ impl ZedisTimeSeriesEditor {
         }
         for (ix, (k, v)) in info.labels.iter().enumerate() {
             row = row.child(
-                div()
-                    .id(("ts-label", ix))
-                    .px_2()
-                    .py_0p5()
-                    .rounded_full()
-                    .bg(cx.theme().muted)
-                    .child(Label::new(format!("{k}={v}")).text_xs().text_color(muted)),
+                div().id(("ts-label", ix)).child(
+                    Tag::secondary()
+                        .small()
+                        .rounded_full()
+                        .px_2()
+                        .py_0p5()
+                        .child(Label::new(format!("{k}={v}")).text_xs().text_color(muted)),
+                ),
             );
         }
         // Where this series' samples come from, when it is a compaction

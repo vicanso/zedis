@@ -40,6 +40,7 @@ use gpui_kit::component::{
     button::{Button, ButtonGroup},
     checkbox::Checkbox,
     dialog::DialogButtonProps,
+    empty::{Empty, EmptyHeader, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
@@ -1177,14 +1178,11 @@ impl Render for ZedisMonitor {
                     .min_h_0()
                     .when(show_summary, |this| this.child(self.render_summary(cx)))
                     .when(is_empty && !show_summary, |this| {
-                        this.child(
-                            div()
-                                .size_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(Label::new(i18n_monitor(cx, "no_data")).text_color(cx.theme().muted_foreground)),
-                        )
+                        this.child(Empty::new().size_full().header(
+                            EmptyHeader::new().title(EmptyTitle::new().child(
+                                Label::new(i18n_monitor(cx, "no_data")).text_color(cx.theme().muted_foreground),
+                            )),
+                        ))
                     })
                     .when(!is_empty && !show_summary, |this| {
                         this.child(fitted_table(

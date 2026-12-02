@@ -14,8 +14,8 @@
 
 use crate::helpers::get_mono_font_family;
 use crate::states::KeyType;
-use gpui::{App, FontWeight, IntoElement, RenderOnce, SharedString, Styled, Window, div};
-use gpui_kit::component::{ActiveTheme, label::Label};
+use gpui::{App, FontWeight, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window, div};
+use gpui_kit::component::{ActiveTheme, label::Label, tag::Tag};
 
 // Constants for key type badge styling
 const KEY_TYPE_FADE_ALPHA: f32 = 0.8; // Background transparency for key type badges
@@ -73,29 +73,30 @@ impl RenderOnce for KeyTypeBadge {
         bg.fade_out(KEY_TYPE_FADE_ALPHA);
         let border = bg;
 
-        Label::new(code)
-            .id(label_id)
-            .text_xs()
-            // Render in a concrete font (the app monospace) so the weight below
-            // actually renders bold: the default `.AppleSystemUIFont` resolves
-            // heavy weights poorly, while a real family (Menlo/Cascadia) has a
-            // proper Bold face — the same reason the key-tree badge looks bold.
-            .font_family(get_mono_font_family())
-            .font_weight(FontWeight::BOLD)
-            // The width hugs the text instead of being fixed: `flex_none`
-            // keeps the badge from being squeezed in the tight title /
-            // key-tree rows, `whitespace_nowrap` keeps it on a single line,
-            // and the horizontal padding gives every label the same breathing
-            // room — so "TS" stays compact while "STRM"/"CHANNEL" get the
-            // space they need instead of wrapping.
-            .flex_none()
-            .whitespace_nowrap()
-            .bg(bg)
-            .text_color(color)
-            .border_1()
+        Tag::custom(bg, color, border)
             .px_1p5()
+            .py_0()
             .rounded(cx.theme().radius)
-            .border_color(border)
+            .flex_none()
+            .child(
+                Label::new(code)
+                    .id(label_id)
+                    .text_xs()
+                    // Render in a concrete font (the app monospace) so the weight below
+                    // actually renders bold: the default `.AppleSystemUIFont` resolves
+                    // heavy weights poorly, while a real family (Menlo/Cascadia) has a
+                    // proper Bold face — the same reason the key-tree badge looks bold.
+                    .font_family(get_mono_font_family())
+                    .font_weight(FontWeight::BOLD)
+                    // The width hugs the text instead of being fixed: `flex_none`
+                    // keeps the badge from being squeezed in the tight title /
+                    // key-tree rows, `whitespace_nowrap` keeps it on a single line,
+                    // and the horizontal padding gives every label the same breathing
+                    // room — so "TS" stays compact while "STRM"/"CHANNEL" get the
+                    // space they need instead of wrapping.
+                    .whitespace_nowrap()
+                    .text_color(color),
+            )
             .into_any_element()
     }
 }

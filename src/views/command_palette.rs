@@ -35,7 +35,7 @@ use crate::{
 };
 use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Window, div, prelude::*, px};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
-use gpui_kit::component::{ActiveTheme, label::Label, v_flex};
+use gpui_kit::component::{ActiveTheme, kbd::Kbd, label::Label, v_flex};
 use std::mem::take;
 use tracing::warn;
 
@@ -123,24 +123,12 @@ struct PaletteItem {
 }
 
 /// One `<sigil> label` segment of the palette footer's scope legend.
-fn scope_hint(
-    sigil: &str,
-    label: gpui::SharedString,
-    chip_bg: gpui::Hsla,
-    text: gpui::Hsla,
-    radius: gpui::Pixels,
-) -> impl IntoElement {
+fn scope_hint(sigil: &str, label: gpui::SharedString, text: gpui::Hsla) -> impl IntoElement {
     gpui_kit::component::h_flex()
         .id(gpui::SharedString::from(format!("palette-scope-{sigil}")))
         .gap_1p5()
         .items_center()
-        .child(
-            div()
-                .px_1()
-                .rounded(radius * 0.5)
-                .bg(chip_bg)
-                .child(Label::new(sigil.to_string()).text_xs()),
-        )
+        .child(Kbd::label(sigil.to_string()))
         .child(Label::new(label).text_xs().text_color(text))
 }
 
@@ -1008,20 +996,8 @@ impl Render for ZedisCommandPalette {
                                         .gap_4()
                                         .px_3()
                                         .py_1p5()
-                                        .child(scope_hint(
-                                            ">",
-                                            i18n_command_palette(cx, "scope_commands"),
-                                            active,
-                                            muted,
-                                            radius,
-                                        ))
-                                        .child(scope_hint(
-                                            "*",
-                                            i18n_command_palette(cx, "scope_favorites"),
-                                            active,
-                                            muted,
-                                            radius,
-                                        )),
+                                        .child(scope_hint(">", i18n_command_palette(cx, "scope_commands"), muted))
+                                        .child(scope_hint("*", i18n_command_palette(cx, "scope_favorites"), muted)),
                                 )
                                 .when(!query_str.is_empty(), |this| {
                                     this.child(

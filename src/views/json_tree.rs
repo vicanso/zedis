@@ -33,12 +33,13 @@ use gpui::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Icon, Sizable, h_flex,
+    ActiveTheme, Icon, Sizable,
+    empty::{Empty, EmptyHeader, EmptyTitle},
+    h_flex,
     label::Label,
     list::ListItem,
     menu::{PopupMenu, PopupMenuItem},
     tree::{Tree, TreeEntry, TreeEvent, TreeItem, TreeState},
-    v_flex,
 };
 use rust_i18n::t;
 use serde_json::Value;
@@ -540,16 +541,18 @@ fn render_row(ix: usize, entry: &TreeEntry, rows: &HashMap<SharedString, Row>, c
 impl Render for ZedisJsonTree {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.doc.is_none() {
-            return v_flex()
+            return Empty::new()
                 .size_full()
-                .items_center()
-                .justify_center()
                 .p_4()
-                .child(
-                    Label::new(i18n_editor(cx, "json_tree_invalid"))
-                        .id(JSON_TREE_INVALID_ID)
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground),
+                .header(
+                    EmptyHeader::new().title(
+                        EmptyTitle::new().child(
+                            Label::new(i18n_editor(cx, "json_tree_invalid"))
+                                .id(JSON_TREE_INVALID_ID)
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground),
+                        ),
+                    ),
                 )
                 .into_any_element();
         }

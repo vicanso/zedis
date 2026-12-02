@@ -53,7 +53,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
-    menu::ContextMenuExt,
+    menu::{ContextMenuExt, PopupMenuItem},
     notification::Notification,
     spinner::Spinner,
     v_flex,

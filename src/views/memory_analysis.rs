@@ -35,9 +35,7 @@ use crate::views::{ChartParams, ValueLabel, format_timestamp_ms, make_bar_chart,
 use crate::views::{export_to_file, open_key_in_editor, search_keys_in_tree};
 #[cfg(target_family = "wasm")]
 use crate::{helpers::PickFailure, views::open_file};
-use gpui::{
-    ClipboardItem, Entity, Pixels, SharedString, Subscription, Task, Window, div, prelude::*, px, relative, rems,
-};
+use gpui::{ClipboardItem, Entity, Pixels, SharedString, Subscription, Task, Window, div, prelude::*, px, rems};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::ButtonVariants;
@@ -49,6 +47,7 @@ use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IndexPath, Selectable, Sizable, StyledExt, WindowExt,
     button::Button,
+    empty::{Empty, EmptyHeader, EmptyTitle},
     h_flex,
     label::Label,
     select::{Select, SelectEvent, SelectItem, SelectState},

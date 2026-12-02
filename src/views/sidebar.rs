@@ -43,6 +43,8 @@ use gpui_kit::component::{
     h_flex,
     label::Label,
     menu::ContextMenuExt,
+    separator::Separator,
+    tag::Tag,
     v_flex,
 };
 use menu::ServerMenu;
@@ -273,7 +275,13 @@ impl ZedisSidebar {
             if !sidebar_collapsed {
                 rows.push(group_header(section, is_collapsed, &ungrouped_label, &look, window, cx));
             } else if section_idx > 0 {
-                rows.push(div().mx_2().h_px().my_1().bg(look.divider_color).into_any_element());
+                rows.push(
+                    Separator::horizontal()
+                        .mx_2()
+                        .my_1()
+                        .color(look.divider_color)
+                        .into_any_element(),
+                );
             }
 
             if is_collapsed && !sidebar_collapsed {
@@ -663,12 +671,12 @@ fn expanded_server_button(row: &ResolvedServerRow<'_>, window: &mut Window, cx: 
             )
             .when_some(row.tag_chip, |this, (bg, fg)| {
                 this.child(
-                    div()
+                    Tag::custom(bg, fg, bg)
+                        .small()
                         .flex_none()
                         .px_1()
                         .py_px()
                         .rounded(look.radius * 0.5)
-                        .bg(bg)
                         .child(
                             Label::new(row.tag.clone())
                                 .text_xs()

@@ -21,11 +21,12 @@
 
 use crate::connection::{CommandStatus, ServerCommand};
 use crate::states::{ServerView, ZedisGlobalStore, ZedisServerState, i18n_common, i18n_features, server_view_title};
-use gpui::{Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled, Window, div, prelude::*, rems};
+use gpui::{Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled, Window, prelude::*, rems};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Icon, StyledExt,
     button::{Button, ButtonVariants},
+    empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     h_flex,
     label::Label,
     v_flex,
@@ -79,65 +80,64 @@ impl Render for ZedisUnsupportedPanel {
         let muted = cx.theme().muted_foreground;
         let warning = cx.theme().warning;
         let max_body_width = rems(32.5);
-        v_flex()
+        Empty::new()
             .size_full()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .p_6()
-            .child(
-                div()
-                    .size_10()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(cx.theme().radius_lg)
-                    .bg(warning.alpha(0.1))
-                    .border_1()
-                    .border_color(warning.alpha(0.25))
-                    .child(Icon::new(IconName::TriangleAlert).size_5().text_color(warning)),
-            )
-            .child(Label::new(title).font_semibold().text_lg().text_center())
-            .child(
-                Label::new(body)
-                    .text_sm()
-                    .text_color(muted)
-                    .text_center()
-                    .whitespace_normal()
-                    .max_w(max_body_width),
-            )
-            .when_some(hint, |this, hint| {
-                this.child(
-                    Label::new(hint)
-                        .text_xs()
-                        .text_color(muted)
-                        .text_center()
-                        .whitespace_normal()
-                        .max_w(max_body_width),
-                )
-            })
-            .child(
-                h_flex()
-                    .gap_2()
-                    .mt_2()
-                    .child(
-                        Button::new("unsupported-panel-reprobe")
-                            .outline()
-                            .label(i18n_features(cx, "reprobe"))
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.server_state.update(cx, |state, cx| state.reprobe_features(cx));
-                            })),
+            .header(
+                EmptyHeader::new()
+                    .media(
+                        EmptyMedia::new()
+                            .with_variant(EmptyMediaVariant::Icon)
+                            .text_color(warning)
+                            .child(Icon::new(IconName::TriangleAlert)),
                     )
-                    .child(
-                        Button::new("unsupported-panel-back")
-                            .primary()
-                            .label(i18n_common(cx, "back_to_editor"))
-                            .on_click(|_, _window, cx| {
-                                cx.global::<ZedisGlobalStore>()
-                                    .clone()
-                                    .update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-                            }),
+                    .title(EmptyTitle::new().child(Label::new(title).font_semibold().text_lg().text_center()))
+                    .description(
+                        EmptyDescription::new().max_w(max_body_width).child(
+                            v_flex()
+                                .gap_2()
+                                .child(
+                                    Label::new(body)
+                                        .text_sm()
+                                        .text_color(muted)
+                                        .text_center()
+                                        .whitespace_normal(),
+                                )
+                                .when_some(hint, |this, hint| {
+                                    this.child(
+                                        Label::new(hint)
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .text_center()
+                                            .whitespace_normal(),
+                                    )
+                                }),
+                        ),
                     ),
+            )
+            .content(
+                EmptyContent::new().child(
+                    h_flex()
+                        .gap_2()
+                        .mt_2()
+                        .child(
+                            Button::new("unsupported-panel-reprobe")
+                                .outline()
+                                .label(i18n_features(cx, "reprobe"))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.server_state.update(cx, |state, cx| state.reprobe_features(cx));
+                                })),
+                        )
+                        .child(
+                            Button::new("unsupported-panel-back")
+                                .primary()
+                                .label(i18n_common(cx, "back_to_editor"))
+                                .on_click(|_, _window, cx| {
+                                    cx.global::<ZedisGlobalStore>()
+                                        .clone()
+                                        .update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
+                                }),
+                        ),
+                ),
             )
     }
 }

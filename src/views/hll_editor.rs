@@ -33,11 +33,12 @@ use crate::{
 };
 use gpui::{Context, Entity, Hsla, SharedString, Subscription, Task, Window, div, prelude::*, px};
 use gpui_kit::component::{
-    ActiveTheme, StyledExt,
+    ActiveTheme, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     label::Label,
+    tag::Tag,
     v_flex,
 };
 use humansize::{DECIMAL, format_size};
@@ -261,7 +262,6 @@ impl Render for ZedisHllEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let danger = cx.theme().danger;
-        let chip_bg = cx.theme().muted;
 
         let header = h_flex()
             .w_full()
@@ -269,10 +269,11 @@ impl Render for ZedisHllEditor {
             .gap_2()
             .child(Label::new(i18n_hll(cx, "title")).font_semibold())
             .child(
-                div()
-                    .px_1p5()
+                Tag::secondary()
+                    .small()
                     .rounded_full()
-                    .bg(chip_bg)
+                    .px_1p5()
+                    .py_0()
                     .child(Label::new("HLL").text_xs().text_color(muted)),
             );
 

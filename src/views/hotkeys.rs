@@ -37,9 +37,11 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
+    empty::{Empty, EmptyHeader, EmptyTitle},
     h_flex,
     label::Label,
     notification::Notification,
+    progress::Progress,
     v_flex,
 };
 use std::time::Duration;
@@ -60,18 +62,21 @@ const TOP_K_CHOICES: [u64; 3] = [10, 20, 50];
 #[derive(Clone, Copy)]
 struct HotkeyListIds {
     row: &'static str,
+    bar: &'static str,
     open: &'static str,
     copy: &'static str,
 }
 
 const HOTKEYS_CPU_IDS: HotkeyListIds = HotkeyListIds {
     row: "hk-cpu-row",
+    bar: "hk-cpu-bar",
     open: "hk-cpu-open",
     copy: "hk-cpu-copy",
 };
 
 const HOTKEYS_NET_IDS: HotkeyListIds = HotkeyListIds {
     row: "hk-net-row",
+    bar: "hk-net-bar",
     open: "hk-net-open",
     copy: "hk-net-copy",
 };
@@ -465,18 +470,12 @@ impl ZedisHotkeys {
                             .child(Label::new(key).font_family(mono.clone()).text_xs().truncate()),
                     )
                     .child(
-                        div()
-                            .w(px(BAR_COL))
-                            .h(px(6.))
-                            .rounded_full()
-                            .bg(muted.opacity(0.15))
-                            .child(
-                                div()
-                                    .w(px((BAR_COL * share as f32).clamp(2.0, BAR_COL)))
-                                    .h_full()
-                                    .rounded_full()
-                                    .bg(warning),
-                            ),
+                        div().w(px(BAR_COL)).child(
+                            Progress::new((ids.bar, ix))
+                                .small()
+                                .color(warning)
+                                .value(((share * 100.0) as f32).clamp(0.0, 100.0)),
+                        ),
                     )
                     .child(
                         h_flex().w(px(NUM_COL)).justify_end().child(
@@ -541,9 +540,10 @@ impl ZedisHotkeys {
                 .into_any_element();
         };
         if report.is_empty() && !report.tracking_active {
-            return div()
-                .p_4()
-                .child(Label::new(i18n_hotkeys(cx, "idle_hint")).text_sm().text_color(muted))
+            return Empty::new()
+                .header(EmptyHeader::new().title(
+                    EmptyTitle::new().child(Label::new(i18n_hotkeys(cx, "idle_hint")).text_sm().text_color(muted)),
+                ))
                 .into_any_element();
         }
         let mut lists = h_flex().w_full().items_start().gap_3().p_3();

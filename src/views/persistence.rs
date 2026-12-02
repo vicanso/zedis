@@ -35,6 +35,7 @@ use gpui::{Entity, SharedString, Subscription, Task, Window, div, prelude::*, px
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
+    alert::Alert,
     button::{Button, ButtonVariants},
     h_flex,
     label::Label,
@@ -354,7 +355,6 @@ impl ZedisPersistence {
         if age < STALE_SAVE_SECS {
             return None;
         }
-        let theme = cx.theme();
         let dur = format_duration(Duration::from_secs(age.max(0) as u64));
         let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
         let msg: SharedString = rust_i18n::t!("persistence.stale_banner", age = dur, locale = locale)
@@ -364,18 +364,7 @@ impl ZedisPersistence {
             div()
                 .mx_4()
                 .my_2()
-                .p_3()
-                .rounded(theme.radius)
-                .border_1()
-                .border_color(theme.warning)
-                .bg(theme.warning.opacity(0.08))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_start()
-                        .child(Icon::new(IconName::Info).text_color(theme.warning))
-                        .child(Label::new(msg).text_color(theme.warning).text_sm()),
-                ),
+                .child(Alert::warning("persistence-stale-banner", msg).small()),
         )
     }
 
