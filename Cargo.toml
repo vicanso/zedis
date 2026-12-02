@@ -46,9 +46,11 @@ default-members = ["."]
 # Patched copies of dependencies ([patch.crates-io] below), not ours to lint.
 exclude = ["patches/accesskit_macos"]
 
-# accesskit_macos 0.26.3 with AccessKit's fix (#835, released in 0.27.2, which
-# GPUI cannot take yet): closing a window crashed on Macs with a Touch Bar.
-# Remove it once GPUI's macOS backends use accesskit_macos 0.27.2 or later; see
+# accesskit_macos 0.26.3 with AccessKit's fix (#835, released in 0.27.2):
+# `gpui-pre-macos 0.3.15` already moved to `accesskit_macos 0.27.2`, while
+# `gpui-fast-macos 0.1.20` still pins `accesskit 0.24` / `accesskit_macos 0.26`:
+# closing a secondary window crashes on Macs with a Touch Bar without PR #835.
+# Remove this patch once `gpui-fast-macos` also uses 0.27.2 or later; see
 # patches/README.md.
 [patch.crates-io]
 accesskit_macos = { path = "patches/accesskit_macos" }
@@ -68,8 +70,8 @@ repository = "https://github.com/vicanso/zedis"
 documentation = "https://github.com/vicanso/zedis"
 # The published MSRV — what `cargo install zedis-gui` users are promised.
 # Compile-checked by the `msrv` job in lint.yml; the floor currently comes
-# from gpui-pre-macos 0.3.11 (`Option::map_or_default`, stabilized in 1.98.0).
-rust-version = "1.98.0"
+# from gpui-pre-macros 0.3.15 (`str::trim_prefix`, stabilized in 1.100.0).
+rust-version = "1.100.0"
 
 [dependencies]
 ahash = { workspace = true }
@@ -85,10 +87,10 @@ bytes = "1.12.2"
 dashmap = {workspace = true}
 flate2 = "1.1.11"
 futures = { workspace = true }
-gpui = { workspace = true }
-gpui_platform = { workspace = true }
+gpui = { workspace = true, optional = true }
+gpui_platform = { workspace = true, optional = true }
 gpui-kit = { workspace = true }
-gpui_macros = { workspace = true }
+gpui_macros = { workspace = true, optional = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
 humansize = "2.1.3"
 jiff = { workspace = true }
@@ -243,28 +245,30 @@ rust-embed = { version = "8.12.0", default-features = false, features = [
 ] }
 
 [dev-dependencies]
-# `TestAppContext` (headless fake platform) for state/route logic tests —
-# only test targets pay for the test-support build of gpui; release
-# builds are unaffected (dev-dependencies are excluded there).
-gpui = { workspace = true, features = ["test-support"] }
-# `gpui_kit::test` — find a control by its id in a headless window, click,
-# type, and read back focus, value and bounds (the gpui-kit skill's
-# `references/gpui/test.md`). Same source and version as the normal
-# dependency, as the kit asks.
+# `TestAppContext` (headless fake platform) and `gpui_kit::test` — find a
+# control by its id in a headless window, click, type, and read back focus,
+# value and bounds (the gpui-kit skill's `references/gpui/test.md`). `gpui-kit`
+# 0.12.0 forwards `test-support` to whichever engine feature (`gpui-pre` or
+# `gpui-fast`) is active, so Fast tests never drag upstream `gpui-pre` in.
 gpui-kit = { workspace = true, features = ["test-support"] }
 
 [features]
+default = ["gpui-pre"]
+gpui-pre = [
+    "dep:gpui",
+    "dep:gpui_platform",
+    "dep:gpui_macros",
+    "gpui-kit/gpui-pre",
+    "zedis-ui/gpui-pre",
+]
 # The `-fast` builds of a release (`Zedis-<arch>-fast.dmg`,
 # `zedis-windows-<arch>-fast.msi`, `zedis-<arch>-fast.AppImage.tar.gz`…):
 # the same app on GPUI Fast, gpui-kit's optional engine (0.7.2+), in place
-# of the default `gpui-pre`. gpui-kit then
-# re-exports Fast as `gpui_kit::*`, and each crate that writes `gpui::…`
-# aliases the kit under that name (`extern crate gpui_kit as gpui;` in its
-# `lib.rs`), so its paths — and what GPUI's macros expand to — name the
-# engine the components are built on. Desktop only: `zedis-web` constructs
-# gpui-pre's web platform by name. publish.yml's macos / windows / linux
-# jobs build it, `make lint-fast` and lint.yml's linux and windows jobs
-# check it; nothing else turns it on.
+# of the default `gpui-pre`. Built with `--no-default-features --features
+# gpui-fast` so `gpui-kit 0.12+` skips compiling upstream `gpui-pre`.
+# Desktop only: `zedis-web` names the default engine's web platform.
+# publish.yml's macos / windows / linux jobs build it, `make lint-fast` and
+# lint.yml's linux and windows jobs check it; nothing else turns it on.
 gpui-fast = ["gpui-kit/gpui-fast", "zedis-ui/gpui-fast"]
 
 [workspace.dependencies]
@@ -275,7 +279,7 @@ ahash = "0.8.13"
 zedis-connection = { path = "crates/zedis-connection", version = "0.18.0" }
 zedis-core = { path = "crates/zedis-core", version = "0.18.0" }
 zedis-db = { path = "crates/zedis-db", version = "0.18.0" }
-zedis-ui = { path = "crates/zedis-ui", version = "0.18.0" }
+zedis-ui = { path = "crates/zedis-ui", version = "0.18.0", default-features = false }
 # Dev-only: the hot-path benches in crates/zedis-core/benches (`make bench`).
 criterion = "0.8.2"
 dashmap = "6.2.1"
@@ -374,24 +378,27 @@ web-time = "1.1.0"
 webpki-roots = "1.0.12"
 # GPUI comes from crates.io as the `gpui-pre-*` family: zed publishes `gpui`
 # too slowly for gpui-kit, so gpui-kit ships a matching snapshot under those
-# names (0.3.14) and depends on it itself. The `package =`
+# names (0.3.15) and depends on it itself. The `package =`
 # renames keep the crate names the source uses (`gpui::`, `gpui_platform::`)
 # and must stay on the exact family gpui-kit's own manifest pins, or two
 # GPUIs end up in the tree — `cargo tree -i gpui-pre` must show one.
-gpui = { package = "gpui-pre", version = "0.3.14" }
-gpui_platform = { package = "gpui-pre-platform", version = "0.3.14", features = [
+# `default-features = false` on `gpui_platform` and `gpui_web` disables
+# `multithreaded` (no Web Worker threads / `wasm_thread`), letting `zedis-web`
+# build on stable Rust.
+gpui = { package = "gpui-pre", version = "0.3.15" }
+gpui_platform = { package = "gpui-pre-platform", version = "0.3.15", default-features = false, features = [
     "font-kit",
     "x11",
     "wayland",
     "runtime_shaders",
 ] }
-gpui_macros = { package = "gpui-pre-macros", version = "0.3.14" }
+gpui_macros = { package = "gpui-pre-macros", version = "0.3.15" }
 # The browser backend by name, for `zedis-web` alone: `gpui_platform`'s
 # `single_threaded_web()` builds a `WebPlatform` with the default font
 # fallback, and enabling the CJK one (`CanvasFontFallback::EmojiAndCjk`,
 # new in 0.3.4) means constructing the platform directly. Same family, same
 # version, or two GPUIs end up in the tree.
-gpui_web = { package = "gpui-pre-web", version = "0.3.14" }
+gpui_web = { package = "gpui-pre-web", version = "0.3.15", default-features = false }
 # gpui-kit bundles gpui-base + gpui-component (`gpui_kit::component::*`) and
 # the component icon assets (`gpui_kit::assets::Assets`). `tree-sitter` turns
 # on the component crate's native highlighter — LanguageConfig /
@@ -400,11 +407,14 @@ gpui_web = { package = "gpui-pre-web", version = "0.3.14" }
 # browser build cannot have tree-sitter, and `zedis-web` asks for `syntect`
 # (0.8+) instead.
 #
-# Since 0.7.2 its manifest also lists the optional GPUI Fast backend
-# (`gpui-fast-*`: not enabled here, never compiled). The lockfile covers
-# those too. `unicode-properties` 0.1.3 is what gpui-pre-web and rustybuzz
-# ask for; gpui-pre-macos no longer pins `cocoa` (`zed-scap` brings 0.25).
-gpui-kit = { version = "0.11.0" }
+# Turning off defaults drops `gpui-pre` (chosen explicitly by `default = ["gpui-pre"]`
+# in the app and `zedis-ui`, skipped by `--no-default-features --features gpui-fast`)
+# and `web-threads` (so `zedis-web` builds on stable Rust).
+gpui-kit = { version = "0.12.0", default-features = false, features = [
+    "component",
+    "assets",
+    "x11",
+] }
 
 [build-dependencies]
 winres = "0.1.12"

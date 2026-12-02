@@ -11,8 +11,8 @@
 #                                    LTO, one codegen unit, stripped), then
 #                                    `wasm-opt -Oz`
 #
-# Runs from zedis-web/ so rustup reads the `rust-toolchain.toml` there and
-# selects the nightly the browser backend needs.
+# Runs from zedis-web/ so `.cargo/config.toml` clears parent rustflags; builds
+# on the root stable toolchain (`web-threads` is disabled in `Cargo.toml`).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -83,15 +83,12 @@ if [ "$mode" = release ]; then
   before=$(size "$wasm")
   # The features wasm-opt may assume, spelled out: cargo's `strip = true`
   # removes every custom section, the module's own `target_features` list
-  # included, so wasm-opt's default detection sees an MVP module and refuses
-  # the atomics it then meets. The first six are rustc's baseline for
-  # wasm32-unknown-unknown (Rust 1.82+). `threads` is there because
-  # gpui-pre-web's default `multithreaded` feature compiles atomic
-  # instructions into the module even though this app runs
-  # `single_threaded_web()`; the flag lets them validate, and the memory
-  # stays unshared. Measured on this module (ADR 9), -Oz takes ~11% off the
-  # raw size and puts ~7% onto the compressed one; the bridge serves raw
-  # bytes, and raw is what the browser parses and holds.
+  # included, so wasm-opt's default detection sees an MVP module. These six are
+  # rustc's baseline for wasm32-unknown-unknown (Rust 1.82+); `web-threads`
+  # is off in `Cargo.toml`, so no wasm atomics are emitted. Measured on this
+  # module (ADR 9), -Oz takes ~11% off the raw size and puts ~7% onto the
+  # compressed one; the bridge serves raw bytes, and raw is what the browser
+  # parses and holds.
   features=(
     --enable-bulk-memory
     --enable-mutable-globals
@@ -99,7 +96,6 @@ if [ "$mode" = release ]; then
     --enable-nontrapping-float-to-int
     --enable-multivalue
     --enable-reference-types
-    --enable-threads
   )
   # --strip-debug drops whatever name/DWARF section survived cargo's strip;
   # --strip-producers the toolchain-version section, which no engine reads.

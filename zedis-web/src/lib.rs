@@ -21,10 +21,10 @@
 //! What this crate adds is only the browser's way in: the transport, the
 //! server store, the fonts, and the asset source.
 //!
-//! Build with `make web-bundle` (from the repo root; it runs from this
-//! directory so rustup reads the `rust-toolchain.toml` here and selects the
-//! nightly the browser backend needs), then serve the bundle and the API from
-//! one origin with `make web-serve`.
+//! Build with `make web-bundle` (from the repo root; runs from `zedis-web/`
+//! so `.cargo/config.toml` clears parent rustflags, on the workspace's pinned
+//! stable toolchain), then serve the bundle and the API from one origin with
+//! `make web-serve`.
 
 #[cfg(target_family = "wasm")]
 mod assets;

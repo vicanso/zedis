@@ -15,6 +15,9 @@
 // GPUI Fast (`gpui-fast`, see the root manifest): the kit under the name
 // `gpui`, so these widgets are written against the engine the components
 // they wrap are built on.
+#[cfg(not(any(feature = "gpui-pre", feature = "gpui-fast")))]
+compile_error!("enable either `gpui-pre` (default) or `gpui-fast`");
+
 #[cfg(feature = "gpui-fast")]
 extern crate gpui_kit as gpui;
 

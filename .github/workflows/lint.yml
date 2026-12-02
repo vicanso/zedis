@@ -7,7 +7,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_TOOLCHAIN: 1.98.1
+  RUST_TOOLCHAIN: 1.100.1
   APP_NAME: Zedis
 
 jobs:
@@ -136,8 +136,8 @@ jobs:
         # is its own crate (gpui-fast-linux), which the macOS leg never
         # compiles, and publish.yml ships a Fast AppImage built on it.
         run: |
-          cargo clippy --all-targets --features gpui-fast -- --deny=warnings
-          cargo test --features gpui-fast
+          cargo clippy --all-targets --no-default-features --features gpui-fast -- --deny=warnings
+          cargo test --no-default-features --features gpui-fast
 
   # The browser build (ADR 9). `make lint` and `make test` are native-only
   # and see nothing of wasm, so until this job existed a desktop refactor
@@ -146,10 +146,9 @@ jobs:
   # bundle: what breaks is compilation, and a wasm-opt run would cost ten
   # minutes to tell us the same thing.
   #
-  # zedis-web pins its own dated nightly toolchain (see its rust-toolchain.toml —
-  # gpui's browser backend needs wasm atomics), and rustup installs it on
-  # `cd zedis-web`. The Dockerfile reads the same file so CI and the shipped
-  # image always build with the exact same compiler snapshot.
+  # With `web-threads` off in gpui-kit 0.12+, `wasm32-unknown-unknown` builds
+  # on the workspace's pinned stable Rust (`rust-toolchain.toml`) instead of
+  # a dated nightly. The Dockerfile uses the same root pin.
   wasm:
     name: wasm32 (browser build)
     runs-on: ubuntu-22.04
@@ -165,13 +164,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-unknown-unknown
       - name: rust cache
         uses: Swatinem/rust-cache@v2
         with:
           key: linux-wasm
       - name: check every crate for the browser
         # Run from the repo root: the Makefile recipe cds into zedis-web
-        # itself, which is what makes rustup pick up the nightly pin.
+        # itself so `zedis-web/.cargo/config.toml` clears parent rustflags.
         run: make check-web
 
   # Coverage is an informational signal here, never a gate — there is no
@@ -239,6 +239,6 @@ jobs:
         # release builds the Fast MSI on it. Two steps, not one `run` of two
         # lines: pwsh reports only the last command's exit code, so a failed
         # clippy followed by passing tests would have been green.
-        run: cargo clippy --all-targets --features gpui-fast -- --deny=warnings
+        run: cargo clippy --all-targets --no-default-features --features gpui-fast -- --deny=warnings
       - name: test the GPUI Fast build
-        run: cargo test --features gpui-fast
+        run: cargo test --no-default-features --features gpui-fast

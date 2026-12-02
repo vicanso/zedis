@@ -719,7 +719,7 @@ impl Render for ZedisStatusBar {
 mod tests {
     use super::*;
     use crate::test_support::init_ui;
-    use gpui::{AnyWindowHandle, ElementId, TestAppContext, px, size};
+    use gpui::{AnyWindowHandle, ElementId, Role, TestAppContext, px, size};
     use gpui_kit::component::Root;
     use gpui_kit::test::{TestQueryExt, TestWindowExt};
 
@@ -743,7 +743,7 @@ mod tests {
         let mut entries: Vec<(bool, f32, String)> = window
             .elements()
             .into_iter()
-            .filter(|element| element.path().contains(&menu))
+            .filter(|element| element.path().contains(&menu) && element.role() != Some(Role::Menu))
             .filter_map(|element| {
                 let label = element.label()?.to_string();
                 Some((

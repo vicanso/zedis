@@ -42,16 +42,11 @@ ignore = [
     "RUSTSEC-2024-0370", # proc-macro-error (build-time-only proc-macro dep)
     "RUSTSEC-2025-0134", # rustls-pemfile  (rustls ecosystem)
     "RUSTSEC-2025-0141", # bincode         (gpui-component → syntect)
-    "RUSTSEC-2026-0192", # ttf-parser      (gpui: fontdb <- usvg 0.46)
-    # rustybuzz unmaintained (RUSTSEC-2026-0206). Only path:
-    #   zedis → gpui (zed pin) → usvg 0.46 / resvg 0.46 → rustybuzz 0.20
-    # Official replacement is `harfrust` via usvg/resvg >= 0.48, but that is
-    # a 0.x semver-major bump for the SVG stack; our pinned gpui still requires
-    # usvg = "0.46.0" and cargo will not unify 0.46→0.48. Drop both this and
-    # RUSTSEC-2026-0192 once zed/gpui bumps resvg/usvg to >= 0.48 (which also
-    # replaces ttf-parser with skrifa). Tracked in
-    # https://github.com/vicanso/zedis/issues/115
-    "RUSTSEC-2026-0206", # rustybuzz       (gpui: usvg 0.46 → rustybuzz)
+    "RUSTSEC-2026-0192", # ttf-parser      (gpui: fontdb <- usvg 0.49)
+    # rustybuzz unmaintained (RUSTSEC-2026-0206) was dropped once gpui-pre 0.3.15
+    # moved usvg/resvg to 0.49 (harfrust); ttf-parser (RUSTSEC-2026-0192) remains
+    # pulled via gpui-pre 0.3.15 / fontdb until upstream replaces it with skrifa.
+    # Tracked in https://github.com/vicanso/zedis/issues/115
     # zbus 5's split-out crates, unmaintained since zbus 6.0.0 (2026-10-16)
     # folded them back in as `zbus::names` / `zbus::wire`. Linux-only (D-Bus),
     # built through gpui-kit alone, not ours to move:

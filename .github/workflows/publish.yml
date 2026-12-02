@@ -42,7 +42,7 @@ env:
   # main follows the pre-release update channel by default.
   ZEDIS_BUILD_CHANNEL: ${{ github.ref == 'refs/heads/main' && 'nightly' || 'stable' }}
   CARGO_TERM_COLOR: always
-  RUST_TOOLCHAIN: 1.98.1
+  RUST_TOOLCHAIN: 1.100.1
   APP_NAME: Zedis
   # The web build's image on Docker Hub: `zedis-bridge` with the browser bundle
   # compiled in (the `docker` / `docker_manifest` jobs, ./Dockerfile). Not the
@@ -243,7 +243,7 @@ jobs:
           # set as default keychain
           security list-keychains -d user -s "$KEYCHAIN_PATH"
       - name: release
-        run: cargo bundle --release --target ${{ matrix.target }} --features ${{ matrix.features }}
+        run: cargo bundle --release --target ${{ matrix.target }} ${{ matrix.variant == 'fast' && '--no-default-features' || '' }} --features ${{ matrix.features }}
       - name: smoke test (first frame must paint)
         # Boots the real binary in ZEDIS_SMOKE_TEST mode: exit 0 once the
         # first frame paints, exit 2 if none does within 30s — the failure
@@ -448,7 +448,7 @@ jobs:
           cargo install --locked cargo-wix@0.3.9
           # Quoted: unquoted, pwsh reads `mimalloc,gpui-fast` as an array and
           # hands cargo two arguments.
-          cargo build --release --target ${{ matrix.target }} --features "${{ matrix.features }}"
+          cargo build --release --target ${{ matrix.target }} ${{ matrix.variant == 'fast' && '--no-default-features' || '' }} --features "${{ matrix.features }}"
           cp target/${{ matrix.target }}/release/zedis.exe ./zedis.exe
 
           cargo wix --nocapture --no-build -p zedis-gui --target ${{ matrix.target }}
@@ -779,7 +779,7 @@ jobs:
           # --locked + pin: see the cargo-bundle note in the macos job.
           cargo install --locked cargo-appimage@2.4.0
           cargo install --locked cargo-deb@3.7.0 cargo-generate-rpm@0.21.0
-          cargo build --release --features ${{ matrix.features }}
+          cargo build --release ${{ matrix.variant == 'fast' && '--no-default-features' || '' }} --features ${{ matrix.features }}
           ls -lh target/release
           # Native packages from the just-built binary — must run before the
           # `mv` below empties target/release. Metadata (name, desktop entry,
@@ -793,7 +793,7 @@ jobs:
           chmod +x zedis
           objdump -p ./zedis | grep GLIBC
           tar -czvf zedis-linux-${{ matrix.suffix }}.tar.gz zedis
-          cargo appimage --features ${{ matrix.features }}
+          cargo appimage ${{ matrix.variant == 'fast' && '--no-default-features' || '' }} --features ${{ matrix.features }}
           mv target/appimage/zedis.AppImage ./zedis.AppImage
           tar -czvf zedis-${{ matrix.suffix }}.AppImage.tar.gz zedis.AppImage
       - name: smoke test (first frame must paint)
@@ -1206,7 +1206,7 @@ jobs:
       push: ${{ steps.plan.outputs.push }}
     steps:
       - name: Free Disk Space (Ubuntu)
-        # Two toolchains, the gpui dependency graph for wasm and a release
+        # The pinned stable toolchain, the gpui dependency graph for wasm and a release
         # build of the bridge: more than a stock runner's free disk.
         uses: jlumbroso/free-disk-space@main
         with:

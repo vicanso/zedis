@@ -15,5 +15,5 @@
 # `rust-version` in Cargo.toml is the older compiler `cargo install`
 # users are promised, gated separately by the `msrv` job.
 [toolchain]
-channel = "1.98.1"
+channel = "1.100.1"
 components = ["clippy", "rustfmt"]

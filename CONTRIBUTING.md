@@ -15,7 +15,7 @@ Thanks for your interest in improving Zedis! 🦀 This guide covers how to get s
 - **Typos / formatting:** please don't open PRs *solely* for minor doc/comment typos; we batch those or fix them alongside larger changes.
 
 ### Development setup
-Zedis is built with Rust (edition 2024; **Rust 1.98.1** is the toolchain we build with — pinned in `rust-toolchain.toml`, which rustup applies automatically) and [GPUI](https://www.gpui.rs/).
+Zedis is built with Rust (edition 2024; **Rust 1.100.1** is the toolchain we build with — pinned in `rust-toolchain.toml`, which rustup applies automatically) and [GPUI](https://www.gpui.rs/).
 
 ```bash
 git clone https://github.com/vicanso/zedis
@@ -35,7 +35,7 @@ make test       # cargo test --workspace (a bare `cargo test` skips the sub-crat
 make check-web  # every crate for wasm32 — the browser build, which `make lint` cannot see
 ```
 
-`make check-web` builds from `zedis-web/`, whose `rust-toolchain.toml` pins nightly with the `wasm32-unknown-unknown` target — rustup fetches both on the first run. It matters for a change to a file with a `#[cfg(target_family = "wasm")]` gate or to anything under `crates/`.
+`make check-web` builds from `zedis-web/` (so `zedis-web/.cargo/config.toml` clears parent rustflags) on the root stable toolchain (`web-threads` is disabled in `Cargo.toml`) — add the `wasm32-unknown-unknown` target once via `rustup target add wasm32-unknown-unknown`. It matters for a change to a file with a `#[cfg(target_family = "wasm")]` gate or to anything under `crates/`.
 
 A few project-specific rules:
 - **No `.unwrap()`** — Clippy runs with `unwrap_used = "deny"` **including tests**. Use `.expect("…")` or proper matching.
@@ -67,7 +67,7 @@ A few project-specific rules:
 - **拼写 / 格式:** 请**不要**仅为修复文档/注释中个别拼写或格式问题而单独提 PR;这类问题我们会集中处理或在较大改动中顺带修复。
 
 ### 开发环境
-Zedis 使用 Rust(edition 2024;我们以 **Rust 1.98.1** 构建,版本固定在 `rust-toolchain.toml` 中,rustup 会自动应用)与 [GPUI](https://www.gpui.rs/) 开发。
+Zedis 使用 Rust(edition 2024;我们以 **Rust 1.100.1** 构建,版本固定在 `rust-toolchain.toml` 中,rustup 会自动应用)与 [GPUI](https://www.gpui.rs/) 开发。
 
 ```bash
 git clone https://github.com/vicanso/zedis
@@ -87,7 +87,7 @@ make test       # cargo test --workspace(单独的 `cargo test` 会漏掉子 cra
 make check-web  # 把每个 crate 编译到 wasm32 —— 浏览器版,`make lint` 看不到它
 ```
 
-`make check-web` 在 `zedis-web/` 下构建,那里的 `rust-toolchain.toml` 固定了 nightly 与 `wasm32-unknown-unknown` target,首次运行时 rustup 会自动装好。改动了带 `#[cfg(target_family = "wasm")]` 的文件或 `crates/` 下的任何内容时,都要跑它。
+`make check-web` 在 `zedis-web/` 下使用根目录固定的稳定版工具链构建(`Cargo.toml` 已关闭 `web-threads`),首次请先通过 `rustup target add wasm32-unknown-unknown` 安装目标。改动了带 `#[cfg(target_family = "wasm")]` 的文件或 `crates/` 下的任何内容时,都要跑它。
 
 几条项目专属规则:
 - **禁用 `.unwrap()`** —— Clippy 以 `unwrap_used = "deny"` 运行,**包括测试**。请用 `.expect("…")` 或正确的匹配处理。

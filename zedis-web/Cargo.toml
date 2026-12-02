@@ -46,7 +46,7 @@ zedis-gui = { path = ".." }
 # (gpui-kit 0.8+): regex-based (`regex-fancy`, pure Rust), so it builds for
 # wasm32 where tree-sitter does not, and it colours the editors with the
 # theme's own highlight names, as the desktop's tree-sitter does.
-gpui-kit = { workspace = true, features = ["syntect"] }
+gpui-kit = { workspace = true, features = ["gpui-pre", "syntect"] }
 # `WebPlatform` itself, to pick its canvas font fallback (CJK); see the
 # workspace manifest.
 gpui_web = { workspace = true }

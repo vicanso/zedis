@@ -14,18 +14,20 @@ readme = "./README.md"
 rust-version.workspace = true
 
 [dependencies]
-gpui = { workspace = true }
+gpui = { workspace = true, optional = true }
 gpui-kit = { workspace = true }
 indexmap = { workspace = true }
 zedis-core = { workspace = true }
 
 [features]
+default = ["gpui-pre"]
+gpui-pre = ["dep:gpui", "gpui-kit/gpui-pre"]
 # GPUI Fast in place of the default engine: see `gpui-fast` in the root
-# manifest, which is the only thing that turns this on.
+# manifest, which is the only thing that turns this on (via --no-default-features).
 gpui-fast = ["gpui-kit/gpui-fast"]
 
 [dev-dependencies]
 # A table in a headless window (`text_table`'s column fit): the same
-# test-support builds the app crate's UI tests use.
-gpui = { workspace = true, features = ["test-support"] }
+# test-support builds the app crate's UI tests use (`gpui-kit` forwards
+# test-support to whichever engine feature is active).
 gpui-kit = { workspace = true, features = ["test-support"] }

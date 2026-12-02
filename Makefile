@@ -8,18 +8,17 @@ lint:
 	cargo clippy --all-targets --all -- --deny=warnings
 
 # The GPUI Fast build (the `gpui-fast` feature — every platform's `-fast` files):
-# clippy for what sits behind the feature, which `make lint` never compiles,
-# then the app crate's tests on that engine. Run it after touching anything
-# gated on the feature, or the engine wiring in `lib.rs`.
+# `--no-default-features` skips upstream `gpui-pre` cleanly (gpui-kit 0.12+).
+# Run it after touching anything gated on the feature, or engine wiring in `lib.rs`.
 lint-fast:
-	cargo clippy --all-targets --features gpui-fast -- --deny=warnings
-	ZEDIS_CONFIG_DIR="$$(mktemp -d)" cargo test --features gpui-fast
+	cargo clippy --all-targets --no-default-features --features gpui-fast -- --deny=warnings
+	ZEDIS_CONFIG_DIR="$$(mktemp -d)" cargo test --no-default-features --features gpui-fast
 
 # The browser half of the build (ADR 9). `make lint` cannot see it: clippy
 # there is native-only, so a native-only API leaking into shared code compiles
 # clean locally and only fails when someone builds the page. Run from
-# zedis-web/, whose rust-toolchain.toml selects the nightly GPUI's web backend
-# needs; `rustup target add wasm32-unknown-unknown` once.
+# `zedis-web/`, whose `.cargo/config.toml` clears parent rustflags; with
+# `gpui-kit`'s `web-threads` off, wasm compiles on the root stable toolchain.
 check-web:
 	cd zedis-web && RUSTFLAGS="-D warnings" cargo check --target wasm32-unknown-unknown \
 		-p zedis-core -p zedis-ui -p zedis-connection -p zedis-db -p zedis-gui -p zedis-web

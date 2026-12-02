@@ -16,6 +16,9 @@ use crate::connection::sign_out_of_bridge;
 // this crate, and what GPUI's macros expand to, name the engine the
 // components are built on. Without the feature `gpui` is the `gpui-pre`
 // dependency, as it always was.
+#[cfg(not(any(feature = "gpui-pre", feature = "gpui-fast")))]
+compile_error!("enable either `gpui-pre` (default) or `gpui-fast`");
+
 #[cfg(feature = "gpui-fast")]
 extern crate gpui_kit as gpui;
 

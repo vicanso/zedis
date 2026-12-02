@@ -27,7 +27,6 @@ use crate::views::{
     open_server_report_dialog,
 };
 use alerts_dialog::open_server_alerts_dialog;
-use core::f64;
 use gpui::{
     App, Entity, Pixels, SharedString, Subscription, Task, Window, div, linear_color_stop, linear_gradient, prelude::*,
     px,

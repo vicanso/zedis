@@ -57,11 +57,9 @@ RUN cargo install --locked "wasm-pack@${WASM_PACK_VERSION}"
 
 WORKDIR /src
 
-# The two toolchains, before the sources, so that a source change does not
-# download them again: the pinned stable for the bridge, and the nightly the
-# browser backend needs, which `zedis-web/` selects for itself.
+# The pinned stable toolchain (+ wasm32 target for the browser bundle), before
+# the sources so a source change does not download it again.
 COPY rust-toolchain.toml ./
-COPY zedis-web/rust-toolchain.toml zedis-web/
 # Declared here and not with `CARGO_MIRROR` above: an ARG is part of the cache
 # key of every step after it, and this one has no business invalidating the
 # wasm-pack install. Exported only when given: an empty value is not "the
@@ -69,8 +67,6 @@ COPY zedis-web/rust-toolchain.toml zedis-web/
 ARG RUSTUP_DIST_SERVER=""
 RUN if [ -n "$RUSTUP_DIST_SERVER" ]; then export RUSTUP_DIST_SERVER; else unset RUSTUP_DIST_SERVER; fi \
     && rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" \
-        --profile minimal --no-self-update \
-    && rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' zedis-web/rust-toolchain.toml)" \
         --profile minimal --no-self-update --target wasm32-unknown-unknown
 
 COPY . .
