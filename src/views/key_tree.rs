@@ -67,7 +67,7 @@ use regex::Regex;
 use rust_i18n::t;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, rc::Rc, str::FromStr, time::Duration};
+use std::{cell::RefCell, collections::HashMap, rc::Rc, str::FromStr, sync::Arc, time::Duration};
 use tracing::{info, warn};
 use web_time::Instant;
 use zedis_ui::{
@@ -883,11 +883,11 @@ impl ZedisKeyTree {
         let metadata_snapshot = {
             let sid: &str = self.state.server_id.as_ref();
             if sid.is_empty() {
-                std::collections::HashMap::new()
+                Arc::new(HashMap::new())
             } else {
                 get_key_metadata_manager().records(sid).unwrap_or_else(|e| {
                     warn!(error = %e, "key tags / notes unavailable");
-                    std::collections::HashMap::new()
+                    Arc::new(HashMap::new())
                 })
             }
         };
@@ -901,19 +901,8 @@ impl ZedisKeyTree {
             cx.spawn(async move |handle, cx| {
                 let task = cx.background_spawn(async move {
                     let start = Instant::now();
-                    // Source switch: tag filter → local metadata union
-                    // (covers tagged keys not yet in the SCAN page);
-                    // otherwise the SCAN snapshot is the source, in order.
-                    // Then local AND of type + tag + TTL.
-                    let source = match tag_filter_snapshot {
-                        Some(color) => build_tagged_keys_list(color, &keys_snapshot, &metadata_snapshot),
-                        None => keys_snapshot
-                            .iter()
-                            .map(|(key, key_type)| (key.clone(), *key_type))
-                            .collect(),
-                    };
-                    let keys_input = apply_local_key_filters(
-                        source,
+                    let keys_input = build_key_tree_source(
+                        &keys_snapshot,
                         type_filter_snapshot,
                         tag_filter_snapshot,
                         ttl_filter_snapshot,

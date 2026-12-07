@@ -21,7 +21,7 @@ use crate::connection::get_servers;
 use crate::db::get_favorites_manager;
 use crate::helpers::{ShortcutsAction, fuzzy_score_prepared, overlay_backdrop_color, prepare_fuzzy_query, saves_files};
 use crate::states::{
-    MetricsTab, Route, ServerToolsAction, ServerView, SettingsAction, ZedisGlobalStore, ZedisServerState,
+    LoadedKeys, MetricsTab, Route, ServerToolsAction, ServerView, SettingsAction, ZedisGlobalStore, ZedisServerState,
     command_status_label, i18n_command_palette, i18n_features, i18n_shortcuts,
 };
 use crate::states::{i18n_status_bar, i18n_trash, i18n_troubleshoot};
@@ -33,10 +33,11 @@ use crate::{
     helpers::{DiagnosticsAction, MemuAction, UpdateAction, is_app_store_build},
     states::i18n_sidebar,
 };
-use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Window, div, prelude::*, px};
+use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, SharedString, Window, div, prelude::*, px};
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, kbd::Kbd, label::Label, v_flex};
+use std::collections::BinaryHeap;
 use std::mem::take;
 use tracing::warn;
 
@@ -50,6 +51,54 @@ const KEY_RESULT_CAP: usize = 50;
 /// neither, the palette searches servers + the active connection's loaded keys.
 const CMD_SIGIL: char = '>';
 const FAV_SIGIL: char = '*';
+
+/// Orders candidate keys in `BinaryHeap` so the *worst* entry sits at the
+/// root (lowest fuzzy score first, or lexicographically largest key on a tie),
+/// letting a bounded heap of `KEY_RESULT_CAP` replace the 50th-best candidate
+/// in O(log K) without allocating a full match vector across 100k+ keys.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScoredKey<'a> {
+    score: i32,
+    key: &'a SharedString,
+    type_hint: &'static str,
+}
+
+impl Ord for ScoredKey<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.score.cmp(&self.score).then_with(|| self.key.cmp(other.key))
+    }
+}
+
+impl PartialOrd for ScoredKey<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn top_matching_keys<'a>(keys: &'a LoadedKeys, query: &str) -> Vec<(i32, &'a SharedString, &'static str)> {
+    let prepared = prepare_fuzzy_query(query);
+    let mut heap: BinaryHeap<ScoredKey<'a>> = BinaryHeap::with_capacity(KEY_RESULT_CAP);
+    for (key, key_type) in keys.iter() {
+        let Some(score) = fuzzy_score_prepared(&prepared, key) else {
+            continue;
+        };
+        let cand = ScoredKey {
+            score,
+            key,
+            type_hint: key_type.as_str(),
+        };
+        if heap.len() < KEY_RESULT_CAP {
+            heap.push(cand);
+        } else if let Some(mut worst) = heap.peek_mut()
+            && (cand.score > worst.score || (cand.score == worst.score && cand.key < worst.key))
+        {
+            *worst = cand;
+        }
+    }
+    let mut out = heap.into_vec();
+    out.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.key.cmp(b.key)));
+    out.into_iter().map(|s| (s.score, s.key, s.type_hint)).collect()
+}
 
 /// Which slice of candidates the palette shows, selected by a leading sigil.
 #[derive(Clone, Copy, PartialEq)]
@@ -368,19 +417,7 @@ impl ZedisCommandPalette {
                 // without sorting — or cloning — every key that matched.
                 if in_server_context && !query.is_empty() {
                     let state = self.server_state.read(cx);
-                    // Lowercase the query once for the whole batch.
-                    let prepared = prepare_fuzzy_query(query);
-                    let mut scored: Vec<(i32, &gpui::SharedString, &'static str)> = state
-                        .keys()
-                        .iter()
-                        .filter_map(|(k, t)| fuzzy_score_prepared(&prepared, k).map(|s| (s, k, t.as_str())))
-                        .collect();
-                    if scored.len() > KEY_RESULT_CAP {
-                        scored.select_nth_unstable_by_key(KEY_RESULT_CAP - 1, |(s, _, _)| std::cmp::Reverse(*s));
-                        scored.truncate(KEY_RESULT_CAP);
-                    }
-                    scored.sort_by_key(|(s, _, _)| std::cmp::Reverse(*s));
-                    for (score, key, type_hint) in scored {
+                    for (score, key, type_hint) in top_matching_keys(state.keys(), query) {
                         items.push(PaletteItem {
                             label: key.clone(),
                             hint: type_hint.into(),
@@ -1170,5 +1207,32 @@ mod tests {
         cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
             .expect("the window is open");
         assert_eq!(placeholder(cx), "搜索服务器与 key");
+    }
+
+    #[test]
+    fn top_matching_keys_matches_full_sort_and_bounds_cap() {
+        use crate::states::KeyType;
+
+        let mut keys = LoadedKeys::new();
+        for i in 0..250usize {
+            let k = if i % 2 == 0 {
+                format!("user:{i:03}:profile")
+            } else {
+                format!("cache:user:{i:03}")
+            };
+            keys.insert(SharedString::from(k), KeyType::Hash);
+        }
+        let query = "user";
+        let prepared = prepare_fuzzy_query(query);
+        let mut full: Vec<(i32, &SharedString, &'static str)> = keys
+            .iter()
+            .filter_map(|(k, t)| fuzzy_score_prepared(&prepared, k).map(|s| (s, k, t.as_str())))
+            .collect();
+        full.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        full.truncate(KEY_RESULT_CAP);
+
+        let top = top_matching_keys(&keys, query);
+        assert_eq!(top.len(), KEY_RESULT_CAP);
+        assert_eq!(top, full);
     }
 }

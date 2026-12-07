@@ -17,6 +17,7 @@
 //! is unit-tested at the bottom of the file.
 
 use super::*;
+use imbl::{ordmap::Iter as OrdMapIter, shared_ptr::DefaultSharedPtr};
 use regex::Regex;
 use zedis_core::string::natural_cmp;
 
@@ -55,6 +56,123 @@ pub(super) fn build_tagged_keys_list(
     tagged
 }
 
+pub(super) enum KeyTreeSource<'a> {
+    Snapshot(&'a LoadedKeys),
+    Filtered(Vec<(SharedString, KeyType)>),
+}
+
+pub(super) enum KeyTreeSourceIter<'a> {
+    Snapshot(OrdMapIter<'a, SharedString, KeyType, DefaultSharedPtr>),
+    Filtered(std::slice::Iter<'a, (SharedString, KeyType)>),
+}
+
+impl<'a> Iterator for KeyTreeSourceIter<'a> {
+    type Item = (&'a SharedString, KeyType);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Snapshot(iter) => iter.next().map(|(k, t)| (k, *t)),
+            Self::Filtered(iter) => iter.next().map(|(k, t)| (k, *t)),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Snapshot(iter) => iter.size_hint(),
+            Self::Filtered(iter) => iter.size_hint(),
+        }
+    }
+}
+
+impl<'a> KeyTreeSource<'a> {
+    fn is_sorted(&self) -> bool {
+        match self {
+            KeyTreeSource::Snapshot(_) => true,
+            KeyTreeSource::Filtered(keys) => keys.is_sorted_by(|(a, _), (b, _)| a <= b),
+        }
+    }
+
+    #[inline]
+    fn iter(&self) -> KeyTreeSourceIter<'_> {
+        match self {
+            KeyTreeSource::Snapshot(keys) => KeyTreeSourceIter::Snapshot(keys.iter()),
+            KeyTreeSource::Filtered(keys) => KeyTreeSourceIter::Filtered(keys.iter()),
+        }
+    }
+}
+
+impl From<Vec<(SharedString, KeyType)>> for KeyTreeSource<'_> {
+    fn from(keys: Vec<(SharedString, KeyType)>) -> Self {
+        Self::Filtered(keys)
+    }
+}
+
+fn matches_local_filters(
+    key: &SharedString,
+    key_type: KeyType,
+    type_filter: Option<KeyType>,
+    tag_filter: Option<TagColor>,
+    ttl_filter: TtlFilter,
+    key_ttls: &AHashMap<SharedString, i64>,
+    metadata: &std::collections::HashMap<String, KeyMetadata>,
+) -> bool {
+    if let Some(want) = type_filter
+        && !key_type.matches_filter(want)
+    {
+        return false;
+    }
+    if let Some(want) = tag_filter {
+        let tag = metadata.get(key.as_ref()).and_then(|m| m.tag);
+        if tag != Some(want) {
+            return false;
+        }
+    }
+    if !matches!(ttl_filter, TtlFilter::All) {
+        let ttl = key_ttls.get(key).copied();
+        if !ttl_filter.matches(ttl) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Streams from the sorted `LoadedKeys` snapshot with zero cloning whenever no
+/// tag filter is active and no local type/TTL narrowing is required; otherwise
+/// collects only the matching `(SharedString, KeyType)` pairs.
+pub(super) fn build_key_tree_source<'a>(
+    keys_snapshot: &'a LoadedKeys,
+    type_filter: Option<KeyType>,
+    tag_filter: Option<TagColor>,
+    ttl_filter: TtlFilter,
+    key_ttls: &AHashMap<SharedString, i64>,
+    metadata: &std::collections::HashMap<String, KeyMetadata>,
+) -> KeyTreeSource<'a> {
+    if let Some(color) = tag_filter {
+        let tagged = build_tagged_keys_list(color, keys_snapshot, metadata);
+        return KeyTreeSource::Filtered(apply_local_key_filters(
+            tagged,
+            type_filter,
+            tag_filter,
+            ttl_filter,
+            key_ttls,
+            metadata,
+        ));
+    }
+    if type_filter.is_none() && matches!(ttl_filter, TtlFilter::All) {
+        return KeyTreeSource::Snapshot(keys_snapshot);
+    }
+    let filtered = keys_snapshot
+        .iter()
+        .filter(|(key, key_type)| {
+            matches_local_filters(key, **key_type, type_filter, None, ttl_filter, key_ttls, metadata)
+        })
+        .map(|(key, key_type)| (key.clone(), *key_type))
+        .collect();
+    KeyTreeSource::Filtered(filtered)
+}
+
 /// Local AND over the candidate key list (already obtained from SCAN
 /// and/or the local tag index). Does **not** issue Redis commands —
 /// type may still have been narrowed server-side via `SCAN TYPE`.
@@ -77,24 +195,7 @@ pub(super) fn apply_local_key_filters(
     }
     keys.into_iter()
         .filter(|(key, key_type)| {
-            if let Some(want) = type_filter
-                && !key_type.matches_filter(want)
-            {
-                return false;
-            }
-            if let Some(want) = tag_filter {
-                let tag = metadata.get(key.as_ref()).and_then(|m| m.tag);
-                if tag != Some(want) {
-                    return false;
-                }
-            }
-            if !matches!(ttl_filter, TtlFilter::All) {
-                let ttl = key_ttls.get(key).copied();
-                if !ttl_filter.matches(ttl) {
-                    return false;
-                }
-            }
-            true
+            matches_local_filters(key, *key_type, type_filter, tag_filter, ttl_filter, key_ttls, metadata)
         })
         .collect()
 }
@@ -297,7 +398,7 @@ impl KeywordMatch {
 /// clippy's argument limit without losing the per-concern docs.
 pub(super) struct KeyTreeBuildInput<'a> {
     /// **Must be sorted by key** (see [`new_key_tree_items`]'s contract).
-    pub keys: Vec<(SharedString, KeyType)>,
+    pub keys: KeyTreeSource<'a>,
     pub keyword: KeywordMatch,
     /// Order of sibling rows.
     pub sort: KeySort,
@@ -341,10 +442,7 @@ pub(super) fn new_key_tree_items(input: KeyTreeBuildInput<'_>) -> (Vec<KeyTreeIt
         key_ttls,
         metadata,
     } = input;
-    debug_assert!(
-        keys.is_sorted_by(|(a, _), (b, _)| a <= b),
-        "new_key_tree_items requires key-sorted input"
-    );
+    debug_assert!(keys.is_sorted(), "new_key_tree_items requires key-sorted input");
     if flat {
         let items = flat_key_items(keys, &keyword, sort, key_ttls, metadata);
         let listed = items.len();
@@ -377,20 +475,22 @@ pub(super) fn new_key_tree_items(input: KeyTreeBuildInput<'_>) -> (Vec<KeyTreeIt
     // These are re-inserted as **siblings** of the folder so both remain
     // visible at the same tree level.
     let mut promoted_leaves: Vec<(SharedString, KeyType, SharedString, usize)> = Vec::new();
+    let sep_len = separator.len();
 
     let mut listed = 0_usize;
-    for (key, key_type) in keys {
-        if !keyword.matches(key.as_ref()) {
+    for (key, key_type) in keys.iter() {
+        let key_str = key.as_ref();
+        if !keyword.matches(key_str) {
             continue;
         }
         listed += 1;
-        let ttl_for_leaf = key_ttls.get(&key).copied();
-        let (tag_for_leaf, note_for_leaf) = match metadata.get(key.as_ref()) {
-            Some(m) => (m.tag, SharedString::from(m.note.clone())),
-            None => (None, SharedString::default()),
-        };
-        let segments = split_key_segments(key.as_ref(), separator, max_key_tree_depth);
+        let segments = split_key_segments(key_str, separator, max_key_tree_depth);
         if segments.len() <= 1 {
+            let ttl_for_leaf = key_ttls.get(key).copied();
+            let (tag_for_leaf, note_for_leaf) = match metadata.get(key_str) {
+                Some(m) => (m.tag, SharedString::from(m.note.as_str())),
+                None => (None, SharedString::default()),
+            };
             items.insert(
                 key.clone(),
                 KeyTreeItem {
@@ -406,19 +506,14 @@ pub(super) fn new_key_tree_items(input: KeyTreeBuildInput<'_>) -> (Vec<KeyTreeIt
             continue;
         }
 
-        let mut dir = String::with_capacity(50);
-        // Deferred pending ancestor as `(id_len, label_len, depth, expanded)`
-        // spans into `dir` — in a dense namespace most folds hit an existing
-        // folder entry, so materialising id/label strings eagerly (the old
-        // shape) allocated two throwaway strings per key per level. Strings
-        // are now built only on first sight (the miss branch below).
+        // Track folder prefix bounds inside `key_str` instead of building and
+        // allocating a fresh `dir: String` for every key in the keyspace.
+        let mut dir_len = 0usize;
         let mut pending: Option<(usize, usize, usize, bool)> = None;
         for (index, k) in segments.into_iter().enumerate() {
-            let expanded = index == 0 || expanded_items_set.contains(dir.as_str());
+            let expanded = index == 0 || expanded_items_set.contains(&key_str[..dir_len]);
             if let Some((id_len, label_len, depth, _)) = pending.take() {
-                // `dir` still ends exactly at the pending path — the current
-                // segment is appended only after the fold.
-                let path = &dir[..id_len];
+                let path = &key_str[..id_len];
                 if let Some(existing) = items.get_mut(path) {
                     if !existing.is_folder {
                         promoted_leaves.push((
@@ -432,8 +527,8 @@ pub(super) fn new_key_tree_items(input: KeyTreeBuildInput<'_>) -> (Vec<KeyTreeIt
                     existing.children_count += 1;
                     existing.expanded = expanded;
                 } else {
-                    let id: SharedString = path.to_string().into();
-                    let label: SharedString = dir[id_len - label_len..id_len].to_string().into();
+                    let id = SharedString::from(path);
+                    let label = SharedString::from(&key_str[id_len - label_len..id_len]);
                     items.insert(
                         id.clone(),
                         KeyTreeItem {
@@ -454,18 +549,23 @@ pub(super) fn new_key_tree_items(input: KeyTreeBuildInput<'_>) -> (Vec<KeyTreeIt
                 break;
             }
             if index != 0 {
-                dir.push_str(separator);
-            };
-            dir.push_str(k);
-            pending = Some((dir.len(), k.len(), index, expanded));
+                dir_len += sep_len;
+            }
+            dir_len += k.len();
+            pending = Some((dir_len, k.len(), index, expanded));
         }
         if let Some((id_len, label_len, depth, expanded)) = pending.take() {
             // This is the deepest level for this key — guaranteed a leaf
-            // since no further segment was promoted. `dir` now equals the
+            // since no further segment was promoted. `dir_len` now equals the
             // full key, so the id reuses the key's `SharedString` (an Arc
             // bump for heap-backed keys) instead of allocating a copy.
-            debug_assert_eq!(&dir[..id_len], key.as_ref());
-            let label: SharedString = dir[id_len - label_len..id_len].to_string().into();
+            debug_assert_eq!(id_len, key_str.len());
+            let label = SharedString::from(&key_str[id_len - label_len..id_len]);
+            let ttl_for_leaf = key_ttls.get(key).copied();
+            let (tag_for_leaf, note_for_leaf) = match metadata.get(key_str) {
+                Some(m) => (m.tag, SharedString::from(m.note.as_str())),
+                None => (None, SharedString::default()),
+            };
             items.insert(
                 key.clone(),
                 KeyTreeItem {
@@ -476,7 +576,7 @@ pub(super) fn new_key_tree_items(input: KeyTreeBuildInput<'_>) -> (Vec<KeyTreeIt
                     expanded,
                     ttl_secs: ttl_for_leaf,
                     tag: tag_for_leaf,
-                    note: note_for_leaf.clone(),
+                    note: note_for_leaf,
                     ..Default::default()
                 },
             );
@@ -572,25 +672,25 @@ pub(super) fn new_key_tree_items(input: KeyTreeBuildInput<'_>) -> (Vec<KeyTreeIt
 /// None of the folder machinery runs, so the later folder passes
 /// (`fill_parent_indices`, tag aggregates, "Load more") find nothing to do.
 fn flat_key_items(
-    keys: Vec<(SharedString, KeyType)>,
+    keys: KeyTreeSource<'_>,
     keyword: &KeywordMatch,
     sort: KeySort,
     key_ttls: &AHashMap<SharedString, i64>,
     metadata: &std::collections::HashMap<String, KeyMetadata>,
 ) -> Vec<KeyTreeItem> {
     let mut items: Vec<KeyTreeItem> = keys
-        .into_iter()
+        .iter()
         .filter(|(key, _)| keyword.matches(key.as_ref()))
         .map(|(key, key_type)| {
             let (tag, note) = match metadata.get(key.as_ref()) {
-                Some(meta) => (meta.tag, SharedString::from(meta.note.clone())),
+                Some(meta) => (meta.tag, SharedString::from(meta.note.as_str())),
                 None => (None, SharedString::default()),
             };
             KeyTreeItem {
                 id: key.clone(),
                 label: key.clone(),
                 key_type,
-                ttl_secs: key_ttls.get(&key).copied(),
+                ttl_secs: key_ttls.get(key).copied(),
                 tag,
                 note,
                 ..Default::default()
@@ -798,7 +898,7 @@ mod sort_and_flat_tests {
 
         let build = |sort: KeySort, flat: bool| {
             let (items, _) = new_key_tree_items(KeyTreeBuildInput {
-                keys: keys.clone(),
+                keys: keys.clone().into(),
                 keyword: KeywordMatch::All,
                 sort,
                 flat,
@@ -889,7 +989,7 @@ mod sort_and_flat_tests {
         let mut ttls: AHashMap<SharedString, i64> = AHashMap::new();
         ttls.insert("user:2".into(), 5);
         let metadata = std::collections::HashMap::new();
-        let items = flat_key_items(keys, &KeywordMatch::All, KeySort::NameAsc, &ttls, &metadata);
+        let items = flat_key_items(keys.into(), &KeywordMatch::All, KeySort::NameAsc, &ttls, &metadata);
         assert_eq!(
             items.iter().map(|i| i.label.to_string()).collect::<Vec<_>>(),
             vec!["order:9", "user:1", "user:2"],
@@ -907,7 +1007,7 @@ mod sort_and_flat_tests {
             ("user:2".into(), KeyType::String),
             ("order:9".into(), KeyType::Hash),
         ];
-        let by_ttl = flat_key_items(keys, &KeywordMatch::All, KeySort::TtlAsc, &ttls, &metadata);
+        let by_ttl = flat_key_items(keys.into(), &KeywordMatch::All, KeySort::TtlAsc, &ttls, &metadata);
         assert_eq!(by_ttl.first().map(|i| i.label.to_string()), Some("user:2".to_string()));
     }
 }
@@ -1119,12 +1219,12 @@ mod listed_count_tests {
     #[test]
     fn the_build_counts_the_keys_it_lists() {
         let build = |keyword: KeywordMatch, flat: bool| {
-            let keys = ["user:1", "user:2", "user:30"]
+            let keys: Vec<(SharedString, KeyType)> = ["user:1", "user:2", "user:30"]
                 .into_iter()
                 .map(|key| (SharedString::from(key), KeyType::String))
                 .collect();
             new_key_tree_items(KeyTreeBuildInput {
-                keys,
+                keys: keys.into(),
                 keyword,
                 sort: KeySort::NameAsc,
                 flat,

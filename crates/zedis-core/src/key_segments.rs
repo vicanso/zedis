@@ -50,11 +50,157 @@
 /// unsplittable segment.
 use ahash::{AHashMap, AHashSet};
 use std::collections::hash_map::Entry::{Occupied, Vacant};
+use std::ops::Deref;
 
-pub fn split_key_segments<'a>(key: &'a str, separator: &str, max_depth: usize) -> Vec<&'a str> {
+const INLINE_SEGMENTS: usize = 8;
+
+/// Stack-backed key-segment list that avoids a heap `Vec` allocation for keys
+/// up to [`INLINE_SEGMENTS`] deep while spilling cleanly beyond that.
+#[derive(Debug, Clone, Eq)]
+pub struct KeySegments<'a> {
+    inline: [&'a str; INLINE_SEGMENTS],
+    len: usize,
+    spill: Vec<&'a str>,
+}
+
+impl<'a> KeySegments<'a> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [""; INLINE_SEGMENTS],
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, segment: &'a str) {
+        if !self.spill.is_empty() {
+            self.spill.push(segment);
+            self.len = self.spill.len();
+        } else if self.len < INLINE_SEGMENTS {
+            self.inline[self.len] = segment;
+            self.len += 1;
+        } else {
+            let mut spill = Vec::with_capacity(INLINE_SEGMENTS * 2);
+            spill.extend_from_slice(&self.inline);
+            spill.push(segment);
+            self.len = spill.len();
+            self.spill = spill;
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[&'a str] {
+        if self.spill.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            self.spill.as_slice()
+        }
+    }
+}
+
+impl<'a> Deref for KeySegments<'a> {
+    type Target = [&'a str];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl<'a> AsRef<[&'a str]> for KeySegments<'a> {
+    #[inline]
+    fn as_ref(&self) -> &[&'a str] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for KeySegments<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<Vec<&str>> for KeySegments<'_> {
+    #[inline]
+    fn eq(&self, other: &Vec<&str>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<const N: usize> PartialEq<[&str; N]> for KeySegments<'_> {
+    #[inline]
+    fn eq(&self, other: &[&str; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<&[&str]> for KeySegments<'_> {
+    #[inline]
+    fn eq(&self, other: &&[&str]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+pub struct KeySegmentsIntoIter<'a> {
+    segments: KeySegments<'a>,
+    index: usize,
+}
+
+impl<'a> Iterator for KeySegmentsIntoIter<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let slice = self.segments.as_slice();
+        if self.index >= slice.len() {
+            return None;
+        }
+        let item = slice[self.index];
+        self.index += 1;
+        Some(item)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.segments.len().saturating_sub(self.index);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for KeySegmentsIntoIter<'_> {}
+
+impl<'a> IntoIterator for KeySegments<'a> {
+    type Item = &'a str;
+    type IntoIter = KeySegmentsIntoIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        KeySegmentsIntoIter {
+            segments: self,
+            index: 0,
+        }
+    }
+}
+
+impl<'a, 'b> IntoIterator for &'b KeySegments<'a> {
+    type Item = &'b &'a str;
+    type IntoIter = std::slice::Iter<'b, &'a str>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+pub fn split_key_segments<'a>(key: &'a str, separator: &str, max_depth: usize) -> KeySegments<'a> {
     let depth = max_depth.max(1);
-    if depth == 1 || separator.is_empty() {
-        return vec![key];
+    if depth == 1 || separator.is_empty() || !key.contains(separator) {
+        let mut out = KeySegments::new();
+        out.push(key);
+        return out;
     }
     let (segments, balanced) = scan_key_segments(key, separator, depth, true);
     if balanced {
@@ -70,10 +216,10 @@ pub fn split_key_segments<'a>(key: &'a str, separator: &str, max_depth: usize) -
 /// bytes. The returned flag says whether every group opened in this pass also
 /// closed — always true when groups aren't honoured, since nothing was
 /// suppressed on their account.
-fn scan_key_segments<'a>(key: &'a str, separator: &str, depth: usize, honor_groups: bool) -> (Vec<&'a str>, bool) {
+fn scan_key_segments<'a>(key: &'a str, separator: &str, depth: usize, honor_groups: bool) -> (KeySegments<'a>, bool) {
     let bytes = key.as_bytes();
     let sep = separator.as_bytes();
-    let mut segments = Vec::new();
+    let mut segments = KeySegments::new();
     let mut start = 0usize;
     let mut i = 0usize;
     let mut brace_depth = 0usize;
@@ -185,17 +331,18 @@ fn iso_timestamp_len(bytes: &[u8], at: usize) -> usize {
 /// `a:b:c` yields `["a", "a:b"]`; a key with no separator yields nothing,
 /// which is what makes it a top-level leaf.
 pub fn folder_prefixes(key: &str, separator: &str, max_key_tree_depth: usize) -> Vec<String> {
-    let mut prefixes = Vec::new();
-    let mut dir = String::new();
-    for (index, part) in split_key_segments(key, separator, max_key_tree_depth)
-        .into_iter()
-        .enumerate()
-    {
+    let segments = split_key_segments(key, separator, max_key_tree_depth);
+    if segments.len() <= 1 {
+        return Vec::new();
+    }
+    let mut prefixes = Vec::with_capacity(segments.len() - 1);
+    let mut dir_end = 0usize;
+    for (index, part) in segments.as_slice()[..segments.len() - 1].iter().enumerate() {
         if index > 0 {
-            prefixes.push(dir.clone());
-            dir.push_str(separator);
+            dir_end += separator.len();
         }
-        dir.push_str(part);
+        dir_end += part.len();
+        prefixes.push(key[..dir_end].to_string());
     }
     prefixes
 }
@@ -225,34 +372,39 @@ pub fn single_child_expanded_set<'a>(
     max_depth: usize,
 ) -> AHashSet<String> {
     let mut effective: AHashSet<String> = expanded.into_iter().map(str::to_string).collect();
-    if effective.is_empty() {
+    if effective.is_empty() || max_depth <= 1 || separator.is_empty() {
         return effective;
     }
     // Per folder prefix: (sole-child id, whether that child is itself a
-    // folder, whether more than one distinct child was seen). Tracking just
-    // the first child plus a "multiple" flag avoids a per-folder child set.
-    let mut child_info: AHashMap<String, (String, bool, bool)> = AHashMap::new();
+    // folder, whether more than one distinct child was seen). Slices borrow
+    // directly from `keys`, eliminating per-key heap `String` allocations.
+    let mut child_info: AHashMap<&'a str, (&'a str, bool, bool)> = AHashMap::new();
+    let sep_len = separator.len();
     for key in keys {
-        if !keyword.is_empty() && !key.contains(keyword) {
+        if !key.contains(separator) || (!keyword.is_empty() && !key.contains(keyword)) {
             continue;
         }
         let segments = split_key_segments(key, separator, max_depth);
-        // One segment = a plain leaf (no separator, or every separator sat
-        // inside a hash tag / quoted blob) — nothing to fold.
-        if segments.len() <= 1 {
+        // One segment = a plain leaf (every separator sat inside a hash tag /
+        // quoted blob / timestamp) — nothing to fold.
+        let seg_count = segments.len();
+        if seg_count <= 1 {
             continue;
         }
-        let mut dir = String::new();
+        let mut parent_end = 0usize;
+        let mut dir_end = 0usize;
         for (index, segment) in segments.iter().enumerate() {
-            let parent = dir.clone();
             if index > 0 {
-                dir.push_str(separator);
+                parent_end = dir_end;
+                dir_end += sep_len;
             }
-            dir.push_str(segment);
-            let child_is_folder = index + 1 < segments.len();
+            dir_end += segment.len();
+            let parent = &key[..parent_end];
+            let dir = &key[..dir_end];
+            let child_is_folder = index + 1 < seg_count;
             match child_info.entry(parent) {
                 Vacant(slot) => {
-                    slot.insert((dir.clone(), child_is_folder, false));
+                    slot.insert((dir, child_is_folder, false));
                 }
                 Occupied(mut slot) => {
                     let info = slot.get_mut();
@@ -267,17 +419,28 @@ pub fn single_child_expanded_set<'a>(
     }
     // Follow single-folder-child links transitively from each expanded folder,
     // but never auto-open a folder the user explicitly collapsed.
-    let suppressed: AHashSet<String> = suppressed.into_iter().map(str::to_string).collect();
-    let mut stack: Vec<String> = effective.iter().cloned().collect();
+    let suppressed: AHashSet<&'a str> = suppressed.into_iter().collect();
+    let initial: Vec<String> = effective.iter().cloned().collect();
+    let mut stack: Vec<&'a str> = Vec::with_capacity(initial.len());
+    for root in &initial {
+        if let Some((child, child_is_folder, multiple)) = child_info.get(root.as_str())
+            && !*multiple
+            && *child_is_folder
+            && !suppressed.contains(child)
+            && effective.insert((*child).to_string())
+        {
+            stack.push(*child);
+        }
+    }
     while let Some(dir) = stack.pop() {
-        let Some((child, child_is_folder, multiple)) = child_info.get(dir.as_str()) else {
+        let Some((child, child_is_folder, multiple)) = child_info.get(dir) else {
             continue;
         };
         if *multiple || !*child_is_folder || suppressed.contains(child) {
             continue;
         }
-        if effective.insert(child.clone()) {
-            stack.push(child.clone());
+        if effective.insert((*child).to_string()) {
+            stack.push(*child);
         }
     }
     effective
@@ -493,5 +656,14 @@ mod single_child_expanded_set_tests {
         // max_depth 1 makes every key a single segment, so no chain exists.
         let out = single_child_expanded_set(["a:b:c"], ["a"], [], "", ":", 1);
         assert_eq!(out.into_iter().collect::<Vec<_>>(), ["a"]);
+
+        // Deep keys (>12 segments) spill seamlessly from inline buffer to heap
+        // and expand single-child chains past the inline boundary.
+        let deep = "k0:k1:k2:k3:k4:k5:k6:k7:k8:k9:k10:k11:k12:k13:leaf";
+        let segs = super::split_key_segments(deep, ":", 20);
+        assert_eq!(segs.len(), 15);
+        assert_eq!(segs[14], "leaf");
+        let deep_expanded = single_child_expanded_set([deep], ["k0"], [], "", ":", 20);
+        assert!(deep_expanded.contains("k0:k1:k2:k3:k4:k5:k6:k7:k8:k9:k10:k11:k12"));
     }
 }

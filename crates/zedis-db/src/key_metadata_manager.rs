@@ -40,7 +40,7 @@ use dashmap::DashMap;
 use redb::{ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -156,7 +156,7 @@ pub struct KeyMetadataManager {
     /// authoritative in-memory copy after the first read; subsequent
     /// `set`/`clear` calls mutate it directly and persist the same way
     /// the favorites manager does.
-    cache: DashMap<String, HashMap<String, KeyMetadata>>,
+    cache: DashMap<String, Arc<HashMap<String, KeyMetadata>>>,
 }
 
 static KEY_METADATA_MANAGER: LazyLock<KeyMetadataManager> = LazyLock::new(KeyMetadataManager::new);
@@ -177,28 +177,28 @@ impl KeyMetadataManager {
     }
 
     /// Materialise the full record map for a server, hitting the cache
-    /// on subsequent calls. Returns an owned `HashMap` so callers don't
-    /// hold a DashMap guard across UI render work (which can re-enter
-    /// the manager via the editor / tree event loop).
-    pub fn records(&self, server_id: &str) -> Result<HashMap<String, KeyMetadata>> {
+    /// on subsequent calls. Returns a shared `Arc<HashMap>` in O(1) so
+    /// callers don't clone the map or hold a DashMap guard across UI render work.
+    pub fn records(&self, server_id: &str) -> Result<Arc<HashMap<String, KeyMetadata>>> {
         if let Some(cached) = self.cache.get(server_id) {
-            return Ok(cached.clone());
+            return Ok(cached.value().clone());
         }
         let db = get_database()?;
         let read_txn = db.begin_read()?;
         let table = read_txn.open_table(KEY_METADATA_TABLE)?;
         let Some(v) = table.get(server_id)? else {
-            self.cache.insert(server_id.to_string(), HashMap::new());
-            return Ok(HashMap::new());
+            let empty = Arc::new(HashMap::new());
+            self.cache.insert(server_id.to_string(), empty.clone());
+            return Ok(empty);
         };
         let envelope: StoredEnvelope = serde_json::from_str(v.value())?;
         // Older shapes would bump v and run a migration here; for now
         // we only know v=1 and fall back to an empty map otherwise.
-        let entries = if envelope.v == ENVELOPE_VERSION {
+        let entries = Arc::new(if envelope.v == ENVELOPE_VERSION {
             envelope.entries
         } else {
             HashMap::new()
-        };
+        });
         self.cache.insert(server_id.to_string(), entries.clone());
         Ok(entries)
     }
@@ -320,9 +320,13 @@ impl KeyMetadataManager {
         let db = get_database()?;
         let write_txn = db.begin_write()?;
         let entries_to_persist = {
-            let mut entries = self.cache.entry(server_id.to_string()).or_default();
-            mutate(&mut entries);
-            entries.clone()
+            let mut entries = self
+                .cache
+                .entry(server_id.to_string())
+                .or_insert_with(|| Arc::new(HashMap::new()));
+            let map = Arc::make_mut(entries.value_mut());
+            mutate(map);
+            map.clone()
         };
         {
             let mut table = write_txn.open_table(KEY_METADATA_TABLE)?;
