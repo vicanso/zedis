@@ -27,6 +27,7 @@ use gpui::SharedString;
 use jiff::Timestamp;
 use lz4_flex::block::decompress_size_prepended;
 use ruzstd::decoding::StreamingDecoder;
+use serde::de::IgnoredAny;
 use serde_json::Value;
 use snap::read::FrameDecoder;
 use std::io::Read;
@@ -408,6 +409,65 @@ fn decode_native_with_peeling(
             }
         }
     }
+}
+
+/// Classifies valid UTF-8 collection elements without pretty-printing JSON or
+/// re-sniffing binary formats. Returns `Some((format, None))` when the raw
+/// text itself should be shown, `Some((format, Some(decoded)))` when an explicit
+/// text encoding produced a decoded preview, or `None` to fall back to the full
+/// wrapper/truncation pipeline.
+pub(super) fn classify_utf8_element(
+    text: &str,
+    sniffed: DataFormat,
+    max_truncate_length: usize,
+) -> Option<(DataFormat, Option<SharedString>)> {
+    if sniffed == DataFormat::Timestamp {
+        return Some((DataFormat::Text, None));
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Some((DataFormat::Text, None));
+    }
+    let starts_json = trimmed.starts_with('{') || trimmed.starts_with('[');
+    if starts_json {
+        let wrapped_json = (trimmed.starts_with('{') && trimmed.ends_with('}'))
+            || (trimmed.starts_with('[') && trimmed.ends_with(']'));
+        if !wrapped_json {
+            return Some((DataFormat::Text, None));
+        }
+        if text.len() <= max_truncate_length {
+            let fmt = if serde_json::from_str::<IgnoredAny>(text).is_ok() {
+                DataFormat::Json
+            } else {
+                DataFormat::Text
+            };
+            return Some((fmt, None));
+        }
+        return None;
+    }
+    if let Some(value) = jwt::decode(trimmed) {
+        return pretty_value(value, max_truncate_length).map(|t| (DataFormat::Jwt, Some(t)));
+    }
+    if let Some(value) = php::decode(trimmed.as_bytes()) {
+        return pretty_value(value, max_truncate_length).map(|t| (DataFormat::PhpSerialized, Some(t)));
+    }
+    if let Some(value) = url::decode(trimmed) {
+        let decoded = match value {
+            Value::String(s) => Some(SharedString::from(s)),
+            other => pretty_value(other, max_truncate_length),
+        };
+        return decoded.map(|t| (DataFormat::UrlEncoded, Some(t)));
+    }
+    if base64_text::decode(trimmed).is_some() {
+        return None;
+    }
+    if xml::decode(trimmed).is_some() {
+        return Some((DataFormat::Xml, None));
+    }
+    if yaml::decode(trimmed).is_some() {
+        return Some((DataFormat::Yaml, None));
+    }
+    Some((DataFormat::Text, None))
 }
 
 pub fn detect_and_decode(data: &[u8], max_truncate_length: usize) -> (DataFormat, SharedString) {

@@ -155,6 +155,11 @@ impl ZedisJsonTree {
         self.rebuild(cx);
     }
 
+    #[cfg(test)]
+    pub(crate) fn retention_counts(&self) -> (bool, usize) {
+        (self.doc.is_some(), self.rows.len())
+    }
+
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
         let mut rows = HashMap::new();

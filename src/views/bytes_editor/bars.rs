@@ -16,6 +16,7 @@
 //! switcher, and the collapsible JSONPath query bar + result pane.
 
 use super::*;
+use gpui::relative;
 
 impl ZedisBytesEditor {
     /// Hex Dump vs Hex Edit switch shown above the editor when Hex mode is on.

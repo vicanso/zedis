@@ -22,7 +22,7 @@
 //! Images are named, not rendered — a cell is one line — and bytes that
 //! are neither text nor a known format are shown as hex.
 
-use super::string::detect_and_decode;
+use super::string::{classify_utf8_element, detect_and_decode};
 use super::value::{DataFormat, detect_format};
 use bytes::Bytes;
 use gpui::SharedString;
@@ -126,7 +126,27 @@ pub(super) fn decode_element(raw: &[u8]) -> (DataFormat, SharedString) {
     if is_image(sniffed) {
         return (sniffed, hex_line(raw));
     }
-    let binary = is_binary(raw);
+    let utf8_text = (!raw.contains(&0)).then(|| std::str::from_utf8(raw).ok()).flatten();
+    if let Some(text) = utf8_text
+        && !matches!(
+            sniffed,
+            DataFormat::Gzip
+                | DataFormat::Zstd
+                | DataFormat::Snappy
+                | DataFormat::MessagePack
+                | DataFormat::JavaSerialized
+                | DataFormat::Pickle
+                | DataFormat::Bson
+                | DataFormat::Cbor
+        )
+        && let Some((format, decoded)) = classify_utf8_element(text, sniffed, ELEMENT_TEXT_CAP)
+    {
+        return match decoded {
+            Some(decoded_text) => (format, one_line(&decoded_text)),
+            None => (format, SharedString::from(text)),
+        };
+    }
+    let binary = utf8_text.is_none();
     let (format, decoded) = detect_and_decode(raw, ELEMENT_TEXT_CAP);
     match format {
         // Text stays as stored, JSON included: the cell shows what Redis
@@ -145,7 +165,10 @@ pub(super) fn decode_element(raw: &[u8]) -> (DataFormat, SharedString) {
                 DataFormat::Json | DataFormat::Xml | DataFormat::Yaml => format,
                 _ => DataFormat::Text,
             };
-            (label, SharedString::new(String::from_utf8_lossy(raw)))
+            let text = utf8_text
+                .map(SharedString::from)
+                .unwrap_or_else(|| SharedString::new(String::from_utf8_lossy(raw)));
+            (label, text)
         }
         // Nothing decoded and not text: readable mixed text when the bytes carry
         // printable strings (e.g. FST / Kryo / Protobuf), else hex.
@@ -308,5 +331,74 @@ mod tests {
         assert_eq!(element.format(), DataFormat::Png);
         assert!(element.text().starts_with("89 50 4e 47"), "{}", element.text());
         assert!(!element.is_decoded());
+    }
+
+    #[test]
+    fn utf8_fast_path_preserves_encoded_and_oversized_formats() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+
+        // JWT (header.payload.sig)
+        let header = BASE64
+            .encode(br#"{"alg":"HS256","typ":"JWT"}"#)
+            .trim_end_matches('=')
+            .to_string();
+        let payload = BASE64
+            .encode(br#"{"sub":"42","name":"zedis"}"#)
+            .trim_end_matches('=')
+            .to_string();
+        let jwt_raw = format!("{header}.{payload}.sig");
+        let jwt_el = KvElement::from_raw(jwt_raw.into_bytes());
+        assert_eq!(jwt_el.format(), DataFormat::Jwt);
+        assert!(jwt_el.is_decoded());
+        assert!(jwt_el.text().contains("\"sub\": \"42\""), "{}", jwt_el.text());
+
+        // URL form pairs
+        let url_el = KvElement::from_raw(Bytes::from_static(b"a=1&name=hello%20world"));
+        assert_eq!(url_el.format(), DataFormat::UrlEncoded);
+        assert!(url_el.is_decoded());
+        assert!(url_el.text().contains("\"name\": \"hello world\""), "{}", url_el.text());
+
+        // Base64 encoded JSON (min len 16)
+        let b64_json = BASE64.encode(br#"{"hello":"world","n":123}"#);
+        let b64_el = KvElement::from_raw(b64_json.into_bytes());
+        assert_eq!(b64_el.format(), DataFormat::Base64);
+        assert!(b64_el.is_decoded());
+        assert!(b64_el.text().contains("\"hello\": \"world\""), "{}", b64_el.text());
+
+        // XML stays verbatim with Xml format
+        let xml = r#"<root><item id="1">ok</item></root>"#;
+        let xml_el = KvElement::from_raw(xml.as_bytes().to_vec());
+        assert_eq!(xml_el.format(), DataFormat::Xml);
+        assert_eq!(xml_el.text().as_ref(), xml);
+        assert!(!xml_el.is_decoded());
+
+        // Multi-line YAML stays verbatim with Yaml format
+        let yaml = "server:\n  host: 127.0.0.1\n  port: 6379\n";
+        let yaml_el = KvElement::from_raw(yaml.as_bytes().to_vec());
+        assert_eq!(yaml_el.format(), DataFormat::Yaml);
+        assert_eq!(yaml_el.text().as_ref(), yaml);
+        assert!(!yaml_el.is_decoded());
+
+        // Oversized JSON (> 4096 bytes) with an oversized inner string (> 4096 chars) triggers Preview
+        let big_inner = "x".repeat(5000);
+        let big_json = format!(r#"{{"payload":"{big_inner}"}}"#);
+        let big_el = KvElement::from_raw(big_json.into_bytes());
+        assert_eq!(big_el.format(), DataFormat::Preview);
+        assert!(big_el.is_decoded());
+        assert!(big_el.text().ends_with('…'), "{}", big_el.text());
+
+        // Oversized JSON (> 4096 bytes) made of many small fields stays Json & verbatim
+        let small_items: Vec<String> = (0..300).map(|i| format!(r#""k{i}":"val-{i}""#)).collect();
+        let wide_json = format!("{{{}}}", small_items.join(","));
+        assert!(wide_json.len() > ELEMENT_TEXT_CAP);
+        let wide_el = KvElement::from_raw(wide_json.clone().into_bytes());
+        assert_eq!(wide_el.format(), DataFormat::Json);
+        assert_eq!(wide_el.text().as_ref(), wide_json);
+        assert!(!wide_el.is_decoded());
+
+        // Invalid JSON-like string degrades to plain Text
+        let not_json = KvElement::from_raw(Bytes::from_static(b"{not valid json}"));
+        assert_eq!(not_json.format(), DataFormat::Text);
+        assert_eq!(not_json.text().as_ref(), "{not valid json}");
     }
 }
