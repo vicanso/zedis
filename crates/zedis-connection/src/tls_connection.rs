@@ -69,10 +69,18 @@ impl rustls::client::danger::ServerCertVerifier for InsecureServerCertVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        ring_crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
+}
+
+#[expect(
+    deprecated,
+    reason = "Zedis standardizes on ring across redis/tokio-rustls/ureq/russh; rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum KX"
+)]
+fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 /// Pick rustls's process-level crypto provider: ring, the backend every
@@ -86,7 +94,7 @@ impl rustls::client::danger::ServerCertVerifier for InsecureServerCertVerifier {
 pub fn install_crypto_provider() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        if rustls::crypto::ring::default_provider().install_default().is_err() {
+        if ring_crypto_provider().install_default().is_err() {
             debug!("rustls crypto provider already installed; keeping it");
         }
     });
