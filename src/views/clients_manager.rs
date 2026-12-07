@@ -84,6 +84,7 @@ pub struct ZedisClientsManager {
     /// Set when `CLIENT LIST` fails, so the empty body shows an `Alert`
     /// instead of a misleading "no clients" message.
     error: Option<SharedString>,
+    initial_loaded: bool,
     _fetch_task: Option<Task<()>>,
     _kill_task: Option<Task<()>>,
     _unpause_task: Option<Task<()>>,
@@ -113,10 +114,23 @@ impl ZedisClientsManager {
             )
         });
 
-        subscriptions.push(cx.subscribe(&server_state, move |this, _state, event, cx| {
-            if matches!(event, ServerEvent::ServerSelected(_) | ServerEvent::ServerInfoUpdated) {
+        subscriptions.push(cx.subscribe(&server_state, move |this, _state, event, cx| match event {
+            ServerEvent::ServerSelected(_) => {
+                this.initial_loaded = false;
                 this.fetch_clients(cx);
             }
+            ServerEvent::ServerInfoUpdated => {
+                if !this.initial_loaded {
+                    this.fetch_clients(cx);
+                } else {
+                    let readonly = !this.server_state.read(cx).can(Capability::KillClient);
+                    if this.kill.borrow().readonly != readonly {
+                        this.kill.borrow_mut().readonly = readonly;
+                        cx.notify();
+                    }
+                }
+            }
+            _ => {}
         }));
 
         let keyword_state = cx.new(|cx| {
@@ -164,6 +178,7 @@ impl ZedisClientsManager {
             row_count: 0,
             killable_count: 0,
             error: None,
+            initial_loaded: false,
             _fetch_task: None,
             _kill_task: None,
             _unpause_task: None,
@@ -292,6 +307,7 @@ impl ZedisClientsManager {
         if server_id.is_empty() {
             return;
         }
+        self.initial_loaded = true;
         let db = self.server_state.read(cx).db();
 
         self._fetch_task = Some(cx.spawn(async move |handle, cx| {
@@ -391,6 +407,7 @@ impl ZedisClientsManager {
         if server_id.is_empty() {
             return;
         }
+        self.initial_loaded = true;
         let db = self.server_state.read(cx).db();
         let server_state = self.server_state.clone();
         self._unpause_task = Some(cx.spawn(async move |handle, cx| {
@@ -544,6 +561,7 @@ impl ZedisClientsManager {
         if server_id.is_empty() {
             return;
         }
+        self.initial_loaded = true;
         let db = self.server_state.read(cx).db();
         let server_state = self.server_state.clone();
         self._pause_task = Some(cx.spawn(async move |handle, cx| {

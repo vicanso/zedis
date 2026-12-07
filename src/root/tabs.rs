@@ -313,6 +313,21 @@ impl Zedis {
         cx.notify();
     }
 
+    /// Evict cached metrics for servers no longer open in any workspace tab.
+    pub(super) fn prune_closed_tab_metrics(&self, cx: &App) {
+        let mut active = HashSet::with_capacity(self.tabs.len());
+        for tab in &self.tabs {
+            if !tab.server_id.is_empty() {
+                active.insert(tab.server_id.clone());
+            }
+            let live_id = tab.content.read(cx).server_state().read(cx).server_id();
+            if !live_id.is_empty() {
+                active.insert(live_id.to_string());
+            }
+        }
+        get_metrics_cache().retain_servers(&active);
+    }
+
     /// Persist the strip's `(server_id, db)` list so the next launch restores
     /// the same workspace tabs. Home tabs persist as an empty id — dropping
     /// them here made every Home tab vanish on restart.
@@ -322,6 +337,7 @@ impl Zedis {
         // Every change to the set of tabs comes through here, and the
         // sidebar's dots are a view of that same set.
         self.sync_sidebar_health(cx);
+        self.prune_closed_tab_metrics(cx);
     }
 
     /// The workspace tab strip — full-height connected IDE tabs instead of

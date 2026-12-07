@@ -44,8 +44,8 @@ use crate::startup::{GIT_SHA, VERSION};
 use crate::states::i18n_update;
 use crate::states::{
     ConnectionHealth, GlobalEvent, LocaleAction, NotificationCategory, Route, SelectThemeAction, ServerEvent,
-    ServerToolsAction, ServerView, SettingsAction, ThemeAction, ZedisGlobalStore, i18n_common, i18n_sidebar,
-    save_ui_locale, update_app_state_and_save, update_app_state_and_save_quiet,
+    ServerToolsAction, ServerView, SettingsAction, ThemeAction, ZedisGlobalStore, get_metrics_cache, i18n_common,
+    i18n_sidebar, save_ui_locale, update_app_state_and_save, update_app_state_and_save_quiet,
 };
 // The window placement is written to `zedis.toml`; a tab has no file (ADR 9).
 #[cfg(not(target_family = "wasm"))]
@@ -61,7 +61,7 @@ use gpui::{
     Action, App, Bounds, Entity, MouseButton, Pixels, Point, Role, ScrollHandle, SharedString, Subscription, Task,
     Window, div, prelude::*, px,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 // Only the custom-drawn title bar path uses this (Linux/FreeBSD keep
 // server-side decorations — see the cfg at the open_window call).
 use gpui_kit::assets::IconName;
@@ -150,6 +150,7 @@ fn start_housekeeping(cx: &mut Context<Zedis>) -> Task<()> {
             if tick.is_multiple_of(TRASH_SWEEP_EVERY_TICKS) {
                 // A week-long expiry needs no finer check than hourly.
                 let _ = this.update(cx, |root, cx| {
+                    root.prune_closed_tab_metrics(cx);
                     for tab in &root.tabs {
                         let state = tab.content.read(cx).server_state();
                         state.update(cx, |state, cx| state.sweep_expired_histories(cx));

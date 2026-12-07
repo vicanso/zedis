@@ -89,6 +89,10 @@ pub struct ZedisContent {
     /// tabs don't stomp on each other's connection or views; the
     /// `ServerListUpdated` cleanup still applies to every tab.
     active: bool,
+    /// Last `server_state.is_busy()` value known to this view, so
+    /// `ServerEvent::ServerInfoUpdated` only triggers a re-render when the busy
+    /// gate actually flips.
+    was_busy: bool,
 
     /// Event subscriptions for reactive updates
     _subscriptions: Vec<Subscription>,
@@ -247,6 +251,7 @@ impl ZedisContent {
                         // Disconnect / Home: drop the suite so a later
                         // reconnect never reuses another server's tree.
                         this.drop_editor_suite();
+                        this.was_busy = this.server_state.read(cx).is_busy();
                         cx.notify();
                         return;
                     }
@@ -281,6 +286,7 @@ impl ZedisContent {
                     // `select` flips `server_status` to Loading — re-render so
                     // the busy skeleton appears immediately (and clears later
                     // when ServerInfoUpdated fires below).
+                    this.was_busy = this.server_state.read(cx).is_busy();
                     cx.notify();
                 }
                 GlobalEvent::ServerListUpdated => {
@@ -306,8 +312,16 @@ impl ZedisContent {
                     this.should_focus = true;
                     cx.notify();
                 }
-                ServerEvent::ServerInfoUpdated | ServerEvent::ServerSelected(_) => {
+                ServerEvent::ServerSelected(server_id) => {
+                    this.was_busy = !server_id.is_empty();
                     cx.notify();
+                }
+                ServerEvent::ServerInfoUpdated => {
+                    let is_busy = this.server_state.read(cx).is_busy();
+                    if is_busy != this.was_busy {
+                        this.was_busy = is_busy;
+                        cx.notify();
+                    }
                 }
                 ServerEvent::FeaturesProbed => this.reconcile_tool_views(cx),
                 _ => {}
@@ -334,6 +348,7 @@ impl ZedisContent {
             should_focus: false,
             focus_handle,
             active: true,
+            was_busy: false,
             proto_editor: None,
             #[cfg(not(target_family = "wasm"))]
             script_editor: None,
@@ -595,6 +610,7 @@ impl Render for ZedisContent {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let route = cx.global::<ZedisGlobalStore>().read(cx).route();
         let should_focus = std::mem::take(&mut self.should_focus);
+        self.was_busy = self.server_state.read(cx).is_busy();
         let base = v_flex()
             .id("main-container")
             .track_focus(&self.focus_handle)
@@ -654,7 +670,7 @@ impl Render for ZedisContent {
                 if should_focus {
                     self.focus_handle.focus(window, cx);
                 }
-                let is_busy = self.server_state.read(cx).is_busy();
+                let is_busy = self.was_busy;
                 // Tool panel for the current route; `None` ⇒ the editor
                 // suite. Created only when actually shown (not while the
                 // busy skeleton is up).
@@ -701,5 +717,73 @@ impl Render for ZedisContent {
                     .into_any_element()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, TestAppContext, px, size};
+    use gpui_kit::component::Root;
+    use gpui_kit::test::TestWindowExt;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[gpui::test]
+    fn server_info_updated_only_notifies_when_busy_gate_flips(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let mut content_view = None;
+        let handle = cx.open_window(size(px(900.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| ZedisContent::new(window, cx));
+            content_view = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let content = content_view.expect("content built");
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .expect("window open");
+
+        let notify_count = Rc::new(Cell::new(0usize));
+        let counter = notify_count.clone();
+        let _sub = cx.update(|cx| {
+            cx.observe(&content, move |_, _| {
+                counter.set(counter.get() + 1);
+            })
+        });
+
+        let server_state = content.read_with(cx, |c, _| c.server_state());
+        server_state.update(cx, |_state, cx| {
+            cx.emit(ServerEvent::ServerInfoUpdated);
+        });
+        assert_eq!(
+            notify_count.get(),
+            0,
+            "unchanged is_busy should not re-render ZedisContent"
+        );
+
+        server_state.update(cx, |state, cx| {
+            state.select("missing-server-for-test".into(), 0, cx);
+        });
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .expect("window open");
+        assert!(notify_count.get() >= 1, "entering Loading should notify");
+
+        notify_count.set(0);
+        cx.run_until_parked();
+        assert!(
+            notify_count.get() >= 1,
+            "leaving Loading via ServerInfoUpdated should notify to dismiss skeleton"
+        );
+
+        notify_count.set(0);
+        server_state.update(cx, |_state, cx| {
+            cx.emit(ServerEvent::ServerInfoUpdated);
+        });
+        assert_eq!(
+            notify_count.get(),
+            0,
+            "subsequent ServerInfoUpdated with unchanged busy flag should be ignored"
+        );
     }
 }

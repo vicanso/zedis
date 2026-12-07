@@ -101,11 +101,145 @@ struct MonitorEntry {
     raw_line: SharedString,
 }
 
+/// Inline-backed quoted-token buffer so `MONITOR` commands with <=8 tokens avoid
+/// a heap `Vec` per line.
+struct PartsBuf<'a> {
+    inline: [&'a str; 8],
+    len: usize,
+    spill: Option<Vec<&'a str>>,
+}
+
+impl<'a> PartsBuf<'a> {
+    fn new() -> Self {
+        Self {
+            inline: [""; 8],
+            len: 0,
+            spill: None,
+        }
+    }
+
+    fn push(&mut self, part: &'a str) {
+        if let Some(vec) = &mut self.spill {
+            vec.push(part);
+        } else if self.len < self.inline.len() {
+            self.inline[self.len] = part;
+            self.len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(16);
+            vec.extend_from_slice(&self.inline);
+            vec.push(part);
+            self.spill = Some(vec);
+        }
+    }
+
+    fn as_slice(&self) -> &[&'a str] {
+        if let Some(vec) = &self.spill {
+            vec.as_slice()
+        } else {
+            &self.inline[..self.len]
+        }
+    }
+}
+
+fn intern_db(db: &str) -> SharedString {
+    match db {
+        "0" => SharedString::new_static("0"),
+        "1" => SharedString::new_static("1"),
+        "2" => SharedString::new_static("2"),
+        "3" => SharedString::new_static("3"),
+        "4" => SharedString::new_static("4"),
+        "5" => SharedString::new_static("5"),
+        "6" => SharedString::new_static("6"),
+        "7" => SharedString::new_static("7"),
+        "8" => SharedString::new_static("8"),
+        "9" => SharedString::new_static("9"),
+        "10" => SharedString::new_static("10"),
+        "11" => SharedString::new_static("11"),
+        "12" => SharedString::new_static("12"),
+        "13" => SharedString::new_static("13"),
+        "14" => SharedString::new_static("14"),
+        "15" => SharedString::new_static("15"),
+        _ => SharedString::from(db),
+    }
+}
+
+fn intern_command(cmd: &str) -> SharedString {
+    match cmd.len() {
+        3 => {
+            if cmd.eq_ignore_ascii_case("GET") {
+                return SharedString::new_static("GET");
+            }
+            if cmd.eq_ignore_ascii_case("SET") {
+                return SharedString::new_static("SET");
+            }
+            if cmd.eq_ignore_ascii_case("DEL") {
+                return SharedString::new_static("DEL");
+            }
+            if cmd.eq_ignore_ascii_case("TTL") {
+                return SharedString::new_static("TTL");
+            }
+        }
+        4 => {
+            for kw in [
+                "HGET", "HSET", "HDEL", "LPOP", "RPOP", "SADD", "SREM", "ZADD", "ZREM", "PING", "SCAN", "PTTL", "TYPE",
+                "INCR", "DECR", "MGET", "MSET", "EVAL", "INFO", "AUTH",
+            ] {
+                if cmd.eq_ignore_ascii_case(kw) {
+                    return SharedString::new_static(kw);
+                }
+            }
+        }
+        5 => {
+            for kw in ["HMGET", "HMSET", "LPUSH", "RPUSH", "HSCAN", "SSCAN", "ZSCAN"] {
+                if cmd.eq_ignore_ascii_case(kw) {
+                    return SharedString::new_static(kw);
+                }
+            }
+        }
+        6 => {
+            for kw in [
+                "LRANGE", "ZRANGE", "EXISTS", "EXPIRE", "SELECT", "CLIENT", "CONFIG", "UNLINK",
+            ] {
+                if cmd.eq_ignore_ascii_case(kw) {
+                    return SharedString::new_static(kw);
+                }
+            }
+        }
+        7 => {
+            for kw in ["HGETALL", "PEXPIRE", "PUBLISH", "EVALSHA"] {
+                if cmd.eq_ignore_ascii_case(kw) {
+                    return SharedString::new_static(kw);
+                }
+            }
+        }
+        8 => {
+            for kw in ["SMEMBERS", "JSON.GET", "JSON.SET"] {
+                if cmd.eq_ignore_ascii_case(kw) {
+                    return SharedString::new_static(kw);
+                }
+            }
+        }
+        9 => {
+            if cmd.eq_ignore_ascii_case("SISMEMBER") {
+                return SharedString::new_static("SISMEMBER");
+            }
+            if cmd.eq_ignore_ascii_case("SUBSCRIBE") {
+                return SharedString::new_static("SUBSCRIBE");
+            }
+        }
+        13 if cmd.eq_ignore_ascii_case("ZRANGEBYSCORE") => {
+            return SharedString::new_static("ZRANGEBYSCORE");
+        }
+        _ => {}
+    }
+    cmd.to_ascii_uppercase().into()
+}
+
 /// Parse a raw MONITOR output line into a `MonitorEntry`.
 ///
 /// Format: `+<unix_ts> [<db> <client_addr>] "<cmd>" "<arg1>" ...`
-fn parse_monitor_line(line: &str, node_label: &str) -> Option<MonitorEntry> {
-    let raw_line: SharedString = line.trim().to_string().into();
+fn parse_monitor_line(line: &str, node_label: impl Into<SharedString>) -> Option<MonitorEntry> {
+    let raw_line = SharedString::from(line.trim());
     // The RESP '+' prefix is already stripped by the redis library.
     // Skip preamble lines like "OK".
     let line = line.strip_prefix('+').unwrap_or(line);
@@ -126,11 +260,10 @@ fn parse_monitor_line(line: &str, node_label: &str) -> Option<MonitorEntry> {
     let ts_str = ts_part.trim();
     let timestamp: SharedString = if let Ok(secs) = ts_str.parse::<f64>() {
         let dt = jiff::Timestamp::new(secs as i64, ((secs.fract()) * 1_000_000_000.0) as i32).ok();
-        dt.map(|d| format_clock(d, true))
-            .unwrap_or_else(|| ts_str.to_string())
-            .into()
+        dt.map(|d| SharedString::from(format_clock(d, true)))
+            .unwrap_or_else(|| SharedString::from(ts_str))
     } else {
-        ts_str.to_string().into()
+        SharedString::from(ts_str)
     };
 
     // Parse db and client from meta: "0 127.0.0.1:60866"
@@ -139,7 +272,7 @@ fn parse_monitor_line(line: &str, node_label: &str) -> Option<MonitorEntry> {
 
     // Parse command and args from the remainder: " "keys" "*""
     let cmd_part = cmd_part.trim();
-    let mut parts: Vec<&str> = Vec::new();
+    let mut parts = PartsBuf::new();
     let mut in_quote = false;
     let mut start = 0;
     let bytes = cmd_part.as_bytes();
@@ -163,22 +296,28 @@ fn parse_monitor_line(line: &str, node_label: &str) -> Option<MonitorEntry> {
         i += 1;
     }
 
-    let (command, args) = if parts.is_empty() {
-        (cmd_part.to_string(), String::new())
-    } else {
-        let cmd = parts[0].to_uppercase();
-        let args = parts[1..].join(" ");
-        (cmd, args)
+    let parts = parts.as_slice();
+    let (command, args, key) = match parts.len() {
+        0 => (SharedString::from(cmd_part), SharedString::default(), None),
+        1 => (intern_command(parts[0]), SharedString::default(), None),
+        2 => {
+            let first = SharedString::from(parts[1]);
+            (intern_command(parts[0]), first.clone(), Some(first))
+        }
+        _ => (
+            intern_command(parts[0]),
+            parts[1..].join(" ").into(),
+            Some(SharedString::from(parts[1])),
+        ),
     };
-    let key = parts.get(1).map(|key| SharedString::from(key.to_string()));
 
     Some(MonitorEntry {
         timestamp,
-        node: node_label.to_string().into(),
-        db: db.to_string().into(),
-        client: client.to_string().into(),
-        command: command.into(),
-        args: args.into(),
+        node: node_label.into(),
+        db: intern_db(db),
+        client: SharedString::from(client),
+        command,
+        args,
         key,
         raw_line,
     })
@@ -633,9 +772,9 @@ impl ZedisMonitor {
             for mut feed in feeds {
                 let tx = tx.clone();
                 let bg = cx.background_spawn(async move {
-                    let node_label = feed.node().to_string();
+                    let node_label: SharedString = feed.node().to_string().into();
                     while let Some(line) = feed.next_line().await {
-                        if let Some(entry) = parse_monitor_line(&line, &node_label)
+                        if let Some(entry) = parse_monitor_line(&line, node_label.clone())
                             && tx.send(entry).await.is_err()
                         {
                             break;
@@ -1369,5 +1508,76 @@ mod tests {
             dialog.selected_target().map(|(id, _)| id.to_string()),
             Some("dev-local".into())
         );
+    }
+
+    #[test]
+    fn parse_monitor_line_interns_common_commands_and_handles_spill_tokens() {
+        let common = [
+            "get",
+            "set",
+            "del",
+            "ttl",
+            "hget",
+            "hset",
+            "hdel",
+            "lpop",
+            "rpop",
+            "sadd",
+            "srem",
+            "zadd",
+            "zrem",
+            "ping",
+            "scan",
+            "pttl",
+            "type",
+            "incr",
+            "decr",
+            "mget",
+            "mset",
+            "eval",
+            "info",
+            "auth",
+            "hmget",
+            "hmset",
+            "lpush",
+            "rpush",
+            "hscan",
+            "sscan",
+            "zscan",
+            "lrange",
+            "zrange",
+            "exists",
+            "expire",
+            "select",
+            "client",
+            "config",
+            "unlink",
+            "hgetall",
+            "pexpire",
+            "publish",
+            "evalsha",
+            "smembers",
+            "json.get",
+            "json.set",
+            "sismember",
+            "subscribe",
+            "zrangebyscore",
+        ];
+        for kw in common {
+            let line = format!(r#"1700000001.000 [15 127.0.0.1:5000] "{kw}" "k:1""#);
+            let parsed = parse_monitor_line(&line, "primary").expect("valid line");
+            assert_eq!(parsed.command.as_ref(), kw.to_ascii_uppercase());
+            assert_eq!(parsed.db.as_ref(), "15");
+            assert_eq!(parsed.args.as_ref(), "k:1");
+            assert_eq!(parsed.key.as_ref().map(|s| s.as_ref()), Some("k:1"));
+        }
+
+        // Uncommon command uppercases properly and >8 quoted tokens spill cleanly without truncation.
+        let spill = r#"1700000001.000 [16 127.0.0.1:5000] "xgroup" "k" "a" "b" "c" "d" "e" "f" "g" "h" "i""#;
+        let parsed = parse_monitor_line(spill, "primary").expect("spill line");
+        assert_eq!(parsed.db.as_ref(), "16");
+        assert_eq!(parsed.command.as_ref(), "XGROUP");
+        assert_eq!(parsed.key.as_ref().map(|s| s.as_ref()), Some("k"));
+        assert_eq!(parsed.args.as_ref(), "k a b c d e f g h i");
     }
 }

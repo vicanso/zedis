@@ -20,7 +20,7 @@ use crate::connection::{ServerCommand, get_server};
 use crate::helpers::saves_files;
 use crate::helpers::{build_csv, client_counts, format_unix_millis_with, pacing};
 use crate::states::{
-    GlobalEvent, MetricsTab, RedisMetrics, Route, ServerView, ZedisGlobalStore, ZedisServerState,
+    GlobalEvent, MetricsTab, RedisMetrics, Route, ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState,
     back_to_editor_tooltip, content_area_width, get_metrics_cache, i18n_common, i18n_metrics, i18n_server_info,
     i18n_server_load, load_persisted_metrics,
 };
@@ -413,7 +413,7 @@ impl ZedisMetrics {
             .then(|| cx.new(|cx| ZedisServerLoad::new(server_state.clone(), window, cx)));
         let raw_info = (initial_tab == MetricsTab::RawInfo)
             .then(|| cx.new(|cx| ZedisServerInfo::new(server_state.clone(), window, cx)));
-        let subscriptions = vec![cx.subscribe(&global_state, |_this, _global, event, cx| {
+        let mut subscriptions = vec![cx.subscribe(&global_state, |_this, _global, event, cx| {
             if let GlobalEvent::RouteChanged(Route::Server {
                 view: ServerView::Metrics,
                 ..
@@ -422,6 +422,14 @@ impl ZedisMetrics {
                 cx.notify();
             }
         })];
+        subscriptions.push(cx.subscribe(&server_state, |this, _state, event, cx| {
+            if matches!(
+                event,
+                ServerEvent::ServerRedisInfoUpdated | ServerEvent::ServerSelected(_)
+            ) {
+                this.tick(cx);
+            }
+        }));
 
         let mut this = Self {
             title,
@@ -529,22 +537,37 @@ impl ZedisMetrics {
     /// view built against an empty id would otherwise load forever.
     fn tick(&mut self, cx: &mut Context<Self>) {
         let server_id = self.server_state.read(cx).server_id().to_string();
-        if server_id != self.server_id {
+        let server_changed = server_id != self.server_id;
+        if server_changed {
             self.server_id = server_id;
             self.range = MetricsRange::Live;
+            self.latest_metrics = None;
         }
         // Every beat: the topology lands after the switch that changed the
         // id, and a title made then kept saying `(0)`.
-        self.title = Self::title_for(&self.server_state, cx);
+        let title = Self::title_for(&self.server_state, cx);
+        let title_changed = title != self.title;
+        self.title = title;
         if self.server_id.is_empty() {
+            if server_changed || title_changed {
+                cx.notify();
+            }
             return;
         }
-        let metrics_history = get_metrics_cache().list_metrics(&self.server_id);
-        self.latest_metrics = metrics_history.last().copied();
+        let latest = get_metrics_cache().latest_metrics(&self.server_id);
+        let sample_changed = latest.map(|m| m.timestamp_ms) != self.latest_metrics.map(|m| m.timestamp_ms);
+        if !server_changed && !sample_changed {
+            if title_changed {
+                cx.notify();
+            }
+            return;
+        }
+        self.latest_metrics = latest;
         // Stat cards stay live in every range; the charts only follow the
         // heartbeat in the Live window — a history window is a frozen
         // snapshot until re-selected.
         if self.range == MetricsRange::Live {
+            let metrics_history = get_metrics_cache().list_metrics(&self.server_id);
             self.metrics_chart_data = convert_metrics_to_chart_data(metrics_history, TIME_FORMAT);
         }
         cx.notify();
@@ -1429,5 +1452,69 @@ mod tests {
             assert!(metrics_entity.read(cx).raw_info.is_none());
         })
         .expect("window open");
+    }
+
+    #[gpui::test]
+    fn idle_ticks_skip_redundant_rebuilds_and_notify_only_on_new_samples(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let server_id = "metrics-idle-test";
+        let cache = get_metrics_cache();
+        cache.remove_server(server_id);
+        cache.add_metrics(
+            server_id,
+            RedisMetrics {
+                timestamp_ms: 1_700_000_000_000,
+                used_memory: 1024,
+                ..Default::default()
+            },
+        );
+
+        let server_state = cx.new(|_| ZedisServerState::new_for_test(server_id));
+        let mut metrics_view = None;
+        let handle = cx.open_window(size(px(960.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| ZedisMetrics::new(server_state.clone(), window, cx));
+            metrics_view = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .expect("window open");
+        let metrics = metrics_view.expect("metrics view created");
+
+        let notify_count = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let counter = notify_count.clone();
+        let _sub = cx.update(|cx| {
+            cx.observe(&metrics, move |_, _| {
+                counter.set(counter.get() + 1);
+            })
+        });
+
+        metrics.update(cx, |m, cx| {
+            m.tick(cx);
+            m.tick(cx);
+            m.tick(cx);
+        });
+        assert_eq!(
+            notify_count.get(),
+            0,
+            "idle ticks with unchanged latest timestamp should not re-notify"
+        );
+
+        cache.add_metrics(
+            server_id,
+            RedisMetrics {
+                timestamp_ms: 1_700_000_002_000,
+                used_memory: 2048,
+                ..Default::default()
+            },
+        );
+        metrics.update(cx, |m, cx| m.tick(cx));
+        assert_eq!(notify_count.get(), 1, "new sample timestamp should trigger one update");
+        assert_eq!(
+            metrics.read_with(cx, |m, _| m.latest_metrics.map(|s| s.used_memory)),
+            Some(2048)
+        );
+
+        cache.remove_server(server_id);
     }
 }

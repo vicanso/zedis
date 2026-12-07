@@ -25,7 +25,7 @@ use gpui::{App, SharedString};
 use parking_lot::RwLock;
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
@@ -171,6 +171,10 @@ impl MetricsCache {
     pub fn remove_server(&self, server_id: &str) {
         let mut data = self.data.write();
         data.remove(server_id);
+    }
+    /// Drop cached histories whose server id is not currently present in any open tab.
+    pub fn retain_servers(&self, active_server_ids: &HashSet<String>) {
+        self.data.write().retain(|id, _| active_server_ids.contains(id));
     }
     pub fn list_metrics(&self, server_id: &str) -> Vec<RedisMetrics> {
         let data = self.data.read();
@@ -1468,5 +1472,24 @@ mod tests {
         });
         assert_eq!(beats(&log), 1, "back in the background, a new window");
         cx.run_until_parked();
+    }
+
+    #[test]
+    fn retain_servers_drops_closed_entries_and_keeps_active_ones() {
+        let cache = MetricsCache::new(16);
+        let sample = RedisMetrics {
+            timestamp_ms: 1_700_000_000_000,
+            ..Default::default()
+        };
+        cache.add_metrics("open-a", sample);
+        cache.add_metrics("closed-b", sample);
+        cache.add_metrics("open-c", sample);
+
+        let active = HashSet::from(["open-a".to_string(), "open-c".to_string()]);
+        cache.retain_servers(&active);
+
+        assert!(cache.latest_metrics("open-a").is_some());
+        assert!(cache.latest_metrics("open-c").is_some());
+        assert!(cache.latest_metrics("closed-b").is_none());
     }
 }

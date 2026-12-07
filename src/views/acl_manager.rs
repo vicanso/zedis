@@ -170,6 +170,8 @@ pub struct ZedisAclManager {
     error: Option<SharedString>,
     unsupported: bool,
     loading: bool,
+    initial_loaded: bool,
+    can_write: bool,
     /// `ACL LOG` rows. Fetched only once the log tab is opened, and by its
     /// own Refresh after that — a security log does not need polling.
     log_table: Entity<TableState<ZedisTextTable>>,
@@ -185,8 +187,23 @@ pub struct ZedisAclManager {
 impl ZedisAclManager {
     pub fn new(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &mut gpui::Context<Self>) -> Self {
         let mut subscriptions = Vec::new();
+        let can_write = server_state.read(cx).can(Capability::AclWrite);
         subscriptions.push(cx.subscribe(&server_state, |this, _state, event, cx| match event {
-            ServerEvent::ServerSelected(_) | ServerEvent::ServerInfoUpdated => this.fetch(cx),
+            ServerEvent::ServerSelected(_) => {
+                this.initial_loaded = false;
+                this.fetch(cx);
+            }
+            ServerEvent::ServerInfoUpdated => {
+                if !this.initial_loaded {
+                    this.fetch(cx);
+                } else {
+                    let can_write = this.server_state.read(cx).can(Capability::AclWrite);
+                    if can_write != this.can_write {
+                        this.can_write = can_write;
+                        cx.notify();
+                    }
+                }
+            }
             _ => {}
         }));
         let log_table = cx.new(|cx| TableState::new(log_table(window, cx), window, cx));
@@ -199,6 +216,8 @@ impl ZedisAclManager {
             error: None,
             unsupported: false,
             loading: false,
+            initial_loaded: false,
+            can_write,
             log_table,
             log_count: 0,
             log_loading: false,
@@ -283,6 +302,8 @@ impl ZedisAclManager {
         }
         let db = self.server_state.read(cx).db();
         self.loading = true;
+        self.initial_loaded = true;
+        self.can_write = self.server_state.read(cx).can(Capability::AclWrite);
         self._fetch_task = Some(cx.spawn(async move |handle, cx| {
             let task = cx.background_spawn(async move {
                 let at = ServerDb::new(&*server_id, db);
