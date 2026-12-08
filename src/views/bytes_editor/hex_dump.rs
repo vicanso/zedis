@@ -289,7 +289,6 @@ impl ZedisBytesEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pretty_hex::{HexConfig, config_hex};
 
     #[test]
     fn hex_bytes_per_row_scales_with_viewport_and_font_size() {
@@ -350,53 +349,56 @@ mod tests {
     }
 
     #[test]
-    fn virtualized_rows_match_pretty_hex_output() {
-        let all_bytes: Vec<u8> = (0u8..=255).collect();
-        let cases: &[(&[u8], usize, usize)] = &[
-            (&[], 0, 16),
-            (b"A", 0, 16),
-            (b"0123456789abcde", 0, 16),
-            (b"Updated Zedis Value 0.18! 012345", 0, 16),
-            (b"Updated Zedis Value 0.18! 0123456", 0, 8),
-            (&all_bytes, 0, 16),
-            (&all_bytes, 0x1234, 24),
-            (&all_bytes, 0x1_0000, 32),
+    fn virtualized_rows_format_addresses_padding_and_ascii_accurately() {
+        let empty = HexViewerListDelegate::new(Bytes::new(), 0, 16);
+        assert_eq!(empty.row_count(), 0);
+        assert!(empty.format_row(0).is_none());
+
+        // Single byte: 4-digit address and hex column space-padded to 16 * 3 - 1 = 47 chars.
+        let one = HexViewerListDelegate::new(Bytes::from_static(b"A"), 0, 16);
+        assert_eq!(one.row_count(), 1);
+        let (addr, hex, ascii) = one.format_row(0).expect("row 0");
+        assert_eq!(addr.as_ref(), "0000");
+        assert_eq!(hex.len(), 16 * 3 - 1);
+        assert_eq!(hex.as_ref(), format!("{:<47}", "41"));
+        assert_eq!(ascii.as_ref(), "A");
+        assert!(one.format_row(1).is_none());
+
+        // 15 bytes: trailing partial row stops one byte short of a full 16-byte line.
+        let fifteen = HexViewerListDelegate::new(Bytes::from_static(b"0123456789abcde"), 0, 16);
+        let (addr, hex, ascii) = fifteen.format_row(0).expect("row 0");
+        assert_eq!(addr.as_ref(), "0000");
+        assert_eq!(hex.len(), 47);
+        assert_eq!(hex.as_ref(), "30 31 32 33 34 35 36 37 38 39 61 62 63 64 65   ");
+        assert_eq!(ascii.as_ref(), "0123456789abcde");
+
+        // Multi-row with non-zero display_offset, compact width 8, and partial tail row.
+        let payload = b"Updated Zedis Value 0.18!";
+        let multi = HexViewerListDelegate::new(Bytes::from_static(payload), 0x100, 8);
+        assert_eq!(multi.row_count(), 4);
+        let expected_rows = [
+            ("0100", "55 70 64 61 74 65 64 20", "Updated "),
+            ("0108", "5a 65 64 69 73 20 56 61", "Zedis Va"),
+            ("0110", "6c 75 65 20 30 2e 31 38", "lue 0.18"),
+            ("0118", "21                     ", "!"),
         ];
-
-        for (raw, display_offset, width) in cases {
-            let bytes = Bytes::copy_from_slice(raw);
-            let delegate = HexViewerListDelegate::new(bytes, *display_offset, *width);
-            let cfg = HexConfig {
-                title: false,
-                width: *width,
-                group: 0,
-                display_offset: *display_offset,
-                ..Default::default()
-            };
-            let expected: Vec<(String, String)> = if raw.is_empty() {
-                Vec::new()
-            } else {
-                config_hex(raw, cfg)
-                    .split('\n')
-                    .map(|line| {
-                        let (addr, rest) = line.split_once(':').expect("colon in pretty_hex line");
-                        (addr.to_uppercase(), rest.to_string())
-                    })
-                    .collect()
-            };
-
-            assert_eq!(
-                delegate.row_count(),
-                expected.len(),
-                "offset={display_offset} width={width}"
-            );
-            for (row_ix, (exp_addr, exp_rest)) in expected.iter().enumerate() {
-                let (addr, hex_data, ascii_data) = delegate.format_row(row_ix).expect("row present");
-                assert_eq!(addr.as_ref(), exp_addr, "row {row_ix}");
-                assert_eq!(format!("   {hex_data}   {ascii_data}"), *exp_rest, "row {row_ix}");
-            }
-            assert!(delegate.format_row(expected.len()).is_none());
+        for (row_ix, (exp_addr, exp_hex, exp_ascii)) in expected_rows.iter().enumerate() {
+            let (addr, hex, ascii) = multi.format_row(row_ix).expect("row present");
+            assert_eq!(addr.as_ref(), *exp_addr, "row {row_ix}");
+            assert_eq!(hex.as_ref(), *exp_hex, "row {row_ix}");
+            assert_eq!(ascii.as_ref(), *exp_ascii, "row {row_ix}");
         }
+
+        // All byte values (0x00..=0xff): printable 0x20..=0x7e render literally, rest render '.'.
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        let all = HexViewerListDelegate::new(Bytes::copy_from_slice(&all_bytes), 0x1234, 24);
+        assert_eq!(all.row_count(), 256usize.div_ceil(24));
+        let (addr0, hex0, ascii0) = all.format_row(0).expect("row 0");
+        assert_eq!(addr0.as_ref(), "1234");
+        assert!(hex0.starts_with("00 01 02 "));
+        assert_eq!(ascii0.as_ref(), "........................");
+        let (_, _, ascii1) = all.format_row(1).expect("row 1");
+        assert_eq!(ascii1.as_ref(), "........ !\"#$%&'()*+,-./");
 
         // Crosses the 16-bit address width boundary cleanly (`0x0001_0000` -> 6 hex digits).
         let big = Bytes::from(vec![b'x'; 70_000]);
@@ -406,5 +408,11 @@ mod tests {
         assert_eq!(first_addr.as_ref(), "000000");
         let (last_addr, _, _) = delegate.format_row(delegate.row_count() - 1).expect("last row");
         assert_eq!(last_addr.as_ref(), "011160");
+
+        // Crosses the 24-bit and 32-bit address boundaries cleanly (8 and 16 hex digits).
+        let addr8 = HexViewerListDelegate::new(Bytes::from_static(b"hi"), 0x0100_0000, 16);
+        assert_eq!(addr8.format_row(0).expect("row 0").0.as_ref(), "01000000");
+        let addr16 = HexViewerListDelegate::new(Bytes::from_static(b"hi"), 0x1_0000_0000, 16);
+        assert_eq!(addr16.format_row(0).expect("row 0").0.as_ref(), "0000000100000000");
     }
 }

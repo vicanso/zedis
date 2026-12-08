@@ -114,7 +114,6 @@ lz4_flex = { version = "0.14.2", default-features = false, features = [
     "checked-decode",
 ] }
 parking_lot = "0.13.0"
-pretty-hex = "0.4.3"
 regex = { workspace = true }
 rmp-serde = "1.3.1"
 rust-i18n = "4.2.4"
@@ -272,7 +271,11 @@ gpui-pre = [
 gpui-fast = ["gpui-kit/gpui-fast", "zedis-ui/gpui-fast"]
 
 [workspace.dependencies]
-ahash = "0.8.16"
+# Match `zed-xim` (`std` + `compile-time-rng`, no `runtime-rng`): `ahash` 0.8.16
+# pairs optional `getrandom >=0.3.1, <0.5` with an unconditional `wasm32`
+# `getrandom = "0.4"`, which triggers `E0464` on `wasm32` whenever `0.3` is also
+# in `Cargo.lock`.
+ahash = { version = "0.8.16", default-features = false, features = ["std", "compile-time-rng"] }
 # The in-tree crates. `version` is what a published manifest keeps once
 # cargo strips `path` — it must equal [workspace.package].version, and
 # scripts/bump-version.sh moves the two together.
@@ -294,7 +297,7 @@ serde = "1.0.229"
 # binary has always had it — but only because gpui/http_client enable it,
 # which left the sub-crates emitting a different key order when built on
 # their own. Declared here so the format is ours, not a side effect.
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 serde_json_path = "0.7"
 aes-gcm = "0.11.1"
 arc-swap = "1.9.5"
