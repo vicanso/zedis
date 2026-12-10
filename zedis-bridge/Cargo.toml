@@ -58,7 +58,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # `v4` for tokens: the workspace default is `v7`, whose leading bits are a
 # timestamp, and a bearer token should not carry a predictable prefix.
 uuid = { workspace = true, features = ["v4"] }
-sha2 = "0.11.0"
+sha2 = "0.11.3"
 flate2 = "1.1.11"
 toml.workspace = true
 # The audit webhook's POSTs (`--audit-webhook`): the blocking client the

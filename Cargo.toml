@@ -121,7 +121,7 @@ ruzstd = "0.9.1"
 schemars = "1.2.3"
 semver = { workspace = true }
 serde = { workspace = true }
-sha2 = "0.11.1"
+sha2 = "0.11.3"
 serde_json = { workspace = true }
 # Pinned to gpui-component's transitive version so the `CompletionProvider`
 # trait's `lsp_types` types unify (used by the JSONPath autocomplete).
@@ -290,7 +290,7 @@ dashmap = "6.2.1"
 # key tree's snapshot of it is a pointer copy and arrives sorted.
 imbl = "7.0.2"
 indexmap = "2.14.2"
-serde = "1.0.229"
+serde = "1.0.230"
 # `preserve_order` keeps `json!` maps in insertion order, which the
 # readable export relies on to mirror its CSV column order (key, type,
 # ttl_ms, value) instead of emitting them alphabetically. The shipped
@@ -306,7 +306,7 @@ base64 = "0.23.1"
 directories = "6.0.0"
 futures = "0.3.34"
 home = "0.5.12"
-jiff = "1.0.3"
+jiff = "1.1.1"
 # Native OS keychain for the config-encryption master key, with the v4 default
 # feature set (apple-native / windows-native / zbus-secret-service stores). On
 # Linux keyring isn't pulled in at all (see zedis-connection's target-gated
@@ -320,7 +320,7 @@ pkcs8 = { version = "0.11.0", features = ["encryption", "pem"] }
 prost-reflect = { version = "0.16.5", features = ["serde"] }
 protox = "0.10.0"
 rand = "0.10.4"
-redb = "5.0.0"
+redb = "5.0.1"
 # Both runtime adapters are on. redis picks per connection: it takes tokio
 # when `Handle::try_current()` finds an ambient runtime and smol otherwise
 # (`aio/runtime.rs`), so the GUI — whose Redis calls run on gpui's own thread
@@ -333,7 +333,7 @@ redb = "5.0.0"
 # plain `tokio-comp` on its own does not build: a rustls feature is globally
 # on, so the tokio runtime has to implement `connect_tcp_tls` too.
 # See ADR 9.
-redis = { version = "1.8.2", features = [
+redis = { version = "1.8.4", features = [
     "cluster",
     "cluster-async",
     "smol-comp",
@@ -343,12 +343,25 @@ redis = { version = "1.8.2", features = [
     "aio",
 ] }
 regex = "1.13.2"
-russh = { version = "0.65.4", default-features = false, features = [
+# Keep russh 0.66's full default algorithm set while swapping its crypto
+# backend from `aws-lc-rs` to `ring` (the shared backend across the tree).
+russh = { version = "0.66.1", default-features = false, features = [
     "ring",
     "flate2",
-    "rsa",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-mldsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
 ] }
-rustls = { version = "0.23", default-features = false, features = [
+rustls = { version = "0.23.48", default-features = false, features = [
     "ring",
     "std",
 ] }
@@ -363,7 +376,7 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = [
     "ring",
     "tls12",
 ] }
-toml = "1.2.2"
+toml = "1.2.3"
 tracing = "0.1.44"
 url = "2.5.9"
 # `v7` must be declared here: both the app and zedis-connection call
