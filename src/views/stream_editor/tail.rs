@@ -101,10 +101,10 @@ impl Render for StreamTailModeDialog {
             .when(self.use_group, |el| {
                 el.when(!groups.is_empty(), |inner| {
                     let mut row = h_flex().gap_1().flex_wrap();
-                    for (idx, name) in groups.into_iter().enumerate() {
+                    for name in groups {
                         let pick = name.clone();
                         row = row.child(
-                            Button::new(("stream-tail-group-pick", idx))
+                            Button::new(SharedString::from(format!("stream-tail-group-pick-{name}")))
                                 .xsmall()
                                 .outline()
                                 .label(name)

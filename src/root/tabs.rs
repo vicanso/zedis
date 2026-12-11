@@ -433,7 +433,8 @@ impl Zedis {
                     Icon::new(IconName::Database).xsmall().text_color(icon_color)
                 };
 
-                let tab_focus_key: SharedString = format!("content-tab-{ix}-focus").into();
+                let tab_id = tab.content.entity_id().as_u64() as usize;
+                let tab_focus_key: SharedString = format!("content-tab-{tab_id}-focus").into();
                 let tab_focus = window
                     .use_keyed_state(tab_focus_key, cx, |_, cx| cx.focus_handle())
                     .read(cx)
@@ -441,7 +442,7 @@ impl Zedis {
                 let tab_focused = tab_focus.is_focused(window);
 
                 div()
-                    .id(("content-tab", ix))
+                    .id(("content-tab", tab_id))
                     .role(Role::Button)
                     .aria_label(title.clone())
                     .track_focus(&tab_focus.tab_index(0).tab_stop(true))
@@ -528,7 +529,7 @@ impl Zedis {
                                     .flex_none()
                                     .when(!is_active, |this| this.opacity(0.45).hover(|s| s.opacity(1.0)))
                                     .child(
-                                        Button::new(("content-tab-close", ix))
+                                        Button::new(("content-tab-close", tab_id))
                                             .ghost()
                                             .xsmall()
                                             .icon(IconName::Close)

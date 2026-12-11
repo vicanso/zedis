@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use gpui::{AnyElement, App, ClickEvent, ElementId, Fill, Hsla, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, ClickEvent, ElementId, Fill, Hsla, SharedString, Window, div, prelude::*, px, rems};
 use gpui_kit::component::{
     ActiveTheme, Icon, Sizable, StyledExt, button::Button, h_flex, label::Label, list::ListItem, tooltip::Tooltip,
     v_flex,
@@ -20,9 +20,6 @@ use gpui_kit::component::{
 
 /// Type alias for the click handler closure.
 type ZedisCardOnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
-
-/// Side of the square the card's icon sits in.
-const ICON_BLOCK: f32 = 24.;
 
 /// A customizable Card component used to display grouped content.
 ///
@@ -211,12 +208,12 @@ impl RenderOnce for ZedisCard {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(ICON_BLOCK))
+                        .size(rems(1.5))
                         .rounded(cx.theme().radius)
                         .border_1()
                         .border_color(cx.theme().border)
                         .bg(cx.theme().muted)
-                        .child(icon.with_size(px(14.))),
+                        .child(icon.small()),
                 )
             })
             .when_some(self.title, |this, title| {
@@ -308,7 +305,6 @@ impl RenderOnce for ZedisCard {
             });
 
         let card = ListItem::new(self.id)
-            .m_1()
             .border(px(1.))
             .border_color(cx.theme().border)
             .p_2p5()

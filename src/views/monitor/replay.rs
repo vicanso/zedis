@@ -92,9 +92,9 @@ impl Render for MonitorReplayDialog {
             .servers
             .iter()
             .enumerate()
-            .map(|(idx, (_, label))| {
+            .map(|(idx, (id, label))| {
                 let selected = idx == self.selected_server_idx;
-                Button::new(("monitor-replay-target", idx))
+                Button::new(SharedString::from(format!("monitor-replay-target-{id}")))
                     .outline()
                     .small()
                     .selected(selected)

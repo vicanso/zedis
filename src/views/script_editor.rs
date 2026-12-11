@@ -639,20 +639,18 @@ impl ZedisScriptEditor {
                                                     .text_sm()
                                                     .text_color(cx.theme().muted_foreground),
                                             )
-                                            .children(decode_templates().into_iter().enumerate().map(
-                                                |(ix, (label, command))| {
-                                                    Button::new(("script-template", ix))
-                                                        .outline()
-                                                        .xsmall()
-                                                        .label(label)
-                                                        // Show what will be inserted before clicking.
-                                                        .tooltip(command)
-                                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                                            this.shell_command_state
-                                                                .update(cx, |s, cx| s.set_value(command, window, cx));
-                                                        }))
-                                                },
-                                            )),
+                                            .children(decode_templates().into_iter().map(|(label, command)| {
+                                                Button::new(SharedString::from(format!("script-template-{label}")))
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label(label)
+                                                    // Show what will be inserted before clicking.
+                                                    .tooltip(command)
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.shell_command_state
+                                                            .update(cx, |s, cx| s.set_value(command, window, cx));
+                                                    }))
+                                            })),
                                     ),
                             ),
                     )

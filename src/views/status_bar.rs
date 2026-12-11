@@ -45,6 +45,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     h_flex,
     label::Label,
+    live_region::LiveRegion,
     menu::{DropdownMenu, PopupMenu, PopupMenuItem},
     notification::Notification,
     popover::Popover,
@@ -544,6 +545,28 @@ impl ZedisStatusBar {
         BarFit::for_width(content_area_width(window, cx).as_f32(), window.rem_size().as_f32())
     }
 
+    fn live_health_announcement(&self, cx: &App) -> SharedString {
+        match self.state.server_state.health {
+            ConnectionHealth::Unknown => SharedString::default(),
+            ConnectionHealth::Connected => i18n_status_bar(cx, "conn_connected"),
+            ConnectionHealth::Reconnecting => i18n_status_bar(cx, "conn_reconnecting"),
+            ConnectionHealth::Offline => {
+                let offline = i18n_status_bar(cx, "conn_offline");
+                let kind = self.state.server_state.last_connection_error;
+                if kind == ConnectionErrorKind::Unknown {
+                    offline
+                } else {
+                    let reason = i18n_status_bar(cx, kind.reason_key());
+                    format!("{offline}: {reason}").into()
+                }
+            }
+        }
+    }
+
+    fn live_error_announcement(&self) -> SharedString {
+        self.state.error.as_ref().map(|e| e.message.clone()).unwrap_or_default()
+    }
+
     /// Render the error message with a clickable full-detail/copy popover and
     /// an inline close button to dismiss it.
     fn render_errors(&self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -677,8 +700,11 @@ impl Render for ZedisStatusBar {
                 commit_selected_db(state, db, window, cx);
             });
         }
+        let health_live = self.live_health_announcement(cx);
+        let error_live = self.live_error_announcement();
         let status_text = cx.theme().muted_foreground;
         h_flex()
+            .relative()
             .items_center()
             .w_full()
             .h(STATUS_BAR_HEIGHT)
@@ -698,6 +724,19 @@ impl Render for ZedisStatusBar {
             .child(self.render_errors(window, cx))
             // Right: telemetry (Connected · metrics).
             .child(self.render_telemetry(window, cx))
+            .child(
+                LiveRegion::new("zedis-status-bar-live-health", health_live)
+                    .absolute()
+                    .size_0()
+                    .overflow_hidden(),
+            )
+            .child(
+                LiveRegion::new("zedis-status-bar-live-error", error_live)
+                    .assertive()
+                    .absolute()
+                    .size_0()
+                    .overflow_hidden(),
+            )
     }
 }
 
@@ -709,16 +748,18 @@ mod tests {
     use gpui_kit::component::Root;
     use gpui_kit::test::{TestQueryExt, TestWindowExt};
 
-    fn open_bar(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ZedisServerState>) {
+    fn open_bar(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ZedisStatusBar>, Entity<ZedisServerState>) {
         let server_state = cx.new(|_| ZedisServerState::default());
+        let mut bar_entity = None;
         let handle = cx.open_window(size(px(1400.), px(200.)), |window, cx| {
             let view = cx.new(|cx| ZedisStatusBar::new(server_state.clone(), window, cx));
+            bar_entity = Some(view.clone());
             Root::new(view, window, cx)
         });
         cx.run_until_parked();
         server_state.update(cx, |state, cx| state.select("scratch".into(), 0, cx));
         cx.run_until_parked();
-        (handle.into(), server_state)
+        (handle.into(), bar_entity.expect("status bar created"), server_state)
     }
 
     /// What the open Tools menu lists, top to bottom: its own entries, and
@@ -780,7 +821,7 @@ mod tests {
     #[gpui::test]
     fn the_bar_draws_the_server_s_context_and_its_telemetry(cx: &mut TestAppContext) {
         init_ui(cx);
-        let (handle, _server_state) = open_bar(cx);
+        let (handle, _bar, _server_state) = open_bar(cx);
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             for id in [
@@ -814,7 +855,7 @@ mod tests {
     #[gpui::test]
     fn the_tools_menu_groups_the_panels_and_says_why_a_write_is_off(cx: &mut TestAppContext) {
         init_ui(cx);
-        let (handle, server_state) = open_bar(cx);
+        let (handle, _bar, server_state) = open_bar(cx);
         let (top, groups) = walk_tools_menu(cx, handle);
         assert_eq!(
             top,
@@ -988,13 +1029,32 @@ mod tests {
     #[gpui::test]
     fn status_bar_error_is_copyable_and_dismissible(cx: &mut TestAppContext) {
         init_ui(cx);
-        let (handle, server_state) = open_bar(cx);
+        let (handle, bar, server_state) = open_bar(cx);
         server_state.update(cx, |_, cx| {
             cx.emit(ServerEvent::ErrorOccurred(ErrorMessage {
                 category: "test".into(),
                 message: "Key holds a different data type".into(),
                 detail: "WRONGTYPE Operation against a key".into(),
             }));
+        });
+        cx.run_until_parked();
+        bar.read_with(cx, |bar, _| {
+            assert_eq!(bar.live_error_announcement(), "Key holds a different data type");
+            assert_eq!(
+                LiveRegion::new("test", bar.live_error_announcement()).a11y_role(),
+                Some(Role::Status)
+            );
+        });
+        bar.update(cx, |bar, cx| {
+            bar.state.server_state.health = ConnectionHealth::Unknown;
+            assert!(bar.live_health_announcement(cx).is_empty());
+            bar.state.server_state.health = ConnectionHealth::Connected;
+            assert!(!bar.live_health_announcement(cx).is_empty());
+            bar.state.server_state.health = ConnectionHealth::Offline;
+            bar.state.server_state.last_connection_error = ConnectionErrorKind::Auth;
+            let offline = bar.live_health_announcement(cx);
+            assert!(offline.contains(':'));
+            cx.notify();
         });
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| {
@@ -1005,6 +1065,9 @@ mod tests {
         })
         .expect("the window is open");
         cx.run_until_parked();
+        bar.read_with(cx, |bar, _| {
+            assert!(bar.live_error_announcement().is_empty());
+        });
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("zedis-status-bar-error").is_none());

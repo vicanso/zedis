@@ -858,18 +858,8 @@ impl Render for ZedisServers {
         // Build one section per group: header + grid of cards. Each
         // card gets ↑/↓ reorder buttons gated by group-edge position.
         let mut sections: Vec<gpui::AnyElement> = Vec::new();
-        let mut card_index_counter: usize = 0;
         for (group_label, group_servers) in &groups {
-            sections.push(group_section(
-                &look,
-                group_label,
-                group_servers,
-                card_index_counter,
-                &last_used,
-                window,
-                cx,
-            ));
-            card_index_counter += group_servers.len();
+            sections.push(group_section(&look, group_label, group_servers, &last_used, window, cx));
         }
 
         // Top toolbar (design): "Connections" + total-count badge on the left,
@@ -1163,16 +1153,25 @@ mod page_tests {
 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            for index in 0usize..3 {
-                assert!(window.try_find(("servers-card-edit", index)).is_some(), "card {index}");
-                assert!(window.try_find(("servers-card-more", index)).is_some(), "card {index}");
+            for id in ["pagetest-a", "pagetest-b", "pagetest-c"] {
+                assert!(
+                    window.try_find(format!("servers-card-edit-{id}")).is_some(),
+                    "card {id}"
+                );
+                assert!(
+                    window.try_find(format!("servers-card-more-{id}")).is_some(),
+                    "card {id}"
+                );
             }
-            assert!(window.try_find(("servers-card-edit", 3usize)).is_none(), "three cards");
-            assert_eq!(window.find(("servers-card-action-up", 0usize)).disabled(), Some(true));
-            assert_eq!(window.find(("servers-card-action-down", 0usize)).disabled(), None);
-            assert_eq!(window.find(("servers-card-action-up", 1usize)).disabled(), None);
-            assert_eq!(window.find(("servers-card-action-down", 1usize)).disabled(), Some(true));
-            assert!(window.try_find(("servers-card-action-up", 2usize)).is_none(), "alone");
+            assert!(window.try_find("servers-card-edit-pagetest-d").is_none(), "three cards");
+            assert_eq!(window.find("servers-card-action-up-pagetest-a").disabled(), Some(true));
+            assert_eq!(window.find("servers-card-action-down-pagetest-a").disabled(), None);
+            assert_eq!(window.find("servers-card-action-up-pagetest-b").disabled(), None);
+            assert_eq!(
+                window.find("servers-card-action-down-pagetest-b").disabled(),
+                Some(true)
+            );
+            assert!(window.try_find("servers-card-action-up-pagetest-c").is_none(), "alone");
             for id in [
                 SERVERS_TOOLBAR_ADD_ID,
                 "servers-toolbar-import",
@@ -1184,10 +1183,11 @@ mod page_tests {
         })
         .expect("the window is open");
 
-        let card_menu =
-            |index: usize| move |window: &mut Window, cx: &mut App| window.click(("servers-card-more", index), cx);
+        let card_menu = |id: &'static str| {
+            move |window: &mut Window, cx: &mut App| window.click(format!("servers-card-more-{id}"), cx)
+        };
         assert_eq!(
-            menu_items(cx, handle, &sent, card_menu(0)),
+            menu_items(cx, handle, &sent, card_menu("pagetest-a")),
             [
                 "Clone(\"pagetest-a\")",
                 "Export(\"pagetest-a\")",
@@ -1205,7 +1205,7 @@ mod page_tests {
 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            let edit = window.find(("servers-card-edit", 2usize)).bounds();
+            let edit = window.find("servers-card-edit-pagetest-c").bounds();
             let card = point(edit.left() - px(150.), edit.center().y);
             window.pointer_down(card, MouseButton::Left, cx);
             window.pointer_up(card, MouseButton::Left, cx);
@@ -1221,14 +1221,17 @@ mod page_tests {
         page.update(cx, |_, cx| cx.notify());
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.try_find(("servers-card-edit", 0usize)).is_none());
-            assert!(window.try_find(("servers-card-action-up", 1usize)).is_none());
+            assert!(window.try_find("servers-card-edit-pagetest-a").is_none());
+            assert!(window.try_find("servers-card-action-up-pagetest-b").is_none());
             assert!(window.try_find(SERVERS_TOOLBAR_ADD_ID).is_none());
             assert!(window.try_find("servers-toolbar-import").is_none());
             assert!(window.try_find("servers-toolbar-export").is_some());
         })
         .expect("the window is open");
-        assert_eq!(menu_items(cx, handle, &sent, card_menu(0)), ["Export(\"pagetest-a\")"]);
+        assert_eq!(
+            menu_items(cx, handle, &sent, card_menu("pagetest-a")),
+            ["Export(\"pagetest-a\")"]
+        );
         pretend_account_read_only(false);
     }
 }

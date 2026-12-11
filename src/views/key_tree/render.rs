@@ -268,7 +268,7 @@ impl ZedisKeyTree {
                                 .border_1()
                                 .border_color(border_color)
                                 .bg(popover_bg)
-                                .child(Spinner::new().with_size(px(12.)).color(muted))
+                                .child(Spinner::new().xsmall().color(muted))
                                 .child(Label::new(i18n_common(cx, "loading")).text_xs().text_color(muted)),
                         ),
                 )

@@ -379,7 +379,7 @@ impl ListDelegate for KeyTreeDelegate {
                                 .when(is_folder && is_scanning, |this| {
                                     // Inline spinner while this folder's lazy
                                     // prefix-scan is still in flight.
-                                    this.child(Spinner::new().with_size(px(14.)).color(cx.theme().muted_foreground))
+                                    this.child(Spinner::new().small().color(cx.theme().muted_foreground))
                                 })
                                 .when(entry.is_folder, |this| {
                                     let count_text = if entry.is_incomplete_folder {

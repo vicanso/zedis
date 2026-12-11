@@ -246,11 +246,12 @@ impl ZedisTimeSeriesEditor {
         // because TS.INFO reports them and nothing else in the app did.
         let can_rule = self.server_state.read(cx).can(Capability::TimeSeriesWrite);
         let mut rules = v_flex().w_full().gap_1();
-        for (index, rule) in info.rules.iter().enumerate() {
+        for rule in &info.rules {
             let destination = rule.destination.clone();
+            let rule_key = format!("{}-{}-{}", rule.destination, rule.aggregator, rule.bucket_ms);
             rules = rules.child(
                 h_flex()
-                    .id(("ts-rule", index))
+                    .id(SharedString::from(format!("ts-rule-{rule_key}")))
                     .items_center()
                     .gap_2()
                     .child(Label::new(i18n_timeseries(cx, "rule")).text_xs().text_color(muted))
@@ -263,7 +264,7 @@ impl ZedisTimeSeriesEditor {
                     .when(can_rule, |this| {
                         let destination = destination.clone();
                         this.child(
-                            Button::new(("ts-delete-rule", index))
+                            Button::new(SharedString::from(format!("ts-delete-rule-{rule_key}")))
                                 .xsmall()
                                 .ghost()
                                 .icon(IconName::X)

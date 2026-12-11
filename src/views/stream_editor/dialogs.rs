@@ -562,10 +562,10 @@ impl Render for StreamClaimForm {
             .w_full()
             .when(!self.consumers.is_empty(), |this| {
                 let mut row = h_flex().gap_1().flex_wrap();
-                for (idx, name) in self.consumers.iter().enumerate() {
+                for name in &self.consumers {
                     let pick = name.clone();
                     row = row.child(
-                        Button::new(("stream-claim-pick", idx))
+                        Button::new(SharedString::from(format!("stream-claim-pick-{name}")))
                             .xsmall()
                             .outline()
                             .label(name.clone())
@@ -616,10 +616,10 @@ impl Render for StreamAutoclaimForm {
             .w_full()
             .when(!self.consumers.is_empty(), |this| {
                 let mut row = h_flex().gap_1().flex_wrap();
-                for (idx, name) in self.consumers.iter().enumerate() {
+                for name in &self.consumers {
                     let pick = name.clone();
                     row = row.child(
-                        Button::new(("stream-autoclaim-pick", idx))
+                        Button::new(SharedString::from(format!("stream-autoclaim-pick-{name}")))
                             .xsmall()
                             .outline()
                             .label(name.clone())

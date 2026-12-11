@@ -154,7 +154,7 @@ impl Render for ZedisConfigEditor {
                             h_flex()
                                 .items_center()
                                 .gap_1p5()
-                                .child(Spinner::new().with_size(px(14.)).color(cx.theme().muted_foreground))
+                                .child(Spinner::new().small().color(cx.theme().muted_foreground))
                                 .child(
                                     Label::new(i18n_common(cx, "loading"))
                                         .text_xs()

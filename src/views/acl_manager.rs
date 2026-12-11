@@ -856,8 +856,8 @@ impl gpui::Render for ZedisAclManager {
             // Borrowed: every row used to be a deep copy of its user — rules,
             // keys, selectors — made again on each repaint.
             let mut rows: Vec<gpui::AnyElement> = Vec::with_capacity(self.users.len());
-            for (idx, user) in self.users.iter().enumerate() {
-                rows.push(self.render_user_row(idx, user, cx).into_any_element());
+            for user in &self.users {
+                rows.push(self.render_user_row(user, cx).into_any_element());
             }
             v_flex().gap_2().p_4().w_full().children(rows).into_any_element()
         };
@@ -880,7 +880,7 @@ impl gpui::Render for ZedisAclManager {
 }
 
 impl ZedisAclManager {
-    fn render_user_row(&self, idx: usize, user: &AclUser, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+    fn render_user_row(&self, user: &AclUser, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let can_write = self.server_state.read(cx).can(Capability::AclWrite);
         let muted = cx.theme().muted_foreground;
         let bg = cx.theme().background;
@@ -927,8 +927,9 @@ impl ZedisAclManager {
 
         let status_color = if user.enabled { primary } else { red };
 
+        let username = &user.username;
         v_flex()
-            .id(("acl-row", idx))
+            .id(SharedString::from(format!("acl-row-{username}")))
             .gap_1()
             .p_3()
             .rounded_md()
@@ -960,8 +961,9 @@ impl ZedisAclManager {
                             // connection — "would this user be allowed to"
                             // is exactly what you ask before granting.
                             .when(supports_dryrun, |this| {
+                                let dryrun_id = SharedString::from(format!("acl-dryrun-{username}"));
                                 this.child(
-                                    Button::new(("acl-dryrun", idx))
+                                    Button::new(dryrun_id)
                                         .ghost()
                                         .small()
                                         .icon(IconName::Check)
@@ -977,8 +979,10 @@ impl ZedisAclManager {
                                 )
                             })
                             .when(can_write, |this| {
+                                let edit_id = SharedString::from(format!("acl-edit-{username}"));
+                                let delete_id = SharedString::from(format!("acl-delete-{username}"));
                                 this.child(
-                                    Button::new(("acl-edit", idx))
+                                    Button::new(edit_id)
                                         .ghost()
                                         .small()
                                         .icon(IconName::FilePenLine)
@@ -994,7 +998,7 @@ impl ZedisAclManager {
                                         })),
                                 )
                                 .child(
-                                    Button::new(("acl-delete", idx))
+                                    Button::new(delete_id)
                                         .ghost()
                                         .small()
                                         .disabled(is_default)

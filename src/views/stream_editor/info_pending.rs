@@ -388,7 +388,8 @@ impl ZedisStreamEditor {
         }
 
         let can_create_consumer = can_mutate && self.server_state.read(cx).supports_stream_create_consumer();
-        for (idx, g) in info.groups.iter().enumerate() {
+        for g in &info.groups {
+            let group_key = &g.name;
             let setid_group = g.name.clone();
             let autoclaim_group = g.name.clone();
             let destroy_group = g.name.clone();
@@ -401,7 +402,7 @@ impl ZedisStreamEditor {
             let ack_group = g.name.clone();
             result = result.child(
                 h_flex()
-                    .id(("stream-group-row", idx))
+                    .id(SharedString::from(format!("stream-group-row-{group_key}")))
                     .w_full()
                     .items_center()
                     .gap_2()
@@ -418,7 +419,7 @@ impl ZedisStreamEditor {
                         let ack_group = ack_group.clone();
                         let ids = group_pending_ids.clone();
                         this.child(
-                            Button::new(("stream-ack-group", idx))
+                            Button::new(SharedString::from(format!("stream-ack-group-{group_key}")))
                                 .small()
                                 .ghost()
                                 .icon(IconName::Check)
@@ -434,7 +435,7 @@ impl ZedisStreamEditor {
                     .when(can_create_consumer, |this| {
                         let create_consumer_group = create_consumer_group.clone();
                         this.child(
-                            Button::new(("stream-create-consumer", idx))
+                            Button::new(SharedString::from(format!("stream-create-consumer-{group_key}")))
                                 .small()
                                 .ghost()
                                 .icon(Icon::new(IconName::UserRoundPlus))
@@ -450,7 +451,7 @@ impl ZedisStreamEditor {
                         let group = delete_consumer_group.clone();
                         let consumers = group_consumers.clone();
                         this.child(
-                            Button::new(("stream-delete-consumer", idx))
+                            Button::new(SharedString::from(format!("stream-delete-consumer-{group_key}")))
                                 .small()
                                 .ghost()
                                 .icon(IconName::Delete)
@@ -463,7 +464,7 @@ impl ZedisStreamEditor {
                     .when(can_mutate, |this| {
                         let consumers = consumer_names.clone();
                         this.child(
-                            Button::new(("stream-setid", idx))
+                            Button::new(SharedString::from(format!("stream-setid-{group_key}")))
                                 .small()
                                 .ghost()
                                 .icon(IconName::Asterisk)
@@ -473,7 +474,7 @@ impl ZedisStreamEditor {
                                 })),
                         )
                         .child(
-                            Button::new(("stream-autoclaim", idx))
+                            Button::new(SharedString::from(format!("stream-autoclaim-{group_key}")))
                                 .small()
                                 .ghost()
                                 .icon(Icon::new(IconName::ListCheck))
@@ -483,7 +484,7 @@ impl ZedisStreamEditor {
                                 })),
                         )
                         .child(
-                            Button::new(("stream-destroy", idx))
+                            Button::new(SharedString::from(format!("stream-destroy-{group_key}")))
                                 .small()
                                 .danger()
                                 .icon(IconName::Close)
@@ -584,11 +585,11 @@ impl ZedisStreamEditor {
                         cx.notify();
                     })),
             );
-            for (idx, g) in info.groups.iter().enumerate() {
+            for g in &info.groups {
                 let is_active = self.pending_group_filter.as_ref() == Some(&g.name);
                 let group_name = g.name.clone();
                 left = left.child(
-                    Button::new(("stream-pending-group", idx))
+                    Button::new(SharedString::from(format!("stream-pending-group-{}", g.name)))
                         .xsmall()
                         .outline()
                         .selected(is_active)
@@ -699,7 +700,6 @@ impl ZedisStreamEditor {
         let can_mutate = self.server_state.read(cx).can(Capability::MutateContainer);
         let can_ackdel = can_mutate && self.server_state.read(cx).supports_stream_ref_policies();
         let can_nack = can_mutate && self.server_state.read(cx).supports_stream_nack();
-        let mut row_ix = 0usize;
         let mut matched_rows = 0usize;
         for g in info.groups.iter() {
             if let Some(target_group) = active_group
@@ -719,6 +719,7 @@ impl ZedisStreamEditor {
                     continue;
                 }
                 matched_rows += 1;
+                let row_key = format!("{}:{}", g.name, p.id);
                 let inspect_id = p.id.clone();
                 let ack_group = g.name.clone();
                 let ack_id = p.id.clone();
@@ -731,7 +732,7 @@ impl ZedisStreamEditor {
                 let claim_consumers = group_consumers.clone();
                 list = list.child(
                     h_flex()
-                        .id(("stream-pending-row", row_ix))
+                        .id(SharedString::from(format!("stream-pending-row-{row_key}")))
                         .w_full()
                         .items_center()
                         .gap_2()
@@ -771,7 +772,7 @@ impl ZedisStreamEditor {
                         .child(Label::new(p.delivery_count.to_string()).text_xs().text_color(muted))
                         .child(div().flex_1())
                         .child(
-                            Button::new(("stream-inspect", row_ix))
+                            Button::new(SharedString::from(format!("stream-inspect-{row_key}")))
                                 .xsmall()
                                 .ghost()
                                 .icon(IconName::Search)
@@ -784,7 +785,7 @@ impl ZedisStreamEditor {
                             let ack_group = ack_group.clone();
                             let ack_id = ack_id.clone();
                             this.child(
-                                Button::new(("stream-ack", row_ix))
+                                Button::new(SharedString::from(format!("stream-ack-{row_key}")))
                                     .xsmall()
                                     .ghost()
                                     .icon(IconName::Check)
@@ -802,7 +803,7 @@ impl ZedisStreamEditor {
                             let ackdel_group = ackdel_group.clone();
                             let ackdel_id = ackdel_id.clone();
                             this.child(
-                                Button::new(("stream-ackdel", row_ix))
+                                Button::new(SharedString::from(format!("stream-ackdel-{row_key}")))
                                     .xsmall()
                                     .ghost()
                                     .icon(Icon::new(IconName::ListX))
@@ -821,7 +822,7 @@ impl ZedisStreamEditor {
                             let nack_group = nack_group.clone();
                             let nack_id = nack_id.clone();
                             this.child(
-                                Button::new(("stream-nack", row_ix))
+                                Button::new(SharedString::from(format!("stream-nack-{row_key}")))
                                     .xsmall()
                                     .ghost()
                                     .icon(Icon::new(IconName::Undo2))
@@ -838,7 +839,7 @@ impl ZedisStreamEditor {
                             let claim_id = claim_id.clone();
                             let claim_consumers = claim_consumers.clone();
                             this.child(
-                                Button::new(("stream-claim", row_ix))
+                                Button::new(SharedString::from(format!("stream-claim-{row_key}")))
                                     .xsmall()
                                     .ghost()
                                     .icon(IconName::CircleUser)
@@ -855,7 +856,6 @@ impl ZedisStreamEditor {
                             )
                         }),
                 );
-                row_ix += 1;
             }
             if !g.pending_done {
                 let more_group = g.name.clone();
@@ -863,7 +863,7 @@ impl ZedisStreamEditor {
                     format!("{} · {}", i18n_stream_editor(cx, "pending_load_more"), g.name).into();
                 list = list.child(
                     div().p_1().child(
-                        Button::new(("stream-pending-more", row_ix))
+                        Button::new(SharedString::from(format!("stream-pending-more-{}", g.name)))
                             .xsmall()
                             .ghost()
                             .icon(Icon::new(IconName::ChevronsDown))
@@ -875,7 +875,6 @@ impl ZedisStreamEditor {
                             })),
                     ),
                 );
-                row_ix += 1;
             }
         }
 

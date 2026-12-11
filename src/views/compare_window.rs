@@ -706,9 +706,7 @@ impl Render for ZedisCompareWindow {
             .pt_3()
             .gap_2()
             .items_center()
-            .when(is_running, |this| {
-                this.child(Spinner::new().with_size(px(14.)).color(muted))
-            })
+            .when(is_running, |this| this.child(Spinner::new().small().color(muted)))
             .child(Label::new(self.status_text(cx)).text_sm().text_color(muted));
         let capped = self.capped_note(cx).map(|note| {
             div()

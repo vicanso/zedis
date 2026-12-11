@@ -67,8 +67,9 @@ impl ZedisMigrationWindow {
             .map(|(ix, cp)| {
                 let progress_text = i18n_migration(cx, "unfinished_job_progress")
                     .replace("{count}", &cp.cursor.processed_count.to_string());
+                let cp_id = &cp.id;
                 h_flex()
-                    .id(("migration-unfinished", ix))
+                    .id(SharedString::from(format!("migration-unfinished-{cp_id}")))
                     .gap_2()
                     .items_center()
                     .justify_between()
@@ -87,7 +88,7 @@ impl ZedisMigrationWindow {
                         h_flex()
                             .gap_1()
                             .child(
-                                Button::new(("migration-resume-job", ix))
+                                Button::new(SharedString::from(format!("migration-resume-job-{cp_id}")))
                                     .xsmall()
                                     .outline()
                                     .label(i18n_migration(cx, "resume"))
@@ -96,7 +97,7 @@ impl ZedisMigrationWindow {
                                     })),
                             )
                             .child(
-                                Button::new(("migration-discard-job", ix))
+                                Button::new(SharedString::from(format!("migration-discard-job-{cp_id}")))
                                     .xsmall()
                                     .ghost()
                                     .label(i18n_migration(cx, "discard_job"))
@@ -840,17 +841,18 @@ impl ZedisMigrationWindow {
         let open_label = i18n_migration(cx, "open_in_compare");
         let rows: Vec<AnyElement> = keys
             .into_iter()
-            .enumerate()
-            .map(|(ix, key)| {
+            .map(|key| {
+                let row_id = SharedString::from(format!("migration-mismatch-{key}"));
+                let compare_id = SharedString::from(format!("migration-open-compare-{key}"));
                 let key_click = key.clone();
                 h_flex()
-                    .id(("migration-mismatch", ix))
+                    .id(row_id)
                     .justify_between()
                     .items_center()
                     .gap_2()
                     .child(Label::new(key).text_xs().text_color(theme.yellow))
                     .child(
-                        Button::new(("migration-open-compare", ix))
+                        Button::new(compare_id)
                             .xsmall()
                             .ghost()
                             .label(open_label.clone())

@@ -669,7 +669,7 @@ impl Render for ZedisTerminal {
                                                 )
                                                 .child(
                                                     // Hardcoded English like the rest of this panel.
-                                                    Button::new(("term-cmd-doc", idx))
+                                                    Button::new(SharedString::from(format!("term-cmd-doc-{cmd}")))
                                                         .icon(Icon::new(IconName::ExternalLink))
                                                         .ghost()
                                                         .small()

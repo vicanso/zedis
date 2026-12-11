@@ -28,7 +28,7 @@ use crate::connection::diagnose_on_bridge;
 use crate::connection::run_diagnostics;
 use crate::connection::{DiagHint, DiagOutcome, DiagStage, DiagStatus, RedisServer, diag_stages};
 use crate::states::{i18n_common, i18n_servers};
-use gpui::{App, AsyncApp, Div, SharedString, Task, WeakEntity, Window, div, prelude::*, px};
+use gpui::{App, AsyncApp, Div, SharedString, Task, WeakEntity, Window, div, prelude::*, px, rems};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Icon, Sizable, clipboard::Clipboard, h_flex, label::Label, spinner::Spinner, v_flex,
@@ -168,7 +168,7 @@ impl Render for ZedisConnectionDiagnostics {
         for (ix, (stage, state)) in self.rows.iter().enumerate() {
             let name = i18n_servers(cx, stage_key(*stage));
             // Fixed-width status slot so the stage labels align.
-            let slot = div().w(px(18.)).flex_none().flex().justify_center();
+            let slot = div().w(rems(1.125)).flex_none().flex().justify_center();
             let parts = match state {
                 RowState::Pending => RowParts {
                     slot: slot.text_color(muted).child("○"),
@@ -177,7 +177,7 @@ impl Render for ZedisConnectionDiagnostics {
                     hint: None,
                 },
                 RowState::Running => RowParts {
-                    slot: slot.child(Spinner::new().with_size(px(14.)).color(muted)),
+                    slot: slot.child(Spinner::new().small().color(muted)),
                     right: None,
                     error: None,
                     hint: None,

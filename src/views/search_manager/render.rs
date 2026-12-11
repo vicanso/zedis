@@ -488,9 +488,7 @@ impl ZedisSearchManager {
                     .items_center()
                     .gap_2()
                     .child(Label::new(title).text_xs().text_color(muted))
-                    .when(open.loading, |this| {
-                        this.child(Spinner::new().with_size(px(12.)).color(muted))
-                    })
+                    .when(open.loading, |this| this.child(Spinner::new().xsmall().color(muted)))
                     .child(div().flex_1())
                     .child(
                         Button::new("search-tagvals-close")
@@ -1254,7 +1252,7 @@ impl ZedisSearchManager {
                     h_flex()
                         .items_center()
                         .gap_1p5()
-                        .child(Spinner::new().with_size(px(14.)).color(muted))
+                        .child(Spinner::new().small().color(muted))
                         .child(Label::new(i18n_common(cx, "loading")).text_color(muted)),
                 )
                 .into_any_element();

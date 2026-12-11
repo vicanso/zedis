@@ -288,6 +288,7 @@ impl ZedisForm {
                 ));
             }
             let form_entity = cx.entity().clone();
+            let row_id = value_state.entity_id().as_u64() as usize;
             row_flex = row_flex
                 .child(
                     Input::new(value_state)
@@ -302,7 +303,7 @@ impl ZedisForm {
                         }),
                 )
                 .child(
-                    Button::new(("remove-add-field", index))
+                    Button::new(("remove-add-field", row_id))
                         .ghost()
                         .small()
                         .icon(IconName::CircleX)

@@ -158,13 +158,11 @@ impl ZedisServers {
 }
 
 /// One group's section: its header, which opens and closes it, and the
-/// grid of its cards. `first_index` is its first card's place on the
-/// page, which the card ids carry.
+/// grid of its cards.
 pub(super) fn group_section(
     look: &PageLook,
     group_label: &Option<String>,
     group_servers: &[RedisServer],
-    first_index: usize,
     last_used: &HashMap<String, i64>,
     window: &mut Window,
     cx: &mut Context<ZedisServers>,
@@ -186,26 +184,15 @@ pub(super) fn group_section(
         .is_server_group_collapsed(&group_key);
     let toggle_key = group_key.clone();
     let section_id = SharedString::from(format!("servers-group-{group_key}"));
-    // Skip building the (listener-heavy) cards entirely when
-    // the group is collapsed — but still advance the index
-    // counter so element ids stay stable across toggles.
+    // Skip building the (listener-heavy) cards entirely when the group is
+    // collapsed — card element IDs track each server's domain ID directly.
     let cards: Vec<gpui::AnyElement> = if is_collapsed {
         Vec::new()
     } else {
         group_servers
             .iter()
             .enumerate()
-            .map(|(in_group_index, server)| {
-                server_card(
-                    look,
-                    group_servers,
-                    in_group_index,
-                    server,
-                    first_index + in_group_index,
-                    last_used,
-                    cx,
-                )
-            })
+            .map(|(in_group_index, server)| server_card(look, group_servers, in_group_index, server, last_used, cx))
             .collect()
     };
     let chevron = if is_collapsed {
@@ -220,10 +207,8 @@ pub(super) fn group_section(
         .gap_2()
         .w_full()
         .child(
-            // px_1 matches the `.m_1()` margin every
-            // ZedisCard applies, so the group label lines
-            // up with the cards' left edge. Whole header
-            // row toggles collapse on click / Enter / Space.
+            // Group header lines up flush with the grid's left edge.
+            // Whole header row toggles collapse on click / Enter / Space.
             focus_button(
                 SharedString::from(format!("group-header-{group_key}")),
                 group_name.clone(),
@@ -235,7 +220,6 @@ pub(super) fn group_section(
             .justify_start()
             .gap_2()
             .h(rems(1.5))
-            .px_1()
             .rounded(radius)
             .hover(move |s| s.bg(hover_bg))
             .child(Icon::new(chevron).text_color(cx.theme().muted_foreground))
@@ -262,7 +246,7 @@ pub(super) fn group_section(
             })),
         )
         .when(!is_collapsed, |this| {
-            this.child(div().grid().grid_cols(cols).w_full().children(cards))
+            this.child(div().grid().grid_cols(cols).gap_2().w_full().children(cards))
         })
         .into_any_element()
 }
@@ -275,7 +259,6 @@ fn server_card(
     group_servers: &[RedisServer],
     in_group_index: usize,
     server: &RedisServer,
-    index: usize,
     last_used: &HashMap<String, i64>,
     cx: &Context<ZedisServers>,
 ) -> AnyElement {
@@ -331,10 +314,11 @@ fn server_card(
     // Reorder ↑/↓ stay top-right as always-visible xsmall ghost buttons when
     // Manual sort is active (never hidden behind hover, so keyboard focus
     // reaches them directly with zero layout shift).
+    let server_key = &server.id;
     let mut reorder_actions: Vec<Button> = Vec::new();
     if may_change && !single_in_group && sort == ServerSort::Manual {
         reorder_actions.push(
-            Button::new(("servers-card-action-up", index))
+            Button::new(SharedString::from(format!("servers-card-action-up-{server_key}")))
                 .ghost()
                 .xsmall()
                 .tooltip(move_up_tooltip.clone())
@@ -353,7 +337,7 @@ fn server_card(
                 })),
         );
         reorder_actions.push(
-            Button::new(("servers-card-action-down", index))
+            Button::new(SharedString::from(format!("servers-card-action-down-{server_key}")))
                 .ghost()
                 .xsmall()
                 .tooltip(move_down_tooltip.clone())
@@ -387,20 +371,20 @@ fn server_card(
         let more_id = more_server_id.clone();
         let meta = has_time.then(|| {
             div()
-                .id(("servers-card-updated", index))
+                .id(SharedString::from(format!("servers-card-updated-{server_key}")))
                 .child(Label::new(relative.clone()).text_xs().text_color(muted))
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         });
         (
             meta,
             h_flex()
-                .id(("servers-card-footer-actions", index))
+                .id(SharedString::from(format!("servers-card-footer-actions-{server_key}")))
                 .items_center()
                 .gap_1()
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .when(may_change, |actions| {
                     actions.child(
-                        Button::new(("servers-card-edit", index))
+                        Button::new(SharedString::from(format!("servers-card-edit-{server_key}")))
                             .ghost()
                             .xsmall()
                             .tooltip(update_tooltip.clone())
@@ -412,7 +396,7 @@ fn server_card(
                     )
                 })
                 .child(
-                    Button::new(("servers-card-more", index))
+                    Button::new(SharedString::from(format!("servers-card-more-{server_key}")))
                         .ghost()
                         .xsmall()
                         .tooltip(i18n_key_tree(cx, "more_tooltip"))
@@ -456,7 +440,7 @@ fn server_card(
         });
     });
 
-    ZedisCard::new(("servers-card", index))
+    ZedisCard::new(SharedString::from(format!("servers-card-{server_key}")))
         .icon(Icon::new(IconName::Database))
         .title(title)
         .subtitle(subtitle)

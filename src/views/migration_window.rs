@@ -1456,7 +1456,7 @@ mod tests {
 
         frame(cx, handle, |window, cx| {
             assert_eq!(radios(window, "migration-source-mode"), 2);
-            assert!(window.try_find(("migration-discard-job", 0usize)).is_some());
+            assert!(window.try_find("migration-discard-job-mig-ui-test-cp").is_some());
             window.within("migration-source-mode").click(1usize, cx);
         });
         assert_eq!(
@@ -1481,7 +1481,7 @@ mod tests {
 
         // Discard the unfinished job checkpoint and verify the banner disappears.
         frame(cx, handle, |window, cx| {
-            window.click(("migration-discard-job", 0usize), cx);
+            window.click("migration-discard-job-mig-ui-test-cp", cx);
         });
         assert!(view.read_with(cx, |view, _| view.unfinished_jobs.is_empty()));
 
@@ -1503,8 +1503,8 @@ mod tests {
             cx.notify();
         });
         frame(cx, handle, |window, _| {
-            assert!(window.try_find(("migration-open-compare", 0usize)).is_some());
-            assert!(window.try_find(("migration-open-compare", 1usize)).is_some());
+            assert!(window.try_find("migration-open-compare-user:1").is_some());
+            assert!(window.try_find("migration-open-compare-user:2").is_some());
         });
     }
 }
