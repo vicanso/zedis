@@ -34,10 +34,10 @@ use gpui_kit::component::{
 fn help_text_style() -> TextViewStyle {
     TextViewStyle::default()
         .paragraph_gap(rems(0.4))
-        .heading_font_size(|level, _base| match level {
-            1 => px(16.),
-            2 => px(15.),
-            _ => px(14.),
+        .heading_font_size(|level, base| match level {
+            1 => base * 1.15,
+            2 => base * 1.07,
+            _ => base,
         })
 }
 
@@ -71,7 +71,7 @@ pub fn help_popover(
                 .icon(Icon::new(IconName::CircleQuestionMark))
                 .tooltip(tooltip),
         )
-        .max_w(px(400.))
+        .max_w(rems(28.5))
         .content(move |_state, window, cx| {
             // A persistent scroll handle (keyed to this popover) drives both
             // the native scroll area and its visible scrollbar. `max_h` +

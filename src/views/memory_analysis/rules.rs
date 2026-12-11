@@ -38,11 +38,11 @@ pub(super) fn md_cell(value: &str) -> String {
 pub(super) fn ai_markdown_style() -> TextViewStyle {
     TextViewStyle::default()
         .paragraph_gap(rems(0.5))
-        .heading_font_size(|level, _base| match level {
-            1 => px(18.),
-            2 => px(16.),
-            3 => px(15.),
-            _ => px(14.),
+        .heading_font_size(|level, base| match level {
+            1 => base * 1.28,
+            2 => base * 1.15,
+            3 => base * 1.07,
+            _ => base,
         })
 }
 

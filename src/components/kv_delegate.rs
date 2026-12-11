@@ -161,6 +161,12 @@ pub trait ZedisKvFetcher: 'static {
         false
     }
 
+    /// Returns the number of rows currently loaded in memory before any
+    /// client-side filter hides non-matching entries.
+    fn loaded_count(&self) -> usize {
+        self.rows_count()
+    }
+
     /// Whether [`Self::filter`] can only look at what is already loaded.
     ///
     /// True for List and Stream, and not by choice: Redis has no `LSCAN`,

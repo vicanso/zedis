@@ -99,7 +99,7 @@ impl ZedisEditor {
         )
     }
 
-    pub(super) fn render_select_key(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_select_key(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let server_state = self.server_state.read(cx);
         let Some(key) = server_state.key() else {
             return h_flex();
@@ -162,7 +162,7 @@ impl ZedisEditor {
         let server_id = server_state.server_id().to_string();
         h_flex()
             .px_3()
-            .h(EDITOR_KEY_BAR_HEIGHT)
+            .h(editor_key_bar_height(window.rem_size()))
             .border_b_1()
             .border_color(cx.theme().border)
             .items_center()

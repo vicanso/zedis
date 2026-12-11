@@ -38,7 +38,7 @@ use crate::{
 use gpui::PathPromptOptions;
 #[cfg(target_family = "wasm")]
 use gpui::div;
-use gpui::{AnyElement, App, Entity, FocusHandle, SharedString, Subscription, Window, prelude::*, px};
+use gpui::{AnyElement, App, Entity, FocusHandle, SharedString, Subscription, Window, prelude::*, px, rems};
 #[cfg(not(target_family = "wasm"))]
 use gpui::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, size};
 use gpui_kit::component::{
@@ -137,8 +137,8 @@ fn build_font_options(
     (labels, values, Some(selected))
 }
 
-/// Width of the section list down the left of the window.
-const SECTION_NAV_WIDTH: f32 = 160.;
+/// Width of the section list down the left of the window in `rems`.
+const SECTION_NAV_WIDTH_REMS: f32 = 11.5;
 
 /// A typed value is applied only when it is already a whole number inside
 /// the range, so a partial `"2"` (on the way to `"20"`) is ignored.
@@ -539,9 +539,9 @@ impl ZedisSettingEditor {
                     .child(Label::new(i18n_settings(cx, &desc_key)).text_xs().text_color(muted)),
             )
             // Right-align the control column so small controls (Switch) sit
-            // flush right; full-width Input/Select already fill the 200px box.
-            // `flex_none` guarantees the 200px against a long description.
-            .child(h_flex().w(px(200.)).flex_none().justify_end().child(input_element))
+            // flush right; full-width Input/Select already fill the rem box.
+            // `flex_none` prevents a long description from squeezing controls.
+            .child(h_flex().w(rems(14.5)).flex_none().justify_end().child(input_element))
     }
 
     fn render_section_header(cx: &Context<Self>, section: SettingsSection) -> impl IntoElement {
@@ -566,7 +566,7 @@ impl ZedisSettingEditor {
         let active = page.active;
         let nav = v_flex()
             .flex_none()
-            .w(px(SECTION_NAV_WIDTH))
+            .w(rems(SECTION_NAV_WIDTH_REMS))
             .h_full()
             .p_2()
             .gap_0p5()

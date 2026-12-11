@@ -254,7 +254,13 @@ impl Render for ZedisRecentKeysPalette {
                     .py_1p5()
                     .rounded(radius)
                     .when(!is_sel, |this| this.hover(move |this| this.bg(hover)))
-                    .child(Label::new(key).text_sm().font_family(get_mono_font_family()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(Label::new(key).text_sm().font_family(get_mono_font_family()).truncate()),
+                    )
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(move |this, _, _window, cx| {

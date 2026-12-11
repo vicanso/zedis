@@ -18,11 +18,22 @@
 
 use super::*;
 use gpui::rems;
+use gpui_kit::TestSupportExt;
 
 /// Width of the keyword search input field in rems
 const KEYWORD_INPUT_WIDTH_REMS: f32 = 12.5;
+/// Element ID of the client-side "loaded only" filter label in the toolbar.
+pub(super) const KV_TABLE_LOADED_ONLY_ID: &str = "kv-table-filter-loaded-only";
 
 impl<T: ZedisKvFetcher> ZedisKvTable<T> {
+    pub(super) fn filter_loaded_only_label(&self, cx: &App) -> SharedString {
+        t!(
+            "kv_table.filter_loaded_only",
+            count = self.fetcher.loaded_count(),
+            locale = cx.global::<ZedisGlobalStore>().read(cx).locale()
+        )
+        .into()
+    }
     pub(super) fn render_footer(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let text_color = cx.theme().muted_foreground;
 
@@ -97,13 +108,11 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                     // no filter at all.
                     .when(can_filter && self.fetcher.filters_client_side(), |this| {
                         this.child(
-                            Label::new(t!(
-                                "kv_table.filter_loaded_only",
-                                count = self.items_count,
-                                locale = cx.global::<ZedisGlobalStore>().read(cx).locale()
-                            ))
-                            .text_xs()
-                            .text_color(text_color),
+                            div().id(KV_TABLE_LOADED_ONLY_ID).test_support().child(
+                                Label::new(self.filter_loaded_only_label(cx))
+                                    .text_xs()
+                                    .text_color(text_color),
+                            ),
                         )
                     })
                     .when_some(self.action_button_factory.as_ref(), |this, factory| {

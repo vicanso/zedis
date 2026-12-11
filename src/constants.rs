@@ -42,3 +42,20 @@ pub const KEY_TREE_MIN_WIDTH: Pixels = px(330.0);
 pub const KEY_TREE_MAX_WIDTH: Pixels = px(800.0);
 pub const STATUS_BAR_HEIGHT: Pixels = px(35.0);
 pub const EDITOR_KEY_BAR_HEIGHT: Pixels = px(40.0);
+
+const BASE_REM_PX: f32 = 14.0;
+
+/// Scales [`EDITOR_KEY_BAR_HEIGHT`] proportionally when UI font size grows beyond 14 px.
+pub fn editor_key_bar_height(rem_size: Pixels) -> Pixels {
+    (rem_size * (40.0 / BASE_REM_PX)).max(EDITOR_KEY_BAR_HEIGHT).round()
+}
+
+/// Scales [`SIDEBAR_WIDTH`] proportionally when UI font size grows beyond 14 px.
+pub fn sidebar_width(rem_size: Pixels) -> Pixels {
+    (rem_size * (180.0 / BASE_REM_PX)).max(SIDEBAR_WIDTH).round()
+}
+
+/// Scales [`SIDEBAR_COLLAPSED_WIDTH`] proportionally when UI font size grows beyond 14 px.
+pub fn sidebar_collapsed_width(rem_size: Pixels) -> Pixels {
+    (rem_size * (52.0 / BASE_REM_PX)).max(SIDEBAR_COLLAPSED_WIDTH).round()
+}

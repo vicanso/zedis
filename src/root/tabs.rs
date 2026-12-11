@@ -557,7 +557,7 @@ impl Zedis {
         let strip = h_flex()
             .w_full()
             .flex_none()
-            .h(EDITOR_KEY_BAR_HEIGHT)
+            .h(editor_key_bar_height(window.rem_size()))
             .items_center()
             .bg(tab_bar_bg)
             .child(

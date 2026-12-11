@@ -1144,7 +1144,7 @@ impl Render for ZedisEditor {
             .track_focus(&self.focus_handle)
             .w_full()
             .h_full()
-            .when(!is_channel_mode, |this| this.child(self.render_select_key(cx)))
+            .when(!is_channel_mode, |this| this.child(self.render_select_key(window, cx)))
             .children(viewer_notice)
             .children(write_limit_notice)
             // The key bar above is fixed-height; the editor body must be a

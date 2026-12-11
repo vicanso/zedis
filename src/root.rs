@@ -18,7 +18,7 @@
 #[cfg(not(target_family = "wasm"))]
 use crate::connection::servers_toml_redacted;
 use crate::connection::{DangerKind, clear_expired_cache, get_server, get_servers};
-use crate::constants::{EDITOR_KEY_BAR_HEIGHT, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH};
+use crate::constants::{editor_key_bar_height, sidebar_collapsed_width, sidebar_width};
 use crate::db::{TRASH_RETENTION_MS, purge_all_trash};
 use crate::dialogs::*;
 #[cfg(not(target_family = "wasm"))]
@@ -532,10 +532,11 @@ impl Render for Zedis {
         let status_bar = self.active_content().read(cx).status_bar();
         // Sidebar collapses to a narrow icon-only rail; the toggle saves state +
         // refreshes windows, so this re-reads the width on the next render.
+        let rem_size = window.rem_size();
         let sidebar_width = if cx.global::<ZedisGlobalStore>().read(cx).sidebar_collapsed() {
-            SIDEBAR_COLLAPSED_WIDTH
+            sidebar_collapsed_width(rem_size)
         } else {
-            SIDEBAR_WIDTH
+            sidebar_width(rem_size)
         };
 
         let content = v_flex()

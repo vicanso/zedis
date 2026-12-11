@@ -90,6 +90,16 @@ impl KeyTimelineSnapshot {
         }
     }
 
+    fn ttl_badge_localized(&self, cx: &App) -> String {
+        if !self.exists || self.ttl_secs == -2 {
+            i18n_common(cx, "expired").to_string()
+        } else if self.ttl_secs == -1 {
+            i18n_common(cx, "permanent").to_string()
+        } else {
+            format!("TTL {}s", self.ttl_secs)
+        }
+    }
+
     fn size_badge(&self) -> String {
         if !self.exists {
             "0 B".to_string()
@@ -307,8 +317,8 @@ impl Render for TimelineDialogActions {
                                 let d = this.dialog.read(cx);
                                 (d.to_markdown(), d.server_state.clone())
                             };
-                            let success = i18n_common(cx, "csv_exported");
-                            let error = i18n_common(cx, "csv_export_failed");
+                            let success = i18n_common(cx, "markdown_exported");
+                            let error = i18n_common(cx, "markdown_export_failed");
                             export_to_file(cx, server_state, md.into_bytes(), "key-timeline.md", success, error);
                         })),
                 )
@@ -670,7 +680,12 @@ impl ZedisKeyTimelineDialog {
                 let is_selected = Some(id) == selected_id;
                 let event_color = self.event_color(&snap.event, cx);
                 let row_bg = if is_selected { active_bg } else { base_bg };
-                let meta = format!("{} · {} · {}", snap.key_type, snap.size_badge(), snap.ttl_badge());
+                let meta = format!(
+                    "{} · {} · {}",
+                    snap.key_type,
+                    snap.size_badge(),
+                    snap.ttl_badge_localized(cx)
+                );
 
                 BaseButton::new(("timeline-snap-row", id))
                     .selected(is_selected)
@@ -871,7 +886,7 @@ impl ZedisKeyTimelineDialog {
                 curr.timestamp,
                 curr.key_type,
                 curr.size_badge(),
-                curr.ttl_badge()
+                curr.ttl_badge_localized(cx)
             ),
         };
 
@@ -901,7 +916,11 @@ impl ZedisKeyTimelineDialog {
         } else if let Some(prev) = prev_opt {
             if prev.snapshot_text == curr.snapshot_text {
                 let ttl_note = if prev.ttl_secs != curr.ttl_secs {
-                    format!("TTL: {} → {}", prev.ttl_badge(), curr.ttl_badge())
+                    format!(
+                        "TTL: {} → {}",
+                        prev.ttl_badge_localized(cx),
+                        curr.ttl_badge_localized(cx)
+                    )
                 } else {
                     i18n_editor(cx, "key_timeline_no_value_diff").to_string()
                 };

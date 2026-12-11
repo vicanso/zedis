@@ -18,7 +18,7 @@ use crate::views::{ExportSource, open_key_export};
 use crate::{
     components::KeyTypeBadge,
     connection::{Capability, ServerCommand, account_is_read_only_on},
-    constants::EDITOR_KEY_BAR_HEIGHT,
+    constants::editor_key_bar_height,
     db::{
         KeyMetadata, TagColor, get_favorites_manager, get_key_metadata_manager, get_recent_keys_manager,
         get_search_history_manager, recent_keys_scope,

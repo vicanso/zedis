@@ -1116,4 +1116,85 @@ mod tests {
             );
         });
     }
+
+    struct ClientFilteredSampleFetcher {
+        loaded_rows: usize,
+        visible_rows: usize,
+    }
+
+    impl ZedisKvFetcher for ClientFilteredSampleFetcher {
+        fn key_type(&self) -> KeyType {
+            KeyType::List
+        }
+        fn get(&self, _row_ix: usize, _col_ix: usize) -> Option<SharedString> {
+            None
+        }
+        fn element(&self, _row_ix: usize, _col_ix: usize) -> Option<KvElement> {
+            None
+        }
+        fn count(&self) -> usize {
+            self.loaded_rows
+        }
+        fn rows_count(&self) -> usize {
+            self.visible_rows
+        }
+        fn loaded_count(&self) -> usize {
+            self.loaded_rows
+        }
+        fn filters_client_side(&self) -> bool {
+            true
+        }
+        fn is_done(&self) -> bool {
+            true
+        }
+        fn load_more(&self, _window: &mut gpui::Window, _cx: &mut gpui::App) {}
+        fn remove(&self, _index: usize, _cx: &mut gpui::App) {}
+        fn filter(&self, _keyword: SharedString, _cx: &mut gpui::App) {}
+        fn handle_add_value(&self, _values: Vec<SharedString>, _window: &mut gpui::Window, _cx: &mut gpui::App) {}
+        fn new(
+            _server_state: gpui::Entity<crate::states::ZedisServerState>,
+            _value: crate::states::RedisValue,
+        ) -> Self {
+            Self {
+                loaded_rows: 2,
+                visible_rows: 0,
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn client_side_filter_with_zero_matches_keeps_loaded_count_in_toolbar(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext, px, size};
+        use gpui_kit::component::Root;
+        use gpui_kit::test::TestWindowExt;
+        use rust_i18n::t;
+
+        crate::test_support::init_ui(cx);
+        let server_state = cx.new(|_| crate::states::ZedisServerState::default());
+        let mut table_view = None;
+        let handle = cx.open_window(size(px(900.), px(500.)), |window, cx| {
+            let columns = vec![KvTableColumn::new_flex("Value")];
+            let table =
+                cx.new(|cx| ZedisKvTable::<ClientFilteredSampleFetcher>::new(columns, server_state, window, cx));
+            table_view = Some(table.clone());
+            Root::new(table, window, cx)
+        });
+        let table = table_view.expect("table view should open");
+        let expected = t!("kv_table.filter_loaded_only", count = 2, locale = "en").to_string();
+        let wrong = t!("kv_table.filter_loaded_only", count = 0, locale = "en").to_string();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find(super::toolbar::KV_TABLE_LOADED_ONLY_ID).visible());
+        })
+        .expect("window renders");
+
+        table.read_with(cx, |table, cx| {
+            assert_eq!(table.items_count, 0);
+            assert_eq!(table.fetcher.loaded_count(), 2);
+            let actual = table.filter_loaded_only_label(cx);
+            assert_eq!(actual.as_ref(), expected.as_str());
+            assert_ne!(actual.as_ref(), wrong.as_str());
+        });
+    }
 }

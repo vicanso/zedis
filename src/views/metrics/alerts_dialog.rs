@@ -22,7 +22,7 @@
 use crate::connection::get_server;
 use crate::helpers::{format_unix_millis_with, get_mono_font_family};
 use crate::states::{ZedisServerState, alert_metric_label, dialog_button_props, i18n_common, i18n_metrics};
-use gpui::{App, Entity, SharedString, Window, div, prelude::*, px};
+use gpui::{App, Entity, SharedString, Window, div, prelude::*, px, rems};
 use gpui_kit::component::{
     ActiveTheme, Disableable, Sizable,
     button::{Button, ButtonVariants},
@@ -199,7 +199,7 @@ impl ZedisServerAlertsDialog {
             .border_b_1()
             .border_color(border)
             .child(
-                h_flex().w(px(230.)).items_center().gap_2().child(
+                h_flex().w(rems(16.5)).items_center().gap_2().child(
                     Checkbox::new(("alert-rule-enable", ix))
                         .checked(row.enabled)
                         .disabled(!self.enabled)
@@ -214,7 +214,7 @@ impl ZedisServerAlertsDialog {
             )
             .child(
                 h_flex()
-                    .w(px(140.))
+                    .w(rems(10.))
                     .items_center()
                     .gap_1()
                     .when(!is_link_offline, |this| {
@@ -226,8 +226,7 @@ impl ZedisServerAlertsDialog {
                         )
                         .child(
                             div()
-                                .w(px(80.))
-                                .h(px(28.))
+                                .w(rems(5.75))
                                 .overflow_hidden()
                                 .child(Input::new(&row.threshold).xsmall().disabled(row_disabled)),
                         )
@@ -241,13 +240,12 @@ impl ZedisServerAlertsDialog {
             )
             .child(
                 h_flex()
-                    .w(px(110.))
+                    .w(rems(8.))
                     .items_center()
                     .gap_1()
                     .child(
                         div()
-                            .w(px(72.))
-                            .h(px(28.))
+                            .w(rems(5.25))
                             .overflow_hidden()
                             .child(Input::new(&row.sustained_secs).xsmall().disabled(row_disabled)),
                     )
@@ -255,13 +253,12 @@ impl ZedisServerAlertsDialog {
             )
             .child(
                 h_flex()
-                    .w(px(110.))
+                    .w(rems(8.))
                     .items_center()
                     .gap_1()
                     .child(
                         div()
-                            .w(px(72.))
-                            .h(px(28.))
+                            .w(rems(5.25))
                             .overflow_hidden()
                             .child(Input::new(&row.cooldown_secs).xsmall().disabled(row_disabled)),
                     )
@@ -425,28 +422,28 @@ impl Render for ZedisServerAlertsDialog {
                             .border_color(border)
                             .bg(cx.theme().muted)
                             .child(
-                                div().w(px(230.)).child(
+                                div().w(rems(16.5)).child(
                                     Label::new(i18n_metrics(cx, "alerts_col_rule"))
                                         .text_xs()
                                         .text_color(muted),
                                 ),
                             )
                             .child(
-                                div().w(px(140.)).child(
+                                div().w(rems(10.)).child(
                                     Label::new(i18n_metrics(cx, "alerts_col_threshold"))
                                         .text_xs()
                                         .text_color(muted),
                                 ),
                             )
                             .child(
-                                div().w(px(110.)).child(
+                                div().w(rems(8.)).child(
                                     Label::new(i18n_metrics(cx, "alerts_col_sustained"))
                                         .text_xs()
                                         .text_color(muted),
                                 ),
                             )
                             .child(
-                                div().w(px(110.)).child(
+                                div().w(rems(8.)).child(
                                     Label::new(i18n_metrics(cx, "alerts_col_cooldown"))
                                         .text_xs()
                                         .text_color(muted),
@@ -478,7 +475,7 @@ pub fn open_server_alerts_dialog(server_state: Entity<ZedisServerState>, window:
     let cancel_label = i18n_common(cx, "cancel");
 
     ZedisDialog::new(i18n_metrics(cx, "alerts_dialog_title"))
-        .w(px(680.))
+        .w((window.rem_size() * 48.5).max(px(680.)))
         .ok_text(save_label.clone())
         .cancel_text(cancel_label.clone())
         .button_props(dialog_button_props(cx).ok_text(save_label).cancel_text(cancel_label))

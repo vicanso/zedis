@@ -290,14 +290,14 @@ impl ZedisDialog {
                     // never receives it — the focus is still behind the overlay,
                     // leaving the buttons dead (upstream FIXME in Dialog's
                     // keyboard handling notes the same gap for Escape).
-                    let mut footer = DialogFooter::new();
+                    let mut buttons = Vec::with_capacity(2);
                     if let Some(cancel) = cancel_label {
                         let close_cb = on_close.clone();
                         let mut cancel_btn = Button::new("zedis-dialog-cancel").label(cancel).outline();
                         if let Some((ref cancel_focus, _)) = danger_handles {
                             cancel_btn = cancel_btn.track_focus(cancel_focus);
                         }
-                        footer = footer.child(cancel_btn.on_click(move |e, window, cx| {
+                        buttons.push(cancel_btn.on_click(move |e, window, cx| {
                             window.close_dialog(cx);
                             if let Some(cb) = &close_cb {
                                 cb(e, window, cx);
@@ -312,7 +312,7 @@ impl ZedisDialog {
                         if let Some((_, ref ok_focus)) = danger_handles {
                             button = button.track_focus(ok_focus);
                         }
-                        footer = footer.child(button.on_click(move |e, window, cx| {
+                        buttons.push(button.on_click(move |e, window, cx| {
                             // Mirror the ConfirmDialog contract: on_ok
                             // returning false keeps the dialog open.
                             let close = ok_cb.as_ref().map(|f| f(e, window, cx)).unwrap_or(true);
@@ -324,6 +324,7 @@ impl ZedisDialog {
                             }
                         }));
                     }
+                    let footer = DialogFooter::new().children(crate::form::platform_buttons(buttons));
                     d = d.footer(footer);
                 }
                 d

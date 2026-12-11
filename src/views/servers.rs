@@ -787,10 +787,11 @@ impl Render for ZedisServers {
             return self.render_empty(window, cx).into_any_element();
         }
 
-        // Responsive grid columns based on viewport width
+        // Responsive grid columns scaled with UI font size so 18px drops earlier rather than squeezing cards.
+        let scale = (window.rem_size() / px(14.0)).max(1.0);
         let cols = match width {
-            width if width < px(VIEWPORT_BREAKPOINT_SMALL) => 1,
-            width if width < px(VIEWPORT_BREAKPOINT_MEDIUM) => 2,
+            width if width < px(VIEWPORT_BREAKPOINT_SMALL) * scale => 1,
+            width if width < px(VIEWPORT_BREAKPOINT_MEDIUM) * scale => 2,
             _ => 3,
         };
 

@@ -19,7 +19,10 @@
 
 use crate::connection::get_servers;
 use crate::db::get_favorites_manager;
-use crate::helpers::{ShortcutsAction, fuzzy_score_prepared, overlay_backdrop_color, prepare_fuzzy_query, saves_files};
+use crate::helpers::{
+    ShortcutsAction, fuzzy_score_prepared, get_mono_font_family, overlay_backdrop_color, prepare_fuzzy_query,
+    saves_files,
+};
 use crate::states::{
     LoadedKeys, MetricsTab, Route, ServerToolsAction, ServerView, SettingsAction, ZedisGlobalStore, ZedisServerState,
     command_status_label, i18n_command_palette, i18n_features, i18n_shortcuts,
@@ -880,6 +883,7 @@ impl Render for ZedisCommandPalette {
                 let it = &items[item_idx];
                 let is_sel = row == selected;
                 let cmd = it.command.clone();
+                let is_key = matches!(it.command, PaletteCommand::Key(_));
                 let mut r = gpui_kit::component::h_flex()
                     .id(("zedis-palette-row", row))
                     .w_full()
@@ -889,9 +893,20 @@ impl Render for ZedisCommandPalette {
                     .py_1p5()
                     .rounded(radius)
                     .when(!is_sel, |this| this.hover(move |this| this.bg(hover)))
-                    .child(Label::new(it.label.clone()).text_sm())
+                    .child(
+                        div().flex_1().min_w_0().overflow_hidden().child(
+                            Label::new(it.label.clone())
+                                .text_sm()
+                                .when(is_key, |label| label.font_family(get_mono_font_family()))
+                                .truncate(),
+                        ),
+                    )
                     .when(!it.hint.is_empty(), |this| {
-                        this.child(Label::new(it.hint.clone()).text_xs().text_color(muted))
+                        this.child(
+                            div()
+                                .flex_none()
+                                .child(Label::new(it.hint.clone()).text_xs().text_color(muted)),
+                        )
                     })
                     // Rows are stateful interactive divs so a click runs
                     // the command directly. stop_propagation keeps the

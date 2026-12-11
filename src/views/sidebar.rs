@@ -19,7 +19,7 @@ pub(crate) use menu::open_new_group_dialog;
 use crate::{
     assets::Assets,
     connection::get_servers,
-    constants::{EDITOR_KEY_BAR_HEIGHT, STATUS_BAR_HEIGHT},
+    constants::{STATUS_BAR_HEIGHT, editor_key_bar_height},
     helpers::{
         get_mono_font_family, healthy_color, humanize_keystroke, is_quiet_tag, resolve_tag_chip, resolve_tag_color,
         sidebar_accent_color, unique_monograms,
@@ -420,7 +420,7 @@ impl ZedisSidebar {
         h_flex()
             .id(SIDEBAR_HOME_ROW_ID)
             .mx_2()
-            .h(EDITOR_KEY_BAR_HEIGHT)
+            .h(editor_key_bar_height(window.rem_size()))
             .items_center()
             .gap_1()
             .child(home_control)

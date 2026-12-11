@@ -28,10 +28,11 @@
 use crate::connection::{FromEnd, KeyOp};
 use crate::helpers::{KeyOpAction, ttl_secs};
 use crate::states::{ZedisServerState, dialog_button_props, i18n_common, i18n_key_ops};
-use gpui::{App, Entity, SharedString, Window, prelude::*, px};
+use gpui::{App, Entity, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui_kit::TestSupportExt;
 use gpui_kit::component::{
     ActiveTheme, Sizable, WindowExt,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     label::Label,
     v_flex,
 };
@@ -109,21 +110,50 @@ pub fn title_key(action: KeyOpAction) -> &'static str {
     }
 }
 
+/// Element ID of the inline validation message shown when OK cannot build an op.
+pub const KEY_OP_ERROR_ID: &str = "key-op-error";
+
 pub struct ZedisKeyOpDialog {
     action: KeyOpAction,
     inputs: Vec<(&'static str, Entity<InputState>)>,
+    error: Option<SharedString>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl ZedisKeyOpDialog {
     pub fn new(action: KeyOpAction, prefill: &KeyOpPrefill, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut subscriptions = Vec::new();
         let inputs = fields(action, prefill)
             .into_iter()
             .map(|spec| {
                 let state = cx.new(|cx| InputState::new(window, cx).default_value(spec.default));
+                subscriptions.push(cx.subscribe(&state, |this, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) && this.error.take().is_some() {
+                        cx.notify();
+                    }
+                }));
                 (spec.label, state)
             })
             .collect();
-        Self { action, inputs }
+        Self {
+            action,
+            inputs,
+            error: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Validate current inputs into a [`KeyOp`], surfacing an inline error on failure.
+    pub fn try_build_op(&mut self, cx: &mut Context<Self>) -> Option<KeyOp> {
+        if let Some(op) = self.key_op(cx) {
+            if self.error.take().is_some() {
+                cx.notify();
+            }
+            return Some(op);
+        }
+        self.error = Some(i18n_key_ops(cx, "invalid_input"));
+        cx.notify();
+        None
     }
 
     /// A field that is parsed — a number, a path, a count, a TTL — trimmed.
@@ -241,6 +271,7 @@ fn parse_json(raw: &str) -> Option<Value> {
 impl Render for ZedisKeyOpDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
         let mut body = v_flex().w_full().gap_3().child(
             Label::new(i18n_key_ops(cx, &format!("{}_hint", title_key(self.action))))
                 .text_xs()
@@ -252,9 +283,19 @@ impl Render for ZedisKeyOpDialog {
                     .id(("key-op-field", ix))
                     .gap_1()
                     .child(Label::new(i18n_key_ops(cx, label)).text_xs().text_color(muted))
-                    // Inputs paint `size_full` and their state carries
-                    // `flex_1`; pin the height so they don't inflate here.
-                    .child(Input::new(state).small().h(px(32.))),
+                    .child(
+                        Input::new(state)
+                            .id(SharedString::from(format!("key-op-input-{ix}")))
+                            .small(),
+                    ),
+            );
+        }
+        if let Some(err) = self.error.clone() {
+            body = body.child(
+                div()
+                    .id(KEY_OP_ERROR_ID)
+                    .test_support()
+                    .child(Label::new(err).text_xs().text_color(danger).whitespace_normal()),
             );
         }
         body
@@ -263,8 +304,8 @@ impl Render for ZedisKeyOpDialog {
 
 /// Open the form for `action` and hand what it builds to `on_op`.
 ///
-/// Values that do not describe an operation keep the form open; the hint
-/// above the fields already says what each one wants.
+/// Values that do not describe an operation keep the form open; invalid inputs
+/// surface an inline error inside the form.
 pub fn open_key_op_form(
     action: KeyOpAction,
     prefill: KeyOpPrefill,
@@ -286,7 +327,7 @@ pub fn open_key_op_form(
         )
         .child(move || view_child.clone())
         .on_ok(move |_, window, cx| {
-            let Some(op) = view_ok.read(cx).key_op(cx) else {
+            let Some(op) = view_ok.update(cx, |this, cx| this.try_build_op(cx)) else {
                 return false;
             };
             // Close this form before `on_op` runs. Destructive ops open a
@@ -369,7 +410,11 @@ pub fn open_key_op_dialog_prefilled(
 
 #[cfg(test)]
 mod tests {
-    use super::getex_ttl;
+    use super::{KEY_OP_ERROR_ID, KeyOpAction, KeyOpPrefill, ZedisKeyOpDialog, getex_ttl};
+    use crate::connection::{FromEnd, KeyOp};
+    use gpui::{AppContext, px, size};
+    use gpui_kit::component::Root;
+    use gpui_kit::test::TestWindowExt;
 
     /// GETEX reads a TTL the way the key bar and the hash field TTL do,
     /// where it used to take whole seconds only (#214).
@@ -382,5 +427,67 @@ mod tests {
         for text in ["0", "500ms", "1,5h", "soon"] {
             assert_eq!(getex_ttl(text), None, "{text}");
         }
+    }
+
+    #[gpui::test]
+    fn invalid_input_shows_inline_error_and_edit_clears_it(cx: &mut gpui::TestAppContext) {
+        crate::test_support::init_ui(cx);
+        let mut dialog_entity = None;
+        let handle = cx.open_window(size(px(480.), px(320.)), |window, cx| {
+            let view =
+                cx.new(|cx| ZedisKeyOpDialog::new(KeyOpAction::ListPopHead, &KeyOpPrefill::default(), window, cx));
+            dialog_entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let dialog = dialog_entity.expect("dialog view builds");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("key-op-input-0").bounds().size.height <= px(40.));
+        })
+        .expect("window renders");
+
+        dialog.read_with(cx, |this, _| {
+            assert_eq!(this.inputs.len(), 1);
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            let input = dialog.read(cx).inputs[0].1.clone();
+            input.update(cx, |state, cx| state.set_value("0", window, cx));
+        })
+        .expect("input update");
+        cx.run_until_parked();
+
+        dialog.update(cx, |this, cx| {
+            assert!(this.try_build_op(cx).is_none());
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find(KEY_OP_ERROR_ID).visible());
+        })
+        .expect("error renders");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("key-op-input-0", cx);
+            window.press("backspace", cx);
+            window.input("2", cx);
+        })
+        .expect("input update clears error");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(KEY_OP_ERROR_ID).is_none());
+        })
+        .expect("edit clears error");
+
+        dialog.update(cx, |this, cx| {
+            assert_eq!(
+                this.try_build_op(cx),
+                Some(KeyOp::ListPop {
+                    end: FromEnd::Head,
+                    count: 2
+                })
+            );
+        });
     }
 }

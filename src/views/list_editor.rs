@@ -136,6 +136,10 @@ impl ZedisKvFetcher for ZedisListValues {
         }
     }
 
+    fn loaded_count(&self) -> usize {
+        self.value.list_value().map_or(0, |v| v.values.len())
+    }
+
     /// Checks whether all list items have been loaded from Redis.
     fn is_done(&self) -> bool {
         self.value.list_value().is_some_and(|v| v.values.len() == v.size)

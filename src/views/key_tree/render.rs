@@ -433,8 +433,8 @@ impl ZedisKeyTree {
             .flex_shrink_0()
             .px_2()
             // Subtract the outer container's 1px bottom border so the total
-            // bar height matches `ZedisEditor`'s border-box `EDITOR_KEY_BAR_HEIGHT`.
-            .h(EDITOR_KEY_BAR_HEIGHT - px(1.))
+            // bar height matches `ZedisEditor`'s border-box bar height.
+            .h(editor_key_bar_height(window.rem_size()) - px(1.))
             .items_center()
             .w_full()
             .gap_x_2()

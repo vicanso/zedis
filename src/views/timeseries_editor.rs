@@ -742,9 +742,9 @@ impl Render for TsAddForm {
             .w_full()
             .gap_2()
             .child(Label::new(self.ts_label.clone()).text_xs())
-            .child(Input::new(&self.ts).small().h(px(32.)))
+            .child(Input::new(&self.ts).small())
             .child(Label::new(self.value_label.clone()).text_xs())
-            .child(Input::new(&self.value).small().h(px(32.)))
+            .child(Input::new(&self.value).small())
             .child(Label::new(self.hint.clone()).text_xs())
     }
 }
@@ -763,7 +763,7 @@ impl Render for TsAlterForm {
             .w_full()
             .gap_2()
             .child(Label::new(self.retention_label.clone()).text_xs())
-            .child(Input::new(&self.retention).small().h(px(32.)))
+            .child(Input::new(&self.retention).small())
             .child(Label::new(self.labels_label.clone()).text_xs())
             .child(Textarea::new(&self.labels))
             .child(Label::new(self.hint.clone()).text_xs())
@@ -786,11 +786,11 @@ impl Render for TsCreateRuleForm {
             .w_full()
             .gap_2()
             .child(Label::new(self.dest_label.clone()).text_xs())
-            .child(Input::new(&self.dest).small().h(px(32.)))
+            .child(Input::new(&self.dest).small())
             .child(Label::new(self.bucket_label.clone()).text_xs())
-            .child(Input::new(&self.bucket).small().h(px(32.)))
+            .child(Input::new(&self.bucket).small())
             .child(Label::new(self.agg_label.clone()).text_xs())
-            .child(Input::new(&self.agg).small().h(px(32.)))
+            .child(Input::new(&self.agg).small())
             .child(Label::new(self.hint.clone()).text_xs())
     }
 }

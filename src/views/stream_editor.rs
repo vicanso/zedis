@@ -213,6 +213,10 @@ impl ZedisKvFetcher for ZedisStreamValues {
         self.visible_entry_indexes.len()
     }
 
+    fn loaded_count(&self) -> usize {
+        self.value.stream_value().map_or(0, |v| v.values.len())
+    }
+
     fn is_done(&self) -> bool {
         self.value.stream_value().is_some_and(|v| v.done)
     }

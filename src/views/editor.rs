@@ -22,7 +22,7 @@ use crate::{
         Capability, ConflictMode, CopyLoss, CopyPreflight, RestoreStatus, ServerDb, copy_key, copy_preflight, floors,
         get_server, get_servers, key_bytes, zset_looks_geo,
     },
-    constants::EDITOR_KEY_BAR_HEIGHT,
+    constants::editor_key_bar_height,
     db::get_favorites_manager,
     helpers::{
         DeepLink, EditorAction, KeyOpAction, PickFailure, card_background, format_duration, format_duration_units,

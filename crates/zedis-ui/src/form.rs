@@ -19,7 +19,7 @@ pub use add_fields::*;
 pub use field::{ZedisFormActionsBuilder, ZedisFormField, ZedisFormFieldType, ZedisFormOptions};
 use field::{ZedisFormCancelHandler, ZedisFormSubmitHandler};
 use gpui::{
-    AnyElement, App, ElementId, Entity, FontWeight, Render, SharedString, Subscription, Window, div, prelude::*, px,
+    AnyElement, App, ElementId, Entity, FontWeight, Render, SharedString, Subscription, Window, div, prelude::*, rems,
 };
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -742,7 +742,7 @@ impl Render for ZedisForm {
 
         let form_disabled = self.disabled;
 
-        for (index, (field, field_state)) in self.field_states.iter().enumerate() {
+        for (field, field_state) in &self.field_states {
             if !self.should_render_field(field, active_tab_index, cx) {
                 continue;
             }
@@ -868,7 +868,7 @@ impl Render for ZedisForm {
                     }
                 }
                 ZedisFormFieldState::Checkbox(state) => {
-                    let id = ElementId::NamedChild(parent_id.clone(), index.to_string().into());
+                    let id = ElementId::NamedChild(parent_id.clone(), format!("field-{}", field.name).into());
                     let state_clone = state.clone();
                     items.push(FormItem::field(
                         new_field(field).child(
@@ -885,7 +885,7 @@ impl Render for ZedisForm {
                     ));
                 }
                 ZedisFormFieldState::RadioGroup(state) => {
-                    let id = ElementId::NamedChild(parent_id.clone(), index.to_string().into());
+                    let id = ElementId::NamedChild(parent_id.clone(), format!("field-{}", field.name).into());
                     let state = state.clone();
                     let selected = *state.read(cx);
                     let form_entity = cx.entity().clone();
@@ -950,7 +950,7 @@ impl Render for ZedisForm {
         if self.fill_height {
             return v_flex()
                 .size_full()
-                .gap_y(px(8.))
+                .gap_y_2()
                 .children(items.into_iter().map(|item| match item {
                     FormItem::Field(field) => (*field).flex_none().into_any_element(),
                     FormItem::Fill(element) => element,
@@ -991,8 +991,8 @@ fn row() -> Field {
     field().col_span(FORM_COLUMNS)
 }
 
-/// The least a fill field keeps when its parent is short.
-const FILL_FIELD_MIN_HEIGHT: f32 = 96.0;
+/// The least a fill field keeps when its parent is short, in `rems`.
+const FILL_FIELD_MIN_HEIGHT_REMS: f32 = 6.85;
 
 /// One entry of a form's body: a field of the grid, or the element that
 /// takes the height left in fill mode.
@@ -1013,9 +1013,9 @@ fn fill_field(field: &ZedisFormField, control: AnyElement, cx: &App) -> AnyEleme
     v_flex()
         .flex_1()
         // Shrinks with the parent, but not below a few lines of editor.
-        .min_h(px(FILL_FIELD_MIN_HEIGHT))
+        .min_h(rems(FILL_FIELD_MIN_HEIGHT_REMS))
         .w_full()
-        .gap(px(2.))
+        .gap_0p5()
         .child(
             h_flex()
                 .gap_1()
@@ -1056,7 +1056,7 @@ mod tests {
     #[gpui::test]
     fn read_only_form_keeps_text_full_contrast_and_snaps_back_edits(cx: &mut gpui::TestAppContext) {
         use super::*;
-        use gpui::{AppContext, size};
+        use gpui::{AppContext, px, size};
         use gpui_kit::component::Root;
         use gpui_kit::test::TestWindowExt;
         use std::cell::{Cell, RefCell};
@@ -1105,7 +1105,9 @@ mod tests {
             let name_id = ElementId::NamedChild(parent.clone(), "field-name".into());
             assert_eq!(window.find(name_id.clone()).disabled(), None);
             assert_eq!(
-                window.find(ElementId::NamedChild(parent, "3".into())).disabled(),
+                window
+                    .find(ElementId::NamedChild(parent, "field-flag".into()))
+                    .disabled(),
                 Some(true)
             );
 
