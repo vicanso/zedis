@@ -305,6 +305,7 @@ impl ZedisLuaScriptLibrary {
                     .line_number(true)
                     .indent_guides(true)
                     .soft_wrap(false)
+                    .active_line_only_when_focused(true)
                     .default_value(value)
             });
             self.code_viewers.insert(id.clone(), viewer);
@@ -540,6 +541,7 @@ impl ZedisLuaScriptLibrary {
                         Button::new(("lua-toggle-code", card_hash))
                             .ghost()
                             .small()
+                            .aria_expanded(code_expanded)
                             .label(if code_expanded {
                                 i18n_lua_scripts(cx, "hide_code")
                             } else {
@@ -560,6 +562,7 @@ impl ZedisLuaScriptLibrary {
                             Button::new(("lua-toggle-run", card_hash))
                                 .outline()
                                 .small()
+                                .aria_expanded(run_expanded)
                                 .icon(IconName::SquareTerminal)
                                 .label(if run_expanded {
                                     i18n_lua_scripts(cx, "hide_run")

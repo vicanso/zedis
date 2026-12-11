@@ -536,6 +536,7 @@ impl ZedisSlowlogEditor {
                 Button::new(("latency-toggle", id_hash))
                     .ghost()
                     .xsmall()
+                    .aria_expanded(is_expanded)
                     .label(if is_expanded {
                         i18n_slowlog_editor(cx, "latency_hide_graph")
                     } else {

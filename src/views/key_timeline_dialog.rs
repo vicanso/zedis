@@ -778,6 +778,7 @@ impl ZedisKeyTimelineDialog {
                     .folding(false)
                     .soft_wrap(true)
                     .show_whitespaces(false)
+                    .active_line_only_when_focused(true)
             });
             let sub = cx.subscribe_in(&editor, window, |this, state, event: &InputEvent, window, cx| {
                 if !matches!(event, InputEvent::Change) || this.raw_editor_reverting {

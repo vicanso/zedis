@@ -243,6 +243,7 @@ impl ZedisSearchManager {
                             Button::new("search-schema-toggle")
                                 .ghost()
                                 .xsmall()
+                                .aria_expanded(!self.schema_collapsed)
                                 .label(if self.schema_collapsed {
                                     i18n_search(cx, "schema_expand")
                                 } else {
@@ -333,6 +334,7 @@ impl ZedisSearchManager {
                 Button::new("search-schema-expand")
                     .ghost()
                     .xsmall()
+                    .aria_expanded(false)
                     .label(i18n_search(cx, "schema_expand"))
                     .on_click(cx.listener(|this, _, _w, cx| this.toggle_schema_collapsed(cx))),
             )

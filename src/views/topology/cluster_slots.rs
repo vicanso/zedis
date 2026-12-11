@@ -567,8 +567,7 @@ impl ZedisTopology {
         if gaps.is_empty() {
             return None;
         }
-        let theme = cx.theme();
-        let (warning, danger, radius) = (theme.warning, theme.danger, theme.radius);
+        let danger = cx.theme().danger;
         let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
         let count: u32 = gaps.iter().map(|(lo, hi)| u32::from(hi.saturating_sub(*lo)) + 1).sum();
         // Enough ranges to recognise the shape of the hole, not all of them.
@@ -591,30 +590,11 @@ impl ZedisTopology {
         .to_string()
         .into();
 
-        let mut block = v_flex()
-            .w_full()
-            .gap_2()
-            .p_3()
-            .rounded(radius)
-            .border_1()
-            .border_color(warning)
-            .bg(warning.opacity(0.1))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_start()
-                    .child(Icon::new(IconName::TriangleAlert).text_color(warning))
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                Label::new(i18n_topology(cx, "slots_unassigned_title"))
-                                    .text_sm()
-                                    .text_color(warning),
-                            )
-                            .child(Label::new(body).text_xs().whitespace_normal()),
-                    ),
-            );
+        let mut block = v_flex().w_full().gap_2().child(
+            Alert::warning("topology-slots-unassigned", body)
+                .small()
+                .title(i18n_topology(cx, "slots_unassigned_title")),
+        );
         if self.can_cluster_write(cx) {
             block = block.child(
                 h_flex()

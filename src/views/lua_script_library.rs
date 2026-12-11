@@ -305,6 +305,7 @@ impl ZedisLuaScriptLibrary {
                 })
                 .searchable(true)
                 .soft_wrap(false)
+                .active_line_only_when_focused(true)
                 .default_value(code_val)
         });
         let default_keys = cx.new(|cx| {

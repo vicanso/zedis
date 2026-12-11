@@ -553,24 +553,16 @@ impl ZedisSlowlogEditor {
     /// view from the Latency tab might not realise the table was
     /// filtered at all.
     pub(super) fn render_window_pill(&self, label: SharedString, cx: &mut gpui::Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
         h_flex()
             .mx_3()
             .my_2()
-            .px_3()
-            .py_1p5()
             .gap_2()
             .items_center()
-            .border_1()
-            .border_color(theme.warning)
-            .bg(theme.warning.opacity(0.1))
-            .rounded(theme.radius)
-            .child(Icon::new(IconName::Info).text_color(theme.warning))
-            .child(Label::new(label).text_sm().text_color(theme.warning).flex_1())
+            .child(Alert::warning("slowlog-window-filter", label).small().flex_1())
             .child(
                 Button::new("slowlog-clear-window")
-                    .ghost()
-                    .xsmall()
+                    .outline()
+                    .small()
                     .label(i18n_slowlog_editor(cx, "clear_window_filter"))
                     .on_click(cx.listener(|this, _, _w, cx| this.clear_window_filter(cx))),
             )

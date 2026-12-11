@@ -326,7 +326,8 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                     .tab_size(TabSize {
                         tab_size: 2,
                         hard_tabs: false,
-                    });
+                    })
+                    .active_line_only_when_focused(true);
                 state.set_readonly(true, cx);
                 state
             });

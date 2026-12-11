@@ -44,6 +44,7 @@ use gpui::{App, Edges, Entity, SharedString, Subscription, Task, Window, div, pr
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, WindowExt,
+    alert::Alert,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -753,23 +754,19 @@ impl ZedisKeyspaceNotifications {
     }
 
     fn render_flags_status(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let theme = cx.theme();
         if let Some(err) = &self.flags_error {
             return Some(
                 div()
                     .mx_4()
                     .my_1()
-                    .px_3()
-                    .py_1()
-                    .rounded(theme.radius)
-                    .bg(theme.danger.opacity(0.1))
-                    .child(Label::new(err.clone()).text_xs().text_color(theme.danger))
+                    .child(Alert::error("ksn-flags-error", err.clone()).small())
                     .into_any_element(),
             );
         }
         if self.notify_flags.is_empty() {
             return None;
         }
+        let theme = cx.theme();
         let flags = self.notify_flags.clone();
         Some(
             h_flex()
@@ -818,89 +815,69 @@ impl ZedisKeyspaceNotifications {
         }
         let can_write = self.server_state.read(cx).can(Capability::ConfigWrite);
         let config_block = self.server_state.read(cx).blocked_by(Capability::ConfigWrite);
+        let actions_row = h_flex()
+            .gap_2()
+            .items_center()
+            .flex_wrap()
+            .when(can_write, |this| {
+                this.child(
+                    Button::new("ksn-enable-ake")
+                        .primary()
+                        .small()
+                        .label(i18n_keyspace_notifications(cx, "enable_ake"))
+                        .tooltip(i18n_keyspace_notifications(cx, "enable_ake_tooltip"))
+                        .on_click(cx.listener(|this, _, w, cx| this.enable_notifications(ENABLE_FLAGS_AKE, w, cx))),
+                )
+                .child(
+                    Button::new("ksn-enable-kea")
+                        .outline()
+                        .small()
+                        .label(i18n_keyspace_notifications(cx, "enable_kea"))
+                        .tooltip(i18n_keyspace_notifications(cx, "enable_kea_tooltip"))
+                        .on_click(cx.listener(|this, _, w, cx| this.enable_notifications(ENABLE_FLAGS_KEA, w, cx))),
+                )
+                .child(
+                    Button::new("ksn-enable-str")
+                        .outline()
+                        .small()
+                        .label(i18n_keyspace_notifications(cx, "enable_string"))
+                        .tooltip(i18n_keyspace_notifications(cx, "enable_string_tooltip"))
+                        .on_click(cx.listener(|this, _, w, cx| this.enable_notifications(ENABLE_FLAGS_STRING, w, cx))),
+                )
+            })
+            .when(!can_write, |this| match config_block {
+                // The server, not the access mode, forbids it.
+                Some((command, status)) => this.child(unavailable_chip(cx, command, status)),
+                None => this.child(
+                    Label::new(i18n_keyspace_notifications(cx, "enable_readonly"))
+                        .text_xs()
+                        .text_color(theme.muted_foreground),
+                ),
+            });
         Some(
-            div()
+            v_flex()
                 .mx_4()
                 .my_2()
-                .p_3()
-                .rounded(theme.radius)
-                .border_1()
-                .border_color(theme.warning)
-                .bg(theme.warning.opacity(0.1))
+                .gap_2()
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .flex_wrap()
-                        .child(Icon::new(IconName::Info).text_color(theme.warning))
-                        .child(
-                            Label::new(i18n_keyspace_notifications(cx, "banner_disabled"))
-                                .text_sm()
-                                .text_color(theme.warning)
-                                .flex_1(),
-                        )
-                        .when(can_write, |this| {
-                            this.child(
-                                Button::new("ksn-enable-ake")
-                                    .primary()
-                                    .small()
-                                    .label(i18n_keyspace_notifications(cx, "enable_ake"))
-                                    .tooltip(i18n_keyspace_notifications(cx, "enable_ake_tooltip"))
-                                    .on_click(
-                                        cx.listener(|this, _, w, cx| {
-                                            this.enable_notifications(ENABLE_FLAGS_AKE, w, cx)
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                Button::new("ksn-enable-kea")
-                                    .outline()
-                                    .small()
-                                    .label(i18n_keyspace_notifications(cx, "enable_kea"))
-                                    .tooltip(i18n_keyspace_notifications(cx, "enable_kea_tooltip"))
-                                    .on_click(
-                                        cx.listener(|this, _, w, cx| {
-                                            this.enable_notifications(ENABLE_FLAGS_KEA, w, cx)
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                Button::new("ksn-enable-str")
-                                    .outline()
-                                    .small()
-                                    .label(i18n_keyspace_notifications(cx, "enable_string"))
-                                    .tooltip(i18n_keyspace_notifications(cx, "enable_string_tooltip"))
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        this.enable_notifications(ENABLE_FLAGS_STRING, w, cx)
-                                    })),
-                            )
-                        })
-                        .when(!can_write, |this| match config_block {
-                            // The server, not the access mode, forbids it.
-                            Some((command, status)) => this.child(unavailable_chip(cx, command, status)),
-                            None => this.child(
-                                Label::new(i18n_keyspace_notifications(cx, "enable_readonly"))
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground),
-                            ),
-                        }),
+                    Alert::warning(
+                        "ksn-disabled-banner",
+                        i18n_keyspace_notifications(cx, "banner_disabled"),
+                    )
+                    .small(),
                 )
+                .child(actions_row)
                 .into_any_element(),
         )
     }
 
-    fn render_subscribe_error(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    fn render_subscribe_error(&self, _cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let err = self.subscribe_error.as_ref()?;
-        let theme = cx.theme();
         Some(
             div()
                 .mx_4()
                 .my_1()
-                .px_3()
-                .py_2()
-                .rounded(theme.radius)
-                .bg(theme.danger.opacity(0.12))
-                .child(Label::new(err.clone()).text_xs().text_color(theme.danger))
+                .child(Alert::error("ksn-subscribe-error", err.clone()).small())
                 .into_any_element(),
         )
     }

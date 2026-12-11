@@ -347,6 +347,7 @@ impl ZedisBytesEditor {
                 })
                 .searchable(true)
                 .soft_wrap(soft_wrap)
+                .active_line_only_when_focused(true)
         });
 
         // Subscribe to editor changes to track modification state — and to
@@ -435,6 +436,7 @@ impl ZedisBytesEditor {
                 .soft_wrap(false)
                 .submit_on_enter(true)
                 .clean_on_escape()
+                .active_line_only_when_focused(true)
         });
         let mut placeholders = Placeholders::new(cx);
         placeholders.add(
@@ -469,6 +471,7 @@ impl ZedisBytesEditor {
                 .line_number(true)
                 .searchable(true)
                 .soft_wrap(true)
+                .active_line_only_when_focused(true)
         });
 
         let mut this = Self {
@@ -1534,6 +1537,67 @@ mod tests {
         .expect("the window is open");
         editor.read_with(cx, |editor, _| {
             assert!(editor.hex_disabled_reason.is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn json_code_folding_controls_fold_and_unfold_document(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| state.select_key("doc:fold".into(), cx));
+        cx.run_until_parked();
+        server_state.update(cx, |state, cx| {
+            state.show_value_for_test(json_value("{\n  \"user\": {\n    \"name\": \"zedis\"\n  }\n}"));
+            cx.emit(ServerEvent::ValueLoaded);
+        });
+
+        let mut view = None;
+        let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+            let editor = cx.new(|cx| ZedisBytesEditor::new(server_state.clone(), window, cx));
+            view = Some(editor.clone());
+            Root::new(editor, window, cx)
+        });
+        let handle = handle.into();
+        let editor = view.expect("the window built the editor");
+
+        // Let the highlighter report fold candidates, then re-render so the toolbar picks them up.
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("the window is open");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("bytes-fold-all").is_some(),
+                "multi-line JSON should expose Fold all button"
+            );
+            assert!(
+                window.try_find("bytes-unfold-all").is_some(),
+                "multi-line JSON should expose Unfold all button"
+            );
+            window.click("bytes-fold-all", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        editor.read_with(cx, |editor, cx| {
+            assert!(
+                !editor.editor.read(cx).display_map().folded_ranges().is_empty(),
+                "clicking Fold all should collapse foldable ranges"
+            );
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("bytes-unfold-all", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        editor.read_with(cx, |editor, cx| {
+            assert!(
+                editor.editor.read(cx).display_map().folded_ranges().is_empty(),
+                "clicking Unfold all should expand all folded ranges"
+            );
         });
     }
 }

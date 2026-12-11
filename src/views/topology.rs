@@ -414,25 +414,9 @@ impl ZedisTopology {
         if self.can_cluster_write(cx) {
             return None;
         }
-        let theme = cx.theme();
         Some(
-            div()
-                .p_2()
-                .rounded(theme.radius)
-                .border_1()
-                .border_color(theme.warning)
-                .bg(theme.warning.opacity(0.1))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(Icon::new(IconName::Info).text_color(theme.warning))
-                        .child(
-                            Label::new(i18n_topology(cx, "readonly_banner"))
-                                .text_xs()
-                                .text_color(theme.warning),
-                        ),
-                )
+            Alert::warning("topology-readonly-banner", i18n_topology(cx, "readonly_banner"))
+                .small()
                 .into_any_element(),
         )
     }

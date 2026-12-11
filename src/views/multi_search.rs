@@ -48,6 +48,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Selectable, Sizable, StyledExt, WindowExt,
+    alert::Alert,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     h_flex,
@@ -874,10 +875,7 @@ impl Render for ZedisMultiSearch {
         let panel_bg = theme.background;
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let warning = theme.warning;
-        let danger = theme.danger;
         let radius_lg = theme.radius_lg;
-        let radius = theme.radius;
 
         // Stays visible *through* the scan (loading spinner + disabled)
         // so clicking it doesn't just make it vanish with no feedback;
@@ -924,33 +922,15 @@ impl Render for ZedisMultiSearch {
                         .gap_1()
                         .when(self.truncated, |this| {
                             this.child(
-                                div()
-                                    .w_full()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(radius)
-                                    .border_1()
-                                    .border_color(warning.opacity(0.45))
-                                    .bg(warning.opacity(0.1))
-                                    .child(
-                                        Label::new(i18n_multi_search(cx, "truncated"))
-                                            .text_xs()
-                                            .text_color(warning),
-                                    ),
+                                Alert::warning("multi-search-truncated", i18n_multi_search(cx, "truncated")).small(),
                             )
                         })
-                        .children(self.errors.iter().enumerate().map(|(ix, e)| {
-                            div()
-                                .id(("multi-search-error", ix))
-                                .w_full()
-                                .px_2()
-                                .py_1()
-                                .rounded(radius)
-                                .border_1()
-                                .border_color(danger.opacity(0.4))
-                                .bg(danger.opacity(0.08))
-                                .child(Label::new(e.clone()).text_xs().text_color(danger))
-                        })),
+                        .children(
+                            self.errors
+                                .iter()
+                                .enumerate()
+                                .map(|(ix, e)| Alert::error(("multi-search-error", ix), e.clone()).small()),
+                        ),
                 )
             })
             // Footer: scan limit (left) + "Also scan" or hint (right).

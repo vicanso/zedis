@@ -43,6 +43,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
     ActiveTheme, Icon, Selectable, Sizable, StyledExt, WindowExt,
+    alert::Alert,
     button::{Button, ButtonGroup, ButtonVariants},
     h_flex,
     label::Label,

@@ -250,6 +250,7 @@ impl ZedisForm {
                             .indent_guides(true)
                             .searchable(true)
                             .soft_wrap(true)
+                            .active_line_only_when_focused(true)
                     });
                     if let Some(default_value) = &field.default_value {
                         state.update(cx, |state, cx| {

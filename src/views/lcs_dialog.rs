@@ -67,6 +67,7 @@ impl LcsDialog {
                 .folding(false)
                 .soft_wrap(true)
                 .show_whitespaces(false)
+                .active_line_only_when_focused(true)
         });
         Self {
             server_state,

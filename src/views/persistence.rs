@@ -309,43 +309,15 @@ impl ZedisPersistence {
 
     // ── Banners ────────────────────────────────────────────────────────
     fn render_loading_banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
         div()
             .mx_4()
             .my_2()
-            .p_3()
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(theme.warning)
-            .bg(theme.warning.opacity(0.1))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_start()
-                    .child(Icon::new(IconName::Info).text_color(theme.warning))
-                    .child(Label::new(i18n_persistence(cx, "loading_state")).text_color(theme.warning)),
-            )
+            .child(Alert::warning("persistence-loading-banner", i18n_persistence(cx, "loading_state")).small())
     }
 
-    fn render_failure_banner(&self, message: SharedString, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn render_failure_banner(&self, message: SharedString, _cx: &mut Context<Self>) -> impl IntoElement {
         let id = SharedString::from(format!("persistence-failure-{message}"));
-        div()
-            .id(id)
-            .mx_4()
-            .my_2()
-            .p_3()
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(theme.danger)
-            .bg(theme.danger.opacity(0.1))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_start()
-                    .child(Icon::new(IconName::CircleX).text_color(theme.danger))
-                    .child(Label::new(message).text_color(theme.danger)),
-            )
+        div().mx_4().my_2().child(Alert::error(id, message).small())
     }
 
     fn render_stale_banner(&self, m: &RedisMetrics, cx: &mut Context<Self>) -> Option<impl IntoElement> {

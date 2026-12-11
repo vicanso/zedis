@@ -302,20 +302,7 @@ impl ZedisTopology {
                 .child(actions),
         );
         if !can_write {
-            let theme = cx.theme();
-            col = col.child(
-                div()
-                    .p_2()
-                    .rounded(theme.radius)
-                    .border_1()
-                    .border_color(theme.warning)
-                    .bg(theme.warning.opacity(0.1))
-                    .child(
-                        Label::new(i18n_topology(cx, "readonly_banner"))
-                            .text_xs()
-                            .text_color(theme.warning),
-                    ),
-            );
+            col = col.child(Alert::warning("sentinel-readonly-banner", i18n_topology(cx, "readonly_banner")).small());
         }
         col.child(v_flex().gap_1().children(rows))
             // A Sentinel deployment has no slots: the cluster tabs are said

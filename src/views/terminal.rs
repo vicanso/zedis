@@ -147,6 +147,7 @@ impl ZedisTerminal {
                 .line_number(true)
                 .searchable(true)
                 .soft_wrap(true)
+                .active_line_only_when_focused(true)
         });
         let cmd_input_state = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 3));
         let batch_input_state = cx.new(|cx| {
@@ -159,6 +160,7 @@ impl ZedisTerminal {
                 // no bash grammar compiled in nothing would tell the editor
                 // it is inside a string.
                 .auto_close(false)
+                .active_line_only_when_focused(true)
         });
         let search_input_state = cx.new(|cx| InputState::new(window, cx));
 

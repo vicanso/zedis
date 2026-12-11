@@ -63,6 +63,7 @@ pub(super) fn new_preview_editor(soft_wrap: bool, window: &mut Window, cx: &mut 
         })
         .searchable(true)
         .soft_wrap(soft_wrap)
+        .active_line_only_when_focused(true)
 }
 
 pub(super) fn opens_as_tree(cx: &App) -> bool {

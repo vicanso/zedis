@@ -52,7 +52,6 @@ impl ZedisTopology {
         let warning = theme.warning;
         let hover = theme.table_hover;
         let chip_fg = theme.secondary_foreground;
-        let radius = theme.radius;
         let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
         let primary_label = i18n_topology(cx, "repl_role_primary");
         let failover_label = i18n_topology(cx, "failover_button");
@@ -310,25 +309,8 @@ impl ZedisTopology {
         // (REPLICAOF NO ONE, replica only) and Abort failover while one runs.
         let mut actions = v_flex().gap_2().pt_2();
         if !can_write {
-            actions = actions.child(
-                div()
-                    .p_2()
-                    .rounded(radius)
-                    .border_1()
-                    .border_color(warning)
-                    .bg(warning.opacity(0.1))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(Icon::new(IconName::Info).text_color(warning))
-                            .child(
-                                Label::new(i18n_topology(cx, "repl_readonly_banner"))
-                                    .text_xs()
-                                    .text_color(warning),
-                            ),
-                    ),
-            );
+            actions = actions
+                .child(Alert::warning("repl-readonly-banner", i18n_topology(cx, "repl_readonly_banner")).small());
         } else if let Some((command, status)) = replicaof_block {
             actions = actions.child(unavailable_chip(cx, command, status));
         } else {

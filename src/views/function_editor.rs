@@ -298,6 +298,7 @@ impl ZedisFunctionEditor {
                 })
                 .searchable(true)
                 .soft_wrap(false)
+                .active_line_only_when_focused(true)
                 .default_value(default_value)
         });
         let target_name = existing.map(|l| SharedString::from(l.name.clone()));
@@ -959,6 +960,7 @@ impl ZedisFunctionEditor {
                     .line_number(true)
                     .indent_guides(true)
                     .soft_wrap(false)
+                    .active_line_only_when_focused(true)
                     .default_value(value)
             });
             self.code_editors.insert(name.clone().into(), editor);
@@ -1036,6 +1038,7 @@ impl ZedisFunctionEditor {
                         Button::new(("fn-expand", id_hash))
                             .ghost()
                             .small()
+                            .aria_expanded(expanded)
                             .label(if expanded {
                                 i18n_functions(cx, "hide_code")
                             } else {
@@ -1252,6 +1255,7 @@ impl ZedisFunctionEditor {
                             Button::new(("fn-toggle-run", id_hash))
                                 .outline()
                                 .small()
+                                .aria_expanded(run_open)
                                 .icon(IconName::Search)
                                 .label(if run_open {
                                     i18n_functions(cx, "hide_run")

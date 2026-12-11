@@ -429,6 +429,7 @@ impl ZedisSidebar {
                     Button::new(SIDEBAR_COLLAPSE_TOGGLE_ID)
                         .ghost()
                         .small()
+                        .aria_expanded(true)
                         .icon(IconName::ChevronLeft)
                         .tooltip(collapse_label)
                         .on_click(move |_, _window, cx| toggle_sidebar_collapsed(cx)),
@@ -964,6 +965,7 @@ impl Render for ZedisSidebar {
                             Button::new(SIDEBAR_RAIL_TOGGLE_ID)
                                 .ghost()
                                 .small()
+                                .aria_expanded(!sidebar_collapsed)
                                 .icon(if sidebar_collapsed {
                                     IconName::ChevronRight
                                 } else {

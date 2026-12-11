@@ -1275,23 +1275,7 @@ impl gpui::Render for ZedisMemoryAnalysis {
                 if self.status == AnalysisStatus::Error
                     && let Some(message) = self.scan_error.clone()
                 {
-                    let theme = cx.theme();
-                    body = body.child(
-                        div()
-                            .w_full()
-                            .p_3()
-                            .rounded(theme.radius)
-                            .border_1()
-                            .border_color(theme.danger)
-                            .bg(theme.danger.opacity(0.1))
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_start()
-                                    .child(Icon::new(IconName::CircleX).text_color(theme.danger))
-                                    .child(Label::new(message).text_sm().text_color(theme.danger)),
-                            ),
-                    );
+                    body = body.child(Alert::error("memory-scan-error", message).small());
                 }
 
                 // Combined dashboard — no tab selection. One SCAN feeds every

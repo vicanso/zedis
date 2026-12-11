@@ -61,6 +61,7 @@ use gpui::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
+    alert::Alert,
     button::{Button, ButtonVariants},
     h_flex,
     input::{EditorState, Input, InputEvent, InputState},
@@ -698,18 +699,11 @@ impl ZedisValueSearch {
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let muted = cx.theme().muted_foreground;
-        let danger = cx.theme().danger;
         let warning = cx.theme().warning;
 
         if let Some(err) = &self.error {
-            return div()
-                .px_2()
-                .py_1()
-                .rounded(cx.theme().radius)
-                .border_1()
-                .border_color(danger)
-                .bg(danger.opacity(0.1))
-                .child(Label::new(err.clone()).text_xs().text_color(danger))
+            return Alert::error("value-search-error", err.clone())
+                .small()
                 .into_any_element();
         }
 

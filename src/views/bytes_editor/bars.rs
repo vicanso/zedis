@@ -100,6 +100,31 @@ impl ZedisBytesEditor {
         }
 
         let mut right = h_flex().items_center().gap_1p5().flex_none();
+        if !self.hex_mode && !self.json_tree_mode && !self.editor.read(cx).fold_candidates().is_empty() {
+            right = right
+                .child(
+                    Button::new("bytes-fold-all")
+                        .ghost()
+                        .small()
+                        .compact()
+                        .icon(IconName::FoldVertical)
+                        .tooltip(i18n_editor(cx, "fold_all"))
+                        .on_click(cx.listener(|this, _, _w, cx| {
+                            this.editor.update(cx, |state, cx| state.fold_all(cx));
+                        })),
+                )
+                .child(
+                    Button::new("bytes-unfold-all")
+                        .ghost()
+                        .small()
+                        .compact()
+                        .icon(IconName::UnfoldVertical)
+                        .tooltip(i18n_editor(cx, "unfold_all"))
+                        .on_click(cx.listener(|this, _, _w, cx| {
+                            this.editor.update(cx, |state, cx| state.unfold_all(cx));
+                        })),
+                );
+        }
         if self.hex_mode {
             let editing = self.hex_editing;
             let unsaved = editing && self.value_modified;
@@ -168,6 +193,7 @@ impl ZedisBytesEditor {
                         .small()
                         .compact()
                         .selected(open)
+                        .aria_expanded(open)
                         .icon(jp_icon)
                         .label(i18n_editor(cx, "jsonpath_label"))
                         .on_click(cx.listener(move |this, _, window, cx| {
