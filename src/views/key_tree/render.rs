@@ -19,6 +19,7 @@
 use super::bar_menus::{FilterMenu, TreeMoreMenu};
 use super::*;
 use gpui::{AnyElement, ClickEvent};
+use gpui_kit::TestSupportExt;
 
 impl ZedisKeyTree {
     pub(super) fn get_tree_status_view(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -225,58 +226,69 @@ impl ZedisKeyTree {
                 )
             })
             .when(!sticky.is_empty(), |this| {
-                // Pinned ancestor path as ONE breadcrumb row — the chain joined
-                // with the key separator ("bench:gui:v1:hash") instead of one
-                // row per level, so deep nesting doesn't eat the viewport.
-                // Clicking jumps to the deepest pinned folder (the subtree the
-                // top of the viewport is inside).
+                // Pinned ancestor path as ONE breadcrumb row with per-segment
+                // focusable jumps, keeping deep nesting compact.
                 let separator = self.server_state.read(cx).key_separator().to_string();
-                let deep_ix = sticky.last().map(|(ix, _, _)| *ix).unwrap_or_default();
                 let path: SharedString = sticky
                     .iter()
                     .map(|(_, label, _)| label.as_ref())
                     .collect::<Vec<_>>()
                     .join(separator.as_str())
                     .into();
-                let sticky_tooltip = path.clone();
+                let sticky_tooltip = path;
                 let hover_bg = cx.theme().list_hover;
-                this.child(
-                    focus_button("ktree-sticky-path", path.clone(), window, cx)
-                        .absolute()
-                        // Anchor at the container's very top and re-create the
-                        // `p_1` inset as own top padding — anchoring at top(4px)
-                        // left a sliver of the scrolled rows peeking above the
-                        // overlay (1px flicker while scrolling).
-                        .top_0()
-                        .left(px(4.))
-                        .right(px(4.))
-                        .pt_3()
-                        .pb_2()
-                        .px_2()
-                        // Root indent + 3px for the rows' selection border so
-                        // the icon lines up with top-level rows.
-                        .pl(px(TREE_INDENT_OFFSET + 3.))
-                        .justify_start()
-                        .gap_2()
-                        .font_family(get_mono_font_family())
-                        .bg(sticky_bg)
-                        .hover(move |s| s.bg(hover_bg))
-                        .border_b_1()
-                        .border_color(border_color)
-                        .tooltip(move |window, cx| Tooltip::new(sticky_tooltip.clone()).build(window, cx))
-                        .child(Icon::new(IconName::FolderOpen).text_color(icon_color))
-                        .child(
-                            Label::new(path)
-                                .text_color(label_color)
-                                .text_ellipsis()
-                                .whitespace_nowrap(),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.key_tree_list_state.update(cx, |state, cx| {
-                                state.scroll_to_item(IndexPath::new(deep_ix), ScrollStrategy::Top, window, cx);
-                            });
-                        })),
-                )
+                let radius = cx.theme().radius;
+                let mut crumb = h_flex()
+                    .id("ktree-sticky-path")
+                    .absolute()
+                    // Anchor at the container's very top and re-create the
+                    // `p_1` inset as own top padding — anchoring at top(4px)
+                    // left a sliver of the scrolled rows peeking above the
+                    // overlay (1px flicker while scrolling).
+                    .top_0()
+                    .left(px(4.))
+                    .right(px(4.))
+                    .pt_3()
+                    .pb_2()
+                    .px_2()
+                    // Root indent + 3px for the rows' selection border so
+                    // the icon lines up with top-level rows.
+                    .pl(px(TREE_INDENT_OFFSET + 3.))
+                    .items_center()
+                    .gap_1()
+                    .font_family(get_mono_font_family())
+                    .bg(sticky_bg)
+                    .border_b_1()
+                    .border_color(border_color)
+                    .tooltip(move |window, cx| Tooltip::new(sticky_tooltip.clone()).build(window, cx))
+                    .child(Icon::new(IconName::FolderOpen).text_color(icon_color));
+                for (seg_idx, (ix, label, _)) in sticky.iter().enumerate() {
+                    if seg_idx > 0 {
+                        crumb = crumb.child(Label::new(separator.clone()).text_xs().text_color(muted));
+                    }
+                    let row_ix = *ix;
+                    let is_last = seg_idx + 1 == sticky.len();
+                    crumb = crumb.child(
+                        focus_button(("ktree-sticky-seg", seg_idx), label.clone(), window, cx)
+                            .px_1()
+                            .py_0p5()
+                            .rounded(radius)
+                            .hover(move |s| s.bg(hover_bg))
+                            .when(is_last, |this| this.flex_1().min_w_0().justify_start())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.key_tree_list_state.update(cx, |state, cx| {
+                                    state.scroll_to_item(IndexPath::new(row_ix), ScrollStrategy::Center, window, cx);
+                                });
+                            }))
+                            .child(
+                                Label::new(label.clone())
+                                    .text_color(label_color)
+                                    .when(is_last, |l| l.text_ellipsis())
+                                    .whitespace_nowrap(),
+                            ),
+                    );
+                }
+                this.child(crumb)
             })
             .into_any_element()
     }
@@ -341,21 +353,35 @@ impl ZedisKeyTree {
             ttl_filter,
             sort,
         };
-        let query_mode_dropdown = DropdownButton::new("dropdown")
-            .button(
-                Button::new("key-tree-query-mode-btn")
-                    .ghost()
-                    .px_2()
-                    .tooltip(i18n_common(cx, "search"))
-                    .icon(icon),
+        let has_active_filter = type_filter.is_some()
+            || (show_key_tree_ttl && !matches!(ttl_filter, TtlFilter::All))
+            || tag_filter_active.is_some()
+            || regex_mode
+            || sort != KeySort::NameAsc;
+        let dot_color = cx.theme().primary;
+        let query_mode_dropdown = Button::new("key-tree-query-mode-btn")
+            .ghost()
+            .xsmall()
+            .px_1p5()
+            .tooltip(i18n_key_tree(cx, "filter_menu_tooltip"))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_0p5()
+                    .child(icon.xsmall())
+                    .child(Icon::new(IconName::ChevronDown).xsmall())
+                    .when(has_active_filter, |this| {
+                        this.child(div().flex_none().size(px(6.)).rounded_full().bg(dot_color))
+                    }),
             )
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, window, cx| {
                 filter_menu.build(menu, window, cx)
             });
+        let same_keyword_in_flight = scanning && self.keyword_state.read(cx).value() == self.state.keyword;
         let search_btn = Button::new("key-tree-search-btn")
             .ghost()
             .loading(scanning)
-            .disabled(scanning)
+            .disabled(same_keyword_in_flight)
             .tooltip(i18n_common(cx, "search"))
             .icon(IconName::Search)
             .on_click(cx.listener(|this, _, _, cx| {
@@ -397,7 +423,7 @@ impl ZedisKeyTree {
                 more_menu.build(menu, window, cx)
             });
 
-        let active_filters = self.active_filters(type_filter, show_key_tree_ttl, ttl_filter, tag_filter_active, cx);
+        let active_filters = self.active_filters(type_filter, show_key_tree_ttl, cx);
 
         // A regex that will not compile is reported under the bar, not by
         // emptying the tree: half a pattern is a normal state while typing.
@@ -413,12 +439,6 @@ impl ZedisKeyTree {
             .w_full()
             .gap_x_2()
             .child(keyword_input)
-            // How many keys are picked, and the one click that drops them.
-            // Without it a selection built with Shift is invisible until a
-            // right-click, and there is nothing obvious to undo it with.
-            .when(selected_count > 0, |this| {
-                this.child(clear_selection_button(selected_count, cx))
-            })
             .child(add_key_button(readonly, cx))
             .child(more_dropdown);
 
@@ -428,6 +448,9 @@ impl ZedisKeyTree {
             .border_b_1()
             .border_color(cx.theme().border)
             .child(bar)
+            .when(enabled_multiple_selection, |this| {
+                this.child(self.render_multi_select_bar(selected_count, readonly, &server_id, cx))
+            })
             .children((!active_filters.is_empty()).then(|| {
                 h_flex()
                     .w_full()
@@ -446,6 +469,123 @@ impl ZedisKeyTree {
             }))
     }
 
+    fn render_multi_select_bar(
+        &self,
+        selected_count: usize,
+        readonly: bool,
+        server_id: &str,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let notes_writable = !account_is_read_only_on(server_id);
+        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+        let has_picks = selected_count > 0;
+        let status_text: SharedString = if has_picks {
+            t!("key_tree.selected_count", count = selected_count, locale = &locale)
+                .to_string()
+                .into()
+        } else {
+            i18n_key_tree(cx, "multi_select_hint")
+        };
+        let muted = cx.theme().muted_foreground;
+        let bar_bg = cx.theme().list_hover.alpha(0.5);
+        let border = cx.theme().border;
+
+        h_flex()
+            .id("key-tree-multi-select-bar")
+            .test_support()
+            .w_full()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .items_center()
+            .border_t_1()
+            .border_color(border)
+            .bg(bar_bg)
+            .child(
+                Label::new(status_text)
+                    .text_xs()
+                    .font_semibold()
+                    .when(!has_picks, |l| l.text_color(muted))
+                    .truncate()
+                    .flex_1()
+                    .min_w_0(),
+            )
+            .child(
+                Button::new("key-tree-select-all")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Check)
+                    .tooltip(i18n_key_tree(cx, "select_all_visible"))
+                    .on_click(cx.listener(|_this, _, window, cx| {
+                        window.dispatch_action(Box::new(KeyTreeAction::SelectAllVisibleKeys), cx);
+                    })),
+            )
+            .when(has_picks && Capability::DeleteKeys.allowed(readonly), |this| {
+                this.child(
+                    Button::new("key-tree-batch-delete")
+                        .danger()
+                        .xsmall()
+                        .icon(IconName::Delete)
+                        .tooltip(i18n_common(cx, "delete"))
+                        .on_click(cx.listener(|_this, _, window, cx| {
+                            window.dispatch_action(Box::new(KeyTreeAction::DeleteMultipleKeys), cx);
+                        })),
+                )
+            })
+            .when(has_picks && Capability::SetTtl.allowed(readonly), |this| {
+                this.child(
+                    Button::new("key-tree-batch-ttl")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Clock3)
+                        .tooltip(i18n_key_tree(cx, "set_ttl_tooltip"))
+                        .on_click(cx.listener(|_this, _, window, cx| {
+                            window.dispatch_action(Box::new(KeyTreeAction::SetTtlMultipleKeys), cx);
+                        })),
+                )
+            })
+            .when(
+                has_picks && Capability::EditLocalMetadata.allowed(readonly) && notes_writable,
+                |this| {
+                    this.child(
+                        Button::new("key-tree-batch-tag")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::SwatchBook)
+                            .tooltip(i18n_key_tag(cx, "edit_menu_label"))
+                            .on_click(cx.listener(|_this, _, window, cx| {
+                                window.dispatch_action(Box::new(KeyTreeAction::BatchTagSelectedKeys), cx);
+                            })),
+                    )
+                },
+            )
+            .when(
+                has_picks && saves_files() && Capability::ExportKeys.allowed(readonly),
+                |this| {
+                    this.child(
+                        Button::new("key-tree-batch-export")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Save)
+                            .tooltip(i18n_common(cx, "export"))
+                            .on_click(cx.listener(|_this, _, window, cx| {
+                                window.dispatch_action(Box::new(KeyTreeAction::ExportSelectedKeys), cx);
+                            })),
+                    )
+                },
+            )
+            .child(
+                Button::new("key-tree-clear-selection")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .tooltip(i18n_key_tree(cx, "clear_selection"))
+                    .on_click(cx.listener(|_this, _, window, cx| {
+                        window.dispatch_action(Box::new(KeyTreeAction::ClearSelection), cx);
+                    })),
+            )
+    }
+
     /// What narrows the tree besides the keyword, one chip each, with the
     /// click that takes it off. The filters are picked three levels down
     /// a menu and used to leave no trace outside it: a tree showing 2 of
@@ -454,10 +594,12 @@ impl ZedisKeyTree {
         &self,
         type_filter: Option<KeyType>,
         show_key_tree_ttl: bool,
-        ttl_filter: TtlFilter,
-        tag_filter_active: Option<TagColor>,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
+        let ttl_filter = self.state.selected_ttl_filter;
+        let tag_filter_active = self.state.selected_tag_filter;
+        let regex_mode = self.state.regex_mode;
+        let sort = self.state.sort;
         let mut active_filters: Vec<AnyElement> = Vec::new();
         if let Some(key_type) = type_filter {
             let label = format!(
@@ -496,22 +638,44 @@ impl ZedisKeyTree {
                 cx,
             ));
         }
+        if regex_mode {
+            active_filters.push(filter_chip(
+                "key-tree-filter-regex",
+                i18n_key_tree(cx, "regex_chip"),
+                None,
+                cx.listener(|this, _, _, cx| this.set_regex_mode(false, cx)),
+                cx,
+            ));
+        }
+        if sort != KeySort::NameAsc {
+            let label = format!("{}: {}", i18n_key_tree(cx, "sort"), i18n_key_tree(cx, sort.i18n_key()));
+            active_filters.push(filter_chip(
+                "key-tree-filter-sort",
+                label.into(),
+                None,
+                cx.listener(|this, _, _, cx| {
+                    if this.state.sort != KeySort::NameAsc {
+                        this.state.sort = KeySort::NameAsc;
+                        this.update_key_tree(true, cx);
+                    }
+                }),
+                cx,
+            ));
+        }
+        if active_filters.len() >= 2 {
+            active_filters.push(
+                Button::new("key-tree-filter-clear-all")
+                    .ghost()
+                    .xsmall()
+                    .label(i18n_key_tree(cx, "clear_all_filters"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_all_filters(cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
         active_filters
     }
-}
-
-/// How many keys are picked, and the one click that drops them.
-fn clear_selection_button(selected_count: usize, cx: &Context<ZedisKeyTree>) -> Button {
-    let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
-    let label = t!("key_tree.selected_count", count = selected_count, locale = &locale).to_string();
-    Button::new("key-tree-clear-selection")
-        .outline()
-        .label(label)
-        .icon(IconName::Close)
-        .tooltip(i18n_key_tree(cx, "clear_selection"))
-        .on_click(cx.listener(|_this, _, window, cx| {
-            window.dispatch_action(Box::new(KeyTreeAction::ClearSelection), cx);
-        }))
 }
 
 /// New key, where the connection may write.
@@ -772,7 +936,7 @@ mod tests {
     }
 
     fn filter_menu(window: &mut Window, cx: &mut App) {
-        window.within("dropdown").click("popup", cx);
+        window.click("key-tree-query-mode-btn", cx);
     }
 
     fn more_menu(window: &mut Window, cx: &mut App) {
@@ -886,9 +1050,67 @@ mod tests {
             for id in ["key-tree-filter-type", "key-tree-filter-ttl", "key-tree-filter-tag"] {
                 assert!(window.try_find(id).is_none(), "{id} is off");
             }
+            assert!(window.try_find("key-tree-filter-regex").is_some());
         })
         .expect("the window is open");
         assert_eq!(menu_items(cx, handle, &sent, filter_menu)[3], "[-, -, -]");
+
+        // Regex and sort chips clear cleanly, and Clear All removes multiple active filters at once.
+        tree.update(cx, |tree, cx| {
+            tree.state.sort = KeySort::NameDesc;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("key-tree-filter-sort").is_some());
+            assert!(window.try_find("key-tree-filter-clear-all").is_some());
+            window.click("key-tree-filter-clear-all", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        tree.read_with(cx, |tree, _| {
+            assert!(!tree.state.regex_mode);
+            assert_eq!(tree.state.sort, KeySort::NameAsc);
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("key-tree-filter-regex").is_none());
+            assert!(window.try_find("key-tree-filter-sort").is_none());
+            assert!(window.try_find("key-tree-filter-clear-all").is_none());
+        })
+        .expect("the window is open");
+    }
+
+    #[gpui::test]
+    fn multi_select_bar_renders_contextual_actions_when_selected(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, tree, _, sent) = open_tree(cx);
+        tree.update(cx, |tree, cx| {
+            tree.key_tree_list_state.update(cx, |list, _| {
+                list.delegate_mut().set_pick("a".into(), true, 0);
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            for id in [
+                "key-tree-multi-select-bar",
+                "key-tree-select-all",
+                "key-tree-batch-delete",
+                "key-tree-batch-ttl",
+                "key-tree-batch-tag",
+                "key-tree-batch-export",
+                "key-tree-clear-selection",
+            ] {
+                assert!(window.try_find(id).is_some(), "{id}");
+            }
+            window.click("key-tree-select-all", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        assert_eq!(*sent.borrow(), ["SelectAllVisibleKeys"]);
     }
 
     /// A read-only connection cannot add a key; picked keys bring the chip

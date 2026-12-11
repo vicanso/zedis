@@ -48,7 +48,7 @@ use gpui::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IndexPath, Sizable, StyledExt, WindowExt,
-    button::{Button, ButtonVariants, DropdownButton},
+    button::{Button, ButtonVariants},
     checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -106,10 +106,10 @@ const KEY_TREE_UPDATE_COALESCE: Duration = Duration::from_millis(100);
 /// absolutely positioned in this fixed slot at the row's right edge (out of
 /// flow → no reserved width); the TTL chip hides on hover so they don't overlap.
 const INLINE_DELETE_WIDTH: f32 = 28.0;
-/// Fixed width of the leaf type-badge column, in pixels. Holds the compact
-/// type codes (`STR` / `STRM` / `ZSET`, max 4 chars at 10px) so the key names
-/// line up in a column regardless of their type (matches the design).
-const TYPE_BADGE_COL_WIDTH: f32 = 36.0;
+/// Fixed width of the leaf type-badge column, in rems. Holds the compact
+/// type codes (`STR` / `STRM` / `ZSET`, max 4 chars) so the key names
+/// line up in a column regardless of type and UI font size.
+const TYPE_BADGE_COL_REMS: f32 = 2.5;
 
 #[derive(Default)]
 struct KeyTreeState {
@@ -217,9 +217,12 @@ struct KeyTreeItem {
     /// True while this folder's lazy `scan_prefix` is still running, so
     /// `render_item` can show an inline spinner. Always false for leaves.
     is_scanning: bool,
+    /// True when this folder's child count may be incomplete (root scan paused
+    /// or folder lazy scan stopped at the page cap).
+    is_incomplete_folder: bool,
     /// When set, this row is a synthetic "Load more" affordance for the
-    /// given (incomplete) folder prefix — clicking it resumes the scan.
-    /// `None` for real key / folder rows.
+    /// given (incomplete) folder prefix (or empty for top-level root pagination)
+    /// — clicking it resumes the scan. `None` for real key / folder rows.
     load_more_prefix: Option<SharedString>,
 }
 
@@ -299,6 +302,68 @@ impl ZedisKeyTree {
         if self.state.selected_ttl_filter != filter {
             self.state.selected_ttl_filter = filter;
             self.update_key_tree(true, cx);
+        }
+    }
+
+    /// Toggle or explicitly set regex mode for keyword filtering.
+    pub(super) fn set_regex_mode(&mut self, regex_mode: bool, cx: &mut Context<Self>) {
+        if self.state.regex_mode == regex_mode {
+            return;
+        }
+        self.state.regex_mode = regex_mode;
+        self.server_state
+            .update(cx, |state, cx| state.set_regex_keyword(regex_mode, cx));
+        if self.state.keyword.is_empty() {
+            self.update_key_tree(true, cx);
+        } else {
+            self.handle_filter(true, cx);
+        }
+    }
+
+    /// Clear all local and server-side filters (type, TTL, tag, regex, and sort).
+    pub(super) fn clear_all_filters(&mut self, cx: &mut Context<Self>) {
+        self.state.selected_tag_filter = None;
+        self.state.selected_ttl_filter = TtlFilter::All;
+        self.state.sort = KeySort::NameAsc;
+        let had_type = self.server_state.read(cx).type_filter().is_some();
+        let had_regex = self.state.regex_mode;
+        self.state.regex_mode = false;
+        if had_regex || had_type {
+            self.state.preserve_expand_on_scan = false;
+            let keyword = self.state.keyword.clone();
+            self.server_state.update(cx, |state, cx| {
+                if had_regex {
+                    state.set_regex_keyword(false, cx);
+                }
+                if had_type {
+                    state.set_type_filter(None, cx);
+                } else if !keyword.is_empty() {
+                    state.handle_filter(keyword, false, cx);
+                }
+            });
+            if had_regex && !had_type && self.state.keyword.is_empty() {
+                self.update_key_tree(true, cx);
+            }
+        } else {
+            self.update_key_tree(true, cx);
+        }
+        cx.notify();
+    }
+
+    /// Drop any multi-selection picks and exit multi-select mode.
+    pub(super) fn exit_or_clear_multi_select(&mut self, cx: &mut Context<Self>) {
+        let changed = self.key_tree_list_state.update(cx, |state, cx| {
+            let delegate = state.delegate_mut();
+            if !delegate.enabled_multiple_selection && delegate.selected_items.is_empty() {
+                return false;
+            }
+            delegate.clear_selection();
+            delegate.enabled_multiple_selection = false;
+            cx.notify();
+            true
+        });
+        if changed {
+            cx.notify();
         }
     }
 
@@ -528,7 +593,9 @@ impl ZedisKeyTree {
             ListEvent::Confirm(ix) => {
                 view.select_item_by_index(ix, true, cx);
             }
-            _ => {}
+            ListEvent::Cancel => {
+                view.exit_or_clear_multi_select(cx);
+            }
         }));
         // Programmatic scrolls (keyboard navigation, the sticky-breadcrumb /
         // scroll_to_item jumps) notify the list state without any wheel event
@@ -799,9 +866,10 @@ impl ZedisKeyTree {
     /// Uses a cached keys snapshot to avoid re-cloning all keys from server state
     /// when only expanded_items changed (e.g., folder expand/collapse).
     fn update_key_tree(&mut self, force_update: bool, cx: &mut Context<Self>) {
-        // Resolve the "Load more" label up front, while `cx` is free (reading
+        // Resolve the "Load more" labels up front, while `cx` is free (reading
         // `server_state` below borrows it for the rest of the function).
         let load_more_label = i18n_key_tree(cx, "load_more");
+        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
         let server_state = self.server_state.read(cx);
         let key_tree_id = server_state.key_tree_id();
 
@@ -842,9 +910,35 @@ impl ZedisKeyTree {
         // one anyway.
         let key_ttls_snapshot = server_state.key_ttls_arc();
         let readonly = server_state.readonly();
+        let scan_completed = server_state.scan_completed();
+        let query_mode = server_state.keyword_query_mode();
+        let total_dbsize = server_state.dbsize();
         let top_level_scanning = server_state.scanning() && server_state.scanning_prefixes().is_empty();
         let scanning_prefixes = server_state.scanning_prefixes().clone();
         let incomplete_prefixes = server_state.incomplete_prefix_set();
+        let loaded_prefixes = server_state.loaded_prefixes().clone();
+        let loaded = keys_snapshot.len();
+        let top_load_more_label: SharedString = if let Some(total) = total_dbsize
+            && total as usize >= loaded
+            && total > 0
+        {
+            t!(
+                "key_tree.load_more_keys",
+                loaded = group_thousands(loaded as u64),
+                total = group_thousands(total),
+                locale = locale
+            )
+            .to_string()
+            .into()
+        } else {
+            t!(
+                "key_tree.load_more_keys_unknown_total",
+                loaded = group_thousands(loaded as u64),
+                locale = locale
+            )
+            .to_string()
+            .into()
+        };
         // Server-side SCAN TYPE already narrows the snapshot; re-apply
         // locally so tag-sourced rows and older Redis paths stay honest.
         let type_filter_snapshot = server_state.type_filter();
@@ -935,7 +1029,22 @@ impl ZedisKeyTree {
                             }
                         }
                     }
+                    stamp_incomplete_folders(
+                        &mut items,
+                        scan_completed,
+                        &incomplete_prefixes,
+                        &loaded_prefixes,
+                        &separator,
+                    );
                     let mut items = append_load_more_rows(items, &incomplete_prefixes, &load_more_label, &separator);
+                    if !scan_completed
+                        && !top_level_scanning
+                        && !items.is_empty()
+                        && query_mode != QueryMode::Exact
+                        && tag_filter_snapshot.is_none()
+                    {
+                        append_top_level_load_more(&mut items, top_load_more_label);
+                    }
                     fill_parent_indices(&mut items);
                     tracing::debug!("Key tree build time: {:?}", start.elapsed());
                     // What the status bar counts. Nothing to say while the
@@ -1007,10 +1116,11 @@ impl ZedisKeyTree {
 
     /// Pick a file and write the prepared keys CSV to it, reporting via a
     fn handle_filter(&mut self, force_new_query: bool, cx: &mut Context<Self>) {
-        // Don't trigger filter while already scanning
+        // Explicit searches (`force_new_query`) bump `scan_epoch` via `reset_scan`
+        // to supersede a slow in-flight scan; background auto-refresh waits.
         let server_state_clone = self.server_state.clone();
         let server_state = self.server_state.read(cx);
-        if server_state.scanning() {
+        if !force_new_query && server_state.scanning() {
             return;
         }
 
@@ -1083,13 +1193,17 @@ impl ZedisKeyTree {
         }) else {
             return;
         };
-        // Synthetic "Load more" row → resume the folder scan rather than
-        // selecting/expanding a key.
+        // Synthetic "Load more" row → resume the folder or root scan rather
+        // than selecting/expanding a key.
         if let Some(prefix) = load_more {
             self.set_selected_folder(None, cx);
             if toggle {
                 self.server_state.update(cx, |state, cx| {
-                    state.load_more_prefix(prefix, cx);
+                    if prefix.is_empty() {
+                        state.scan_next(cx);
+                    } else {
+                        state.load_more_prefix(prefix, cx);
+                    }
                 });
             }
             return;

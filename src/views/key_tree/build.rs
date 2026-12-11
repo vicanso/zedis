@@ -780,6 +780,50 @@ pub(super) fn append_load_more_rows(
     result
 }
 
+/// True when `prefix` (form `"{folder_id}{separator}"`) or an ancestor was
+/// scanned completely via `scan_prefix`.
+pub(super) fn prefix_is_fully_loaded(prefix: &str, loaded_prefixes: &AHashSet<SharedString>) -> bool {
+    loaded_prefixes
+        .iter()
+        .any(|loaded| prefix == loaded.as_ref() || prefix.starts_with(loaded.as_ref()))
+}
+
+/// Marks folders whose child count is still incomplete because either their own
+/// lazy prefix scan paused at the page cap or the root scan is incomplete and
+/// the prefix has not been fully loaded yet.
+pub(super) fn stamp_incomplete_folders(
+    items: &mut [KeyTreeItem],
+    scan_completed: bool,
+    incomplete_prefixes: &AHashSet<SharedString>,
+    loaded_prefixes: &AHashSet<SharedString>,
+    separator: &str,
+) {
+    for item in items.iter_mut() {
+        if !item.is_folder {
+            continue;
+        }
+        let prefix = SharedString::from(format!("{}{separator}", item.id));
+        if incomplete_prefixes.contains(&prefix)
+            || (!scan_completed && !prefix_is_fully_loaded(prefix.as_ref(), loaded_prefixes))
+        {
+            item.is_incomplete_folder = true;
+        }
+    }
+}
+
+/// Appends a top-level synthetic "Load more" row at the bottom of the tree
+/// when the root scan paused at a page boundary and more keys remain on the server.
+pub(super) fn append_top_level_load_more(items: &mut Vec<KeyTreeItem>, label: SharedString) {
+    items.push(KeyTreeItem {
+        id: "\u{1}top_load_more".into(),
+        label,
+        depth: 0,
+        load_more_prefix: Some(SharedString::default()),
+        children_count: 0,
+        ..Default::default()
+    });
+}
+
 /// True when a folder's subtree ends inside `items[from..limit]` — i.e. a row
 /// at or above the folder's own depth shows up — or the list itself runs out
 /// before `limit` (nothing left to scroll to). Used to trim sticky entries:
@@ -1328,5 +1372,26 @@ mod load_more_tests {
         assert!(!subtree_ends_before(&items, 1, 0, 3));
         // Window running past the end of the list counts as "end visible".
         assert!(subtree_ends_before(&items, 4, 0, 10));
+    }
+
+    #[test]
+    fn incomplete_folder_and_top_level_load_more_markers() {
+        let mut items = vec![
+            folder("user", "user", 0),
+            folder("user:profile", "profile", 1),
+            folder("orders", "orders", 0),
+        ];
+        let incomplete: AHashSet<SharedString> = ["orders:".into()].into_iter().collect();
+        let loaded: AHashSet<SharedString> = ["user:".into()].into_iter().collect();
+        stamp_incomplete_folders(&mut items, false, &incomplete, &loaded, ":");
+        assert!(!items[0].is_incomplete_folder, "user: fully loaded");
+        assert!(!items[1].is_incomplete_folder, "user:profile covered by ancestor user:");
+        assert!(items[2].is_incomplete_folder, "orders: incomplete");
+
+        append_top_level_load_more(&mut items, "Load more keys (1,000 / 10,000)".into());
+        let last = items.last().expect("top load more appended");
+        assert_eq!(last.load_more_prefix.as_deref(), Some(""));
+        assert_eq!(last.depth, 0);
+        assert_eq!(last.children_count, 0);
     }
 }

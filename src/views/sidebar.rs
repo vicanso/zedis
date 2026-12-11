@@ -25,7 +25,8 @@ use crate::{
         sidebar_accent_color, unique_monograms,
     },
     states::{
-        ConnectionHealth, GlobalEvent, Route, ZedisGlobalStore, i18n_servers, i18n_sidebar, update_app_state_and_save,
+        ConnectionHealth, GlobalEvent, Route, ZedisGlobalStore, i18n_servers, i18n_sidebar, i18n_status_bar,
+        update_app_state_and_save,
     },
 };
 use gpui::{
@@ -104,6 +105,8 @@ struct SidebarSection {
 struct SidebarServerEntry {
     id: SharedString,
     name: SharedString,
+    /// Host / port summary shown in row tooltips.
+    endpoint: SharedString,
     /// The environment label (`Prod`, `UAT`, …), empty when untagged.
     tag: SharedString,
     /// The stored colour key the label maps to; `None` when untagged.
@@ -202,9 +205,17 @@ impl ZedisSidebar {
                 .map(String::from);
             let key = group.as_deref().unwrap_or("__none__").to_string();
 
+            let endpoint: SharedString = if server.host.is_empty() {
+                SharedString::default()
+            } else if server.port > 0 {
+                format!("{}:{}", server.host, server.port).into()
+            } else {
+                server.host.clone().into()
+            };
             let entry = SidebarServerEntry {
                 id: server.id.clone().into(),
                 name: server.name.clone().into(),
+                endpoint,
                 tag: server.tag_label().unwrap_or_default().to_string().into(),
                 tag_color_key: server.tag_color.clone(),
             };
@@ -222,17 +233,17 @@ impl ZedisSidebar {
         self.state.sections = sections;
     }
 
-    /// Render the scrollable server list including Home and grouped connection rows.
-    fn render_server_list(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Render the scrollable server list including grouped connection rows.
+    fn render_server_list(
+        &self,
+        is_match_route: bool,
+        look: &ListLook,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let current_server_id = self.state.server_id.clone();
-        // Only the Protos / Scripts managers drop server-row selection.
-        let is_match_route = !matches!(
-            cx.global::<ZedisGlobalStore>().read(cx).route(),
-            Route::Protos | Route::Scripts,
-        );
 
         let ungrouped_label = i18n_servers(cx, "ungrouped_label");
-        let look = list_look(cx);
         let sidebar_collapsed = look.sidebar_collapsed;
 
         let global_store_ref = cx.global::<ZedisGlobalStore>().read(cx);
@@ -245,10 +256,6 @@ impl ZedisSidebar {
             .collect();
 
         let mut rows: Vec<AnyElement> = Vec::new();
-        let is_home_current = is_match_route && current_server_id.is_empty();
-        if home_lives_in_the_sidebar() {
-            rows.push(self.home_band(is_home_current, &look, window, cx));
-        }
 
         let mut monograms = if sidebar_collapsed {
             unique_monograms(
@@ -273,7 +280,7 @@ impl ZedisSidebar {
         for (section_idx, section) in self.state.sections.iter().enumerate() {
             let is_collapsed = collapsed_keys.contains(&section.key);
             if !sidebar_collapsed {
-                rows.push(group_header(section, is_collapsed, &ungrouped_label, &look, window, cx));
+                rows.push(group_header(section, is_collapsed, &ungrouped_label, look, window, cx));
             } else if section_idx > 0 {
                 rows.push(
                     Separator::horizontal()
@@ -320,7 +327,7 @@ impl ZedisSidebar {
                         health,
                         monogram,
                         menu,
-                        look: &look,
+                        look,
                     },
                     window,
                     cx,
@@ -488,6 +495,20 @@ fn server_row(input: ServerRowInput<'_>, window: &mut Window, cx: &mut App) -> A
         ConnectionHealth::Unknown => None,
     };
 
+    let health_label = match health {
+        ConnectionHealth::Connected => Some(i18n_status_bar(cx, "conn_connected")),
+        ConnectionHealth::Reconnecting => Some(i18n_status_bar(cx, "conn_reconnecting")),
+        ConnectionHealth::Offline => Some(i18n_status_bar(cx, "conn_offline")),
+        ConnectionHealth::Unknown => None,
+    };
+    let endpoint = entry.endpoint.clone();
+    let status_line: Option<SharedString> = match (endpoint.is_empty(), health_label) {
+        (false, Some(status)) => Some(format!("{endpoint} · {status}").into()),
+        (false, None) => Some(endpoint),
+        (true, Some(status)) => Some(status),
+        (true, None) => None,
+    };
+
     let item_id = SharedString::from(format!("sidebar-srv-{}", entry.id));
     let wrap_id = SharedString::from(format!("sidebar-srv-w-{}", entry.id));
     let resolved = ResolvedServerRow {
@@ -523,15 +544,20 @@ fn server_row(input: ServerRowInput<'_>, window: &mut Window, cx: &mut App) -> A
             let name = tooltip_text;
             let hint = look.new_tab_hint.clone();
             let dup_hint = look.dup_tab_hint.clone();
+            let status_line = status_line.clone();
             this.tooltip(move |window, cx| {
                 let name = name.clone();
                 let hint = hint.clone();
                 let dup_hint = dup_hint.clone();
+                let status_line = status_line.clone();
                 Tooltip::element(move |_window, cx| {
                     let muted = cx.theme().muted_foreground;
                     v_flex()
                         .gap_0p5()
                         .child(name.clone())
+                        .when_some(status_line.clone(), |this, line| {
+                            this.child(div().text_xs().text_color(muted).child(line))
+                        })
                         .child(div().text_xs().text_color(muted).child(hint.clone()))
                         .child(div().text_xs().text_color(muted).child(dup_hint.clone()))
                 })
@@ -608,13 +634,26 @@ fn rail_monogram_button(row: &ResolvedServerRow<'_>, window: &mut Window, cx: &m
             .font_weight(FontWeight::BOLD)
             .text_color(icon_color),
     )
-    .when_some(row.health_color.or(row.tag_dot), |this, color| {
+    .when_some(row.tag_dot, |this, color| {
+        this.child(
+            div()
+                .absolute()
+                .top_0()
+                .right_0()
+                .size(rems(0.5))
+                .rounded_full_style(cx)
+                .bg(color)
+                .border_2()
+                .border_color(look.dot_ring_color),
+        )
+    })
+    .when_some(row.health_color, |this, color| {
         this.child(
             div()
                 .absolute()
                 .bottom_0()
                 .right_0()
-                .size(rems(0.5625))
+                .size(rems(0.5))
                 .rounded_full_style(cx)
                 .bg(color)
                 .border_2()
@@ -874,8 +913,15 @@ fn group_header(
 
 impl Render for ZedisSidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sidebar_collapsed = cx.global::<ZedisGlobalStore>().read(cx).sidebar_collapsed();
-        let toggle_at_the_bottom = sidebar_collapsed || !home_lives_in_the_sidebar();
+        let look = list_look(cx);
+        let sidebar_collapsed = look.sidebar_collapsed;
+        let is_match_route = !matches!(
+            cx.global::<ZedisGlobalStore>().read(cx).route(),
+            Route::Protos | Route::Scripts,
+        );
+        let is_home_current = is_match_route && self.state.server_id.is_empty();
+        let show_pinned_home = home_lives_in_the_sidebar();
+        let toggle_at_the_bottom = sidebar_collapsed || !show_pinned_home;
         let toggle_tooltip = if sidebar_collapsed {
             i18n_sidebar(cx, "expand")
         } else {
@@ -893,13 +939,19 @@ impl Render for ZedisSidebar {
             .bg(sidebar_bg)
             .border_r_1()
             .border_color(sidebar_border)
-            .child(
-                div()
-                    .flex_1()
-                    .size_full()
-                    .min_h_0()
-                    .child(self.render_server_list(window, cx)),
-            )
+            .when(show_pinned_home, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .child(self.home_band(is_home_current, &look, window, cx)),
+                )
+            })
+            .child(div().flex_1().size_full().min_h_0().child(self.render_server_list(
+                is_match_route,
+                &look,
+                window,
+                cx,
+            )))
             .when(toggle_at_the_bottom, |this| {
                 this.child(
                     h_flex()
@@ -962,6 +1014,7 @@ mod tests {
         SidebarServerEntry {
             id: id.into(),
             name: id.into(),
+            endpoint: format!("{id}:6379").into(),
             tag: tag.into(),
             tag_color_key: color.map(str::to_string),
         }

@@ -118,6 +118,24 @@ pub(super) fn clear_recent_keys(this: &mut ZedisKeyTree, cx: &mut Context<ZedisK
     .detach();
 }
 
+const MAX_KEYS_IN_DELETE_PROMPT: usize = 6;
+
+fn format_delete_keys_summary(keys: &[SharedString], locale: &str) -> String {
+    if keys.len() <= MAX_KEYS_IN_DELETE_PROMPT {
+        keys.join(", ")
+    } else {
+        let preview = keys[..MAX_KEYS_IN_DELETE_PROMPT].join(", ");
+        t!(
+            "key_tree.delete_keys_summary_more",
+            keys = preview,
+            more = keys.len() - MAX_KEYS_IN_DELETE_PROMPT,
+            total = keys.len(),
+            locale = locale
+        )
+        .to_string()
+    }
+}
+
 /// Delete the picks, once the question about them is answered.
 pub(super) fn delete_picks(this: &mut ZedisKeyTree, window: &mut Window, cx: &mut Context<ZedisKeyTree>) {
     let keys = picked_keys(this, cx);
@@ -125,7 +143,8 @@ pub(super) fn delete_picks(this: &mut ZedisKeyTree, window: &mut Window, cx: &mu
     let store = cx.global::<ZedisGlobalStore>().read(cx);
     let locale = store.locale().to_string();
     let soft_delete = store.soft_delete();
-    let prompt = t!("key_tree.delete_keys_prompt", keys = keys.join(", "), locale = locale);
+    let summary = format_delete_keys_summary(&keys, &locale);
+    let prompt = t!("key_tree.delete_keys_prompt", keys = summary, locale = locale);
     // Whether they come back, as the one-key delete says (#195).
     let consequence = if recycles_deleted_keys(soft_delete, keys.len()) {
         t!("key_tree.delete_keys_body_bin", locale = locale)
@@ -336,5 +355,21 @@ impl ZedisKeyTree {
             .map(|s| s.name.into())
             .unwrap_or_else(|_| server_id.clone());
         open_key_export(server_id, server_name, db, keys, source, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_keys_summary_truncates_large_selections() {
+        let small: Vec<SharedString> = (1..=6).map(|i| SharedString::from(format!("k{i}"))).collect();
+        assert_eq!(format_delete_keys_summary(&small, "en"), "k1, k2, k3, k4, k5, k6");
+
+        let large: Vec<SharedString> = (1..=10).map(|i| SharedString::from(format!("k{i}"))).collect();
+        let summary = format_delete_keys_summary(&large, "en");
+        assert!(summary.starts_with("k1, k2, k3, k4, k5, k6"), "{summary}");
+        assert!(summary.contains('4') && summary.contains("10"), "{summary}");
     }
 }

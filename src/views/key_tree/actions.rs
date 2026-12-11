@@ -23,6 +23,7 @@ use super::key_actions::{
 };
 use super::*;
 use crate::states::{ModuleTypeId, update_app_state_and_save_quiet};
+use gpui::KeyDownEvent;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Action)]
 pub(super) enum KeyTreeAction {
@@ -44,6 +45,8 @@ pub(super) enum KeyTreeAction {
     RefreshFolder(SharedString),
     CollapseAllKeys,
     ToggleMultiSelectMode,
+    /// Select all leaf keys currently rendered in the tree.
+    SelectAllVisibleKeys,
     /// Drop the multi-selection without touching the mode — the ✕ on the
     /// count chip in the key bar.
     ClearSelection,
@@ -107,8 +110,13 @@ impl Render for ZedisKeyTree {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.placeholders.follow(window, cx);
         if let Some(scroll_to_index) = self.state.scroll_to_index.take() {
+            let strategy = if scroll_to_index.row == 0 {
+                ScrollStrategy::Top
+            } else {
+                ScrollStrategy::Center
+            };
             self.key_tree_list_state.update(cx, |state, cx| {
-                state.scroll_to_item(scroll_to_index, ScrollStrategy::Top, window, cx);
+                state.scroll_to_item(scroll_to_index, strategy, window, cx);
             });
         }
         if let Some(target) = self.state.pending_selected_index.take() {
@@ -126,6 +134,7 @@ impl Render for ZedisKeyTree {
             .w_full()
             .child(self.render_keyword_input(window, cx))
             .child(self.render_tree(window, cx))
+            .on_key_down(cx.listener(on_tree_key_down))
             .on_action(cx.listener(on_query_mode))
             .on_action(cx.listener(on_type_filter))
             .on_action(cx.listener(on_tree_action))
@@ -148,8 +157,12 @@ fn on_query_mode(this: &mut ZedisKeyTree, e: &QueryMode, _window: &mut Window, c
         state.set_query_mode(new_mode, cx);
     });
 
-    // Step 2: Update local UI state
+    // Step 2: Update local UI state and re-run if a query is already entered.
     this.state.query_mode = new_mode;
+    if !this.keyword_state.read(cx).value().trim().is_empty() {
+        this.handle_filter(true, cx);
+    }
+    cx.notify();
 }
 
 /// A type picked in the filter menu: the server state's filter.
@@ -204,11 +217,24 @@ fn on_tree_action(this: &mut ZedisKeyTree, e: &KeyTreeAction, window: &mut Windo
                 state.collapse_all_keys(cx);
             });
         }
-        KeyTreeAction::ClearSelection => {
+        KeyTreeAction::SelectAllVisibleKeys => {
             this.key_tree_list_state.update(cx, |state, cx| {
-                state.delegate_mut().clear_selection();
+                state.delegate_mut().select_all_visible();
                 cx.notify();
             });
+            cx.notify();
+        }
+        KeyTreeAction::ClearSelection => {
+            this.key_tree_list_state.update(cx, |state, cx| {
+                let delegate = state.delegate_mut();
+                if delegate.selected_items.is_empty() {
+                    delegate.enabled_multiple_selection = false;
+                } else {
+                    delegate.clear_selection();
+                }
+                cx.notify();
+            });
+            cx.notify();
         }
         KeyTreeAction::ToggleMultiSelectMode => {
             this.key_tree_list_state.update(cx, |state, cx| {
@@ -264,19 +290,7 @@ fn on_tree_action(this: &mut ZedisKeyTree, e: &KeyTreeAction, window: &mut Windo
         }
         KeyTreeAction::ToggleRegexMode => {
             let on = !this.state.regex_mode;
-            this.state.regex_mode = on;
-            // The server side has to agree: with a regex there is no
-            // glob to send, so the scan asks for every name and
-            // narrows the pages by the pattern as they come back.
-            this.server_state
-                .update(cx, |state, cx| state.set_regex_keyword(on, cx));
-            if this.state.keyword.is_empty() {
-                this.update_key_tree(true, cx);
-            } else {
-                // A different scan target: re-scan rather than
-                // re-filter what the old pattern happened to load.
-                this.handle_filter(true, cx);
-            }
+            this.set_regex_mode(on, cx);
         }
         KeyTreeAction::SelectFavoriteKey(key) => {
             this.select_item(key.clone(), false, false, false, cx);
@@ -443,6 +457,145 @@ fn on_editor_action(
         _ => {
             cx.propagate();
         }
+    }
+}
+
+/// Keyboard navigation & multi-select flow across the filter input and tree:
+/// - `Down` in the search input jumps focus into the first row
+/// - `Right` / `Left` expand/collapse folders (or jump back to parent folder)
+/// - `Space` toggles check on the focused leaf while multi-selecting
+/// - `Cmd/Ctrl+A` selects all visible leaf keys
+/// - `Escape` clears/exits multi-select mode
+fn on_tree_key_down(
+    this: &mut ZedisKeyTree,
+    event: &KeyDownEvent,
+    window: &mut Window,
+    cx: &mut Context<ZedisKeyTree>,
+) {
+    if window.has_active_dialog(cx) {
+        return;
+    }
+    let key = event.keystroke.key.as_str();
+    let mods = event.keystroke.modifiers;
+    let no_mods = !mods.shift && !mods.control && !mods.alt && !mods.platform && !mods.function;
+
+    if this.keyword_state.focus_handle(cx).is_focused(window) {
+        if key == "down" && no_mods {
+            let has_items = !this.key_tree_list_state.read(cx).delegate().items.is_empty();
+            if has_items {
+                let list_focus = this.key_tree_list_state.focus_handle(cx);
+                list_focus.focus(window, cx);
+                let first = IndexPath::new(0);
+                this.key_tree_list_state.update(cx, |state, cx| {
+                    state.set_selected_index(Some(first), window, cx);
+                    state.scroll_to_item(first, ScrollStrategy::Top, window, cx);
+                    cx.notify();
+                });
+                this.select_item_by_index(&first, false, cx);
+                cx.stop_propagation();
+            }
+        }
+        return;
+    }
+
+    if key == "escape" && no_mods && this.key_tree_list_state.read(cx).delegate().is_multi_selecting() {
+        this.exit_or_clear_multi_select(cx);
+        cx.stop_propagation();
+        return;
+    }
+
+    if key.eq_ignore_ascii_case("a") && mods.secondary(cx) && !mods.shift && !mods.alt {
+        if !this.key_tree_list_state.read(cx).delegate().items.is_empty() {
+            this.key_tree_list_state.update(cx, |state, cx| {
+                state.delegate_mut().select_all_visible();
+                cx.notify();
+            });
+            cx.notify();
+            cx.stop_propagation();
+        }
+        return;
+    }
+
+    if key == "space" && no_mods {
+        let handled = this.key_tree_list_state.update(cx, |state, cx| {
+            let Some(ix) = state.selected_index() else {
+                return false;
+            };
+            let delegate = state.delegate_mut();
+            if !delegate.is_multi_selecting() {
+                return false;
+            }
+            let Some(item) = delegate.items.get(ix.row) else {
+                return false;
+            };
+            if item.is_folder || item.load_more_prefix.is_some() {
+                return false;
+            }
+            let id = item.id.clone();
+            let picked = !delegate.selected_items.contains(&id);
+            delegate.set_pick(id, picked, ix.row);
+            cx.notify();
+            true
+        });
+        if handled {
+            cx.notify();
+            cx.stop_propagation();
+        }
+        return;
+    }
+
+    if !no_mods || !matches!(key, "right" | "left") {
+        return;
+    }
+
+    let target = this.key_tree_list_state.read_with(cx, |state, _| {
+        let ix = state.selected_index()?;
+        let items = &state.delegate().items;
+        let item = items.get(ix.row)?;
+        let next_is_child = items.get(ix.row + 1).is_some_and(|next| next.depth > item.depth);
+        Some((
+            ix.row,
+            item.id.clone(),
+            item.is_folder,
+            item.expanded,
+            item.parent_ix,
+            next_is_child,
+        ))
+    });
+    let Some((row, id, is_folder, expanded, parent_ix, next_is_child)) = target else {
+        return;
+    };
+
+    if key == "right" {
+        if is_folder && !expanded {
+            this.select_item(id, true, true, false, cx);
+            cx.stop_propagation();
+        } else if is_folder && expanded && next_is_child {
+            let next_ix = IndexPath::new(row + 1);
+            this.key_tree_list_state.update(cx, |state, cx| {
+                state.set_selected_index(Some(next_ix), window, cx);
+                state.scroll_to_item(next_ix, ScrollStrategy::Center, window, cx);
+                cx.notify();
+            });
+            this.select_item_by_index(&next_ix, false, cx);
+            cx.stop_propagation();
+        }
+    } else if is_folder && expanded {
+        this.select_item(id, true, true, true, cx);
+        cx.stop_propagation();
+    } else if let Some(parent_row) = parent_ix {
+        let parent_ix = IndexPath::new(parent_row);
+        this.key_tree_list_state.update(cx, |state, cx| {
+            let delegate = state.delegate_mut();
+            if !delegate.is_multi_selecting() {
+                delegate.selected_folder = delegate.items.get(parent_row).map(|item| item.id.clone());
+            }
+            state.set_selected_index(Some(parent_ix), window, cx);
+            state.scroll_to_item(parent_ix, ScrollStrategy::Center, window, cx);
+            cx.notify();
+        });
+        cx.notify();
+        cx.stop_propagation();
     }
 }
 
@@ -1031,6 +1184,132 @@ mod tests {
             let list = tree.key_tree_list_state.read(cx);
             assert_eq!(list.delegate().selected_folder, None);
             assert_eq!(list.selected_index(), None);
+        });
+    }
+
+    #[gpui::test]
+    fn keyboard_navigation_and_multi_select_shortcuts(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, tree, server_state) = open_tree(cx, Some("scratch"));
+        server_state.update(cx, |state, cx| {
+            state.seed_keys_for_test(&[("user:a", "string"), ("user:b", "string"), ("other", "string")], cx);
+        });
+        cx.run_until_parked();
+
+        // Down from the focused keyword box moves focus to row 0 (collapsed `"user"` folder).
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            tree.update(cx, |tree, cx| tree.focus_search(window, cx));
+            window.render_frame(cx);
+            window.press("down", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        tree.read_with(cx, |tree, cx| {
+            let list = tree.key_tree_list_state.read(cx);
+            assert_eq!(list.selected_index(), Some(IndexPath::new(0)));
+            assert_eq!(list.delegate().selected_folder.as_deref(), Some("user"));
+        });
+
+        // Right expands the folder, Left collapses it again.
+        cx.update_window(handle, |_, window, cx| {
+            window.press("right", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        assert!(tree_state(cx, &tree, |s| s.expanded_items.contains("user")));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.press("left", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        assert!(!tree_state(cx, &tree, |s| s.expanded_items.contains("user")));
+
+        // Focus leaf row `"other"`, turn on multi-select, toggle with Space twice,
+        // select all visible with Cmd/Ctrl+A, then exit on Escape.
+        cx.update_window(handle, |_, window, cx| {
+            window.press("right", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            tree.update(cx, |tree, cx| {
+                let leaf_row = tree
+                    .key_tree_list_state
+                    .read(cx)
+                    .delegate()
+                    .items
+                    .iter()
+                    .position(|item| item.id == "other")
+                    .expect("leaf exists");
+                tree.key_tree_list_state.update(cx, |list, cx| {
+                    list.focus_handle(cx).focus(window, cx);
+                    list.set_selected_index(Some(IndexPath::new(leaf_row)), window, cx);
+                });
+            });
+            window.render_frame(cx);
+        })
+        .expect("the window is open");
+        send(cx, handle, &tree, KeyTreeAction::ToggleMultiSelectMode);
+
+        cx.update_window(handle, |_, window, cx| {
+            let list_focus = tree.read(cx).key_tree_list_state.focus_handle(cx);
+            list_focus.focus(window, cx);
+            window.render_frame(cx);
+            window.press("space", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        tree.read_with(cx, |tree, cx| {
+            assert!(
+                tree.key_tree_list_state
+                    .read(cx)
+                    .delegate()
+                    .selected_items
+                    .contains("other")
+            );
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.press("space", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        tree.read_with(cx, |tree, cx| {
+            assert!(
+                !tree
+                    .key_tree_list_state
+                    .read(cx)
+                    .delegate()
+                    .selected_items
+                    .contains("other")
+            );
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            #[cfg(target_os = "macos")]
+            let combo = "cmd-a";
+            #[cfg(not(target_os = "macos"))]
+            let combo = "ctrl-a";
+            window.press(combo, cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        tree.read_with(cx, |tree, cx| {
+            assert_eq!(tree.key_tree_list_state.read(cx).delegate().selected_items.len(), 3);
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.press("escape", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        tree.read_with(cx, |tree, cx| {
+            let delegate = tree.key_tree_list_state.read(cx).delegate();
+            assert!(!delegate.is_multi_selecting());
+            assert!(delegate.selected_items.is_empty());
         });
     }
 }

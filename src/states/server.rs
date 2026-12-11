@@ -1063,6 +1063,12 @@ impl ZedisServerState {
         &self.scan.scanning_prefixes
     }
 
+    /// Prefixes already scanned in full (form `"{folder_id}:"`), used alongside
+    /// `scan_completed` to indicate when a folder count is still partial.
+    pub fn loaded_prefixes(&self) -> &AHashSet<SharedString> {
+        &self.scan.loaded_prefixes
+    }
+
     /// Prefixes whose folder scan stopped at the page cap with more keys
     /// still on the server (form `"{folder_id}:"`). The key tree shows an
     /// inline "Load more" row for each so the user can resume the scan.

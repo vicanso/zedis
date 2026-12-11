@@ -115,6 +115,20 @@ impl KeyTreeDelegate {
         self.selected_folder = None;
     }
 
+    pub(super) fn select_all_visible(&mut self) {
+        let before = self.selected_items.len();
+        for item in &self.items {
+            if !item.is_folder && item.load_more_prefix.is_none() {
+                self.selected_items.insert(item.id.clone());
+            }
+        }
+        if self.selected_items.len() != before || !self.selected_items.is_empty() {
+            self.selected_folder = None;
+        }
+        self.range_anchor = None;
+        self.range_base = self.selected_items.clone();
+    }
+
     /// Keep the picks that still have a row after a rebuild. They are key
     /// names, so an expand, a SCAN page or a refresh need not drop them; a
     /// key that went away (or sits in a folder now closed) does, since an
@@ -187,8 +201,10 @@ impl ListDelegate for KeyTreeDelegate {
             None => !is_folder && self.server_state.read(cx).key().as_ref() == Some(&entry.id),
         };
         // Theme-neutral selection fill (`list_active`) so the active key reads
-        // clearly on any theme without competing with tag stripes.
+        // clearly on any theme without competing with tag stripes; checked
+        // multi-select rows use a softer accent wash distinct from `list_active`.
         let selected_row_bg = cx.theme().list_active;
+        let checked_row_bg = cx.theme().primary.alpha(if is_dark { 0.14 } else { 0.09 });
         // Faint zebra stripe fill for banded leaf rows. Dark needs a higher
         // alpha than light — white-on-dark reads weaker than black-on-light at
         // the same opacity.
@@ -211,6 +227,18 @@ impl ListDelegate for KeyTreeDelegate {
             self.selected_items.contains(id)
         } else {
             false
+        };
+        let row_surface = if entry.stripe {
+            cx.theme().sidebar.blend(stripe_bg)
+        } else {
+            cx.theme().sidebar
+        };
+        let opaque_hover_bg = if is_selected_row {
+            cx.theme().sidebar.blend(selected_row_bg)
+        } else if selected {
+            row_surface.blend(checked_row_bg).blend(hover_bg)
+        } else {
+            row_surface.blend(hover_bg)
         };
         let selected_items_count = self.selected_items.len();
         let readonly = self.readonly;
@@ -282,10 +310,11 @@ impl ListDelegate for KeyTreeDelegate {
                         .border_l_3()
                         .border_color(row_border)
                         // Zebra: every second leaf under a folder gets a faint
-                        // stripe; the selected row's fill overrides it, and
-                        // hover applies only to unselected rows so hover stays
+                        // stripe; checked rows get a distinct tint; the
+                        // active row's fill overrides both, and hover stays
                         // quieter than selection.
                         .when(entry.stripe, |this| this.bg(stripe_bg))
+                        .when(selected && !is_selected_row, |this| this.bg(checked_row_bg))
                         .when(is_selected_row, |this| this.bg(selected_row_bg))
                         .when(!is_selected_row, |this| this.hover(|s| s.bg(hover_bg)))
                         .children(guides)
@@ -344,6 +373,7 @@ impl ListDelegate for KeyTreeDelegate {
                                         show_inline_delete,
                                         &del_id,
                                         &delete_tooltip,
+                                        opaque_hover_bg,
                                     ))
                                 })
                                 .when(is_folder && is_scanning, |this| {
@@ -352,14 +382,20 @@ impl ListDelegate for KeyTreeDelegate {
                                     this.child(Spinner::new().with_size(px(14.)).color(cx.theme().muted_foreground))
                                 })
                                 .when(entry.is_folder, |this| {
-                                    this.child(
-                                        Label::new(group_thousands(entry.children_count as u64))
-                                            .text_sm()
-                                            .text_color(cx.theme().muted_foreground),
-                                    )
+                                    let count_text = if entry.is_incomplete_folder {
+                                        format!("{}+", group_thousands(entry.children_count as u64))
+                                    } else {
+                                        group_thousands(entry.children_count as u64)
+                                    };
+                                    this.child(Label::new(count_text).text_sm().text_color(cx.theme().muted_foreground))
                                 })
                                 .when(show_inline_delete && !has_ttl_chip, |this| {
-                                    this.child(row_hover_delete(ix.row, del_id.clone(), delete_tooltip.clone()))
+                                    this.child(row_hover_delete(
+                                        ix.row,
+                                        del_id.clone(),
+                                        delete_tooltip.clone(),
+                                        opaque_hover_bg,
+                                    ))
                                 }),
                         ),
                 ),
@@ -467,7 +503,8 @@ fn row_icon(entry: &KeyTreeItem, cx: &App) -> AnyElement {
         div()
             .flex_none()
             .ml_2()
-            .w(px(TYPE_BADGE_COL_WIDTH))
+            .w(rems(TYPE_BADGE_COL_REMS))
+            .overflow_hidden()
             .child(KeyTypeBadge::new(entry.key_type).plain(true))
             .into_any_element()
     } else if entry.expanded {
@@ -547,6 +584,24 @@ fn depth_guides(depth: usize, guide_color: Hsla) -> Vec<AnyElement> {
         .collect()
 }
 
+const MIDDLE_TRUNCATE_MAX_CHARS: usize = 42;
+const MIDDLE_TRUNCATE_HEAD_CHARS: usize = 18;
+const MIDDLE_TRUNCATE_TAIL_CHARS: usize = 22;
+
+/// Shorten very long leaf labels with a middle ellipsis so the distinguishing
+/// suffix remains readable in flat view and collapsed deep segments.
+fn middle_truncate_label(label: &str, max_chars: usize) -> SharedString {
+    let total = label.chars().count();
+    if total <= max_chars || max_chars < 8 {
+        return label.to_string().into();
+    }
+    let head_len = MIDDLE_TRUNCATE_HEAD_CHARS.min(max_chars / 2);
+    let tail_len = MIDDLE_TRUNCATE_TAIL_CHARS.min(max_chars.saturating_sub(head_len + 1));
+    let head: String = label.chars().take(head_len).collect();
+    let tail: String = label.chars().skip(total.saturating_sub(tail_len)).collect();
+    format!("{head}…{tail}").into()
+}
+
 /// A row's name — the last segment of its key or prefix — with the whole
 /// path in its tooltip, under it a key's note or a folder's tags; no
 /// tooltip while the row's menu is open.
@@ -560,13 +615,18 @@ fn row_name(ix: IndexPath, entry: &KeyTreeItem, menu_open_here: bool, cx: &App) 
     } else {
         cx.theme().foreground
     };
+    let display_label = if !is_folder && entry.label.chars().count() > MIDDLE_TRUNCATE_MAX_CHARS {
+        middle_truncate_label(entry.label.as_ref(), MIDDLE_TRUNCATE_MAX_CHARS)
+    } else {
+        entry.label.clone()
+    };
     // Row label — built up front so the builder chain below just drops it
     // in. No weight change on selection (a font-weight swap re-rasterizes
     // the glyphs and reads as a flicker); the fill marks it.
     // `whitespace_nowrap` is what makes `text_ellipsis` actually truncate:
     // without it a long folder name wraps to a second line instead
     // (same pairing as the editor-header key name).
-    let row_label = Label::new(entry.label.clone())
+    let row_label = Label::new(display_label)
         .text_color(label_color)
         .text_ellipsis()
         .whitespace_nowrap();
@@ -622,6 +682,7 @@ fn ttl_slot(
     show_inline_delete: bool,
     del_id: &SharedString,
     delete_tooltip: &SharedString,
+    opaque_hover_bg: Hsla,
 ) -> Div {
     div()
         // Hover scope limited to this chip slot
@@ -661,6 +722,8 @@ fn ttl_slot(
                 div()
                     .absolute()
                     .inset_0()
+                    .bg(opaque_hover_bg)
+                    .pl_1()
                     .flex()
                     .items_center()
                     // Right-align so the small X hugs the
@@ -680,13 +743,15 @@ fn ttl_slot(
 /// slot above). Absolutely positioned (out of flow → no
 /// reserved width); dispatches the same `DeleteKey`
 /// action as the context menu (confirm + PROD escalation).
-fn row_hover_delete(row: usize, del_id: SharedString, tooltip: SharedString) -> Div {
+fn row_hover_delete(row: usize, del_id: SharedString, tooltip: SharedString, opaque_hover_bg: Hsla) -> Div {
     div()
         .absolute()
         .right_0()
         .top_0()
         .bottom_0()
         .w(px(INLINE_DELETE_WIDTH))
+        .bg(opaque_hover_bg)
+        .pl_1()
         .flex()
         .items_center()
         // Right-align the X to the slot's right edge so it
@@ -1143,5 +1208,20 @@ mod tests {
             assert!(window.try_find(("ktree-del", 0usize)).is_none(), "read-only");
         })
         .expect("the window is open");
+    }
+
+    #[test]
+    fn middle_truncate_label_preserves_suffix_and_utf8_boundaries() {
+        assert_eq!(middle_truncate_label("short:key", 42), "short:key");
+        let long_ascii = "session:prod:v2:users:profile:abcdef1234567890_end";
+        let truncated = middle_truncate_label(long_ascii, 42);
+        assert!(truncated.contains('…'), "{truncated}");
+        assert!(truncated.ends_with("def1234567890_end"), "{truncated}");
+        assert!(truncated.chars().count() <= 42);
+
+        let long_cjk = "用户会话缓存:生产环境:第一分区:订单详情数据记录:结尾标识_9981_最终版本";
+        let cjk_out = middle_truncate_label(long_cjk, 20);
+        assert!(cjk_out.contains('…'), "{cjk_out}");
+        assert!(cjk_out.ends_with("结尾标识_9981_最终版本") || cjk_out.ends_with("981_最终版本"));
     }
 }
