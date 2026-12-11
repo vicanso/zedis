@@ -43,8 +43,8 @@ use crate::{
 use gpui::{Action, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, Selectable, Sizable,
-    button::{Button, ButtonVariants, DropdownButton},
+    ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt,
+    button::{Button, ButtonGroup, ButtonVariants, DropdownButton},
     empty::{Empty, EmptyHeader, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},

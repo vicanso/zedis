@@ -47,7 +47,7 @@ use gpui_kit::component::{
 use raw_info::ZedisServerInfo;
 use rust_i18n::t;
 use std::sync::Arc;
-use zedis_ui::{ZedisSkeletonLoading, panel_header};
+use zedis_ui::{ZedisSkeletonLoading, panel_header, panel_subbar};
 
 pub(crate) const METRICS_ALERTS_BTN_ID: &str = "metrics-alerts-btn";
 const METRICS_TAB_OVERVIEW_ID: &str = "metrics-tab-overview";
@@ -1109,18 +1109,28 @@ impl Render for ZedisMetrics {
                                     .tooltip(i18n_metrics(cx, "export_tooltip"))
                                     .on_click(cx.listener(|this, _, _window, cx| this.export_csv(cx))),
                             )
-                        })
-                        .child(h_flex().gap_1().children(MetricsRange::ALL.into_iter().map(|range| {
-                            let selected = self.range == range;
-                            Button::new(range.button_id())
-                                .small()
-                                .ghost()
-                                .selected(selected)
-                                .label(i18n_metrics(cx, range.label_key()))
-                                .on_click(cx.listener(move |this, _, _window, cx| this.set_range(range, cx)))
-                        }))),
+                        }),
                 )
             });
+
+        let subbar = (active_tab == MetricsTab::Overview).then(|| {
+            panel_subbar().child(
+                ButtonGroup::new("metrics-range")
+                    .compact()
+                    .small()
+                    .outline()
+                    .children(MetricsRange::ALL.into_iter().map(|range| {
+                        Button::new(range.button_id())
+                            .label(i18n_metrics(cx, range.label_key()))
+                            .selected(self.range == range)
+                    }))
+                    .on_click(cx.listener(|this, clicks: &Vec<usize>, _window, cx| {
+                        if let Some(&range) = clicks.first().and_then(|ix| MetricsRange::ALL.get(*ix)) {
+                            this.set_range(range, cx);
+                        }
+                    })),
+            )
+        });
 
         let body: gpui::AnyElement = match active_tab {
             MetricsTab::Overview => {
@@ -1181,6 +1191,7 @@ impl Render for ZedisMetrics {
         v_flex()
             .size_full()
             .child(header)
+            .children(subbar)
             .child(v_flex().flex_1().min_h_0().w_full().child(body))
             .into_any_element()
     }

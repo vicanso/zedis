@@ -24,6 +24,7 @@ use gpui_kit::component::{ActiveTheme, StyledExt, h_flex};
 pub struct ZedisPanelHeader {
     id: Option<ElementId>,
     scroll_x: bool,
+    subbar: bool,
     style: StyleRefinement,
     children: Vec<AnyElement>,
 }
@@ -31,6 +32,14 @@ pub struct ZedisPanelHeader {
 /// Construct a new shared panel header bar.
 pub fn panel_header() -> ZedisPanelHeader {
     ZedisPanelHeader::default()
+}
+
+/// Construct a compact secondary filter/toolbar sub-bar on the same `px_3` spine.
+pub fn panel_subbar() -> ZedisPanelHeader {
+    ZedisPanelHeader {
+        subbar: true,
+        ..Default::default()
+    }
 }
 
 impl ZedisPanelHeader {
@@ -62,20 +71,32 @@ impl ParentElement for ZedisPanelHeader {
 
 impl RenderOnce for ZedisPanelHeader {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let base = h_flex()
-            .w_full()
-            .flex_none()
-            .min_h_10()
-            .px_3()
-            .py_1p5()
-            .gap_x_4()
-            .gap_y_2()
-            .items_center()
-            .flex_wrap()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .refine_style(&self.style)
-            .children(self.children);
+        let base = if self.subbar {
+            h_flex()
+                .w_full()
+                .flex_none()
+                .px_3()
+                .py_1p5()
+                .gap_x_2()
+                .gap_y_1p5()
+                .items_center()
+                .flex_wrap()
+        } else {
+            h_flex()
+                .w_full()
+                .flex_none()
+                .min_h_10()
+                .px_3()
+                .py_1p5()
+                .gap_x_4()
+                .gap_y_2()
+                .items_center()
+                .flex_wrap()
+        }
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .refine_style(&self.style)
+        .children(self.children);
 
         match (self.id, self.scroll_x) {
             (Some(id), true) => base.id(id).overflow_x_scroll().into_any_element(),

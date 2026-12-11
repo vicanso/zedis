@@ -33,7 +33,7 @@ use crate::states::{
 };
 use crate::views::{KillFilterSupport, ZedisClientKillFilterDialog, ZedisClientPauseDialog, unavailable_chip};
 use aggregate::build_agg_table;
-use gpui::{App, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui::{App, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px, rems};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IndexPath, Selectable, Sizable, StyledExt, WindowExt,
@@ -57,13 +57,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use table::*;
 use tracing::error;
-use zedis_ui::{ZedisDialog, ZedisTextTable, fitted_table, panel_header};
+use zedis_ui::{ZedisDialog, ZedisTextTable, fitted_table, panel_header, panel_subbar};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
-const KEYWORD_INPUT_WIDTH: f32 = 200.0;
+const KEYWORD_INPUT_WIDTH_REMS: f32 = 12.5;
 /// Wide enough for the longest localized client-type label.
-const FLAG_SELECT_WIDTH: f32 = 120.0;
+const FLAG_SELECT_WIDTH_REMS: f32 = 7.5;
 
 pub struct ZedisClientsManager {
     server_state: Entity<ZedisServerState>,
@@ -746,7 +746,11 @@ impl gpui::Render for ZedisClientsManager {
                                     }),
                             )
                             .child(Icon::new(IconName::AudioWaveform))
-                            .child(Label::new(i18n_clients_manager(cx, "title")).text_color(cx.theme().foreground))
+                            .child(
+                                Label::new(i18n_clients_manager(cx, "title"))
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground),
+                            )
                             .child(
                                 Label::new(count_label)
                                     .text_color(cx.theme().muted_foreground)
@@ -774,32 +778,6 @@ impl gpui::Render for ZedisClientsManager {
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(
-                                Input::new(&self.keyword_state)
-                                    .w(px(KEYWORD_INPUT_WIDTH))
-                                    .cleanable(true)
-                                    .small(),
-                            )
-                            .when(is_all_mode, |this| {
-                                this.child(
-                                    div()
-                                        .w(px(FLAG_SELECT_WIDTH))
-                                        .flex_none()
-                                        .child(Select::new(&self.flag_state).small()),
-                                )
-                                .child(Input::new(&self.idle_state).w(px(80.)).cleanable(true).small())
-                                .child(Input::new(&self.age_state).w(px(80.)).cleanable(true).small())
-                            })
-                            .child(
-                                Button::new("filter-clients")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::Search)
-                                    .tooltip(i18n_common(cx, "search"))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.handle_filter(cx);
-                                    })),
-                            )
                             .when_some(
                                 self.server_state.read(cx).blocked_by(Capability::KillClient),
                                 |this, (command, status)| this.child(unavailable_chip(cx, command, status)),
@@ -808,7 +786,7 @@ impl gpui::Render for ZedisClientsManager {
                                 this.when(is_all_mode, |this| {
                                     this.child(
                                         Button::new("batch-kill-clients")
-                                            .outline()
+                                            .danger()
                                             .small()
                                             .icon(Icon::new(IconName::FileXCorner))
                                             .tooltip(i18n_clients_manager(cx, "batch_kill_tooltip"))
@@ -820,7 +798,7 @@ impl gpui::Render for ZedisClientsManager {
                                 })
                                 .child(
                                     Button::new("unpause-clients")
-                                        .outline()
+                                        .ghost()
                                         .small()
                                         .icon(IconName::Play)
                                         .tooltip(i18n_clients_manager(cx, "unpause_tooltip"))
@@ -851,7 +829,7 @@ impl gpui::Render for ZedisClientsManager {
                             })
                             .child(
                                 Button::new("refresh-clients")
-                                    .outline()
+                                    .ghost()
                                     .small()
                                     .icon(Icon::new(IconName::RotateCw))
                                     .tooltip(i18n_clients_manager(cx, "refresh_tooltip"))
@@ -859,6 +837,35 @@ impl gpui::Render for ZedisClientsManager {
                                         this.fetch_clients(cx);
                                     })),
                             ),
+                    ),
+            )
+            .child(
+                panel_subbar()
+                    .child(
+                        Input::new(&self.keyword_state)
+                            .w(rems(KEYWORD_INPUT_WIDTH_REMS))
+                            .cleanable(true)
+                            .small(),
+                    )
+                    .when(is_all_mode, |this| {
+                        this.child(
+                            div()
+                                .w(rems(FLAG_SELECT_WIDTH_REMS))
+                                .flex_none()
+                                .child(Select::new(&self.flag_state).small()),
+                        )
+                        .child(Input::new(&self.idle_state).w(rems(5.0)).cleanable(true).small())
+                        .child(Input::new(&self.age_state).w(rems(5.0)).cleanable(true).small())
+                    })
+                    .child(
+                        Button::new("filter-clients")
+                            .outline()
+                            .small()
+                            .icon(IconName::Search)
+                            .tooltip(i18n_common(cx, "search"))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.handle_filter(cx);
+                            })),
                     ),
             )
             .child(
@@ -1059,6 +1066,8 @@ mod tests {
         cx.run_until_parked();
         cx.update_window(handle.into(), |root, window, cx| {
             window.render_frame(cx);
+            assert!(window.try_find("clients-view-by-ip").is_some());
+            assert!(window.try_find("filter-clients").is_some());
             window.click("clients-view-by-ip", cx);
             let _ = root;
         })

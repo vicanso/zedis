@@ -441,7 +441,7 @@ impl ZedisLuaScriptLibrary {
                                     })
                                     .child(
                                         Button::new(("lua-run-btn", card_hash))
-                                            .primary()
+                                            .outline()
                                             .small()
                                             .icon(IconName::SquareTerminal)
                                             .label(i18n_lua_scripts(cx, "run"))

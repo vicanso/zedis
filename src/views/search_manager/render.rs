@@ -63,7 +63,7 @@ impl ZedisSearchManager {
                                     }),
                             )
                             .child(Icon::new(IconName::Search))
-                            .child(Label::new(title).text_color(cx.theme().foreground))
+                            .child(Label::new(title).font_semibold().text_color(cx.theme().foreground))
                             .child(Label::new(index_count_label).text_color(muted).text_sm()),
                     )
                     .child(
@@ -112,40 +112,11 @@ impl ZedisSearchManager {
                             })
                             .child(
                                 Button::new("search-refresh")
-                                    .outline()
+                                    .ghost()
                                     .small()
                                     .icon(Icon::new(IconName::RotateCw))
                                     .tooltip(i18n_search(cx, "refresh_tooltip"))
                                     .on_click(cx.listener(|this, _, _w, cx| this.refresh_indexes(cx))),
-                            )
-                            .child(
-                                // FT.EXPLAIN — the plan is valid in both modes (an
-                                // aggregation's query half is still a search query).
-                                Button::new("search-explain")
-                                    .outline()
-                                    .small()
-                                    .label(i18n_search(cx, "explain_btn"))
-                                    .tooltip(i18n_search(cx, "explain_tooltip"))
-                                    .disabled(self.running_query || self.selected_index.is_none())
-                                    .on_click(cx.listener(|this, _, _w, cx| this.run_plan(false, cx))),
-                            )
-                            .child(
-                                Button::new("search-profile")
-                                    .outline()
-                                    .small()
-                                    .label(i18n_search(cx, "profile_btn"))
-                                    .tooltip(i18n_search(cx, "profile_tooltip"))
-                                    .disabled(self.running_query || self.selected_index.is_none())
-                                    .on_click(cx.listener(|this, _, _w, cx| this.run_plan(true, cx))),
-                            )
-                            .child(
-                                Button::new("search-run")
-                                    .small()
-                                    .primary()
-                                    .icon(IconName::Search)
-                                    .label(i18n_search(cx, "run"))
-                                    .disabled(self.running_query || self.selected_index.is_none())
-                                    .on_click(cx.listener(|this, _, w, cx| this.run(w, cx))),
                             ),
                     ),
             )
@@ -583,48 +554,77 @@ impl ZedisSearchManager {
         }
         let params_editor = self.render_params_editor(cx);
         let muted = cx.theme().muted_foreground;
-        let mode_search_selected = self.mode == SearchMode::Search;
-        let mode_aggregate_selected = self.mode == SearchMode::Aggregate;
+        let modes = [SearchMode::Search, SearchMode::Aggregate];
+        let exec_disabled = self.running_query || self.selected_index.is_none();
         h_flex()
             .w_full()
             .gap_2()
-            .px_2()
+            .px_3()
             .py_2()
             .border_b_1()
             .border_color(cx.theme().border)
-            .items_center()
+            .items_start()
             .child(
-                // Mode toggle: two buttons acting as a radio.
-                h_flex()
-                    .gap_1()
-                    .child(
-                        Button::new("search-mode-search")
-                            .small()
-                            .outline()
-                            .selected(mode_search_selected)
-                            .label(i18n_search(cx, "mode_search"))
-                            .on_click(cx.listener(|this, _, _w, cx| {
-                                this.mode = SearchMode::Search;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("search-mode-aggregate")
-                            .small()
-                            .outline()
-                            .selected(mode_aggregate_selected)
-                            .label(i18n_search(cx, "mode_aggregate"))
-                            .on_click(cx.listener(|this, _, _w, cx| {
-                                this.mode = SearchMode::Aggregate;
-                                cx.notify();
-                            })),
-                    ),
+                ButtonGroup::new("search-mode-switch")
+                    .compact()
+                    .small()
+                    .outline()
+                    .children(modes.into_iter().map(|mode| {
+                        let (id, key) = match mode {
+                            SearchMode::Search => ("search-mode-search", "mode_search"),
+                            SearchMode::Aggregate => ("search-mode-aggregate", "mode_aggregate"),
+                        };
+                        Button::new(id).label(i18n_search(cx, key)).selected(self.mode == mode)
+                    }))
+                    .on_click(cx.listener(|this, clicks: &Vec<usize>, _w, cx| {
+                        if let Some(&mode) = clicks
+                            .first()
+                            .and_then(|ix| [SearchMode::Search, SearchMode::Aggregate].get(*ix))
+                        {
+                            this.mode = mode;
+                            cx.notify();
+                        }
+                    })),
             )
             .child(
                 v_flex()
                     .flex_1()
+                    .min_w_0()
                     .gap_1()
-                    .child(Input::new(&self.query_input).small())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.query_input).small()))
+                            .child(
+                                Button::new("search-explain")
+                                    .outline()
+                                    .small()
+                                    .label(i18n_search(cx, "explain_btn"))
+                                    .tooltip(i18n_search(cx, "explain_tooltip"))
+                                    .disabled(exec_disabled)
+                                    .on_click(cx.listener(|this, _, _w, cx| this.run_plan(false, cx))),
+                            )
+                            .child(
+                                Button::new("search-profile")
+                                    .outline()
+                                    .small()
+                                    .label(i18n_search(cx, "profile_btn"))
+                                    .tooltip(i18n_search(cx, "profile_tooltip"))
+                                    .disabled(exec_disabled)
+                                    .on_click(cx.listener(|this, _, _w, cx| this.run_plan(true, cx))),
+                            )
+                            .child(
+                                Button::new("search-run")
+                                    .small()
+                                    .primary()
+                                    .icon(IconName::Search)
+                                    .label(i18n_search(cx, "run"))
+                                    .disabled(exec_disabled)
+                                    .on_click(cx.listener(|this, _, w, cx| this.run(w, cx))),
+                            ),
+                    )
                     .when(!hint_chips.is_empty(), |this| {
                         this.child(
                             h_flex()

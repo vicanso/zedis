@@ -38,13 +38,12 @@ use crate::views::{ServerReport, export_to_file, open_server_report_dialog};
 use ahash::AHashMap;
 use gpui::{AnyElement, Edges, Entity, SharedString, Subscription, Task, WeakEntity, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
     ActiveTheme, Icon, Selectable, Sizable, StyledExt, WindowExt,
-    button::Button,
+    button::{Button, ButtonGroup, ButtonVariants},
     h_flex,
     label::Label,
     menu::DropdownMenu,
@@ -59,8 +58,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use zedis_core::tally::totals_by_command;
 use zedis_ui::{
-    CellAction, CellActionProvider, CellRenderer, TextColumn, ZedisDialog, ZedisDivider, ZedisTextTable, fitted_table,
-    panel_header,
+    CellAction, CellActionProvider, CellRenderer, TextColumn, ZedisDialog, ZedisTextTable, fitted_table, panel_header,
+    panel_subbar,
 };
 
 // One file per tab / subsystem that has a life of its own.
@@ -81,6 +80,12 @@ enum PerformanceTab {
     TopCommands,
     Latency,
 }
+
+const PERFORMANCE_TABS: [PerformanceTab; 3] = [
+    PerformanceTab::SlowLog,
+    PerformanceTab::TopCommands,
+    PerformanceTab::Latency,
+];
 
 /// Width of the toolbar's keyword box — the args it searches are long, so give
 /// it room to hold a recognisable fragment of a key.
@@ -492,107 +497,45 @@ impl gpui::Render for ZedisSlowlogEditor {
                                     }),
                             )
                             .child(Icon::new(IconName::Snail))
-                            .child(Label::new(i18n_slowlog_editor(cx, "panel_title")).text_color(cx.theme().foreground))
+                            .child(
+                                Label::new(i18n_slowlog_editor(cx, "panel_title"))
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground),
+                            )
                             // Tab switcher: SlowLog ↔ Top Commands ↔ Latency.
                             .child(
-                                h_flex()
-                                    .gap_1()
-                                    .child({
-                                        let active = self.current_tab == PerformanceTab::SlowLog;
-                                        Button::new("perf-tab-slowlog")
-                                            .outline()
-                                            .xsmall()
-                                            .selected(active)
-                                            .label(i18n_slowlog_editor(cx, "tab_slowlog"))
-                                            .on_click(cx.listener(|this, _, _w, cx| {
-                                                this.set_tab(PerformanceTab::SlowLog, cx);
-                                                cx.notify();
-                                            }))
-                                    })
-                                    .child({
-                                        let active = self.current_tab == PerformanceTab::TopCommands;
-                                        Button::new("perf-tab-top-commands")
-                                            .outline()
-                                            .xsmall()
-                                            .selected(active)
-                                            .label(i18n_slowlog_editor(cx, "tab_top_commands"))
-                                            .on_click(cx.listener(|this, _, _w, cx| {
-                                                this.set_tab(PerformanceTab::TopCommands, cx);
-                                                cx.notify();
-                                            }))
-                                    })
-                                    .child({
-                                        let active = self.current_tab == PerformanceTab::Latency;
-                                        Button::new("perf-tab-latency")
-                                            .outline()
-                                            .xsmall()
-                                            .selected(active)
-                                            .label(i18n_slowlog_editor(cx, "tab_latency"))
-                                            .on_click(cx.listener(|this, _, _w, cx| {
-                                                // `set_tab` handles the initial
-                                                // fetch + polling task — no need
-                                                // to fire `fetch_latency` here.
-                                                this.set_tab(PerformanceTab::Latency, cx);
-                                                cx.notify();
-                                            }))
-                                    }),
+                                ButtonGroup::new("perf-tabs")
+                                    .compact()
+                                    .small()
+                                    .outline()
+                                    .children(PERFORMANCE_TABS.into_iter().map(|tab| {
+                                        let (id, key) = match tab {
+                                            PerformanceTab::SlowLog => ("perf-tab-slowlog", "tab_slowlog"),
+                                            PerformanceTab::TopCommands => {
+                                                ("perf-tab-top-commands", "tab_top_commands")
+                                            }
+                                            PerformanceTab::Latency => ("perf-tab-latency", "tab_latency"),
+                                        };
+                                        Button::new(id)
+                                            .label(i18n_slowlog_editor(cx, key))
+                                            .selected(self.current_tab == tab)
+                                    }))
+                                    .on_click(cx.listener(|this, clicks: &Vec<usize>, _w, cx| {
+                                        if let Some(&tab) = clicks.first().and_then(|ix| PERFORMANCE_TABS.get(*ix)) {
+                                            this.set_tab(tab, cx);
+                                            cx.notify();
+                                        }
+                                    })),
                             )
                             .child(
                                 Label::new(count_label)
                                     .text_color(cx.theme().muted_foreground)
                                     .text_sm(),
-                            )
-                            .when(
-                                matches!(self.current_tab, PerformanceTab::SlowLog | PerformanceTab::TopCommands),
-                                |this| {
-                                    let state = self.server_state.read(cx);
-                                    let supports_monitor = state.supports_view(ServerView::Monitor);
-                                    let supports_hotkeys = state.supports_view(ServerView::Hotkeys);
-                                    if !supports_monitor && !supports_hotkeys {
-                                        return this;
-                                    }
-                                    this.child(
-                                        Label::new(i18n_common(cx, "see_also"))
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground),
-                                    )
-                                    .when(supports_monitor, |this| {
-                                        this.child(
-                                            Button::new("slowlog-goto-monitor")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(Icon::new(IconName::Activity))
-                                                .label(i18n_monitor(cx, "title"))
-                                                .on_click(|_, _w, cx| {
-                                                    cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                                                        store.update(cx, |state, cx| {
-                                                            state.go_to_view(ServerView::Monitor, cx);
-                                                        });
-                                                    });
-                                                }),
-                                        )
-                                    })
-                                    .when(supports_hotkeys, |this| {
-                                        this.child(
-                                            Button::new("slowlog-goto-hotkeys")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(Icon::new(IconName::Flame))
-                                                .label(i18n_hotkeys(cx, "title"))
-                                                .on_click(|_, _w, cx| {
-                                                    cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                                                        store.update(cx, |state, cx| {
-                                                            state.go_to_view(ServerView::Hotkeys, cx);
-                                                        });
-                                                    });
-                                                }),
-                                        )
-                                    })
-                                },
                             ),
                     )
-                    .child(div().flex_none().child(self.render_toolbar_actions(cx))),
+                    .child(div().flex_none().child(self.render_header_actions(cx))),
             )
+            .children(self.render_filter_subbar(cx))
             // Body — slowlog table or latency panel depending on active tab.
             .child(
                 div()

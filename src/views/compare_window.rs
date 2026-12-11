@@ -568,7 +568,7 @@ impl ZedisCompareWindow {
     fn copy_to_target_button(&self, copy_keys: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
         Some(
             Button::new("compare-copy-to-target")
-                .primary()
+                .when_else(copy_keys > 0, |b| b.primary(), |b| b.outline())
                 .disabled(copy_keys == 0)
                 .label(format!("{} ({copy_keys})", i18n_compare(cx, "copy_to_target")))
                 .tooltip(i18n_compare(cx, "copy_to_target_hint"))
@@ -613,6 +613,7 @@ impl Render for ZedisCompareWindow {
             ]
         });
         let copy_keys = self.target_keys().count();
+        let is_run_primary = self.report.is_none() || copy_keys == 0;
 
         let source_line: SharedString = i18n_compare(cx, "source_summary")
             .replace("{server}", &self.source_name)
@@ -685,7 +686,7 @@ impl Render for ZedisCompareWindow {
                     )
                     .child(
                         Button::new("compare-run")
-                            .primary()
+                            .when_else(is_run_primary, |b| b.primary(), |b| b.outline())
                             .small()
                             .disabled(!can_run)
                             .label(i18n_compare(cx, "run"))

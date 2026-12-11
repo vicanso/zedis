@@ -1198,9 +1198,9 @@ impl ZedisFunctionEditor {
                                     )
                                     .child(
                                         Button::new(("fn-run-btn", id_hash))
-                                            .primary()
+                                            .outline()
                                             .small()
-                                            .icon(IconName::Search)
+                                            .icon(IconName::Play)
                                             .label(i18n_functions(cx, "run"))
                                             .disabled(is_running)
                                             .on_click(cx.listener(move |this, _, window, cx| {

@@ -148,23 +148,26 @@ impl ZedisSlowlogEditor {
             return None;
         }
         let tooltip = i18n_slowlog_editor(cx, "log_kind_tooltip");
-        let mut group = h_flex().gap_1().items_center().mr_2();
-        for kind in CommandLogKind::ALL {
-            let label_key = match kind {
-                CommandLogKind::Slow => "log_kind_slow",
-                CommandLogKind::LargeRequest => "log_kind_large_request",
-                CommandLogKind::LargeReply => "log_kind_large_reply",
-            };
-            let button = Button::new(SharedString::from(format!("perf-log-kind-{}", kind.name())))
-                .xsmall()
-                .outline()
-                .selected(self.log_kind == kind)
-                .label(i18n_slowlog_editor(cx, label_key))
-                .tooltip(tooltip.clone());
-            group = group.child(button.on_click(cx.listener(move |this, _, window, cx| {
-                this.set_log_kind(kind, window, cx);
-            })));
-        }
+        let group = ButtonGroup::new("perf-log-kind")
+            .compact()
+            .small()
+            .outline()
+            .children(CommandLogKind::ALL.into_iter().map(|kind| {
+                let label_key = match kind {
+                    CommandLogKind::Slow => "log_kind_slow",
+                    CommandLogKind::LargeRequest => "log_kind_large_request",
+                    CommandLogKind::LargeReply => "log_kind_large_reply",
+                };
+                Button::new(SharedString::from(format!("perf-log-kind-{}", kind.name())))
+                    .label(i18n_slowlog_editor(cx, label_key))
+                    .tooltip(tooltip.clone())
+                    .selected(self.log_kind == kind)
+            }))
+            .on_click(cx.listener(|this, clicks: &Vec<usize>, window, cx| {
+                if let Some(&kind) = clicks.first().and_then(|ix| CommandLogKind::ALL.get(*ix)) {
+                    this.set_log_kind(kind, window, cx);
+                }
+            }));
         Some(group.into_any_element())
     }
 }

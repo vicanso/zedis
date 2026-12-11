@@ -268,84 +268,21 @@ impl ZedisSlowlogEditor {
         export_to_file(cx, server_state, bytes, suggested, success, error);
     }
 
-    /// Tab-aware right-side toolbar. SlowLog tab keeps the existing
-    /// min-duration / command-filter chips; Latency tab swaps in
-    /// Refresh + Reset actions.
-    pub(super) fn render_toolbar_actions(&self, cx: &mut gpui::Context<Self>) -> impl IntoElement {
-        // Commands, as a checkable dropdown rather than a chip per command: a busy
-        // server logs dozens of distinct commands, and one chip each ran the
-        // toolbar off the edge. A dropdown is a fixed-width control however long
-        // the list gets — and, unlike a plain single-select, it keeps the
-        // multi-select the chips had ("show me HGETALL *and* SMEMBERS").
-        let selected_count = self.selected_commands.len();
-        let commands = self.available_commands.clone();
-        let selected = self.selected_commands.clone();
-        let command_label: SharedString = if selected_count == 0 {
-            i18n_slowlog_editor(cx, "command_filter")
-        } else {
-            format!("{} ({selected_count})", i18n_slowlog_editor(cx, "command_filter")).into()
-        };
-
-        let unit_label = if self.log_kind.is_slow() { "ms" } else { "KB" };
+    /// Tab-aware header actions (Export, Refresh, Reset).
+    pub(super) fn render_header_actions(&self, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let log_kind_switch = self.render_log_kind_switch(cx);
 
         match self.current_tab {
-            PerformanceTab::SlowLog => ZedisDivider::new()
-                .when_some(log_kind_switch, |this, switch| this.child(switch))
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        // Keyword leads: it is the widest control and the one
-                        // reached for first. The duration threshold is a secondary,
-                        // narrow refinement, so it follows.
-                        .child(
-                            Input::new(&self.keyword_state)
-                                .xsmall()
-                                .cleanable(true)
-                                .w(px(KEYWORD_INPUT_WIDTH))
-                                .mr_2(),
-                        )
-                        .child(
-                            Label::new(i18n_slowlog_editor(cx, "min_duration"))
-                                .text_color(cx.theme().muted_foreground)
-                                .text_sm(),
-                        )
-                        .child(Input::new(&self.duration_input_state).xsmall().w(px(60.)))
-                        .child(Label::new(unit_label).text_color(cx.theme().muted_foreground).text_sm()),
-                )
-                .when(!commands.is_empty(), |this| {
-                    this.child(
-                        Button::new("slowlog-command-filter")
-                            .outline()
-                            .small()
-                            .label(command_label.clone())
-                            .dropdown_menu(move |mut menu, _window, _cx| {
-                                menu = menu.menu_element_with_check(
-                                    selected.is_empty(),
-                                    Box::new(SlowlogAction::ClearCommands),
-                                    move |_, cx| Label::new(i18n_slowlog_editor(cx, "all_commands")),
-                                );
-                                menu = menu.separator();
-                                for (i, cmd) in commands.iter().enumerate() {
-                                    let cmd = cmd.clone();
-                                    menu = menu.menu_element_with_check(
-                                        selected.contains(&cmd),
-                                        Box::new(SlowlogAction::ToggleCommand(i as u32)),
-                                        move |_, _cx| Label::new(cmd.clone()),
-                                    );
-                                }
-                                menu
-                            }),
-                    )
-                })
+            PerformanceTab::SlowLog => h_flex()
+                .gap_2()
+                .items_center()
                 // Export the currently-filtered rows (CSV / JSON). Only
                 // shown when there is at least one row to export, and a
                 // file to export it to.
                 .when(saves_files() && self.row_count > 0, |this| {
                     this.child(
                         Button::new("slowlog-export")
-                            .outline()
+                            .ghost()
                             .small()
                             .icon(Icon::new(IconName::Download))
                             .label(i18n_common(cx, "export"))
@@ -360,7 +297,7 @@ impl ZedisSlowlogEditor {
                 .when(!self.log_kind.is_slow(), |this| {
                     this.child(
                         Button::new("commandlog-refresh")
-                            .outline()
+                            .ghost()
                             .small()
                             .icon(Icon::new(IconName::RotateCw))
                             .tooltip(i18n_slowlog_editor(cx, "commandlog_refresh_tooltip"))
@@ -381,7 +318,7 @@ impl ZedisSlowlogEditor {
                 .items_center()
                 .child(
                     Button::new("latency-refresh")
-                        .outline()
+                        .ghost()
                         .small()
                         .icon(Icon::new(IconName::RotateCw))
                         .tooltip(i18n_slowlog_editor(cx, "latency_refresh_tooltip"))
@@ -397,6 +334,140 @@ impl ZedisSlowlogEditor {
                         .on_click(cx.listener(|this, _, _w, cx| this.reset_latency(cx))),
                 )
                 .into_any_element(),
+        }
+    }
+
+    /// Compact Tier-2 filter sub-bar for SlowLog (filters + see-also) and
+    /// Top Commands (see-also shortcuts when available).
+    pub(super) fn render_filter_subbar(&self, cx: &mut gpui::Context<Self>) -> Option<AnyElement> {
+        let see_also = {
+            let state = self.server_state.read(cx);
+            let supports_monitor = state.supports_view(ServerView::Monitor);
+            let supports_hotkeys = state.supports_view(ServerView::Hotkeys);
+            if supports_monitor || supports_hotkeys {
+                Some(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Label::new(i18n_common(cx, "see_also"))
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .when(supports_monitor, |this| {
+                            this.child(
+                                Button::new("slowlog-goto-monitor")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(IconName::Activity))
+                                    .label(i18n_monitor(cx, "title"))
+                                    .on_click(|_, _w, cx| {
+                                        cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
+                                            store.update(cx, |state, cx| {
+                                                state.go_to_view(ServerView::Monitor, cx);
+                                            });
+                                        });
+                                    }),
+                            )
+                        })
+                        .when(supports_hotkeys, |this| {
+                            this.child(
+                                Button::new("slowlog-goto-hotkeys")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(IconName::Flame))
+                                    .label(i18n_hotkeys(cx, "title"))
+                                    .on_click(|_, _w, cx| {
+                                        cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
+                                            store.update(cx, |state, cx| {
+                                                state.go_to_view(ServerView::Hotkeys, cx);
+                                            });
+                                        });
+                                    }),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            } else {
+                None
+            }
+        };
+
+        match self.current_tab {
+            PerformanceTab::SlowLog => {
+                // Commands, as a checkable dropdown rather than a chip per command: a busy
+                // server logs dozens of distinct commands, and one chip each ran the
+                // toolbar off the edge. A dropdown is a fixed-width control however long
+                // the list gets — and, unlike a plain single-select, it keeps the
+                // multi-select the chips had ("show me HGETALL *and* SMEMBERS").
+                let selected_count = self.selected_commands.len();
+                let commands = self.available_commands.clone();
+                let selected = self.selected_commands.clone();
+                let command_label: SharedString = if selected_count == 0 {
+                    i18n_slowlog_editor(cx, "command_filter")
+                } else {
+                    format!("{} ({selected_count})", i18n_slowlog_editor(cx, "command_filter")).into()
+                };
+                let unit_label = if self.log_kind.is_slow() { "ms" } else { "KB" };
+                let log_kind_switch = self.render_log_kind_switch(cx);
+
+                Some(
+                    panel_subbar()
+                        .when_some(log_kind_switch, |this, switch| this.child(switch))
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                // Keyword leads: it is the widest control and the one
+                                // reached for first. The duration threshold is a secondary,
+                                // narrow refinement, so it follows.
+                                .child(
+                                    Input::new(&self.keyword_state)
+                                        .small()
+                                        .cleanable(true)
+                                        .w(px(KEYWORD_INPUT_WIDTH))
+                                        .mr_2(),
+                                )
+                                .child(
+                                    Label::new(i18n_slowlog_editor(cx, "min_duration"))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .text_sm(),
+                                )
+                                .child(Input::new(&self.duration_input_state).small().w(px(60.)))
+                                .child(Label::new(unit_label).text_color(cx.theme().muted_foreground).text_sm()),
+                        )
+                        .when(!commands.is_empty(), |this| {
+                            this.child(
+                                Button::new("slowlog-command-filter")
+                                    .outline()
+                                    .small()
+                                    .label(command_label.clone())
+                                    .dropdown_menu(move |mut menu, _window, _cx| {
+                                        menu = menu.menu_element_with_check(
+                                            selected.is_empty(),
+                                            Box::new(SlowlogAction::ClearCommands),
+                                            move |_, cx| Label::new(i18n_slowlog_editor(cx, "all_commands")),
+                                        );
+                                        menu = menu.separator();
+                                        for (i, cmd) in commands.iter().enumerate() {
+                                            let cmd = cmd.clone();
+                                            menu = menu.menu_element_with_check(
+                                                selected.contains(&cmd),
+                                                Box::new(SlowlogAction::ToggleCommand(i as u32)),
+                                                move |_, _cx| Label::new(cmd.clone()),
+                                            );
+                                        }
+                                        menu
+                                    }),
+                            )
+                        })
+                        .child(div().flex_1())
+                        .when_some(see_also, |this, links| this.child(links))
+                        .into_any_element(),
+                )
+            }
+            PerformanceTab::TopCommands => see_also.map(|links| panel_subbar().child(links).into_any_element()),
+            PerformanceTab::Latency => None,
         }
     }
 

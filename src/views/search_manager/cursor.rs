@@ -207,7 +207,7 @@ impl ZedisSearchManager {
                     .when(cursor_id.is_some(), |this| {
                         this.child(
                             Button::new("aggregate-cursor-next")
-                                .primary()
+                                .outline()
                                 .xsmall()
                                 .label(i18n_search(cx, "cursor_next"))
                                 .disabled(self.running_query)

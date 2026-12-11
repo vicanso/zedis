@@ -89,7 +89,7 @@ impl ZedisMigrationWindow {
                             .child(
                                 Button::new(("migration-resume-job", ix))
                                     .xsmall()
-                                    .primary()
+                                    .outline()
                                     .label(i18n_migration(cx, "resume"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.resume_checkpoint(ix, window, cx);

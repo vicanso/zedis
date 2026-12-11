@@ -29,10 +29,10 @@ use crate::{
     },
     views::{CopyDialogPurpose, ZedisCopyKeyDialog, config_doc::load_config_docs, confirm_dangerous_command},
 };
-use gpui::{App, Entity, FocusHandle, Hsla, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui::{App, Entity, FocusHandle, Hsla, SharedString, Subscription, Task, Window, div, prelude::*, px, rems};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Icon, Sizable, WindowExt,
+    ActiveTheme, Icon, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     diff::{Diff, DiffFile, DiffHunkSeparator, DiffInlineUnit, DiffMode, DiffState},

@@ -143,8 +143,8 @@ impl Render for ZedisConfigEditor {
                     )
                     .child(
                         Label::new(i18n_config_editor(cx, "title"))
-                            .text_sm()
-                            .font_family(font_family.clone()),
+                            .font_semibold()
+                            .text_color(cx.theme().foreground),
                     )
                     // Inline loading indicator in the header — more noticeable
                     // than a centered body spinner while `CONFIG GET *` is slow
@@ -235,7 +235,7 @@ impl Render for ZedisConfigEditor {
                                 .on_click(cx.listener(|this, _, _, cx| this.close_diff(cx))),
                         )
                     })
-                    .child(div().w(px(200.0)).child(Input::new(&self.filter_state).small())),
+                    .child(div().w(rems(12.5)).child(Input::new(&self.filter_state).small())),
             )
             .child(if let Some(diff) = &self.diff {
                 let theme = cx.theme();

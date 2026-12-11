@@ -634,6 +634,10 @@ impl ZedisKeyspaceNotifications {
         let visible = self.row_count;
         let total = self.total_count;
 
+        let config_banner_has_primary = self.flags_error.is_none()
+            && self.notify_flags.is_empty()
+            && self.server_state.read(cx).can(Capability::ConfigWrite);
+
         let action_btn = if subscribed {
             Button::new("ksn-stop")
                 .outline()
@@ -643,7 +647,7 @@ impl ZedisKeyspaceNotifications {
                 .on_click(cx.listener(|this, _, _w, cx| this.stop_subscribe(cx)))
         } else {
             Button::new("ksn-subscribe")
-                .primary()
+                .when_else(config_banner_has_primary, |b| b.outline(), |b| b.primary())
                 .small()
                 .loading(subscribing)
                 .disabled(subscribing)
