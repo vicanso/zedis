@@ -33,7 +33,7 @@ use crate::{
 use gpui::{App, Entity, SharedString, Window, prelude::*};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Selectable,
+    Selectable, Sizable,
     button::{Button, ButtonVariants},
 };
 use std::time::Duration;
@@ -412,6 +412,7 @@ impl ZedisHashEditor {
                 let mut buttons = vec![
                     Button::new("hash-sample-btn")
                         .ghost()
+                        .small()
                         .icon(IconName::SwatchBook)
                         .tooltip(i18n_hash_editor(cx, "sample_fields_tooltip"))
                         .on_click(move |_, window, cx| {
@@ -424,6 +425,7 @@ impl ZedisHashEditor {
                     buttons.push(
                         Button::new("hash-expiring-filter-btn")
                             .ghost()
+                            .small()
                             .selected(active)
                             .icon(IconName::Clock3)
                             .tooltip(i18n_hash_editor(cx, "expiring_filter_tooltip"))

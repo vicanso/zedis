@@ -19,12 +19,13 @@ use crate::helpers::{
 #[cfg(not(target_family = "wasm"))]
 use crate::states::MAX_INLINE_VALUE_SIZE;
 use crate::states::{
-    DataFormat, JsonView, RedisBytesValue, ServerEvent, ViewMode, ZedisGlobalStore, ZedisServerState, i18n_editor,
+    DataFormat, JsonView, RedisBytesValue, SOFT_WRAP_MAX_BYTES, ServerEvent, ViewMode, ZedisGlobalStore,
+    ZedisServerState, get_session_option, i18n_common, i18n_editor, i18n_status_bar, save_session_option,
     soft_wrap_fits,
 };
 use crate::views::placeholders::Placeholders;
 use bytes::Bytes;
-use gpui::{AnyElement, App, Entity, Image, ObjectFit, SharedString, Subscription, Window, img, px};
+use gpui::{AnyElement, App, Entity, Image, ObjectFit, SharedString, Subscription, Window, img, px, rems};
 use gpui::{div, prelude::*};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
@@ -33,6 +34,7 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::label::Label;
 use gpui_kit::component::list::ListState;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Disableable, Selectable, Sizable, h_flex, v_flex};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -156,6 +158,11 @@ pub struct ZedisBytesEditor {
     /// `value_bytes_for_save`).
     is_hex_text: bool,
 
+    /// Formatted data format badge (e.g. `json`, `bytes(png)`) for the value sub-bar.
+    data_format: Option<SharedString>,
+    /// Active viewer mode (`Auto` / `Plain` / `Hex`) mirrored from the loaded bytes value.
+    view_mode: ViewMode,
+
     /// The Hex format is asked for. It opens on the read-only dump —
     /// offset, bytes, ASCII — and the bytes are edited as hex text only
     /// after asking to (`hex_editing`, #215).
@@ -165,6 +172,8 @@ pub struct ZedisBytesEditor {
     /// Whether the value may be edited as hex at all: not on a read-only
     /// connection, a module type's DUMP or a preview of a large string.
     hex_editable: bool,
+    /// Reason `hex_editable` is false, surfaced as the Hex Edit button's tooltip.
+    hex_disabled_reason: Option<SharedString>,
 
     /// The tree that stands in for the text of a JSON value in
     /// `json_tree_mode`.
@@ -291,10 +300,12 @@ impl ZedisBytesEditor {
                     this.hex_editing = false;
                     this.update_editor_data(cx);
                     this.should_update_editor = true;
+                    cx.notify();
                 }
                 ServerEvent::ValueUpdated => {
                     this.leave_hex_editing_once_saved(cx);
                     this.update_editor_data(cx);
+                    cx.notify();
                 }
                 ServerEvent::KeySelected(_) => {
                     // A key opens in the view Settings names, not in the
@@ -316,6 +327,7 @@ impl ZedisBytesEditor {
                 ServerEvent::SoftWrapToggled(soft_wrap) => {
                     this.soft_wrap_changed = true;
                     this.soft_wrap = *soft_wrap;
+                    cx.notify();
                 }
                 _ => {}
             },
@@ -483,9 +495,12 @@ impl ZedisBytesEditor {
             json_tree_stale: true,
             suppress_editor_change: false,
             is_hex_text: false,
+            data_format: None,
+            view_mode: ViewMode::Auto,
             hex_mode: false,
             hex_editing: false,
             hex_editable: false,
+            hex_disabled_reason: None,
             _subscriptions: subscriptions,
         };
         this.update_editor_data(cx);
@@ -547,6 +562,13 @@ impl ZedisBytesEditor {
             .unwrap_or(false);
 
         if let Some(redis_bytes_value) = &redis_bytes_value {
+            let mut format = redis_bytes_value.format.as_str().to_string();
+            if let Some(mime) = &redis_bytes_value.mime {
+                format = format!("{format}({mime})");
+            }
+            self.data_format = Some(format.into());
+            self.view_mode = redis_bytes_value.view_mode.clone();
+
             // Hex mode is always editable — even for binary keys — because
             // we round-trip through hex text on save.
             // A module type's DUMP bytes are a read-only view: written back
@@ -559,6 +581,15 @@ impl ZedisBytesEditor {
             // the editor says so above it (`past_write_limit`).
             let unsendable = past_write_limit(redis_bytes_value.bytes.len());
             self.hex_editable = !(readonly || module_dump || preview || unsendable);
+            self.hex_disabled_reason = if readonly {
+                Some(i18n_common(cx, "disable_in_readonly"))
+            } else if unsendable {
+                Some(i18n_editor(cx, "read_only_past_write_limit_title"))
+            } else if module_dump || preview {
+                Some(i18n_editor(cx, "value_readonly"))
+            } else {
+                None
+            };
             // The Hex format shows its dump, read-only, until asked to edit.
             let hex_dump = hex_mode && !self.hex_editing && !redis_bytes_value.bytes.is_empty();
             self.readonly = readonly
@@ -574,6 +605,11 @@ impl ZedisBytesEditor {
                 format_byte_editor_data(redis_bytes_value, display_offset, cx)
             };
         } else {
+            self.data_format = None;
+            self.view_mode = ViewMode::Auto;
+            self.hex_editable = false;
+            self.hex_disabled_reason = None;
+            self.readonly = readonly;
             self.data = ByteEditorData::Text(SharedString::default());
         }
 
@@ -696,6 +732,33 @@ impl ZedisBytesEditor {
         // The text is the bytes as they are now, not as editing last left it.
         self.should_update_editor = true;
         cx.notify();
+    }
+
+    /// Switch the bytes viewer mode (`Auto` / `Plain` / `Hex`).
+    fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        if self.view_mode == mode {
+            return;
+        }
+        let name: SharedString = mode.as_str().into();
+        self.server_state.update(cx, |state, cx| {
+            state.update_bytes_value_view_mode(name, cx);
+        });
+    }
+
+    /// Toggle soft wrap on the value editor and remember it for the server.
+    fn toggle_soft_wrap(&mut self, cx: &mut Context<Self>) {
+        let soft_wrap = !self.soft_wrap;
+        self.soft_wrap = soft_wrap;
+        self.soft_wrap_changed = true;
+        let server_id = self.server_state.read(cx).server_id().to_string();
+        self.server_state.update(cx, |state, cx| {
+            state.set_soft_wrap(soft_wrap, cx);
+        });
+        cx.notify();
+        if let Ok(mut option) = get_session_option(server_id.as_str()) {
+            option.soft_wrap = Some(soft_wrap);
+            save_session_option(server_id.as_str(), option, cx);
+        }
     }
 
     /// Back to the dump once the bytes being edited are the stored ones: a
@@ -937,12 +1000,15 @@ impl Render for ZedisBytesEditor {
             self.soft_wrap_changed = false;
         }
         let value = self.render_value(window, cx);
-        if !self.hex_mode {
-            return value;
-        }
         v_flex()
             .size_full()
-            .child(self.render_hex_switch(cx))
+            .child(self.render_value_bar(cx))
+            .when(self.is_json_value && !self.hex_mode && self.jsonpath_open, |this| {
+                this.child(self.render_jsonpath_bar(cx))
+                    .when_some(self.jsonpath_result.clone(), |this, outcome| {
+                        this.child(self.render_jsonpath_result(outcome, cx))
+                    })
+            })
             .child(v_flex().flex_1().min_h_0().w_full().child(value))
             .into_any_element()
     }
@@ -1020,41 +1086,20 @@ impl ZedisBytesEditor {
                         .w_full()
                         .font_family(get_mono_font_family())
                 };
-                if !self.is_json_value {
+                if !self.is_json_value || !self.json_tree_mode {
                     return build_editor(self, window, cx).h_full().into_any_element();
                 }
-                let body = if self.json_tree_mode {
-                    if !self.value_modified && self.should_update_editor {
-                        self.clear_hidden_editor(window, cx);
-                    }
-                    if self.json_tree_stale {
-                        self.sync_json_tree(cx);
-                    }
-                    v_flex()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .child(self.json_tree.clone())
-                        .into_any_element()
-                } else {
-                    build_editor(self, window, cx).into_any_element()
-                };
+                if !self.value_modified && self.should_update_editor {
+                    self.clear_hidden_editor(window, cx);
+                }
+                if self.json_tree_stale {
+                    self.sync_json_tree(cx);
+                }
                 v_flex()
-                    .size_full()
-                    // Collapsed by default: a slim toggle row instead of the
-                    // full query bar, returning the vertical space to the
-                    // value. Expanding shows the bar (and any prior result).
-                    .child(if self.jsonpath_open {
-                        self.render_jsonpath_bar(cx).into_any_element()
-                    } else {
-                        self.render_jsonpath_toggle(cx).into_any_element()
-                    })
-                    .when(self.jsonpath_open, |this| {
-                        this.when_some(self.jsonpath_result.clone(), |this, outcome| {
-                            this.child(self.render_jsonpath_result(outcome, cx))
-                        })
-                    })
-                    .child(body)
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.json_tree.clone())
                     .into_any_element()
             }
         }
@@ -1433,6 +1478,62 @@ mod tests {
                 _ => panic!("expected text output in ViewMode::Plain"),
             };
             assert_eq!(utf8_text.as_ref(), "line one\nline two");
+        });
+    }
+
+    #[gpui::test]
+    fn unified_value_bar_offers_viewer_wrap_json_and_hex_controls(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| state.select_key("doc:json".into(), cx));
+        cx.run_until_parked();
+        server_state.update(cx, |state, cx| {
+            state.show_value_for_test(json_value(r#"{"a":1}"#));
+            cx.emit(ServerEvent::ValueLoaded);
+        });
+
+        let mut view = None;
+        let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+            let editor = cx.new(|cx| ZedisBytesEditor::new(server_state.clone(), window, cx));
+            view = Some(editor.clone());
+            Root::new(editor, window, cx)
+        });
+        let handle = handle.into();
+        let editor = view.expect("the window built the editor");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            for id in [
+                "bytes-editor-data-format",
+                "bytes-viewer-auto",
+                "bytes-viewer-plain",
+                "bytes-viewer-hex",
+                "bytes-soft-wrap",
+                "bytes-json-format",
+                "bytes-json-minify",
+                "jsonpath-expand",
+                "json-view-text",
+                "json-view-tree",
+            ] {
+                assert!(window.try_find(id).is_some(), "{id} must render on JSON key");
+            }
+        })
+        .expect("the window is open");
+
+        server_state.update(cx, |state, cx| {
+            state.toggle_readonly(cx);
+            state.show_value_for_test(hex_value(b"\x00\x01zedis"));
+            cx.emit(ServerEvent::ValueLoaded);
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("bytes-json-format").is_none());
+            assert!(window.try_find("bytes-soft-wrap").is_none());
+            assert_eq!(window.find("hex-view-edit").disabled(), Some(true));
+        })
+        .expect("the window is open");
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.hex_disabled_reason.is_some());
         });
     }
 }

@@ -418,7 +418,6 @@ impl Zedis {
                 let icon_color = if is_active { primary } else { muted.alpha(0.7) };
                 let title_color = if is_active { foreground } else { muted.alpha(0.85) };
                 let db_color = if is_active { muted } else { muted.alpha(0.65) };
-                let shortcut_color = if is_active { muted.alpha(0.8) } else { muted.alpha(0.5) };
                 let mut tip_parts = vec![title.to_string()];
                 if let Some(db) = &db_badge {
                     tip_parts.push(db.to_string());
@@ -524,13 +523,6 @@ impl Zedis {
                                         .whitespace_nowrap(),
                                 )
                             })
-                            .child(
-                                Label::new(shortcut)
-                                    .text_xs()
-                                    .font_family(mono.clone())
-                                    .text_color(shortcut_color)
-                                    .whitespace_nowrap(),
-                            )
                             .child(
                                 div()
                                     .flex_none()

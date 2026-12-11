@@ -24,12 +24,12 @@ use crate::{
         pacing, resolve_tag_chip, saves_files, with_hot_key,
     },
     states::{
-        ConnectionErrorKind, ConnectionHealth, ErrorMessage, RedisKeySpaceStats, ReplicaInfo, SOFT_WRAP_MAX_BYTES,
-        ServerEvent, ServerToolsAction, ServerView, ViewMode, ZedisGlobalStore, ZedisServerState, content_area_width,
-        get_session_option, i18n_acl, i18n_clients_manager, i18n_common, i18n_config_editor, i18n_functions,
-        i18n_hotkeys, i18n_key_tree, i18n_keyspace_notifications, i18n_lua_scripts, i18n_memory_analysis, i18n_metrics,
-        i18n_monitor, i18n_persistence, i18n_search, i18n_sidebar, i18n_slowlog_editor, i18n_status_bar,
-        i18n_timeseries, i18n_topology, i18n_value_search, save_session_option,
+        ConnectionErrorKind, ConnectionHealth, ErrorMessage, RedisKeySpaceStats, ReplicaInfo, ServerEvent,
+        ServerToolsAction, ServerView, ZedisGlobalStore, ZedisServerState, content_area_width, i18n_acl,
+        i18n_clients_manager, i18n_common, i18n_config_editor, i18n_functions, i18n_hotkeys, i18n_key_tree,
+        i18n_keyspace_notifications, i18n_lua_scripts, i18n_memory_analysis, i18n_metrics, i18n_monitor,
+        i18n_persistence, i18n_search, i18n_sidebar, i18n_slowlog_editor, i18n_status_bar, i18n_timeseries,
+        i18n_topology, i18n_value_search,
     },
     views::{confirm_dangerous_command, open_connection_diagnostics},
 };
@@ -38,7 +38,7 @@ use gpui::{
     prelude::*, rems,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
+use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IndexPath, Sizable, StyledExt,
     button::{Button, ButtonVariants},
@@ -53,12 +53,10 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use tracing::{debug, info};
 use zedis_ui::ZedisDivider;
 
-mod editor_controls;
 mod server_status;
 mod telemetry;
 mod tools_menu;
 
-use editor_controls::VIEWER_MODES;
 pub(crate) use server_status::product_line;
 use server_status::{format_nodes, format_nodes_description};
 use telemetry::format_latency;
@@ -99,17 +97,9 @@ fn commit_selected_db(
 }
 
 /// The content width from which the bar names its counts ("0 / 2 clients"
-/// rather than "0 / 2" beside an icon), and the wider one it needs while the
-/// editor's own controls (Soft Wrap, the format, the Viewer) share the bar.
+/// rather than "0 / 2" beside an icon).
 const UNITS_MIN_WIDTH: f32 = 1020.;
-const UNITS_MIN_WIDTH_WITH_EDITOR: f32 = 1260.;
-/// The content width from which the editor's three controls are drawn as
-/// they are; below it they fold into one menu button. The default window
-/// (1200, so 1020 of content) cut "Viewer: Auto" at the window's edge.
-const EDITOR_CONTROLS_MIN_WIDTH: f32 = 1120.;
-/// The content width from which the link chip says "Connected" beside its
-/// icon, with the editor's controls (folded) on the bar and without them.
-const LINK_LABEL_MIN_WIDTH_WITH_EDITOR: f32 = 860.;
+/// The content width from which the link chip says "Connected" beside its icon.
 const LINK_LABEL_MIN_WIDTH: f32 = 810.;
 /// Below this effective content width (e.g. minimum 960px window with expanded
 /// sidebar or large UI font), drop secondary telemetry chips (clients / slowlog)
@@ -118,34 +108,21 @@ const ALL_METRICS_MIN_WIDTH: f32 = 770.;
 
 /// What the bar has room for, from the most to the least. A bar that has to
 /// stay one line gives things up in this order, and whole: first the words
-/// beside its counts, then the editor's controls fold into one button, then
-/// the link chip lets its word go and keeps its icon, then secondary telemetry
-/// chips yield — never half of something cut by the window's edge.
+/// beside its counts, then the link chip lets its word go and keeps its icon,
+/// then secondary telemetry chips yield — never half of something cut by the
+/// window's edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum BarFit {
     Full,
     NoUnits,
-    FoldedEditorControls,
     LinkIconOnly,
     CompactTelemetry,
 }
 
 impl BarFit {
-    fn for_width(width: f32, rem_px: f32, editor_controls: bool) -> Self {
+    fn for_width(width: f32, rem_px: f32) -> Self {
         let effective_width = width * (16.0 / rem_px.max(12.0));
-        if editor_controls {
-            if effective_width >= UNITS_MIN_WIDTH_WITH_EDITOR {
-                BarFit::Full
-            } else if effective_width >= EDITOR_CONTROLS_MIN_WIDTH {
-                BarFit::NoUnits
-            } else if effective_width >= LINK_LABEL_MIN_WIDTH_WITH_EDITOR {
-                BarFit::FoldedEditorControls
-            } else if effective_width >= ALL_METRICS_MIN_WIDTH {
-                BarFit::LinkIconOnly
-            } else {
-                BarFit::CompactTelemetry
-            }
-        } else if effective_width >= UNITS_MIN_WIDTH {
+        if effective_width >= UNITS_MIN_WIDTH {
             BarFit::Full
         } else if effective_width >= LINK_LABEL_MIN_WIDTH {
             BarFit::NoUnits
@@ -172,13 +149,15 @@ struct StatusBarServerState {
     clients: SharedString,
     nodes: SharedString,
     scan_finished: bool,
-    soft_wrap: bool,
     nodes_description: SharedString,
     slow_log_tips: SharedString,
     tag: SharedString,
     /// Stored tag color *preset key* (e.g. `magenta`), resolved to
     /// mode-aware chip colors at render time.
     tag_color_key: Option<String>,
+    /// True when the server carries a high-risk tag (e.g. `Prod`), whose pill
+    /// is already elevated into the title bar.
+    is_high_risk: bool,
     /// Mirrors `ZedisServerState::supports_search()` — gates the Search
     /// item in the Tools dropdown so servers without the RediSearch
     /// module don't get a dead-end menu entry.
@@ -265,20 +244,17 @@ fn keyspace_key_counts(keyspace: &HashMap<String, RedisKeySpaceStats>, databases
 #[derive(Default)]
 struct StatusBarState {
     server_state: StatusBarServerState,
-    data_format: Option<SharedString>,
     error: Option<ErrorMessage>,
 }
 
 pub struct ZedisStatusBar {
     state: StatusBarState,
 
-    viewer_mode_state: Entity<SelectState<SearchableVec<SharedString>>>,
     db_state: Entity<SelectState<Vec<DbInfo>>>,
     /// The database list is open — from the press on its trigger until the
     /// select reports a choice or a dismissal. The trigger's tooltip is
     /// held back meanwhile: it opened over the bottom rows of the list.
     db_menu_open: bool,
-    should_reset_viewer_mode: Option<bool>,
     should_reset_db: Option<bool>,
     should_rebuild_db_items: Option<usize>,
     server_state: Entity<ZedisServerState>,
@@ -351,47 +327,12 @@ impl ZedisStatusBar {
                     }
                     this.state.error = None;
                 }
-                ServerEvent::ValueLoaded => {
-                    let state = server_state.read(cx);
-                    this.should_reset_viewer_mode = Some(true);
-                    if let Some(value) = state.value().and_then(|item| item.bytes_value()) {
-                        let mut format = value.format.as_str().to_string();
-                        if let Some(mime) = &value.mime {
-                            format = format!("{}({})", format, mime);
-                        }
-                        this.state.data_format = Some(format.into());
-                    } else {
-                        this.state.data_format = None;
-                    }
-                }
                 _ => {
                     return;
                 }
             }
             cx.notify();
         }));
-        let viewer_mode_state = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(VIEWER_MODES.iter().map(|mode| mode.as_str().into()).collect::<Vec<_>>()),
-                Some(IndexPath::new(0)),
-                window,
-                cx,
-            )
-        });
-
-        subscriptions.push(cx.subscribe_in(
-            &viewer_mode_state,
-            window,
-            |view, _state, event: &SelectEvent<SearchableVec<SharedString>>, _window, cx| match event {
-                SelectEvent::Confirm(value) => {
-                    if let Some(selected_value) = value {
-                        view.server_state.update(cx, |state, cx| {
-                            state.update_bytes_value_view_mode(selected_value.clone(), cx);
-                        });
-                    }
-                }
-            },
-        ));
 
         let db_state = cx.new(|cx| SelectState::new(vec![], Some(IndexPath::new(0)), window, cx));
         subscriptions.push(cx.subscribe_in(
@@ -423,13 +364,11 @@ impl ZedisStatusBar {
             db_key_counts: Vec::new(),
             should_rebuild_db_items: Some(databases),
             heartbeat_task: None,
-            viewer_mode_state,
             db_state,
             db_menu_open: false,
             should_reset_db: None,
             server_state: server_state.clone(),
             _subscriptions: subscriptions,
-            should_reset_viewer_mode: None,
             state: StatusBarState { ..Default::default() },
             readonly,
         };
@@ -452,9 +391,11 @@ impl ZedisStatusBar {
         {
             self.state.server_state.tag = server.tag_label().unwrap_or_default().to_string().into();
             self.state.server_state.tag_color_key = server.tag_color.clone();
+            self.state.server_state.is_high_risk = server.is_high_risk_tag();
         } else {
             self.state.server_state.tag = SharedString::default();
             self.state.server_state.tag_color_key = None;
+            self.state.server_state.is_high_risk = false;
         }
         self.should_reset_db = Some(true);
         // Drop the previous server's key counts right away — the new
@@ -463,7 +404,6 @@ impl ZedisStatusBar {
             self.db_key_counts.clear();
             self.should_rebuild_db_items = Some(self.databases);
         }
-        self.state.data_format = None;
         self.state.error = None;
     }
     fn fill_state(&mut self, server_state: Entity<ZedisServerState>, cx: &Context<Self>) {
@@ -493,6 +433,7 @@ impl ZedisStatusBar {
         .into();
         let tag = self.state.server_state.tag.clone();
         let tag_color_key = self.state.server_state.tag_color_key.clone();
+        let is_high_risk = self.state.server_state.is_high_risk;
         let supports_search = state.supports_search();
         let supports_acl = state.supports_acl();
         let supports_functions = state.supports_functions();
@@ -520,7 +461,6 @@ impl ZedisStatusBar {
             },
             scan_finished: state.scan_completed(),
             slow_log_tips,
-            soft_wrap: state.soft_wrap(),
             nodes_description: {
                 // The server-status tooltip also names what the probe found
                 // unusable — the quiet place for it (the Tools menu has the
@@ -550,6 +490,7 @@ impl ZedisStatusBar {
             },
             tag,
             tag_color_key,
+            is_high_risk,
             supports_search,
             supports_acl,
             supports_functions,
@@ -596,11 +537,7 @@ impl ZedisStatusBar {
 
     /// What the bar has room for at the content's current width.
     fn bar_fit(&self, window: &Window, cx: &App) -> BarFit {
-        BarFit::for_width(
-            content_area_width(window, cx).as_f32(),
-            window.rem_size().as_f32(),
-            self.show_editor_controls(cx),
-        )
+        BarFit::for_width(content_area_width(window, cx).as_f32(), window.rem_size().as_f32())
     }
 
     /// Render the error message
@@ -637,11 +574,6 @@ impl Render for ZedisStatusBar {
         if self.state.server_state.server_id.is_empty() {
             return h_flex();
         }
-        if let Some(true) = self.should_reset_viewer_mode.take() {
-            self.viewer_mode_state.update(cx, |state, cx| {
-                state.set_selected_index(Some(IndexPath::new(0)), window, cx);
-            });
-        }
         if let Some(true) = self.should_reset_db.take() {
             let db = cx
                 .global::<ZedisGlobalStore>()
@@ -673,8 +605,6 @@ impl Render for ZedisStatusBar {
             });
         }
         let status_text = cx.theme().muted_foreground;
-        let editor_controls = self.show_editor_controls(cx);
-        let folded = self.bar_fit(window, cx) >= BarFit::FoldedEditorControls;
         h_flex()
             .items_center()
             .w_full()
@@ -693,26 +623,8 @@ impl Render for ZedisStatusBar {
             // Middle: flexible spacer; also right-aligns any error text and
             // pushes the telemetry cluster to the far right (matches the design).
             .child(self.render_errors(window, cx))
-            // Right: telemetry (Connected · metrics) + editor settings.
-            .child(
-                ZedisDivider::new()
-                    .compact()
-                    .child(self.render_telemetry(window, cx))
-                    .when(editor_controls && !folded, |this| {
-                        this.child(self.render_editor_settings(window, cx))
-                    })
-                    .when(editor_controls && !folded, |this| {
-                        this.child(
-                            h_flex()
-                                .items_center()
-                                .child(self.render_data_format(window, cx))
-                                .child(self.render_viewer_mode(window, cx)),
-                        )
-                    })
-                    .when(editor_controls && folded, |this| {
-                        this.child(self.render_folded_editor_controls(cx))
-                    }),
-            )
+            // Right: telemetry (Connected · metrics).
+            .child(self.render_telemetry(window, cx))
     }
 }
 
@@ -817,7 +729,7 @@ mod tests {
                 "data-format",
                 "zedis-status-bar-view",
             ] {
-                assert!(window.try_find(id).is_none(), "{id} is not drawn");
+                assert!(window.try_find(id).is_none(), "{id} is not drawn on status bar");
             }
         })
         .expect("the window is open");
@@ -982,26 +894,21 @@ mod tests {
     /// edge; there the editor's controls are folded into one button.
     #[test]
     fn the_bar_gives_things_up_in_order_as_it_narrows() {
-        let editor = |width: f32| BarFit::for_width(width, 16.0, true);
-        let page = |width: f32| BarFit::for_width(width, 16.0, false);
-        assert_eq!(editor(1400.), BarFit::Full);
-        assert_eq!(editor(1200.), BarFit::NoUnits);
-        assert_eq!(editor(1020.), BarFit::FoldedEditorControls);
-        assert_eq!(editor(780.), BarFit::LinkIconOnly);
-        assert_eq!(page(1020.), BarFit::Full);
-        assert_eq!(page(900.), BarFit::NoUnits);
-        assert_eq!(page(780.), BarFit::LinkIconOnly);
-        assert_eq!(page(720.), BarFit::CompactTelemetry);
+        let fit = |width: f32| BarFit::for_width(width, 16.0);
+        assert_eq!(fit(1020.), BarFit::Full);
+        assert_eq!(fit(900.), BarFit::NoUnits);
+        assert_eq!(fit(780.), BarFit::LinkIconOnly);
+        assert_eq!(fit(720.), BarFit::CompactTelemetry);
         // Larger UI font scales down effective width so controls fold sooner.
-        assert_eq!(BarFit::for_width(1020., 20.0, false), BarFit::NoUnits);
-        assert_eq!(BarFit::for_width(1000., 20.0, false), BarFit::LinkIconOnly);
-        assert_eq!(BarFit::for_width(900., 20.0, false), BarFit::CompactTelemetry);
+        assert_eq!(BarFit::for_width(1020., 20.0), BarFit::NoUnits);
+        assert_eq!(BarFit::for_width(1000., 20.0), BarFit::LinkIconOnly);
+        assert_eq!(BarFit::for_width(900., 20.0), BarFit::CompactTelemetry);
         // Narrower never shows more.
         let mut last = BarFit::Full;
         for width in (600..1500).rev().step_by(10) {
-            let fit = editor(width as f32);
-            assert!(fit >= last, "{width}");
-            last = fit;
+            let step = fit(width as f32);
+            assert!(step >= last, "{width}");
+            last = step;
         }
     }
 }

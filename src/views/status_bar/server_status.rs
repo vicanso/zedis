@@ -195,17 +195,20 @@ impl ZedisStatusBar {
                 h_flex()
                     .items_center()
                     .gap_1p5()
-                    .when(!tag_text.is_empty() && tag_chip.is_some(), |this| {
-                        let (bg, fg) = tag_chip.unwrap_or_else(|| (gpui::black(), gpui::white()));
-                        this.child(
-                            Tag::custom(bg, fg, bg)
-                                .small()
-                                .px_1p5()
-                                .py_0()
-                                .rounded(badge_radius)
-                                .child(Label::new(tag_text).text_xs().font_semibold().text_color(fg)),
-                        )
-                    })
+                    .when(
+                        !server_state.is_high_risk && !tag_text.is_empty() && tag_chip.is_some(),
+                        |this| {
+                            let (bg, fg) = tag_chip.unwrap_or_else(|| (gpui::black(), gpui::white()));
+                            this.child(
+                                Tag::custom(bg, fg, bg)
+                                    .small()
+                                    .px_1p5()
+                                    .py_0()
+                                    .rounded(badge_radius)
+                                    .child(Label::new(tag_text).text_xs().font_semibold().text_color(fg)),
+                            )
+                        },
+                    )
                     // Quiet outline badge when the connection points at a
                     // replica (`role:slave`) — without it the only signal is a
                     // bare `-READONLY` error on the first write.

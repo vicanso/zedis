@@ -17,9 +17,10 @@
 //! actions, and pagination status.
 
 use super::*;
+use gpui::rems;
 
-/// Width of the keyword search input field in pixels
-const KEYWORD_INPUT_WIDTH: f32 = 200.0;
+/// Width of the keyword search input field in rems
+const KEYWORD_INPUT_WIDTH_REMS: f32 = 12.5;
 
 impl<T: ZedisKvFetcher> ZedisKvTable<T> {
     pub(super) fn render_footer(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -35,6 +36,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
         // Search button with loading state
         let search_btn = Button::new("kv-table-search-btn")
             .ghost()
+            .small()
             .icon(IconName::Search)
             .tooltip(i18n_kv_table(cx, "search_tooltip"))
             .loading(self.loading)
@@ -67,7 +69,9 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                         this.child(
                             Button::new("add-value-btn")
                                 .outline()
+                                .small()
                                 .icon(IconName::FilePlusCorner)
+                                .label(i18n_common(cx, "add"))
                                 .tooltip(i18n_kv_table(cx, "add_value_tooltip"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.handle_add_row(window, cx);
@@ -78,10 +82,12 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                         // Its own box, so that the line wraps around
                         // it rather than squeezing it.
                         this.child(
-                            div()
-                                .flex_none()
-                                .w(px(KEYWORD_INPUT_WIDTH))
-                                .child(Input::new(&self.keyword_state).suffix(search_btn).cleanable(true)),
+                            div().flex_none().w(rems(KEYWORD_INPUT_WIDTH_REMS)).child(
+                                Input::new(&self.keyword_state)
+                                    .small()
+                                    .suffix(search_btn)
+                                    .cleanable(true),
+                            ),
                         )
                     })
                     // List and Stream have no server-side scan, so
@@ -111,6 +117,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                             this.child(
                                 Button::new("kv-table-export-btn")
                                     .ghost()
+                                    .small()
                                     .icon(IconName::Download)
                                     .tooltip(i18n_common(cx, "export_csv"))
                                     .on_click(cx.listener(|this, _, _window, cx| {
@@ -127,6 +134,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                         this.child(
                             Button::new("kv-table-score-filter")
                                 .outline()
+                                .small()
                                 .selected(active)
                                 .icon(IconName::Equal)
                                 .tooltip(i18n_zset_editor(cx, "score_filter"))
@@ -149,6 +157,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                                 .child(
                                     Button::new("kv-table-score-filter-clear")
                                         .ghost()
+                                        .small()
                                         .icon(IconName::X)
                                         .tooltip(i18n_zset_editor(cx, "score_filter_clear"))
                                         .on_click(cx.listener(|this, _, _window, cx| {
@@ -165,6 +174,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                         this.child(
                             Button::new("kv-table-key-ops")
                                 .ghost()
+                                .small()
                                 .icon(IconName::Zap)
                                 .tooltip(i18n_key_ops(cx, "menu_tooltip"))
                                 .dropdown_menu(move |menu, _window, _cx| {
@@ -199,6 +209,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                                 .child(
                                     Button::new("kv-table-remove-selected")
                                         .danger()
+                                        .small()
                                         .icon(IconName::FileXCorner)
                                         .tooltip(i18n_kv_table(cx, "remove_selected_tooltip"))
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -208,6 +219,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                                 .child(
                                     Button::new("kv-table-clear-selection")
                                         .ghost()
+                                        .small()
                                         .icon(IconName::X)
                                         .tooltip(i18n_kv_table(cx, "clear_selection_tooltip"))
                                         .on_click(cx.listener(|this, _, _window, cx| {

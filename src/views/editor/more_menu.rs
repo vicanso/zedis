@@ -289,6 +289,9 @@ impl MoreActions {
                 Label::new(i18n_editor(cx, "lcs_menu"))
             });
         }
+        if delete_item && (!key_ops.is_empty() || rename_item || copy_item || diff_with_server_item || lcs_item) {
+            menu = menu.separator();
+        }
         if delete_item {
             menu = menu.item(
                 PopupMenuItem::new(i18n_editor(cx, "delete_key_tooltip"))

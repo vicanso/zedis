@@ -723,6 +723,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                 .any(|column| column.column_type == KvTableColumnType::Value && column.flex);
         let form_opts = ZedisFormOptions::new(fields)
             .when(fills_panel, |this| this.fill_height())
+            .when(readonly_on_edit, |this| this.read_only())
             .on_cancel(on_cancel)
             .cancel_label(i18n_common(cx, "cancel"))
             .when(is_adding || can_update, |this| {
@@ -739,6 +740,8 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                 this.foot_actions(move |_window, _cx| {
                     vec![
                         Button::new("remove-edit-btn")
+                            .danger()
+                            .small()
                             .icon(IconName::FileXCorner)
                             .label(remove_label.clone())
                             .on_click({
@@ -791,13 +794,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                 .remove_button_tooltip(i18n_common(cx, "remove_tooltip"))
             });
 
-        let form = cx.new(|cx| {
-            let mut f = ZedisForm::new("kv-table-edit-form", form_opts, window, cx);
-            if readonly_on_edit {
-                f.set_disabled(true, cx);
-            }
-            f
-        });
+        let form = cx.new(|cx| ZedisForm::new("kv-table-edit-form", form_opts, window, cx));
         self.editor_form = Some(form.clone());
         form
     }

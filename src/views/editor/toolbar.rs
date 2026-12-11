@@ -141,18 +141,7 @@ impl ZedisEditor {
             .flex_none()
             .items_center()
             .gap_0p5()
-            .child(self.reload_button(actions_locked, cx))
-            .child(
-                Button::new("zedis-editor-key-timeline")
-                    .ghost()
-                    .small()
-                    .disabled(actions_locked)
-                    .tooltip(i18n_editor(cx, "key_timeline_tooltip"))
-                    .icon(IconName::Activity)
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        open_key_timeline_dialog(this.server_state.clone(), window, cx);
-                    })),
-            );
+            .child(self.reload_button(actions_locked, cx));
 
         // Lower-frequency actions live behind one "…" menu so the bar
         // stays compact: bitmap view, value file export / import, diff,
@@ -172,7 +161,7 @@ impl ZedisEditor {
 
         let server_id = server_state.server_id().to_string();
         h_flex()
-            .px_2()
+            .px_3()
             .h(EDITOR_KEY_BAR_HEIGHT)
             .border_b_1()
             .border_color(cx.theme().border)
@@ -1004,7 +993,6 @@ mod tests {
                 "zedis-editor-favorite-key",
                 "zedis-editor-ttl-btn",
                 "zedis-editor-reload-now",
-                "zedis-editor-key-timeline",
                 "zedis-editor-more",
             ] {
                 assert!(window.try_find(id).is_some(), "{id}");
@@ -1043,6 +1031,7 @@ mod tests {
                 "CopyTo",
                 "CopyKeyLink",
                 "DiffWithServer",
+                "-",
                 "Delete",
             ]
         );
@@ -1113,7 +1102,7 @@ mod tests {
         );
         assert_eq!(
             menu_items(cx, handle, &sent, more_menu),
-            ["WatchTimeline", "Rename", "CopyTo", "CopyKeyLink", "Delete"]
+            ["WatchTimeline", "Rename", "CopyTo", "CopyKeyLink", "-", "Delete"]
         );
 
         let loading = RedisValue {

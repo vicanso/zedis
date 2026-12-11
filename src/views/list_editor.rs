@@ -24,7 +24,10 @@ use crate::{
 };
 use gpui::{App, Entity, SharedString, Window, prelude::*};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{
+    Sizable,
+    button::{Button, ButtonVariants},
+};
 use pop_move_dialog::open_list_pop_move_dialog;
 use tracing::info;
 use zedis_ui::ZedisFormFieldType;
@@ -290,6 +293,7 @@ impl ZedisListEditor {
                 vec![
                     Button::new("list-pop-move-btn")
                         .ghost()
+                        .small()
                         .icon(IconName::ArrowRight)
                         .tooltip(i18n_list_editor(cx, "move_or_mpop"))
                         .on_click(move |_, window, cx| {

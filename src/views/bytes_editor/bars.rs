@@ -12,25 +12,98 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Header bars for `ZedisBytesEditor`: Hex Dump/Edit switcher, JSON Text/Tree
-//! switcher, and the collapsible JSONPath query bar + result pane.
+//! Compact value sub-bar for `ZedisBytesEditor` (Format, Viewer, Soft Wrap,
+//! Hex Dump/Edit switcher, JSON Format/Minify + Text/Tree + JSONPath) plus the
+//! expanded JSONPath query bar + result pane.
 
 use super::*;
 use gpui::relative;
+use gpui_kit::{TestSupportExt, component::Icon};
+
+const VIEWER_MODES: [ViewMode; 3] = [ViewMode::Auto, ViewMode::Plain, ViewMode::Hex];
 
 impl ZedisBytesEditor {
-    /// Hex Dump vs Hex Edit switch shown above the editor when Hex mode is on.
-    pub(super) fn render_hex_switch(&self, cx: &Context<Self>) -> impl IntoElement {
-        let editing = self.hex_editing;
-        let unsaved = editing && self.value_modified;
-        h_flex()
-            .w_full()
-            .px_2()
-            .py_0p5()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .justify_end()
-            .child(
+    /// Unified single-row value controls shown above every bytes/string value.
+    pub(super) fn render_value_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let show_wrap = !matches!(self.data, ByteEditorData::Image(_)) && !self.shows_hex_dump();
+        let format_tooltip = i18n_status_bar(cx, "data_format_tooltip");
+
+        let mut left = h_flex().items_center().gap_2().flex_none();
+        if let Some(format) = self.data_format.clone() {
+            left = left.child(
+                h_flex()
+                    .id("bytes-editor-data-format")
+                    .test_support()
+                    .items_center()
+                    .gap_1()
+                    .text_color(muted)
+                    .tooltip(move |window, cx| Tooltip::new(format_tooltip.clone()).build(window, cx))
+                    .child(Icon::new(IconName::Binary).xsmall().text_color(muted))
+                    .child(Label::new(format).text_xs().text_color(muted)),
+            );
+        }
+
+        let viewer_tooltip = i18n_status_bar(cx, "viewer");
+        let viewer_switch = VIEWER_MODES
+            .into_iter()
+            .fold(
+                ButtonGroup::new("bytes-viewer-switch").compact().small().outline(),
+                |group, mode| {
+                    let id = match mode {
+                        ViewMode::Auto => "bytes-viewer-auto",
+                        ViewMode::Plain => "bytes-viewer-plain",
+                        ViewMode::Hex => "bytes-viewer-hex",
+                    };
+                    group.child(
+                        Button::new(id)
+                            .label(mode.as_str())
+                            .selected(self.view_mode == mode)
+                            .tooltip(viewer_tooltip.clone()),
+                    )
+                },
+            )
+            .on_click(cx.listener(|this, clicks: &Vec<usize>, _window, cx| {
+                if let Some(&ix) = clicks.first()
+                    && let Some(mode) = VIEWER_MODES.get(ix)
+                {
+                    this.set_view_mode(mode.clone(), cx);
+                }
+            }));
+        left = left.child(viewer_switch);
+
+        if show_wrap {
+            let wrap_tip = if self.wrap_fits {
+                i18n_status_bar(cx, "soft_wrap_tooltip")
+            } else {
+                let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
+                t!(
+                    "status_bar.soft_wrap_capped_tooltip",
+                    size = humansize::format_size(SOFT_WRAP_MAX_BYTES, humansize::DECIMAL),
+                    locale = locale
+                )
+                .to_string()
+                .into()
+            };
+            left = left.child(
+                Button::new("bytes-soft-wrap")
+                    .ghost()
+                    .small()
+                    .compact()
+                    .text_color(muted)
+                    .when(self.soft_wrap && self.wrap_fits, |this| this.icon(IconName::Check))
+                    .disabled(!self.wrap_fits)
+                    .tooltip(wrap_tip)
+                    .label(i18n_status_bar(cx, "soft_wrap"))
+                    .on_click(cx.listener(|this, _, _window, cx| this.toggle_soft_wrap(cx))),
+            );
+        }
+
+        let mut right = h_flex().items_center().gap_1p5().flex_none();
+        if self.hex_mode {
+            let editing = self.hex_editing;
+            let unsaved = editing && self.value_modified;
+            right = right.child(
                 ButtonGroup::new("hex-view-switch")
                     .compact()
                     .small()
@@ -46,14 +119,79 @@ impl ZedisBytesEditor {
                         Button::new("hex-view-edit")
                             .label(i18n_editor(cx, "hex_view_edit"))
                             .selected(editing)
-                            .disabled(!self.hex_editable),
+                            .disabled(!self.hex_editable)
+                            .when(!self.hex_editable, |button| {
+                                button.when_some(self.hex_disabled_reason.clone(), |button, reason| {
+                                    button.tooltip(reason)
+                                })
+                            }),
                     )
                     .on_click(cx.listener(|this, clicks: &Vec<usize>, _window, cx| {
                         if let Some(ix) = clicks.first() {
                             this.set_hex_editing(*ix == 1, cx);
                         }
                     })),
-            )
+            );
+        } else if self.is_json_value {
+            if !self.readonly && !self.json_tree_mode {
+                right = right
+                    .child(
+                        Button::new("bytes-json-format")
+                            .ghost()
+                            .small()
+                            .compact()
+                            .icon(IconName::Braces)
+                            .tooltip(i18n_editor(cx, "format_json"))
+                            .on_click(cx.listener(|this, _, window, cx| this.reformat_json(true, window, cx))),
+                    )
+                    .child(
+                        Button::new("bytes-json-minify")
+                            .ghost()
+                            .small()
+                            .compact()
+                            .icon(IconName::ListChevronsDownUp)
+                            .tooltip(i18n_editor(cx, "minify_json"))
+                            .on_click(cx.listener(|this, _, window, cx| this.reformat_json(false, window, cx))),
+                    );
+            }
+            let open = self.jsonpath_open;
+            let jp_id = if open { "jsonpath-collapse" } else { "jsonpath-expand" };
+            let jp_icon = if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            };
+            right = right
+                .child(
+                    Button::new(jp_id)
+                        .ghost()
+                        .small()
+                        .compact()
+                        .selected(open)
+                        .icon(jp_icon)
+                        .label(i18n_editor(cx, "jsonpath_label"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.jsonpath_open = !open;
+                            if !open {
+                                this.jsonpath_input.update(cx, |state, cx| state.focus(window, cx));
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(self.render_json_view_switch(cx));
+        }
+
+        h_flex()
+            .w_full()
+            .px_3()
+            .py_1()
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(left)
+            .child(div().flex_1())
+            .child(right)
     }
 
     pub(super) fn render_json_view_switch(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -83,7 +221,7 @@ impl ZedisBytesEditor {
         h_flex()
             .w_full()
             .gap_2()
-            .px_2()
+            .px_3()
             .py_1()
             .border_b_1()
             .border_color(cx.theme().border)
@@ -106,19 +244,8 @@ impl ZedisBytesEditor {
                 }
             }))
             .child(
-                Button::new("jsonpath-collapse")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ChevronDown)
-                    .label(i18n_editor(cx, "jsonpath_label"))
-                    .on_click(cx.listener(|this, _, _window, cx| {
-                        this.jsonpath_open = false;
-                        cx.notify();
-                    })),
-            )
-            .child(
                 Editor::new(&self.jsonpath_input)
-                    .h(px(32.))
+                    .h(rems(2.))
                     .flex_1()
                     .text_sm()
                     .line_height(relative(1.))
@@ -131,34 +258,6 @@ impl ZedisBytesEditor {
                     .label(i18n_editor(cx, "jsonpath_run"))
                     .on_click(cx.listener(|this, _, window, cx| this.run_jsonpath_query(window, cx))),
             )
-            .child(self.render_json_view_switch(cx))
-    }
-
-    /// Slim collapsed-state row that stands in for the JSONPath bar: a single
-    /// ghost toggle that expands the full query bar on click. Keeps the query
-    /// affordance discoverable without spending a full input row at rest.
-    pub(super) fn render_jsonpath_toggle(&self, cx: &Context<Self>) -> impl IntoElement {
-        h_flex()
-            .w_full()
-            .items_center()
-            .px_2()
-            .py_0p5()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .justify_between()
-            .child(
-                Button::new("jsonpath-expand")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ChevronRight)
-                    .label(i18n_editor(cx, "jsonpath_label"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.jsonpath_open = true;
-                        this.jsonpath_input.update(cx, |state, cx| state.focus(window, cx));
-                        cx.notify();
-                    })),
-            )
-            .child(self.render_json_view_switch(cx))
     }
 
     /// Render the JSONPath result. Two shapes:

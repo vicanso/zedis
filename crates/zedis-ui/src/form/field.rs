@@ -337,6 +337,8 @@ pub struct ZedisFormOptions {
     /// has a definite height — an entry panel — where a field should end
     /// exactly at the bottom without anyone computing its height.
     pub(super) fill_height: bool,
+    /// Keep fields full-contrast and text-selectable/copyable while blocking edits.
+    pub(super) read_only: bool,
 }
 
 impl Default for ZedisFormOptions {
@@ -366,6 +368,7 @@ impl Default for ZedisFormOptions {
             add_fields_mode: None,
             add_fields_modes_on: None,
             fill_height: false,
+            read_only: false,
         }
     }
 }
@@ -439,6 +442,12 @@ impl ZedisFormOptions {
     /// Support adding fields to the form.
     pub fn fill_height(mut self) -> Self {
         self.fill_height = true;
+        self
+    }
+
+    /// Keep text fields full-contrast and copyable while blocking edits.
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
         self
     }
 

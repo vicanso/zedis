@@ -32,7 +32,7 @@ use gpui::{App, Entity, SharedString, Subscription, Task, Window, div, prelude::
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Selectable, Sizable,
-    button::Button,
+    button::{Button, ButtonVariants},
     h_flex,
     input::{InputEvent, InputState},
     table::TableState,
@@ -429,11 +429,7 @@ impl ZedisStreamEditor {
                 };
                 let tooltip: SharedString = i18n_kv_table(cx, if is_info { "data_tooltip" } else { "info_tooltip" });
                 let is_tailing = editor.read(cx).tailing;
-                let tail_icon = if is_tailing {
-                    IconName::Close
-                } else {
-                    IconName::Asterisk
-                };
+                let tail_icon = if is_tailing { IconName::Close } else { IconName::Play };
                 let tail_tooltip: SharedString = i18n_stream_editor(
                     cx,
                     if is_tailing {
@@ -448,6 +444,9 @@ impl ZedisStreamEditor {
                 let has_group_mode = editor.read(cx).tail_mode.group.is_some();
                 let mut actions = vec![
                     Button::new("info-view-btn")
+                        .ghost()
+                        .small()
+                        .selected(is_info)
                         .icon(icon)
                         .tooltip(tooltip)
                         .on_click(move |_, _, cx| {
@@ -462,6 +461,9 @@ impl ZedisStreamEditor {
                             }
                         }),
                     Button::new("stream-tail-btn")
+                        .ghost()
+                        .small()
+                        .selected(is_tailing)
                         .icon(tail_icon)
                         .tooltip(tail_tooltip)
                         .on_click(move |_, _, cx| {
@@ -475,6 +477,7 @@ impl ZedisStreamEditor {
                     actions.push(
                         Button::new("stream-tail-mode-btn")
                             .outline()
+                            .small()
                             .selected(has_group_mode)
                             .icon(IconName::Settings2)
                             .tooltip(i18n_stream_editor(cx, "tail_mode_group"))

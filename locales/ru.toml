@@ -488,7 +488,6 @@ save_conflict_title = "Значение изменилось на сервере
 save_conflict_body = "%{key} был изменён другим клиентом после загрузки; сохранение отклонено, актуальное значение перезагружено. Всё равно перезаписать вашей правкой?"
 save_conflict_overwrite = "Перезаписать"
 key_timeline_title = "Хронология ключа"
-key_timeline_tooltip = "Отслеживать изменения и diff значений этого ключа в реальном времени"
 key_timeline_pause = "Пауза"
 key_timeline_resume = "Продолжить"
 key_timeline_snapshot_now = "Снимок сейчас"

@@ -104,7 +104,7 @@ impl ZedisTitleBar {
     /// selected name there is misleading, so hide it on `Route::Home`.
     fn selected_server_info(cx: &App) -> Option<TitleBarServerInfo> {
         let state = cx.global::<ZedisGlobalStore>().read(cx);
-        if state.route() == Route::Home {
+        if !matches!(state.route(), Route::Server { .. }) {
             return None;
         }
         let (server_id, db) = state.selected_server()?.clone();

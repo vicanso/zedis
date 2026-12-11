@@ -20,7 +20,10 @@ use crate::{
 };
 use gpui::{App, Entity, SharedString, Window, prelude::*};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{
+    Sizable,
+    button::{Button, ButtonVariants},
+};
 use tracing::info;
 use zedis_ui::ZedisFormFieldType;
 
@@ -204,6 +207,7 @@ impl ZedisSetEditor {
                 vec![
                     Button::new("set-ismember-btn")
                         .ghost()
+                        .small()
                         .icon(IconName::ListCheck)
                         .tooltip(i18n_set_editor(cx, "check_members_tooltip"))
                         .on_click(move |_, window, cx| {

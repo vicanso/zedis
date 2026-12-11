@@ -141,6 +141,8 @@ pub struct ZedisForm {
     _subscriptions: Vec<Subscription>,
     pub is_processing: bool,
     disabled: bool,
+    read_only: bool,
+    read_only_baselines: HashMap<SharedString, SharedString>,
     pub(super) in_dialog: bool,
     fill_height: bool,
     pending_field_updates: Vec<(SharedString, SharedString)>,
@@ -159,11 +161,14 @@ impl ZedisForm {
     ) -> Self {
         let id = id.into();
         let fields = options.fields;
+        let read_only = options.read_only;
         let mut subscriptions = Vec::new();
         let mut field_states = Vec::with_capacity(fields.len());
+        let mut read_only_baselines = HashMap::with_capacity(fields.len());
 
         for field in &fields {
             let name = field.name.clone();
+            read_only_baselines.insert(name.clone(), field.default_value.clone().unwrap_or_default());
             match field.field_type {
                 ZedisFormFieldType::Input | ZedisFormFieldType::InputNumber => {
                     let state = cx.new(|cx| {
@@ -184,9 +189,9 @@ impl ZedisForm {
                     subscriptions.push(cx.subscribe_in(&state, window, move |this, _state, event, window, cx| {
                         match event {
                             InputEvent::Change => {
-                                this.on_value_change(name_clone.clone(), cx);
+                                this.handle_text_change(&name_clone, window, cx);
                             }
-                            InputEvent::PressEnter { .. } if !this.in_dialog => {
+                            InputEvent::PressEnter { .. } if !this.in_dialog && !this.read_only => {
                                 this.submit(window, cx);
                             }
                             _ => {}
@@ -196,6 +201,9 @@ impl ZedisForm {
                     // Handle increment/decrement steps for number inputs.
                     if field.field_type == ZedisFormFieldType::InputNumber {
                         subscriptions.push(cx.subscribe_in(&state, window, move |this, state, event, window, cx| {
+                            if this.read_only {
+                                return;
+                            }
                             let NumberInputEvent::Step(action) = event;
                             let value = state.read(cx).value().parse::<i64>().unwrap_or_default();
                             let new_val = match action {
@@ -225,13 +233,11 @@ impl ZedisForm {
                         });
                     }
                     let name_clone = name.clone();
-                    subscriptions.push(
-                        cx.subscribe_in(&state, window, move |this, _state, event, _window, cx| {
-                            if matches!(event, InputEvent::Change) {
-                                this.on_value_change(name_clone.clone(), cx);
-                            }
-                        }),
-                    );
+                    subscriptions.push(cx.subscribe_in(&state, window, move |this, _state, event, window, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            this.handle_text_change(&name_clone, window, cx);
+                        }
+                    }));
 
                     field_states.push((field.clone(), ZedisFormFieldState::Textarea(state)));
                 }
@@ -250,14 +256,17 @@ impl ZedisForm {
                             state.set_value(default_value, window, cx);
                         });
                     }
+                    if read_only || field.readonly {
+                        state.update(cx, |state, cx| {
+                            state.set_readonly(true, cx);
+                        });
+                    }
                     let name_clone = name.clone();
-                    subscriptions.push(
-                        cx.subscribe_in(&state, window, move |this, _state, event, _window, cx| {
-                            if matches!(event, InputEvent::Change) {
-                                this.on_value_change(name_clone.clone(), cx);
-                            }
-                        }),
-                    );
+                    subscriptions.push(cx.subscribe_in(&state, window, move |this, _state, event, window, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            this.handle_text_change(&name_clone, window, cx);
+                        }
+                    }));
 
                     field_states.push((field.clone(), ZedisFormFieldState::Editor(state)));
                 }
@@ -306,6 +315,8 @@ impl ZedisForm {
             add_fields_modes_on: options.add_fields_modes_on,
             is_processing: false,
             disabled: false,
+            read_only,
+            read_only_baselines,
             in_dialog: false,
             fill_height: options.fill_height,
             pending_field_updates: Vec::new(),
@@ -423,6 +434,21 @@ impl ZedisForm {
             .unwrap_or(0)
     }
 
+    /// Handle text widget edits: snap back to the initial value when `read_only`,
+    /// or clear the field's validation error when editable.
+    fn handle_text_change(&mut self, name: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            if let Some((_, field_state)) = self.field_states.iter().find(|(f, _)| &f.name == name) {
+                let baseline = self.read_only_baselines.get(name).cloned().unwrap_or_default();
+                if field_state.value(cx) != baseline {
+                    field_state.set_value(&baseline, window, cx);
+                }
+            }
+            return;
+        }
+        self.on_value_change(name.clone(), cx);
+    }
+
     /// Clear the validation error for a specific field when its value changes.
     fn on_value_change(&mut self, name: SharedString, cx: &mut Context<Self>) {
         self.errors.remove(&name);
@@ -472,7 +498,7 @@ impl ZedisForm {
     /// Validate all fields, collect their values, and invoke the submit handler.
     /// Runs required-checks first, then custom validators per field.
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_processing {
+        if self.disabled || self.read_only || self.is_processing {
             return;
         }
         let Some(values) = self.try_get_values(cx) else {
@@ -562,6 +588,7 @@ impl ZedisForm {
         cx: &mut Context<Self>,
     ) {
         let value = value.into();
+        self.read_only_baselines.insert(name.to_string().into(), value.clone());
         let mut synced_radio = None;
         for (field, state) in &self.field_states {
             if field.name.as_ref() == name {
@@ -586,6 +613,7 @@ impl ZedisForm {
     ) {
         for (field, state) in &self.field_states {
             if let Some(value) = values.get(&field.name) {
+                self.read_only_baselines.insert(field.name.clone(), value.clone());
                 state.set_value(value, window, cx);
             }
         }
@@ -639,6 +667,7 @@ impl Render for ZedisForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Apply any deferred field updates now that we have access to `Window`.
         for (name, value) in std::mem::take(&mut self.pending_field_updates) {
+            self.read_only_baselines.insert(name.clone(), value.clone());
             for (field, state) in &self.field_states {
                 if field.name == name {
                     state.set_value(&value, window, cx);
@@ -724,7 +753,7 @@ impl Render for ZedisForm {
                 ZedisFormFieldState::Input(state) => {
                     if field.field_type == ZedisFormFieldType::InputNumber {
                         items.push(FormItem::field(
-                            new_field(field).child(NumberInput::new(state).disabled(field_disabled)),
+                            new_field(field).child(NumberInput::new(state).disabled(field_disabled || self.read_only)),
                         ));
                     } else {
                         let mut input = Input::new(state)
@@ -733,12 +762,13 @@ impl Render for ZedisForm {
                                 format!("field-{}", field.name).into(),
                             ))
                             .disabled(field_disabled)
+                            .readonly(self.read_only)
                             .when(field.mask, |this| this.mask_toggle())
                             .refine_style(&field.style);
                         if let Some(builder) = &field.suffix_builder {
                             input = input.suffix(builder(window, cx));
                         }
-                        if field.paste_handler.is_some() {
+                        if !self.read_only && field.paste_handler.is_some() {
                             let field_name = field.name.clone();
                             let form_entity = cx.entity().clone();
                             input = input.on_paste(move |clipboard, window, cx| {
@@ -749,7 +779,9 @@ impl Render for ZedisForm {
                                     this.paste_into_field(field_name.as_ref(), &text, window, cx)
                                 })
                             });
-                        } else if let Some(companion) = field.paste_pair_with.clone() {
+                        } else if !self.read_only
+                            && let Some(companion) = field.paste_pair_with.clone()
+                        {
                             let field_name = field.name.clone();
                             let form_entity = cx.entity().clone();
                             input = input.on_paste(move |clipboard, window, cx| {
@@ -767,7 +799,7 @@ impl Render for ZedisForm {
                                     )
                                 })
                             });
-                        } else if field.paste_single_lines {
+                        } else if !self.read_only && field.paste_single_lines {
                             let field_name = field.name.clone();
                             let form_entity = cx.entity().clone();
                             input = input.on_paste(move |clipboard, window, cx| {
@@ -786,8 +818,13 @@ impl Render for ZedisForm {
                     // `mask` and `suffix` are single-line adornments and have
                     // no counterpart here — gpui-component keeps them on
                     // `Input` alone.
-                    let mut textarea = Textarea::new(state).disabled(field_disabled).refine_style(&field.style);
-                    if let Some(companion) = field.paste_pair_with.clone() {
+                    let mut textarea = Textarea::new(state)
+                        .disabled(field_disabled)
+                        .readonly(self.read_only)
+                        .refine_style(&field.style);
+                    if !self.read_only
+                        && let Some(companion) = field.paste_pair_with.clone()
+                    {
                         let field_name = field.name.clone();
                         let form_entity = cx.entity().clone();
                         textarea = textarea.on_paste(move |clipboard, window, cx| {
@@ -805,7 +842,7 @@ impl Render for ZedisForm {
                                 )
                             })
                         });
-                    } else if field.paste_single_lines {
+                    } else if !self.read_only && field.paste_single_lines {
                         let field_name = field.name.clone();
                         let form_entity = cx.entity().clone();
                         textarea = textarea.on_paste(move |clipboard, window, cx| {
@@ -820,7 +857,7 @@ impl Render for ZedisForm {
                     items.push(FormItem::field(new_field(field).child(textarea)));
                 }
                 ZedisFormFieldState::Editor(state) => {
-                    let editor = Editor::new(state).disabled(field_disabled);
+                    let editor = Editor::new(state).disabled(field_disabled).readonly(self.read_only);
                     if self.fill_height && field.fill {
                         let control = editor.flex_1().min_h_0().w_full().into_any_element();
                         items.push(FormItem::Fill(fill_field(field, control, cx)));
@@ -838,7 +875,7 @@ impl Render for ZedisForm {
                             Checkbox::new(id)
                                 .label(field.placeholder.clone())
                                 .checked(*state.read(cx))
-                                .disabled(field_disabled)
+                                .disabled(field_disabled || self.read_only)
                                 .on_click(move |check, _, cx| {
                                     state_clone.update(cx, |state, _| {
                                         *state = *check;
@@ -862,7 +899,7 @@ impl Render for ZedisForm {
                             }
                             .children(field.options.clone().unwrap_or_default())
                             .selected_index(Some(selected))
-                            .disabled(field_disabled)
+                            .disabled(field_disabled || self.read_only)
                             .on_click(move |index, window, cx| {
                                 state.update(cx, |state, _| {
                                     *state = *index;
@@ -879,7 +916,7 @@ impl Render for ZedisForm {
             }
         }
 
-        for add_item in self.render_add_fields_section(form_disabled, cx) {
+        for add_item in self.render_add_fields_section(form_disabled || self.read_only, cx) {
             items.push(FormItem::field(add_item));
         }
 
@@ -1014,5 +1051,79 @@ mod tests {
         // A value is data: an indented YAML line and its final newline stay.
         assert_eq!(submitted_value("  a: 1\n", true), "  a: 1\n");
         assert_eq!(submitted_value("name ", true), "name ");
+    }
+
+    #[gpui::test]
+    fn read_only_form_keeps_text_full_contrast_and_snaps_back_edits(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        use gpui::{AppContext, size};
+        use gpui_kit::component::Root;
+        use gpui_kit::test::TestWindowExt;
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            gpui_kit::component::init(cx);
+            cx.set_reduce_motion(true);
+        });
+
+        let submitted = Rc::new(Cell::new(false));
+        let submitted_flag = submitted.clone();
+        let form_holder: Rc<RefCell<Option<Entity<ZedisForm>>>> = Rc::new(RefCell::new(None));
+        let holder_for_window = form_holder.clone();
+
+        let handle = cx.open_window(size(px(700.), px(500.)), |window, cx| {
+            let fields = vec![
+                ZedisFormField::new("name", "Name")
+                    .default_value("alpha")
+                    .field_type(ZedisFormFieldType::Input),
+                ZedisFormField::new("notes", "Notes")
+                    .default_value("line 1")
+                    .field_type(ZedisFormFieldType::AutoGrow(2, 4)),
+                ZedisFormField::new("payload", "Payload")
+                    .default_value("{\"ok\":true}")
+                    .field_type(ZedisFormFieldType::Editor),
+                ZedisFormField::new("flag", "Flag")
+                    .default_value("true")
+                    .field_type(ZedisFormFieldType::Checkbox),
+            ];
+            let opts = ZedisFormOptions::new(fields).read_only().on_submit(move |_, _, _| {
+                submitted_flag.set(true);
+                true
+            });
+            let form = cx.new(|cx| ZedisForm::new("ro-form", opts, window, cx));
+            *holder_for_window.borrow_mut() = Some(form.clone());
+            Root::new(form, window, cx)
+        });
+        cx.run_until_parked();
+
+        let form = form_holder.borrow().as_ref().expect("form initialized").clone();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // Single-line input stays full-contrast (not disabled) while checkbox disables.
+            let parent = Arc::new(ElementId::from("ro-form"));
+            let name_id = ElementId::NamedChild(parent.clone(), "field-name".into());
+            assert_eq!(window.find(name_id.clone()).disabled(), None);
+            assert_eq!(
+                window.find(ElementId::NamedChild(parent, "3".into())).disabled(),
+                Some(true)
+            );
+
+            // Attempt user edits and form submission; both must be rejected.
+            window.click(name_id, cx);
+            window.input("mutated", cx);
+            window.press("backspace", cx);
+            form.update(cx, |f, cx| f.submit(window, cx));
+        })
+        .expect("window open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, _window, cx| {
+            assert_eq!(form.read(cx).get_field_value("name", cx), "alpha");
+            assert_eq!(form.read(cx).get_field_value("notes", cx), "line 1");
+            assert_eq!(form.read(cx).get_field_value("payload", cx), "{\"ok\":true}");
+            assert!(!submitted.get(), "read_only form must ignore submit");
+        })
+        .expect("window open");
     }
 }

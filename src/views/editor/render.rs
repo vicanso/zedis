@@ -530,6 +530,7 @@ impl ZedisEditor {
                                         buttons.push(
                                             Button::new("zset-zmpop-btn")
                                                 .ghost()
+                                                .small()
                                                 .icon(IconName::ArrowRight)
                                                 .tooltip(i18n_zset_editor(cx, "zmpop_button"))
                                                 .on_click(move |_, window, cx| {
@@ -547,13 +548,16 @@ impl ZedisEditor {
                                             }
                                         };
                                         buttons.push(
-                                            Button::new("zset-sort-order").icon(icon).tooltip(tooltip).on_click(
-                                                move |_, _, cx| {
+                                            Button::new("zset-sort-order")
+                                                .ghost()
+                                                .small()
+                                                .icon(icon)
+                                                .tooltip(tooltip)
+                                                .on_click(move |_, _, cx| {
                                                     server_state.update(cx, |state, cx| {
                                                         state.set_zset_sort_order(order.toggled(), cx);
                                                     });
-                                                },
-                                            ),
+                                                }),
                                         );
                                     }
                                     if ed.read(cx).zset_is_geo == Some(true) {
@@ -562,6 +566,8 @@ impl ZedisEditor {
                                         // Add/Bulk style; opens the GEO map view.
                                         buttons.push(
                                             Button::new("zset-view-map")
+                                                .ghost()
+                                                .small()
                                                 .icon(IconName::Map)
                                                 .tooltip(i18n_geo_map(cx, "map"))
                                                 .on_click(move |_, _, cx| {

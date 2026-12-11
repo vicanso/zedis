@@ -117,7 +117,7 @@ impl ZedisServers {
                         actions
                             .child(
                                 Button::new(SERVERS_TOOLBAR_ADD_ID)
-                                    .outline()
+                                    .primary()
                                     .small()
                                     .icon(IconName::Plus)
                                     .label(i18n_servers(cx, "toolbar_new"))
@@ -136,7 +136,7 @@ impl ZedisServers {
                                 Button::new("servers-toolbar-import")
                                     .outline()
                                     .small()
-                                    .icon(IconName::Asterisk)
+                                    .icon(IconName::Upload)
                                     .label(i18n_servers(cx, "toolbar_import"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.import_server_dialog(window, cx);
