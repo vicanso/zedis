@@ -559,8 +559,14 @@ impl ZedisTopology {
                 locale = &locale
             )
             .to_string();
-            ZedisDialog::new_alert(i18n_topology(cx, "forget_owns_slots_title"), body)
-                .button_props(dialog_button_props(cx).ok_text(i18n_common(cx, "confirm")))
+            let body_for_dialog = body.clone();
+            ZedisDialog::new(i18n_topology(cx, "forget_owns_slots_title"))
+                .child(move || Label::new(body_for_dialog.clone()).whitespace_normal())
+                .ok_text(i18n_common(cx, "close"))
+                .on_ok(|_, window, cx| {
+                    window.close_dialog(cx);
+                    true
+                })
                 .open(window, cx);
             return;
         }
@@ -606,7 +612,7 @@ impl ZedisTopology {
         let server_state = self.server_state.clone();
         let server_id = self.server_state.read(cx).server_id().to_string();
         ZedisDialog::new_alert(title, escalate_dangerous_body(cx, &server_id, body))
-            .button_props(dialog_button_props(cx).ok_text(i18n_common(cx, "confirm")))
+            .button_props(dialog_button_props(cx).ok_text(i18n_topology(cx, "meet_button")))
             .on_ok(move |_, window, cx| {
                 let h = host.clone();
                 server_state.update(cx, |state, cx| state.cluster_meet(h, port, cx));
@@ -631,7 +637,7 @@ impl ZedisTopology {
         let server_state = self.server_state.clone();
         let server_id = self.server_state.read(cx).server_id().to_string();
         ZedisDialog::new_alert(title, escalate_dangerous_body(cx, &server_id, body))
-            .button_props(dialog_button_props(cx).ok_text(i18n_common(cx, "confirm")))
+            .button_props(dialog_button_props(cx).ok_text(i18n_topology(cx, "replicate_button")))
             .on_ok(move |_, window, cx| {
                 let t = target_addr.clone();
                 let m = master_node_id.clone();

@@ -86,6 +86,7 @@ pub mod set;
 pub mod stat;
 pub mod stream;
 pub mod string;
+mod user_error;
 pub mod value;
 mod write_lock;
 pub mod zset;
@@ -100,8 +101,11 @@ pub struct ErrorMessage {
     /// Category of error (e.g., task name like "ping", "scan_keys")
     pub category: SharedString,
 
-    /// Human-readable error message
+    /// User-friendly error message
     pub message: SharedString,
+
+    /// Optional raw/technical detail preserved for inspection and copy
+    pub detail: SharedString,
 }
 
 /// Redis server connection status
@@ -469,11 +473,12 @@ impl ZedisServerState {
         self.scan.extend(keys);
     }
 
-    /// Add an error message to the history and emit error event
+    /// Add an error message to the history and emit error event.
     ///
-    /// Maintains a rolling window of MAX_ERROR_MESSAGES most recent errors.
-    /// Includes server_id and db context for easier debugging.
-    fn add_error_message(&mut self, category: String, message: String, cx: &mut Context<Self>) {
+    /// Maintains a rolling window of `MAX_ERROR_MESSAGES` most recent errors,
+    /// surfacing user-friendly guidance in `message` and keeping raw technical
+    /// detail (if any) in `detail`.
+    fn add_error_message(&mut self, category: String, message: String, detail: String, cx: &mut Context<Self>) {
         let mut guard = self.error_messages.write();
 
         // Remove oldest error if at capacity
@@ -481,20 +486,19 @@ impl ZedisServerState {
             guard.remove(0);
         }
 
-        let server_name = get_server(&self.server_id).map(|s| s.name).unwrap_or_default();
-        let context_message: SharedString = if server_name.is_empty() {
-            format!("[{category}] {message}").into()
-        } else {
-            format!("[{category}] [{server_name}:{}] {message}", self.db).into()
-        };
-
         let info = ErrorMessage {
             category: category.into(),
-            message: context_message,
+            message: message.into(),
+            detail: detail.into(),
         };
         guard.push(info.clone());
         self.emit_error_notification(info.message.clone(), cx);
         cx.emit(ServerEvent::ErrorOccurred(info));
+    }
+
+    fn add_task_error(&mut self, category: String, err: &Error, cx: &mut Context<Self>) {
+        let (summary, detail) = user_error::format_user_error(err, cx);
+        self.add_error_message(category, summary.to_string(), detail.to_string(), cx);
     }
     /// Spawn an async background task with error handling
     ///
@@ -639,7 +643,7 @@ impl ZedisServerState {
                 && !self.note_command_error(e, cx)
                 && !self.note_link_error(e, cx)
             {
-                self.add_error_message(run.name.as_str().to_string(), e.to_string(), cx);
+                self.add_task_error(run.name.as_str().to_string(), e, cx);
             }
         }
         if stale {
@@ -1008,7 +1012,8 @@ impl ZedisServerState {
         if !self.lock.toggle() {
             self.add_error_message(
                 "toggle_readonly".to_string(),
-                "Strict read-only mode, cannot be toggled".to_string(),
+                i18n_common(cx, "strict_readonly_locked").to_string(),
+                String::new(),
                 cx,
             );
             return;
@@ -1941,7 +1946,8 @@ mod tests {
         let events = take_events(&log);
         assert_eq!(events.len(), 3, "{events:?}");
         assert_eq!(events[0], "ServerInfoUpdated");
-        assert!(events[1].starts_with("notice Error: [toggle_readonly]"), "{events:?}");
+        let strict_msg = cx.update(|cx| i18n_common(cx, "strict_readonly_locked"));
+        assert_eq!(events[1], format!("notice Error: {strict_msg}"), "{events:?}");
         assert!(events[2].starts_with("ErrorOccurred("), "{events:?}");
     }
 

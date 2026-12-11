@@ -350,7 +350,7 @@ impl ZedisTopology {
         let server_id = self.server_state.read(cx).server_id().to_string();
         let entity = cx.entity().downgrade();
         ZedisDialog::new_alert(title, escalate_dangerous_body(cx, &server_id, body))
-            .button_props(dialog_button_props(cx).ok_text(i18n_common(cx, "confirm")))
+            .button_props(dialog_button_props(cx).ok_text(i18n_topology(cx, "rebalance_execute")))
             .on_ok(move |_, window, cx| {
                 let legs = legs.clone();
                 server_state.update(cx, |state, cx| state.cluster_rebalance(legs, atomic, cx));
@@ -612,7 +612,7 @@ impl ZedisTopology {
         let target_id_s: SharedString = target_id.into();
         let entity = cx.entity().downgrade();
         ZedisDialog::new_alert(title, escalate_dangerous_body(cx, &server_id, body))
-            .button_props(dialog_button_props(cx).ok_text(i18n_common(cx, "confirm")))
+            .button_props(dialog_button_props(cx).ok_text(i18n_topology(cx, "reshard_execute")))
             .on_ok(move |_, window, cx| {
                 let slots = slots.clone();
                 let source_by_slot = source_by_slot.clone();

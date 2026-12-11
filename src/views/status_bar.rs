@@ -34,19 +34,23 @@ use crate::{
     views::{confirm_dangerous_command, open_connection_diagnostics},
 };
 use gpui::{
-    Anchor, App, Entity, Hsla, MouseButton, Pixels, SharedString, Subscription, Task, TextAlign, Window, div,
+    Anchor, App, ClipboardItem, Entity, Hsla, MouseButton, Pixels, SharedString, Subscription, Task, Window, div,
     prelude::*, rems,
 };
 use gpui_kit::assets::IconName;
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IndexPath, Sizable, StyledExt,
+    ActiveTheme, Disableable, Icon, IndexPath, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
     label::Label,
     menu::{DropdownMenu, PopupMenu, PopupMenuItem},
+    notification::Notification,
+    popover::Popover,
     tag::Tag,
     tooltip::Tooltip,
+    v_flex,
 };
 use rust_i18n::t;
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -540,31 +544,100 @@ impl ZedisStatusBar {
         BarFit::for_width(content_area_width(window, cx).as_f32(), window.rem_size().as_f32())
     }
 
-    /// Render the error message
+    /// Render the error message with a clickable full-detail/copy popover and
+    /// an inline close button to dismiss it.
     fn render_errors(&self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(data) = &self.state.error else {
             return h_flex().flex_1();
         };
-        // Full text in tooltip — the middle slot truncates when the bar is
-        // crowded, so hover still surfaces the complete error.
-        let full = data.message.clone();
-        let tip = full.clone();
-        h_flex().flex_1().min_w_0().child(
-            div()
-                .id("zedis-status-bar-error")
-                .w_full()
-                .min_w_0()
-                .mr_2()
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .child(
-                    Label::new(full)
-                        .w_full()
-                        .text_xs()
-                        .text_color(cx.theme().red)
-                        .text_align(TextAlign::Right)
-                        .truncate(),
-                ),
-        )
+        let summary = data.message.clone();
+        let detail = data.detail.clone();
+        let copy_payload: SharedString = if detail.is_empty() || detail == summary {
+            summary.clone()
+        } else {
+            format!("{summary}\n\n{detail}").into()
+        };
+        let copy_label = i18n_common(cx, "copy");
+        let copied_message = i18n_common(cx, "copied_to_clipboard");
+        let dismiss_tooltip = i18n_common(cx, "close");
+        let theme = cx.theme();
+        let danger = theme.red;
+        let muted = theme.muted_foreground;
+
+        let trigger = Button::new("zedis-status-bar-error")
+            .ghost()
+            .xsmall()
+            .max_w_full()
+            .min_w_0()
+            .text_color(danger)
+            .icon(Icon::new(IconName::TriangleAlert).xsmall().text_color(danger))
+            .label(summary.clone())
+            .tooltip(summary.clone());
+
+        let has_detail = !detail.is_empty() && detail != summary;
+        let popover = Popover::new("zedis-status-bar-error-popover")
+            .anchor(Anchor::BottomRight)
+            .trigger(trigger)
+            .w(rems(28.0))
+            .content(move |_state, _window, _cx| {
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w_full()
+                            .text_xs()
+                            .text_color(danger)
+                            .child(SelectableText::new("status-bar-error-summary", summary.clone())),
+                    )
+                    .when(has_detail, |this| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .text_xs()
+                                .font_family(get_mono_font_family())
+                                .text_color(muted)
+                                .child(SelectableText::new("status-bar-error-detail", detail.clone())),
+                        )
+                    })
+                    .child(
+                        h_flex().justify_end().child(
+                            Button::new("zedis-status-bar-error-copy")
+                                .outline()
+                                .small()
+                                .icon(IconName::Copy)
+                                .label(copy_label.clone())
+                                .on_click({
+                                    let copy_payload = copy_payload.clone();
+                                    let copied_message = copied_message.clone();
+                                    move |_, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.to_string()));
+                                        window.push_notification(Notification::info(copied_message.clone()), cx);
+                                    }
+                                }),
+                        ),
+                    )
+            });
+
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .justify_end()
+            .items_center()
+            .gap_1()
+            .mr_1()
+            .child(div().min_w_0().max_w_full().child(popover))
+            .child(
+                Button::new("zedis-status-bar-error-clear")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::X)
+                    .tooltip(dismiss_tooltip)
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.state.error = None;
+                        cx.notify();
+                    })),
+            )
     }
 }
 
@@ -910,5 +983,33 @@ mod tests {
             assert!(step >= last, "{width}");
             last = step;
         }
+    }
+
+    #[gpui::test]
+    fn status_bar_error_is_copyable_and_dismissible(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, server_state) = open_bar(cx);
+        server_state.update(cx, |_, cx| {
+            cx.emit(ServerEvent::ErrorOccurred(ErrorMessage {
+                category: "test".into(),
+                message: "Key holds a different data type".into(),
+                detail: "WRONGTYPE Operation against a key".into(),
+            }));
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("zedis-status-bar-error").is_some());
+            assert!(window.try_find("zedis-status-bar-error-clear").is_some());
+            window.click("zedis-status-bar-error-clear", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("zedis-status-bar-error").is_none());
+            assert!(window.try_find("zedis-status-bar-error-clear").is_none());
+        })
+        .expect("the window is open");
     }
 }

@@ -346,7 +346,7 @@ impl ZedisTopology {
         let server_state = self.server_state.clone();
         let server_id = self.server_state.read(cx).server_id().to_string();
         ZedisDialog::new_alert(title, escalate_dangerous_body(cx, &server_id, body))
-            .button_props(dialog_button_props(cx).ok_text(i18n_common(cx, "confirm")))
+            .button_props(dialog_button_props(cx).ok_text(i18n_topology(cx, "sentinel_failover_button")))
             .on_ok(move |_, window, cx| {
                 let name = master_name.clone();
                 server_state.update(cx, |state, cx| state.sentinel_failover(name, cx));
@@ -493,7 +493,7 @@ impl ZedisTopology {
         let server_state = self.server_state.clone();
         let server_id = self.server_state.read(cx).server_id().to_string();
         ZedisDialog::new_alert(title, escalate_dangerous_body(cx, &server_id, body))
-            .button_props(dialog_button_props(cx).ok_text(i18n_common(cx, "confirm")))
+            .button_props(dialog_button_props(cx).ok_text(i18n_topology(cx, "sentinel_flushconfig_button")))
             .on_ok(move |_, window, cx| {
                 server_state.update(cx, |state, cx| state.sentinel_flushconfig(cx));
                 window.close_dialog(cx);

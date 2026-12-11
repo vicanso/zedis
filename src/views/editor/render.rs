@@ -20,7 +20,7 @@ use super::*;
 use crate::connection::Capability;
 use crate::helpers::{has_file_dialogs, value_write_limit};
 use crate::views::{open_zmpop_dialog, past_write_limit};
-use gpui::rems;
+use gpui::{TextAlign, rems};
 
 /// The no-key screen's shortcut list, by hot key id — only actions that work
 /// with nothing selected (key-bound ones like save / TTL / rename / delete
@@ -716,12 +716,25 @@ impl ZedisEditor {
     /// Shown in place of the no-key screen while the link is down: the
     /// reason in words, the error as the server or the driver gave it, and
     /// the ways out — reconnect, fix the entry, find out what is wrong.
+    fn link_down_hint_key(kind: ConnectionErrorKind) -> Option<&'static str> {
+        match kind {
+            ConnectionErrorKind::Auth => Some("diag_hint_auth_rejected"),
+            ConnectionErrorKind::Tls => Some("diag_hint_tls"),
+            ConnectionErrorKind::Tunnel => Some("diag_hint_ssh_tunnel"),
+            ConnectionErrorKind::Network => Some("diag_hint_tcp_refused"),
+            ConnectionErrorKind::Timeout => Some("diag_hint_tcp_unreachable"),
+            ConnectionErrorKind::Loading => Some("diag_hint_redis"),
+            _ => None,
+        }
+    }
+
     pub(super) fn render_link_down(&self, problem: LinkProblem, cx: &mut Context<Self>) -> impl IntoElement {
         let server_id = self.server_state.read(cx).server_id().to_string();
         let server = get_server(&server_id).ok();
-        let (title, detail, retrying) = match problem {
+        let (title, hint, detail, retrying) = match problem {
             LinkProblem::Disconnected => (
                 i18n_editor(cx, "link_down_disconnected"),
+                None,
                 SharedString::default(),
                 false,
             ),
@@ -738,7 +751,8 @@ impl ZedisEditor {
                     (ConnectionErrorKind::Unknown, _) => i18n_editor(cx, "link_down_failed"),
                     _ => i18n_status_bar(cx, kind.reason_key()),
                 };
-                (title, detail, retrying)
+                let hint = Self::link_down_hint_key(kind).map(|key| i18n_servers(cx, key));
+                (title, hint, detail, retrying)
             }
         };
         let theme = cx.theme();
@@ -793,6 +807,17 @@ impl ZedisEditor {
                     .text_color(warning),
             )
             .child(Label::new(title).font_medium().text_color(fg))
+            .when_some(hint, |this, hint| {
+                this.child(
+                    div().max_w(rems(35.0)).child(
+                        Label::new(hint)
+                            .text_sm()
+                            .text_color(muted)
+                            .whitespace_normal()
+                            .text_align(TextAlign::Center),
+                    ),
+                )
+            })
             .when(!detail.is_empty(), |this| {
                 let text = detail.clone();
                 this.child(

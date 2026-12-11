@@ -254,7 +254,7 @@ impl ZedisStreamEditor {
                     i18n_stream_editor(cx, "setid_stream_title"),
                     escalate_dangerous_body(cx, &server_id, message),
                 )
-                .button_props(dialog_button_props(cx).ok_text(i18n_common(cx, "confirm")))
+                .button_props(dialog_button_props(cx).ok_text(i18n_stream_editor(cx, "setid_stream")))
                 .on_ok(move |_, window, cx| {
                     server_state.update(cx, |state, cx| {
                         state.set_stream_id(id.clone().into(), cx);

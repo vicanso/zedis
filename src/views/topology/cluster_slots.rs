@@ -661,7 +661,7 @@ impl ZedisTopology {
         let server_state = self.server_state.clone();
         let server_id = self.server_state.read(cx).server_id().to_string();
         ZedisDialog::new_alert(title, escalate_dangerous_body(cx, &server_id, body))
-            .button_props(dialog_button_props(cx).ok_text(i18n_common(cx, "confirm")))
+            .button_props(dialog_button_props(cx).ok_text(i18n_topology(cx, "slots_stabilize_button")))
             .on_ok(move |_, window, cx| {
                 let ends = ends.clone();
                 server_state.update(cx, |state, cx| state.cluster_stabilize_slot(slot, ends, cx));
@@ -698,7 +698,7 @@ impl ZedisTopology {
         let server_state = self.server_state.clone();
         let server_id = self.server_state.read(cx).server_id().to_string();
         ZedisDialog::new_alert(title, escalate_dangerous_body(cx, &server_id, body))
-            .button_props(dialog_button_props(cx).ok_text(i18n_common(cx, "confirm")))
+            .button_props(dialog_button_props(cx).ok_text(i18n_topology(cx, "slots_assign_button")))
             .on_ok(move |_, window, cx| {
                 let target = target_addr.clone();
                 let slots = slots.clone();
@@ -879,7 +879,9 @@ impl ZedisTopology {
         let server_state = self.server_state.clone();
         let server_id = self.server_state.read(cx).server_id().to_string();
         ZedisDialog::new_alert(title, escalate_dangerous_body(cx, &server_id, body))
-            .button_props(dialog_button_props(cx).ok_text(i18n_common(cx, "confirm")))
+            .danger()
+            .ok_text(i18n_topology(cx, "migrations_cancel"))
+            .cancel_text(i18n_common(cx, "cancel"))
             .on_ok(move |_, window, cx| {
                 let sources = sources.clone();
                 server_state.update(cx, |state, cx| state.cluster_cancel_slot_migrations(sources, cx));

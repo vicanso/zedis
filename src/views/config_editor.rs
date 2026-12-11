@@ -681,7 +681,9 @@ impl ZedisConfigEditor {
             i18n_config_editor(cx, "rewrite_confirm_title"),
             escalate_dangerous_body(cx, &server_id, body),
         )
-        .button_props(dialog_button_props(cx).ok_text(i18n_common(cx, "confirm")))
+        .danger()
+        .ok_text(i18n_config_editor(cx, "rewrite"))
+        .cancel_text(i18n_common(cx, "cancel"))
         .on_ok(move |_, window, cx| {
             if let Some(this) = entity.upgrade() {
                 this.update(cx, |this, cx| this.rewrite_config(cx));
