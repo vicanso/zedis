@@ -69,6 +69,7 @@ use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, WindowExt,
     alert::Alert,
     button::{Button, ButtonVariants},
+    empty::{Empty, EmptyContent, EmptyHeader, EmptyTitle},
     h_flex,
     input::{Input, InputState},
     label::Label,

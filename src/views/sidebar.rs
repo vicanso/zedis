@@ -41,6 +41,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme, Icon, Sizable, StyledExt, ThemeStyled,
     button::{Button, ButtonVariants},
+    empty::{Empty, EmptyHeader, EmptyTitle},
     h_flex,
     label::Label,
     menu::ContextMenuExt,
@@ -344,9 +345,15 @@ impl ZedisSidebar {
                     .mt_3()
                     .px_2()
                     .child(
-                        Label::new(i18n_servers(cx, "empty_title"))
-                            .text_xs()
-                            .text_color(look.muted_fg),
+                        Empty::new().p_2().header(
+                            EmptyHeader::new().title(
+                                EmptyTitle::new().child(
+                                    Label::new(i18n_servers(cx, "empty_title"))
+                                        .text_xs()
+                                        .text_color(look.muted_fg),
+                                ),
+                            ),
+                        ),
                     )
                     .into_any_element(),
             );

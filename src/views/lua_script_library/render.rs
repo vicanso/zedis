@@ -26,7 +26,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, WindowExt,
+    alert::Alert,
     button::{Button, ButtonVariants},
+    empty::{Empty, EmptyContent, EmptyHeader, EmptyTitle},
     h_flex,
     input::{Editor, EditorState, Input, Textarea},
     label::Label,
@@ -76,46 +78,57 @@ impl Render for ZedisLuaScriptLibrary {
         }
 
         let filtered = self.filtered_scripts(cx);
-        let body: AnyElement = if self.scripts.is_empty() {
-            v_flex()
-                .items_center()
-                .justify_center()
-                .size_full()
-                .gap_3()
-                .child(Label::new(i18n_lua_scripts(cx, "empty")).text_color(muted))
-                .when(!account_is_read_only(), |this| {
-                    this.child(
-                        Button::new("lua-empty-new")
-                            .outline()
-                            .small()
-                            .icon(IconName::Plus)
-                            .label(i18n_lua_scripts(cx, "new_script"))
-                            .on_click(cx.listener(|this, _, w, cx| this.open_form(None, w, cx))),
+        let body: AnyElement =
+            if self.scripts.is_empty() {
+                let mut empty = Empty::new().size_full().header(
+                    EmptyHeader::new()
+                        .title(EmptyTitle::new().child(Label::new(i18n_lua_scripts(cx, "empty")).text_color(muted))),
+                );
+                if !account_is_read_only() {
+                    empty = empty.content(
+                        EmptyContent::new().child(
+                            Button::new("lua-empty-new")
+                                .outline()
+                                .small()
+                                .icon(IconName::Plus)
+                                .label(i18n_lua_scripts(cx, "new_script"))
+                                .on_click(cx.listener(|this, _, w, cx| this.open_form(None, w, cx))),
+                        ),
+                    );
+                }
+                empty.into_any_element()
+            } else if filtered.is_empty() {
+                Empty::new()
+                    .size_full()
+                    .header(EmptyHeader::new().title(
+                        EmptyTitle::new().child(Label::new(i18n_lua_scripts(cx, "filter_empty")).text_color(muted)),
+                    ))
+                    .content(
+                        EmptyContent::new().child(
+                            Button::new("lua-empty-clear-filter")
+                                .outline()
+                                .small()
+                                .label(i18n_common(cx, "clear"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.filter.update(cx, |s, cx| s.set_value("", window, cx));
+                                    cx.notify();
+                                })),
+                        ),
                     )
-                })
-                .into_any_element()
-        } else if filtered.is_empty() {
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size_full()
-                .child(Label::new(i18n_lua_scripts(cx, "filter_empty")).text_color(muted))
-                .into_any_element()
-        } else {
-            let mut rows: Vec<AnyElement> = Vec::with_capacity(filtered.len());
-            for (id, script) in filtered {
-                rows.push(self.render_card(id, script, window, cx).into_any_element());
-            }
-            v_flex().gap_2().p_3().w_full().children(rows).into_any_element()
-        };
+                    .into_any_element()
+            } else {
+                let mut rows: Vec<AnyElement> = Vec::with_capacity(filtered.len());
+                for (id, script) in filtered {
+                    rows.push(self.render_card(id, script, window, cx).into_any_element());
+                }
+                v_flex().gap_2().p_3().w_full().children(rows).into_any_element()
+            };
 
         let error_banner: Option<AnyElement> = self.error.as_ref().map(|e| {
             div()
                 .px_3()
-                .py_2()
-                .bg(cx.theme().red.opacity(0.15))
-                .child(Label::new(e.clone()).text_color(cx.theme().red).text_xs())
+                .pt_2()
+                .child(Alert::error("lua-error-banner", e.clone()).small())
                 .into_any_element()
         });
 

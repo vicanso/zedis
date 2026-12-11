@@ -152,7 +152,26 @@ impl ZedisTopology {
                 empty = empty.child(err);
             }
             return empty
-                .child(Label::new(i18n_topology(cx, "cluster_placeholder")).text_color(muted))
+                .child(
+                    Empty::new()
+                        .header(
+                            EmptyHeader::new().title(
+                                EmptyTitle::new()
+                                    .child(Label::new(i18n_topology(cx, "cluster_placeholder")).text_color(muted)),
+                            ),
+                        )
+                        .content(
+                            EmptyContent::new().child(
+                                Button::new("topo-empty-refresh-nodes")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::RotateCw)
+                                    .label(i18n_common(cx, "reload"))
+                                    .tooltip(i18n_topology(cx, "refresh_tooltip"))
+                                    .on_click(cx.listener(|this, _, _w, cx| this.refresh(cx))),
+                            ),
+                        ),
+                )
                 .into_any_element();
         }
 

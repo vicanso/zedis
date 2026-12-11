@@ -40,7 +40,9 @@ use gpui::{ClipboardItem, Entity, SharedString, Subscription, Task, Window, div,
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, WindowExt,
+    alert::Alert,
     button::{Button, ButtonVariants},
+    empty::{Empty, EmptyContent, EmptyHeader, EmptyTitle},
     h_flex,
     input::{Editor, EditorState, Input, InputState, TabSize},
     label::Label,
@@ -694,53 +696,74 @@ impl gpui::Render for ZedisFunctionEditor {
                 .into_any_element();
         }
 
+        let can_write = self.server_state.read(cx).can(Capability::FunctionWrite);
         let filtered = self.filtered_libraries(cx);
-        let body: gpui::AnyElement = if self.unsupported {
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size_full()
-                .child(Label::new(i18n_functions(cx, "unsupported")).text_color(muted))
-                .into_any_element()
-        } else if self.loading && self.libraries.is_empty() {
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size_full()
-                .child(Label::new(i18n_common(cx, "loading")).text_color(muted))
-                .into_any_element()
-        } else if self.libraries.is_empty() {
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size_full()
-                .child(Label::new(i18n_functions(cx, "empty")).text_color(muted))
-                .into_any_element()
-        } else if filtered.is_empty() {
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size_full()
-                .child(Label::new(i18n_functions(cx, "filter_empty")).text_color(muted))
-                .into_any_element()
-        } else {
-            let mut rows: Vec<gpui::AnyElement> = Vec::with_capacity(filtered.len());
-            for lib in filtered {
-                rows.push(self.render_library_card(lib, window, cx).into_any_element());
-            }
-            v_flex().gap_2().p_3().w_full().children(rows).into_any_element()
-        };
+        let body: gpui::AnyElement =
+            if self.unsupported {
+                Empty::new()
+                    .size_full()
+                    .header(EmptyHeader::new().title(
+                        EmptyTitle::new().child(Label::new(i18n_functions(cx, "unsupported")).text_color(muted)),
+                    ))
+                    .into_any_element()
+            } else if self.loading && self.libraries.is_empty() {
+                Empty::new()
+                    .size_full()
+                    .header(
+                        EmptyHeader::new()
+                            .title(EmptyTitle::new().child(Label::new(i18n_common(cx, "loading")).text_color(muted))),
+                    )
+                    .into_any_element()
+            } else if self.libraries.is_empty() {
+                let mut empty = Empty::new().size_full().header(
+                    EmptyHeader::new()
+                        .title(EmptyTitle::new().child(Label::new(i18n_functions(cx, "empty")).text_color(muted))),
+                );
+                if can_write {
+                    empty = empty.content(
+                        EmptyContent::new().child(
+                            Button::new("fn-empty-new")
+                                .outline()
+                                .small()
+                                .icon(IconName::Plus)
+                                .label(i18n_functions(cx, "new_library"))
+                                .on_click(cx.listener(|this, _, w, cx| this.open_form(None, w, cx))),
+                        ),
+                    );
+                }
+                empty.into_any_element()
+            } else if filtered.is_empty() {
+                Empty::new()
+                    .size_full()
+                    .header(EmptyHeader::new().title(
+                        EmptyTitle::new().child(Label::new(i18n_functions(cx, "filter_empty")).text_color(muted)),
+                    ))
+                    .content(
+                        EmptyContent::new().child(
+                            Button::new("fn-empty-clear-filter")
+                                .outline()
+                                .small()
+                                .label(i18n_common(cx, "clear"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.filter.update(cx, |s, cx| s.set_value("", window, cx));
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .into_any_element()
+            } else {
+                let mut rows: Vec<gpui::AnyElement> = Vec::with_capacity(filtered.len());
+                for lib in filtered {
+                    rows.push(self.render_library_card(lib, window, cx).into_any_element());
+                }
+                v_flex().gap_2().p_3().w_full().children(rows).into_any_element()
+            };
 
         let error_banner: Option<gpui::AnyElement> = self.error.as_ref().map(|e| {
             div()
                 .px_3()
-                .py_2()
-                .bg(cx.theme().red.opacity(0.15))
-                .child(Label::new(e.clone()).text_color(cx.theme().red).text_xs())
+                .pt_2()
+                .child(Alert::error("fn-error-banner", e.clone()).small())
                 .into_any_element()
         });
 

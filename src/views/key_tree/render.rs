@@ -45,28 +45,32 @@ impl ZedisKeyTree {
         {
             let muted = cx.theme().muted_foreground;
             return Some(
-                v_flex()
-                    .w_full()
-                    .gap_2()
+                Empty::new()
                     .pt_5()
                     .px_3()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(Icon::new(IconName::Info).text_sm())
-                            .child(
-                                Label::new(i18n_features(cx, "key_tree_no_scan_title"))
-                                    .text_sm()
-                                    .font_semibold()
-                                    .whitespace_normal(),
+                    .header(
+                        EmptyHeader::new()
+                            .media(
+                                EmptyMedia::new()
+                                    .with_variant(EmptyMediaVariant::Icon)
+                                    .child(Icon::new(IconName::Info)),
+                            )
+                            .title(
+                                EmptyTitle::new().child(
+                                    Label::new(i18n_features(cx, "key_tree_no_scan_title"))
+                                        .text_sm()
+                                        .font_semibold()
+                                        .whitespace_normal(),
+                                ),
+                            )
+                            .description(
+                                EmptyDescription::new().child(
+                                    Label::new(key_tree_no_scan_body(cx))
+                                        .text_sm()
+                                        .text_color(muted)
+                                        .whitespace_normal(),
+                                ),
                             ),
-                    )
-                    .child(
-                        Label::new(key_tree_no_scan_body(cx))
-                            .text_sm()
-                            .text_color(muted)
-                            .whitespace_normal(),
                     )
                     .into_any_element(),
             );
@@ -80,7 +84,8 @@ impl ZedisKeyTree {
         // server was selected found nothing (a failed connect finishes none,
         // and says so elsewhere). The mode is the one the query ran in: a
         // regex keyword is scanned whatever the box was left on.
-        let text = if server_state.keyword_query_mode() == QueryMode::Exact {
+        let is_exact = server_state.keyword_query_mode() == QueryMode::Exact;
+        let text = if is_exact {
             match server_state.value() {
                 Some(value) if value.is_expired() => i18n_key_tree(cx, "key_not_exists"),
                 _ => SharedString::default(),
@@ -93,24 +98,67 @@ impl ZedisKeyTree {
         if text.is_empty() {
             return Some(h_flex().into_any_element());
         }
-        Some(
-            div()
-                .h_flex()
-                .w_full()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .pt_5()
-                .px_2()
-                .child(Icon::new(IconName::Info).text_sm())
-                .child(
-                    div()
-                        .flex_1()
-                        .overflow_hidden()
-                        .child(Label::new(text).text_sm().whitespace_normal()),
+
+        let muted = cx.theme().muted_foreground;
+        let has_active_filter = !self.state.keyword.is_empty()
+            || server_state.type_filter().is_some()
+            || (server_state.show_key_tree_ttl() && !matches!(self.state.selected_ttl_filter, TtlFilter::All))
+            || self.state.selected_tag_filter.is_some()
+            || self.state.regex_mode
+            || self.state.sort != KeySort::NameAsc;
+        let can_create = Capability::CreateKey.allowed(server_state.readonly());
+
+        let mut empty = Empty::new().w_full().pt_5().px_2().header(
+            EmptyHeader::new()
+                .media(
+                    EmptyMedia::new()
+                        .with_variant(EmptyMediaVariant::Icon)
+                        .child(Icon::new(IconName::Info)),
                 )
-                .into_any_element(),
-        )
+                .title(
+                    EmptyTitle::new().child(
+                        Label::new(text)
+                            .text_sm()
+                            .text_color(muted)
+                            .text_center()
+                            .whitespace_normal(),
+                    ),
+                ),
+        );
+        if !is_exact && has_active_filter {
+            empty = empty.content(
+                EmptyContent::new().child(
+                    Button::new("key-tree-empty-clear-filters")
+                        .outline()
+                        .small()
+                        .label(i18n_key_tree(cx, "clear_all_filters"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if !this.state.keyword.is_empty() {
+                                this.keyword_state.update(cx, |s, cx| s.set_value("", window, cx));
+                                this.clear_all_filters(cx);
+                                this.handle_filter(false, cx);
+                            } else {
+                                this.clear_all_filters(cx);
+                            }
+                        })),
+                ),
+            );
+        } else if !is_exact && can_create {
+            empty = empty.content(
+                EmptyContent::new().child(
+                    Button::new("key-tree-empty-new-key")
+                        .outline()
+                        .small()
+                        .icon(IconName::Plus)
+                        .label(i18n_shortcuts(cx, "new_key"))
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.server_state
+                                .update(cx, |state, cx| state.emit_editor_action(EditorAction::Create, cx));
+                        })),
+                ),
+            );
+        }
+        Some(empty.into_any_element())
     }
 
     /// Ancestor-folder chain of the first visible row — `(item index, label,

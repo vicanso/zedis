@@ -46,6 +46,7 @@ use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, WindowExt,
     alert::Alert,
     button::{Button, ButtonVariants},
+    empty::{Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
@@ -1033,7 +1034,12 @@ impl ZedisKeyspaceNotifications {
     fn render_empty_state(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let msg = if !self.is_subscribed() && !self.subscribing {
+        let is_unsubscribed = !self.is_subscribed() && !self.subscribing;
+        let is_filtered = self.selected_events.is_some()
+            || self.selected_dbs.is_some()
+            || !self.key_filter.is_empty()
+            || !matches!(self.source_filter, SourceFilter::Both);
+        let msg = if is_unsubscribed {
             if self.notify_flags.is_empty() && self.flags_error.is_none() {
                 i18n_keyspace_notifications(cx, "empty_enable_or_subscribe")
             } else {
@@ -1041,37 +1047,73 @@ impl ZedisKeyspaceNotifications {
             }
         } else if self.paused {
             i18n_keyspace_notifications(cx, "empty_paused")
-        } else if self.selected_events.is_some()
-            || self.selected_dbs.is_some()
-            || !self.key_filter.is_empty()
-            || !matches!(self.source_filter, SourceFilter::Both)
-        {
+        } else if is_filtered {
             i18n_keyspace_notifications(cx, "empty_filtered")
         } else {
             i18n_keyspace_notifications(cx, "empty_waiting")
         };
-        div()
-            .flex_1()
-            .w_full()
-            .min_h_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                v_flex()
-                    .items_center()
-                    .gap_2()
-                    .max_w(px(420.))
-                    .child(Icon::new(IconName::Inbox).text_color(muted))
-                    .child(
+
+        let cta = if is_unsubscribed {
+            Some(
+                Button::new("ksn-empty-subscribe")
+                    .outline()
+                    .small()
+                    .icon(IconName::Play)
+                    .label(i18n_keyspace_notifications(cx, "subscribe"))
+                    .on_click(cx.listener(|this, _, _w, cx| this.start_subscribe(cx))),
+            )
+        } else if self.paused {
+            Some(
+                Button::new("ksn-empty-resume")
+                    .outline()
+                    .small()
+                    .label(i18n_keyspace_notifications(cx, "resume"))
+                    .on_click(cx.listener(|this, _, _w, cx| {
+                        this.paused = false;
+                        cx.notify();
+                    })),
+            )
+        } else if is_filtered {
+            Some(
+                Button::new("ksn-empty-clear-filters")
+                    .outline()
+                    .small()
+                    .label(i18n_common(cx, "clear"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.selected_events = None;
+                        this.selected_dbs = None;
+                        this.key_filter.clear();
+                        this.prefix_filter = None;
+                        this.source_filter = SourceFilter::Both;
+                        this.key_filter_input.update(cx, |s, cx| s.set_value("", window, cx));
+                        this.apply_filter_now(cx);
+                    })),
+            )
+        } else {
+            None
+        };
+
+        let mut empty = Empty::new().size_full().header(
+            EmptyHeader::new()
+                .media(
+                    EmptyMedia::new()
+                        .with_variant(EmptyMediaVariant::Icon)
+                        .child(Icon::new(IconName::Inbox)),
+                )
+                .title(
+                    EmptyTitle::new().child(
                         Label::new(msg)
                             .text_sm()
                             .text_color(muted)
                             .text_center()
                             .whitespace_normal(),
                     ),
-            )
-            .into_any_element()
+                ),
+        );
+        if let Some(button) = cta {
+            empty = empty.content(EmptyContent::new().child(button));
+        }
+        empty.into_any_element()
     }
 
     fn render_message_table(&self) -> impl IntoElement {

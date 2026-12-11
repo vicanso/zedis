@@ -45,6 +45,7 @@ use gpui_kit::component::{
     ActiveTheme, Icon, Selectable, Sizable, StyledExt, WindowExt,
     alert::Alert,
     button::{Button, ButtonGroup, ButtonVariants},
+    empty::{Empty, EmptyContent, EmptyHeader, EmptyTitle},
     h_flex,
     label::Label,
     menu::DropdownMenu,
@@ -558,11 +559,35 @@ impl gpui::Render for ZedisSlowlogEditor {
                                 this.child(self.render_window_pill(label, cx))
                             })
                             .when(is_empty, |this| {
-                                this.child(
-                                    div().size_full().flex().items_center().justify_center().child(
-                                        Label::new(empty_message.clone()).text_color(cx.theme().muted_foreground),
-                                    ),
-                                )
+                                let can_clear = !self.all_rows.is_empty();
+                                let mut empty =
+                                    Empty::new()
+                                        .size_full()
+                                        .header(EmptyHeader::new().title(EmptyTitle::new().child(
+                                            Label::new(empty_message.clone()).text_color(cx.theme().muted_foreground),
+                                        )));
+                                if can_clear {
+                                    empty = empty.content(
+                                        EmptyContent::new().child(
+                                            Button::new("slowlog-empty-clear-filters")
+                                                .outline()
+                                                .small()
+                                                .label(i18n_common(cx, "clear"))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.selected_commands.clear();
+                                                    this.min_amount = 0;
+                                                    this.duration_input_state
+                                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                                    this.keyword.clear();
+                                                    this.keyword_state.update(cx, |s, cx| s.set_value("", window, cx));
+                                                    this.window_filter = None;
+                                                    this.window_filter_label = None;
+                                                    this.apply_filters(cx);
+                                                })),
+                                        ),
+                                    );
+                                }
+                                this.child(empty)
                             })
                             .when(!is_empty, |this| {
                                 this.child(fitted_table(
@@ -604,12 +629,9 @@ impl gpui::Render for ZedisSlowlogEditor {
 }
 
 fn centered_message(text: SharedString, color: gpui::Hsla) -> impl IntoElement {
-    div()
+    Empty::new()
         .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(Label::new(text).text_color(color))
+        .header(EmptyHeader::new().title(EmptyTitle::new().child(Label::new(text).text_color(color))))
 }
 
 fn severity_color(ms: i64, cx: &gpui::App) -> gpui::Hsla {

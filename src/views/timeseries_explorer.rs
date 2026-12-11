@@ -37,7 +37,9 @@ use gpui::{Context, Entity, SharedString, Subscription, Task, Window, div, prelu
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Selectable, Sizable, StyledExt,
+    alert::Alert,
     button::{Button, ButtonVariants},
+    empty::{Empty, EmptyHeader, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
@@ -452,17 +454,18 @@ impl Render for ZedisTimeSeriesExplorer {
             );
 
         let body = if let Some(error) = self.error.clone() {
-            div()
-                .p_4()
-                .child(Label::new(error).text_sm().text_color(cx.theme().danger))
-                .into_any_element()
+            Alert::error("ts-explorer-error", error).small().into_any_element()
         } else if self.series.is_empty() {
-            div()
-                .p_4()
-                .child(
-                    Label::new(i18n_timeseries(cx, "explorer_empty"))
-                        .text_sm()
-                        .text_color(muted),
+            Empty::new()
+                .size_full()
+                .header(
+                    EmptyHeader::new().title(
+                        EmptyTitle::new().child(
+                            Label::new(i18n_timeseries(cx, "explorer_empty"))
+                                .text_sm()
+                                .text_color(muted),
+                        ),
+                    ),
                 )
                 .into_any_element()
         } else {

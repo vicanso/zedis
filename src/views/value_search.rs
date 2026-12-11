@@ -63,6 +63,7 @@ use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
     alert::Alert,
     button::{Button, ButtonVariants},
+    empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     h_flex,
     input::{EditorState, Input, InputEvent, InputState},
     label::Label,
@@ -784,45 +785,58 @@ impl ZedisValueSearch {
             );
         }
 
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .p_6()
-            .child(Icon::new(IconName::Search).text_color(muted))
-            .child(Label::new(i18n_value_search(cx, "empty_title")).font_semibold())
+        let guardrails_box = v_flex()
+            .gap_1()
+            .max_w(px(480.))
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
             .child(
-                Label::new(i18n_value_search(cx, "empty_body"))
-                    .text_sm()
-                    .text_color(muted)
-                    .text_center(),
+                Label::new(i18n_value_search(cx, "empty_guardrails_title"))
+                    .text_xs()
+                    .font_semibold(),
             )
             .child(
-                v_flex()
-                    .gap_1()
-                    .max_w(px(480.))
-                    .p_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        Label::new(i18n_value_search(cx, "empty_guardrails_title"))
-                            .text_xs()
-                            .font_semibold(),
-                    )
-                    .child(
-                        Label::new(self.with_budget("value_search.empty_guardrails_body", cx))
-                            .text_xs()
-                            .text_color(muted),
-                    ),
-            )
-            .child(
-                Label::new(i18n_value_search(cx, "empty_examples"))
+                Label::new(self.with_budget("value_search.empty_guardrails_body", cx))
                     .text_xs()
                     .text_color(muted),
+            );
+
+        Empty::new()
+            .size_full()
+            .header(
+                EmptyHeader::new()
+                    .media(
+                        EmptyMedia::new()
+                            .with_variant(EmptyMediaVariant::Icon)
+                            .child(Icon::new(IconName::Search)),
+                    )
+                    .title(EmptyTitle::new().child(Label::new(i18n_value_search(cx, "empty_title")).font_semibold()))
+                    .description(
+                        EmptyDescription::new().child(
+                            Label::new(i18n_value_search(cx, "empty_body"))
+                                .text_sm()
+                                .text_color(muted)
+                                .text_center()
+                                .whitespace_normal(),
+                        ),
+                    ),
             )
-            .child(examples)
+            .content(
+                EmptyContent::new().child(
+                    v_flex()
+                        .items_center()
+                        .gap_3()
+                        .child(guardrails_box)
+                        .child(
+                            Label::new(i18n_value_search(cx, "empty_examples"))
+                                .text_xs()
+                                .text_color(muted),
+                        )
+                        .child(examples),
+                ),
+            )
             .into_any_element()
     }
 
@@ -837,19 +851,36 @@ impl ZedisValueSearch {
             } else {
                 return div().into_any_element();
             };
-            return div()
-                .p_4()
-                .child(Label::new(msg).text_sm().text_color(muted))
+            return Empty::new()
+                .size_full()
+                .header(EmptyHeader::new().title(EmptyTitle::new().child(Label::new(msg).text_sm().text_color(muted))))
                 .into_any_element();
         }
 
         if self.filtered_cache.is_empty() {
-            return div()
-                .p_4()
-                .child(
-                    Label::new(i18n_value_search(cx, "filter_no_matches"))
-                        .text_sm()
-                        .text_color(muted),
+            return Empty::new()
+                .size_full()
+                .header(
+                    EmptyHeader::new().title(
+                        EmptyTitle::new().child(
+                            Label::new(i18n_value_search(cx, "filter_no_matches"))
+                                .text_sm()
+                                .text_color(muted),
+                        ),
+                    ),
+                )
+                .content(
+                    EmptyContent::new().child(
+                        Button::new("value-search-empty-clear-filter")
+                            .outline()
+                            .small()
+                            .label(i18n_common(cx, "clear"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.filter_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                this.filtered_signature = None;
+                                cx.notify();
+                            })),
+                    ),
                 )
                 .into_any_element();
         }

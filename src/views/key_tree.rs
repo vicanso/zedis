@@ -32,8 +32,8 @@ use crate::{
     states::{
         GlobalEvent, KeyType, KeyTypeFilter, LoadedKeys, ProbKind, QueryMode, ServerEvent, ServerView,
         ZedisGlobalStore, ZedisServerState, dialog_button_props, escalate_dangerous_body, get_session_option,
-        i18n_common, i18n_editor, i18n_features, i18n_key_tag, i18n_key_tree, i18n_kv_table, i18n_timeseries,
-        i18n_vector_set, key_tree_no_scan_body, save_session_option,
+        i18n_common, i18n_editor, i18n_features, i18n_key_tag, i18n_key_tree, i18n_kv_table, i18n_shortcuts,
+        i18n_timeseries, i18n_vector_set, key_tree_no_scan_body, save_session_option,
     },
     views::{
         OnTagDialogDone, confirm_delete_key, focus_button, open_batch_key_tag_dialog, open_batch_ttl_dialog,
@@ -50,6 +50,7 @@ use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IndexPath, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
+    empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,

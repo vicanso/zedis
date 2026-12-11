@@ -42,7 +42,9 @@ use gpui::{Context, Entity, SharedString, Task, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Selectable, Sizable, StyledExt, WindowExt,
+    alert::Alert,
     button::{Button, ButtonVariants},
+    empty::{Empty, EmptyHeader, EmptyTitle},
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
     label::Label,
@@ -681,15 +683,14 @@ impl Render for ZedisTimeSeriesEditor {
             );
 
         let body = if let Some(error) = self.error.clone() {
-            div()
-                .p_4()
-                .child(Label::new(error).text_sm().text_color(cx.theme().danger))
-                .into_any_element()
+            Alert::error("ts-editor-error", error).small().into_any_element()
         } else if let Some(data) = self.data.as_ref() {
             if data.samples.is_empty() {
-                div()
-                    .p_4()
-                    .child(Label::new(i18n_timeseries(cx, "no_data")).text_sm().text_color(muted))
+                Empty::new()
+                    .size_full()
+                    .header(EmptyHeader::new().title(
+                        EmptyTitle::new().child(Label::new(i18n_timeseries(cx, "no_data")).text_sm().text_color(muted)),
+                    ))
                     .into_any_element()
             } else {
                 v_flex()
