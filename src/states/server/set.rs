@@ -92,6 +92,25 @@ pub(crate) async fn first_load_set_value(at: &ServerDb, key: &str) -> Result<Red
     })
 }
 
+/// Apply an optimistic member edit/rename locally, deduplicating if `new_value`
+/// is already present among the loaded rows. Returns `true` when the rename
+/// collapsed into an existing loaded member and decremented `set.size`.
+fn replace_set_member(set: &mut RedisSetValue, old_value: &KvElement, new_value: KvElement) -> bool {
+    if old_value.raw() == new_value.raw() {
+        return false;
+    }
+    let already_present = set.values.iter().any(|v| v.raw() == new_value.raw());
+    if let Some(pos) = set.values.iter().position(|v| v.raw() == old_value.raw()) {
+        if already_present {
+            set.values.remove(pos);
+            set.size = set.size.saturating_sub(1);
+            return true;
+        }
+        set.values[pos] = new_value;
+    }
+    false
+}
+
 impl ZedisServerState {
     /// A generic helper for Redis Set operations (Add, Remove, Update).
     /// Handles status switching, optimistic UI updates, and background task execution.
@@ -163,6 +182,14 @@ impl ZedisServerState {
         let new_value = KvElement::from_raw(new_value);
         let old_value_clone = old_value.clone();
         let new_value_clone = new_value.clone();
+        let is_rename = old_value.raw() != new_value.raw();
+        let already_loaded = is_rename
+            && self
+                .open
+                .value
+                .as_ref()
+                .and_then(|v| v.set_value())
+                .is_some_and(|s| s.values.iter().any(|v| v.raw() == new_value.raw()));
         let log_key = self.open.key.clone();
         let log_old = old_value.text().to_string();
         let log_new = new_value.text().to_string();
@@ -171,15 +198,21 @@ impl ZedisServerState {
             ServerTask::UpdateSetValue,
             cx,
             move |set| {
-                if let Some(pos) = set.values.iter().position(|v| v.raw() == old_value_clone.raw()) {
-                    set.values[pos] = new_value_clone;
-                }
+                let _ = replace_set_member(set, &old_value_clone, new_value_clone);
             },
             move |key, at| async move {
                 // SREM + SADD in one pipeline.
                 Ok(set_replace_member(&at, &key, old_value.raw(), new_value.raw()).await?)
             },
-            move |this, _, cx| {
+            move |this, added, cx| {
+                if is_rename
+                    && !added
+                    && !already_loaded
+                    && let Some(RedisValueData::Set(set_data)) = this.open.value.as_mut().and_then(|v| v.data.as_mut())
+                {
+                    let set = Arc::make_mut(set_data);
+                    set.size = set.size.saturating_sub(1);
+                }
                 if let Some(log_key) = log_key {
                     let at = unix_ts();
                     this.record_changes(
@@ -438,7 +471,7 @@ impl ZedisServerState {
             ServerTask::RemoveSetValue,
             cx,
             move |set| {
-                set.size -= 1;
+                set.size = set.size.saturating_sub(1);
                 set.values.retain(|v| v.raw() != val_clone.raw());
             },
             move |key, at| async move { Ok(set_remove(&at, &key, &[remove_value.raw().as_ref()]).await?) },
@@ -491,5 +524,55 @@ impl ZedisServerState {
                 cx.emit(ServerEvent::ValueUpdated);
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set_with(members: &[&str], size: usize) -> RedisSetValue {
+        RedisSetValue {
+            size,
+            values: members.iter().map(|m| KvElement::from_text(m)).collect(),
+            done: true,
+            ..Default::default()
+        }
+    }
+
+    fn names(set: &RedisSetValue) -> Vec<String> {
+        set.values.iter().map(|m| m.text().to_string()).collect()
+    }
+
+    #[test]
+    fn rename_set_member_deduplicates_when_colliding_with_existing() {
+        let mut set = set_with(&["alpha", "beta"], 2);
+
+        // No-op rename leaves size and members unchanged.
+        assert!(!replace_set_member(
+            &mut set,
+            &KvElement::from_text("alpha"),
+            KvElement::from_text("alpha")
+        ));
+        assert_eq!(names(&set), ["alpha", "beta"]);
+        assert_eq!(set.size, 2);
+
+        // Renaming to a brand new member replaces in place.
+        assert!(!replace_set_member(
+            &mut set,
+            &KvElement::from_text("alpha"),
+            KvElement::from_text("gamma")
+        ));
+        assert_eq!(names(&set), ["gamma", "beta"]);
+        assert_eq!(set.size, 2);
+
+        // Renaming onto an already-loaded member merges instead of duplicating.
+        assert!(replace_set_member(
+            &mut set,
+            &KvElement::from_text("gamma"),
+            KvElement::from_text("beta")
+        ));
+        assert_eq!(names(&set), ["beta"]);
+        assert_eq!(set.size, 1);
     }
 }

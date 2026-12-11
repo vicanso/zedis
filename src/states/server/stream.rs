@@ -155,10 +155,17 @@ async fn get_redis_stream_value(
     Ok((cursor, project_stream_entries(entries)))
 }
 
+/// Whether a stream page load has reached the end: either the server returned
+/// an empty cursor (`raw.len() < count`), or every entry reported by `XLEN`
+/// (e.g., an exact-100-entry stream) is already in `values`.
+fn stream_page_is_done(cursor: &str, loaded_len: usize, total_size: usize) -> bool {
+    cursor.is_empty() || loaded_len >= total_size
+}
+
 pub(crate) async fn first_load_stream_value(at: &ServerDb, key: &str, reverse: bool) -> Result<RedisValue> {
     let size = stream_len(at, key).await?;
     let (cursor, values) = get_redis_stream_value(at, key, None, 100, reverse).await?;
-    let done = cursor.is_empty();
+    let done = stream_page_is_done(&cursor, values.len(), size);
 
     Ok(RedisValue {
         key_type: KeyType::Stream,
@@ -383,16 +390,14 @@ impl ZedisServerState {
                         this.open.value.as_mut().and_then(|v| v.data.as_mut())
                 {
                     let stream = Arc::make_mut(stream_data);
-                    // Mark as done when cursor returns to 0 (scan complete)
-                    if new_cursor.is_empty() {
-                        stream.done = true;
-                    }
+                    stream.cursor = new_cursor.clone();
 
-                    stream.cursor = new_cursor;
-
-                    // Append new field-value pairs to existing list
+                    // Append new field-value pairs before checking whether XLEN has been reached.
                     if !new_values.is_empty() {
                         stream.values.extend(new_values);
+                    }
+                    if stream_page_is_done(&new_cursor, stream.values.len(), stream.size) {
+                        stream.done = true;
                     }
                     if !stream.done && stream.values.len() < 50 {
                         should_load_more = true;
@@ -468,7 +473,7 @@ impl ZedisServerState {
                     this.open.value.as_mut().and_then(|v| v.data.as_mut())
                 {
                     let stream = Arc::make_mut(stream_data);
-                    stream.size -= 1;
+                    stream.size = stream.size.saturating_sub(1);
                 }
                 cx.emit(ServerEvent::ValueUpdated);
             },
@@ -944,5 +949,23 @@ mod tests {
         let oldest_first = ["1794281358071-2", "1794281358071-20", "1794281358071-29"];
         assert_eq!(stream_insert_index(&oldest_first, "1794281358071-15", false), 1);
         assert_eq!(stream_insert_index(&oldest_first, "1794281358071-30", false), 3);
+    }
+
+    #[test]
+    fn exact_page_stream_marks_done_and_appends_new_entry_oldest_first() {
+        assert!(stream_page_is_done("100-0", 100, 100));
+        assert!(!stream_page_is_done("100-0", 100, 150));
+        assert!(stream_page_is_done("", 0, 150));
+
+        let mut values: Vec<RedisStreamEntry> = vec![("100-0".into(), vec![("k".into(), "v".into())])];
+        let done = stream_page_is_done("100-0", 100, 100);
+        place_new_entry(
+            &mut values,
+            ("101-0".into(), vec![("k".into(), "new".into())]),
+            false,
+            done,
+        );
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[1].0.as_ref(), "101-0");
     }
 }

@@ -124,12 +124,14 @@ pub(crate) async fn first_load_zset_value(at: &ServerDb, key: &str, sort_order: 
 
     // Load first batch (ranks 0-99, i.e., 100 members)
     let values = get_redis_zset_value(at, key, sort_order, 0, 99).await?;
+    let done = values.len() >= size;
 
     Ok(RedisValue {
         key_type: KeyType::Zset,
         data: Some(RedisValueData::Zset(Arc::new(RedisZsetValue {
             size,
             values,
+            done,
             sort_order,
             ..Default::default()
         }))),
@@ -150,9 +152,23 @@ pub(crate) async fn first_load_zset_value(at: &ServerDb, key: &str, sort_order: 
 /// window keeps members inside the window alone, and a keyword view — an
 /// unordered `ZSCAN` — is not guessed at.
 fn place_zset_member(zset: &mut RedisZsetValue, member: KvElement, score: f64, old: Option<&KvElement>) {
+    let all_loaded = zset.done || (zset.size > 0 && zset.values.len() >= zset.size);
+    if zset.keyword.is_some() {
+        if let Some(old_elem) = old
+            && old_elem.raw() == member.raw()
+            && score_in_window(score, zset.score_range.as_ref())
+            && let Some(entry) = zset.values.iter_mut().find(|(m, _)| m.raw() == member.raw())
+        {
+            entry.1 = score;
+            return;
+        }
+        zset.values
+            .retain(|(m, _)| m.raw() != member.raw() && old.is_none_or(|old| m.raw() != old.raw()));
+        return;
+    }
     zset.values
         .retain(|(m, _)| m.raw() != member.raw() && old.is_none_or(|old| m.raw() != old.raw()));
-    if zset.keyword.is_some() || !score_in_window(score, zset.score_range.as_ref()) {
+    if !score_in_window(score, zset.score_range.as_ref()) {
         return;
     }
     let idx = zset.values.partition_point(|(_, s)| {
@@ -162,7 +178,7 @@ fn place_zset_member(zset: &mut RedisZsetValue, member: KvElement, score: f64, o
             *s > score
         }
     });
-    if idx < zset.values.len() || zset.done {
+    if idx < zset.values.len() || all_loaded {
         zset.values.insert(idx, (member, score));
     }
 }
@@ -420,6 +436,15 @@ impl ZedisServerState {
                     };
                     this.record_changes(log_key, entries);
                 }
+                if is_removed
+                    && !same_member
+                    && count == 0
+                    && let Some(RedisValueData::Zset(zset_data)) =
+                        this.open.value.as_mut().and_then(|v| v.data.as_mut())
+                {
+                    let zset = Arc::make_mut(zset_data);
+                    zset.size = zset.size.saturating_sub(1);
+                }
                 if !is_removed
                     && let Some(RedisValueData::Zset(zset_data)) =
                         this.open.value.as_mut().and_then(|v| v.data.as_mut())
@@ -662,9 +687,10 @@ impl ZedisServerState {
                         this.open.value.as_mut().and_then(|v| v.data.as_mut())
                 {
                     let zset = Arc::make_mut(zset_data);
+                    let fetched_empty = new_values.is_empty();
 
                     // Append new members to existing list
-                    if !new_values.is_empty() {
+                    if !fetched_empty {
                         zset.values.extend(new_values);
                     }
 
@@ -682,6 +708,8 @@ impl ZedisServerState {
                         if !zset.done && zset.values.len() < 50 {
                             should_load_more = true;
                         }
+                    } else if fetched_empty || zset.values.len() >= zset.size {
+                        zset.done = true;
                     }
                 }
 
@@ -868,7 +896,9 @@ mod placement_tests {
     use super::*;
 
     fn loaded(members: &[(&str, f64)], done: bool) -> RedisZsetValue {
+        let size = if done { members.len() } else { members.len() + 10 };
         RedisZsetValue {
+            size,
             values: members.iter().map(|(m, s)| (KvElement::from_text(m), *s)).collect(),
             done,
             ..Default::default()
@@ -903,6 +933,66 @@ mod placement_tests {
             Some(&KvElement::from_text("b")),
         );
         assert_eq!(names(&zset), ["b2", "a", "c", "z"]);
+    }
+
+    #[test]
+    fn editing_sole_or_tail_member_of_fully_loaded_zset_keeps_it_visible() {
+        // Single-item ZSET: both score update and member rename keep the row visible.
+        let mut zset = loaded(&[("only", 1.0)], true);
+        place_zset_member(
+            &mut zset,
+            KvElement::from_text("only"),
+            5.0,
+            Some(&KvElement::from_text("only")),
+        );
+        assert_eq!(zset.values.len(), 1);
+        assert_eq!(zset.values[0].0.text().as_ref(), "only");
+        assert_eq!(zset.values[0].1, 5.0);
+
+        // Even if `done` was false while `values.len() == size`, editing still keeps it.
+        zset.done = false;
+        place_zset_member(
+            &mut zset,
+            KvElement::from_text("renamed"),
+            9.0,
+            Some(&KvElement::from_text("only")),
+        );
+        assert_eq!(names(&zset), ["renamed"]);
+        assert_eq!(zset.values[0].1, 9.0);
+
+        // Multi-item fully loaded ZSET: raising a member to the highest score places it at the tail.
+        let mut multi = loaded(&[("a", 1.0), ("b", 2.0), ("c", 3.0)], true);
+        place_zset_member(
+            &mut multi,
+            KvElement::from_text("a"),
+            10.0,
+            Some(&KvElement::from_text("a")),
+        );
+        assert_eq!(names(&multi), ["b", "c", "a"]);
+
+        // Renaming `"c"` onto an existing member `"b"` deduplicates without duplicating `"b"`.
+        place_zset_member(
+            &mut multi,
+            KvElement::from_text("b"),
+            0.5,
+            Some(&KvElement::from_text("c")),
+        );
+        assert_eq!(names(&multi), ["b", "a"]);
+        assert_eq!(multi.values[0].1, 0.5);
+    }
+
+    #[test]
+    fn score_edit_under_keyword_filter_updates_score_in_place() {
+        let mut zset = loaded(&[("alpha", 1.0), ("beta", 2.0)], true);
+        zset.keyword = Some("a".into());
+        place_zset_member(
+            &mut zset,
+            KvElement::from_text("alpha"),
+            42.0,
+            Some(&KvElement::from_text("alpha")),
+        );
+        assert_eq!(names(&zset), ["alpha", "beta"]);
+        assert_eq!(zset.values[0].1, 42.0);
     }
 
     #[test]

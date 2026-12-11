@@ -135,6 +135,41 @@ pub(crate) async fn first_load_hash_value(at: &ServerDb, key: &str, supports_fie
         ..Default::default()
     })
 }
+/// Apply an optimistic field update or rename locally, deduplicating if `new_field`
+/// already exists among the loaded rows and updating/clearing field TTLs cleanly.
+fn replace_hash_field(
+    hash: &mut RedisHashValue,
+    old_field: &KvElement,
+    new_field: KvElement,
+    new_value: KvElement,
+    ttl: Option<i64>,
+) {
+    let is_rename = old_field.raw() != new_field.raw();
+    let old_pos = hash.values.iter().position(|(f, _)| f.raw() == old_field.raw());
+    if is_rename {
+        hash.field_ttls.remove(old_field.text());
+        if let Some(existing_pos) = hash.values.iter().position(|(f, _)| f.raw() == new_field.raw()) {
+            hash.values[existing_pos].1 = new_value;
+            if let Some(pos) = old_pos {
+                hash.values.remove(pos);
+                hash.size = hash.size.saturating_sub(1);
+            }
+        } else if let Some(pos) = old_pos {
+            hash.values[pos] = (new_field.clone(), new_value);
+        }
+    } else if let Some(pos) = old_pos {
+        hash.values[pos].1 = new_value;
+    }
+
+    if let Some(t) = ttl {
+        if t > 0 {
+            hash.field_ttls.insert(new_field.text().clone(), t);
+        } else {
+            hash.field_ttls.remove(new_field.text());
+        }
+    }
+}
+
 impl ZedisServerState {
     /// A generic helper for Redis Hash operations (Add, Remove, Update).
     /// Handles status switching, optimistic UI updates, and background task execution.
@@ -437,20 +472,7 @@ impl ZedisServerState {
         self.exec_hash_op(
             ServerTask::UpdateHashField,
             cx,
-            move |hash| {
-                // Optimistic UI update: replace field entry
-                if let Some(pos) = hash.values.iter().position(|(f, _)| f.raw() == old_field_clone.raw()) {
-                    hash.values[pos] = (new_field_clone.clone(), new_value_clone);
-                }
-                // Optimistic TTL update
-                if let Some(t) = ttl {
-                    if t > 0 {
-                        hash.field_ttls.insert(new_field_clone.text().clone(), t);
-                    } else {
-                        hash.field_ttls.remove(new_field_clone.text());
-                    }
-                }
-            },
+            move |hash| replace_hash_field(hash, &old_field_clone, new_field_clone, new_value_clone, ttl),
             move |key, at| async move {
                 if is_rename {
                     rename_hash_field(
@@ -766,5 +788,70 @@ impl ZedisServerState {
             },
             cx,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hash_with(entries: &[(&str, &str)], ttls: &[(&str, i64)], size: usize) -> RedisHashValue {
+        RedisHashValue {
+            size,
+            values: entries
+                .iter()
+                .map(|(f, v)| (KvElement::from_text(f), KvElement::from_text(v)))
+                .collect(),
+            done: true,
+            field_ttls: ttls.iter().map(|(f, ttl)| (SharedString::from(*f), *ttl)).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rename_hash_field_deduplicates_and_updates_ttls() {
+        let mut hash = hash_with(&[("a", "1"), ("b", "2")], &[("a", 60), ("b", 120)], 2);
+
+        // Value-only edit preserves existing TTL when ttl is None.
+        replace_hash_field(
+            &mut hash,
+            &KvElement::from_text("a"),
+            KvElement::from_text("a"),
+            KvElement::from_text("10"),
+            None,
+        );
+        assert_eq!(hash.values[0].1.text().as_ref(), "10");
+        assert_eq!(hash.field_ttls.get("a"), Some(&60));
+        assert_eq!(hash.size, 2);
+
+        // Renaming to a brand new field drops old field's TTL and applies the new one.
+        replace_hash_field(
+            &mut hash,
+            &KvElement::from_text("a"),
+            KvElement::from_text("c"),
+            KvElement::from_text("30"),
+            Some(90),
+        );
+        assert_eq!(hash.values.len(), 2);
+        assert_eq!(hash.values[0].0.text().as_ref(), "c");
+        assert_eq!(hash.values[0].1.text().as_ref(), "30");
+        assert!(!hash.field_ttls.contains_key("a"));
+        assert_eq!(hash.field_ttls.get("c"), Some(&90));
+        assert_eq!(hash.size, 2);
+
+        // Renaming into an already-loaded field merges into that row and decrements size.
+        replace_hash_field(
+            &mut hash,
+            &KvElement::from_text("c"),
+            KvElement::from_text("b"),
+            KvElement::from_text("99"),
+            Some(300),
+        );
+        assert_eq!(hash.values.len(), 1);
+        assert_eq!(hash.values[0].0.text().as_ref(), "b");
+        assert_eq!(hash.values[0].1.text().as_ref(), "99");
+        assert!(!hash.field_ttls.contains_key("c"));
+        assert_eq!(hash.field_ttls.get("b"), Some(&300));
+        assert_eq!(hash.size, 1);
     }
 }

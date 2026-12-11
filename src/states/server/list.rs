@@ -163,7 +163,7 @@ impl ZedisServerState {
             ServerTask::RemoveListValue,
             cx,
             |list| {
-                list.size -= 1;
+                list.size = list.size.saturating_sub(1);
                 if index < list.values.len() {
                     list.values.remove(index);
                 }
