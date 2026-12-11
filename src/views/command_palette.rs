@@ -1206,7 +1206,7 @@ mod tests {
         });
         cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
             .expect("the window is open");
-        assert_eq!(placeholder(cx), "搜索服务器与 key");
+        assert_eq!(placeholder(cx), "搜索服务器与键");
     }
 
     #[test]
