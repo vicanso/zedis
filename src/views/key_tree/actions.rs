@@ -962,6 +962,118 @@ mod tests {
         });
     }
 
+    /// Clicking a visible leaf key in the tree must not force `ScrollStrategy::Center`
+    /// and jump the viewport, while external jumps (deep link / palette / search) still
+    /// scroll the target row into view.
+    #[gpui::test]
+    fn selecting_a_visible_key_in_tree_keeps_scroll_position(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, tree, server_state) = open_tree(cx, None);
+
+        let items: Vec<KeyTreeItem> = (0..40)
+            .map(|i| KeyTreeItem {
+                id: format!("zedis:key_{i:02}").into(),
+                label: format!("key_{i:02}").into(),
+                key_type: KeyType::String,
+                depth: 1,
+                ..Default::default()
+            })
+            .collect();
+
+        tree.update(cx, |tree, cx| {
+            tree.state.expanded_items.insert("zedis".into());
+            tree.key_tree_list_state.update(cx, |list, _| {
+                list.delegate_mut().items = items;
+            });
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            tree.update(cx, |tree, cx| {
+                tree.key_tree_list_state.update(cx, |list, cx| {
+                    list.scroll_to_item(IndexPath::new(25), ScrollStrategy::Center, window, cx);
+                });
+            });
+            window.render_frame(cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        let y_before = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                tree.read(cx)
+                    .key_tree_list_state
+                    .read(cx)
+                    .scroll_handle()
+                    .base_handle()
+                    .offset()
+                    .y
+            })
+            .expect("the window is open");
+        assert!(y_before < px(0.), "list scrolled down before click: {y_before:?}");
+
+        // Select visible row 20 from inside the tree (near the top half of the viewport).
+        cx.update_window(handle, |_, window, cx| {
+            tree.update(cx, |tree, cx| {
+                tree.select_item_by_index(&IndexPath::new(20), true, cx);
+            });
+            window.render_frame(cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        let y_after = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                tree.read(cx)
+                    .key_tree_list_state
+                    .read(cx)
+                    .scroll_handle()
+                    .base_handle()
+                    .offset()
+                    .y
+            })
+            .expect("the window is open");
+        assert_eq!(server_state.read_with(cx, |s, _| s.key()), Some("zedis:key_20".into()));
+        assert!(
+            tree_state(cx, &tree, |s| s.scroll_to_index.is_none()),
+            "tree click queues no scroll jump"
+        );
+        assert!(
+            (y_after - y_before).abs() <= px(0.5),
+            "viewport jumped on visible tree click: before={y_before:?}, after={y_after:?}"
+        );
+
+        // External selection (search / palette / deep link) still scrolls to the key.
+        server_state.update(cx, |state, cx| {
+            state.select_key("zedis:key_02".into(), cx);
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        let y_external = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                tree.read(cx)
+                    .key_tree_list_state
+                    .read(cx)
+                    .scroll_handle()
+                    .base_handle()
+                    .offset()
+                    .y
+            })
+            .expect("the window is open");
+        assert!(
+            (y_external - y_before).abs() > px(10.),
+            "external jump should scroll target into view: before={y_before:?}, external={y_external:?}"
+        );
+    }
+
     /// Flat list preference is saved in `ZedisAppState` so reopening the tree
     /// or switching servers preserves the chosen mode.
     #[gpui::test]

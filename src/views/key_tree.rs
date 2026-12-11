@@ -135,6 +135,11 @@ struct KeyTreeState {
     /// reveal. Resolved to a row index once the tree finishes rebuilding —
     /// at selection time the row does not exist yet.
     pending_scroll_key: Option<SharedString>,
+    /// Key just selected from inside the key tree itself (`select_item`).
+    /// Consumed in the `ServerEvent::KeySelected` handler so clicking or
+    /// stepping onto a row that is already in view does not force a
+    /// `ScrollStrategy::Center` jump.
+    suppress_next_scroll_key: Option<SharedString>,
     /// Pending `ListState` selection update applied on the next render
     /// (requires `Window`): `Some(None)` clears transient selection, while
     /// `Some(Some(ix))` restores it onto the selected folder after a rebuild.
@@ -483,11 +488,14 @@ impl ZedisKeyTree {
                     this.handle_filter(false, cx);
                 }
                 ServerEvent::KeySelected(key) => {
-                    // Remember the target: the tree rebuilds asynchronously, so
-                    // its row index is only knowable once the new item list
-                    // lands (see the rebuild callback in `update_key_tree`).
+                    // Remember the target for external jumps (command palette,
+                    // recent keys, multi-search, deep link); tree clicks keep
+                    // the user's current scroll position.
+                    let from_tree = this.state.suppress_next_scroll_key.take().as_ref() == Some(key);
                     this.set_selected_folder(None, cx);
-                    this.state.pending_scroll_key = Some(key.clone());
+                    if !from_tree {
+                        this.state.pending_scroll_key = Some(key.clone());
+                    }
                     this.update_expand(key.clone(), cx);
                 }
                 ServerEvent::KeyScanReset if !this.state.preserve_expand_on_scan => {
@@ -727,20 +735,19 @@ impl ZedisKeyTree {
         // transient list selection from an earlier row click (#262).
         self.set_selected_folder(None, cx);
         self.state.pending_selected_index = Some(None);
-        if let Some(key) = self.state.pending_scroll_key.take() {
-            let index = self.key_tree_list_state.update(cx, |state, _cx| {
-                let delegate = state.delegate_mut();
-                let ix = delegate.items.iter().position(|item| item.id == key);
-                delegate.range_anchor = ix;
-                if !delegate.enabled_multiple_selection && !delegate.selected_items.contains(&key) {
-                    delegate.selected_items.clear();
-                    delegate.range_base.clear();
-                }
-                ix
-            });
-            if let Some(index) = index {
-                self.state.scroll_to_index = Some(IndexPath::new(index));
+        let should_scroll = self.state.pending_scroll_key.take().is_some();
+        let index = self.key_tree_list_state.update(cx, |state, _cx| {
+            let delegate = state.delegate_mut();
+            let ix = delegate.items.iter().position(|item| item.id == selected_key);
+            delegate.range_anchor = ix;
+            if !delegate.enabled_multiple_selection && !delegate.selected_items.contains(&selected_key) {
+                delegate.selected_items.clear();
+                delegate.range_base.clear();
             }
+            ix
+        });
+        if should_scroll && let Some(index) = index {
+            self.state.scroll_to_index = Some(IndexPath::new(index));
         }
         cx.notify();
     }
@@ -1253,6 +1260,9 @@ impl ZedisKeyTree {
             let is_selected = self.server_state.read(cx).key().as_ref() == Some(&item_id);
             // Select Key
             if !is_selected {
+                if !item_id.is_empty() {
+                    self.state.suppress_next_scroll_key = Some(item_id.clone());
+                }
                 self.server_state.update(cx, |state, cx| {
                     state.select_key(item_id.clone(), cx);
                 });
