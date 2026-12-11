@@ -38,7 +38,7 @@ use crate::{
         ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, back_to_editor_tooltip, escalate_dangerous_body,
         i18n_common, i18n_search,
     },
-    views::open_key_in_editor,
+    views::{focus_button, open_key_in_editor},
 };
 use gpui::{Action, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
@@ -1104,7 +1104,7 @@ impl gpui::Render for ZedisSearchManager {
                 .child(Label::new(i18n_search(cx, "no_indexes")).text_color(muted))
                 .into_any_element()
         } else {
-            let schema = self.render_schema_panel(cx).into_any_element();
+            let schema = self.render_schema_panel(window, cx).into_any_element();
             let query = self.render_query_bar(window, cx).into_any_element();
             let options = self.render_options_bar(cx).into_any_element();
             let plan = self.render_plan_panel(cx).map(|p| p.into_any_element());

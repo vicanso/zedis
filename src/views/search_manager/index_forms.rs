@@ -27,7 +27,8 @@ impl ZedisSearchManager {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder(i18n_search(cx, "create_name_placeholder")));
         let prefixes =
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n_search(cx, "create_prefixes_placeholder")));
-        let first_field_name = cx.new(|cx| InputState::new(window, cx).placeholder("field"));
+        let first_field_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n_common(cx, "field_placeholder")));
         self.create_form = Some(CreateIndexForm {
             name,
             on_json: false,
@@ -138,7 +139,7 @@ impl ZedisSearchManager {
         if !self.can_write_index(cx) {
             return;
         }
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder("field"));
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder(i18n_common(cx, "field_placeholder")));
         self.add_field_form = Some(AddFieldForm {
             name,
             field_type: SharedString::from("TEXT"),
@@ -242,7 +243,7 @@ impl ZedisSearchManager {
         let Some(form) = self.create_form.as_mut() else { return };
         let id = form.next_field_id;
         form.next_field_id += 1;
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder("field"));
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder(i18n_common(cx, "field_placeholder")));
         form.fields.push(CreateFieldRow {
             id,
             name,

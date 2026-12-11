@@ -17,6 +17,7 @@
 //! them as pills.
 
 use super::*;
+use gpui::KeyDownEvent;
 
 /// Upper bound on workspace tabs — each tab holds its own `ZedisServerState`
 /// (heartbeat, pooled connections, loaded keys), so the cap keeps a runaway
@@ -349,7 +350,11 @@ impl Zedis {
     /// Wider than the window, it scrolls sideways — a trackpad as it would,
     /// a plain mouse wheel through `ScrollableMask::vertical_wheel`, which a
     /// wheel with only a vertical axis needs to move a horizontal strip.
-    pub(super) fn render_tab_bar(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    pub(super) fn render_tab_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
         if self.tabs.len() <= 1 {
             return None;
         }
@@ -429,11 +434,28 @@ impl Zedis {
                     Icon::new(IconName::Database).xsmall().text_color(icon_color)
                 };
 
+                let tab_focus_key: SharedString = format!("content-tab-{ix}-focus").into();
+                let tab_focus = window
+                    .use_keyed_state(tab_focus_key, cx, |_, cx| cx.focus_handle())
+                    .read(cx)
+                    .clone();
+                let tab_focused = tab_focus.is_focused(window);
+
                 div()
                     .id(("content-tab", ix))
                     .role(Role::Button)
+                    .aria_label(title.clone())
+                    .track_focus(&tab_focus.tab_index(0).tab_stop(true))
+                    .when(tab_focused, |this| this.focus_ring_style(window, cx))
                     .flex_none()
                     .h_full()
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.activate_tab(ix, Some(window), cx);
+                            this.project_active_tab(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
                     .on_drag(DraggedTab { from: ix }, move |_, _, _, cx| {
                         let title = preview_title.clone();
                         cx.new(|_| TabDragPreview { title })

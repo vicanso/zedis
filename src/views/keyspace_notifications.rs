@@ -36,7 +36,8 @@ use crate::states::{
 };
 use crate::views::unavailable_chip;
 use crate::views::{
-    bridge_asks_first, confirm_dangerous_command, export_to_file, open_key_in_editor, open_key_timeline_dialog_for_key,
+    bridge_asks_first, confirm_dangerous_command, export_to_file, focus_button, open_key_in_editor,
+    open_key_timeline_dialog_for_key,
 };
 use ahash::AHashSet;
 use gpui::{App, Edges, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};

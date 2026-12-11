@@ -380,9 +380,9 @@ impl ZedisSettingEditor {
             &max_key_tree_depth_state,
             window,
             |text, cx| {
-                let value = text.parse::<i64>().unwrap_or_default();
+                let value = text.trim().parse::<usize>().unwrap_or(0);
                 update_app_state_and_save(cx, "save_max_key_tree_depth", move |state, _| {
-                    state.set_max_key_tree_depth(value as usize);
+                    state.set_max_key_tree_depth(value);
                 });
             },
         ));
@@ -400,6 +400,9 @@ impl ZedisSettingEditor {
                 if new_val != current_val {
                     state.update(cx, |input, cx| {
                         input.set_value(new_val.to_string(), window, cx);
+                    });
+                    update_app_state_and_save(cx, "save_max_key_tree_depth", move |state, _| {
+                        state.set_max_key_tree_depth(new_val as usize);
                     });
                 }
             }),
@@ -672,7 +675,16 @@ impl ZedisSettingEditor {
         // "http://" could never be typed. Validation happens on blur instead.
         let http_proxy_state = Self::create_input_state(window, cx, "http_proxy_placeholder", http_proxy, None);
         let config_dir = config_dir_text();
-        let config_dir_state = cx.new(|cx| InputState::new(window, cx).default_value(config_dir));
+        let config_dir_state = cx.new(|cx| InputState::new(window, cx).default_value(config_dir.clone()));
+        let expected_config_dir = config_dir;
+        subscriptions.push(
+            cx.subscribe_in(&config_dir_state, window, move |_view, state, event, window, cx| {
+                if matches!(event, InputEvent::Change) && state.read(cx).value().as_ref() != expected_config_dir {
+                    let value = expected_config_dir.clone();
+                    state.update(cx, |input, cx| input.set_value(value, window, cx));
+                }
+            }),
+        );
         subscriptions.push(
             cx.subscribe_in(&http_proxy_state, window, |_view, state, event, window, cx| {
                 if let InputEvent::Blur = event {

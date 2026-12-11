@@ -366,6 +366,11 @@ impl<T: ZedisKvFetcher> ZedisKvDelegate<T> {
         self.processing = Rc::new(Cell::new(false));
     }
 
+    /// Clears the in-flight pagination guard (e.g., when loading more fails).
+    pub fn clear_processing(&mut self) {
+        self.processing.set(false);
+    }
+
     /// Index of the multi-select column, when the table has one.
     fn select_column(&self) -> Option<usize> {
         self.table_columns
@@ -618,7 +623,7 @@ impl<T: ZedisKvFetcher + 'static> TableDelegate for ZedisKvDelegate<T> {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Copy)
-                            .tooltip(copied_message.clone())
+                            .tooltip(i18n_common(cx, "copy"))
                             .on_click(move |_, window, cx: &mut App| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
                                 window.push_notification(Notification::info(copied_message.clone()), cx);

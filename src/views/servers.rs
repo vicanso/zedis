@@ -31,9 +31,9 @@ use crate::states::{
     account_is_read_only, dialog_button_props, escalate_dangerous_body, get_session_option, i18n_common, i18n_key_tree,
     i18n_servers, update_app_state_and_save,
 };
-use crate::views::open_connection_diagnostics;
 use crate::views::placeholders::Placeholders;
 use crate::views::{ZedisExportServersDialog, export_filename, export_to_file_global, open_file};
+use crate::views::{focus_button, open_connection_diagnostics};
 use gpui::{
     Action, Anchor, AnyElement, App, ClipboardItem, Entity, ExternalPaths, FocusHandle, Focusable, Hsla, SharedString,
     Subscription, Window, div, prelude::*, px,
@@ -46,6 +46,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
+    empty::{Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     label::Label,
     menu::PopupMenuItem,
     separator::Separator,
@@ -864,6 +865,7 @@ impl Render for ZedisServers {
                 group_servers,
                 card_index_counter,
                 &last_used,
+                window,
                 cx,
             ));
             card_index_counter += group_servers.len();
@@ -918,6 +920,46 @@ impl Render for ZedisServers {
                 }
             }))
             .child(toolbar)
+            .when(sections.is_empty(), |this| {
+                let muted = cx.theme().muted_foreground;
+                this.child(
+                    Empty::new()
+                        .w_full()
+                        .py_12()
+                        .header(
+                            EmptyHeader::new()
+                                .media(
+                                    EmptyMedia::new()
+                                        .with_variant(EmptyMediaVariant::Icon)
+                                        .text_color(muted)
+                                        .child(Icon::new(IconName::Search)),
+                                )
+                                .title(
+                                    EmptyTitle::new().child(
+                                        Label::new(i18n_servers(cx, "no_matching_connections"))
+                                            .text_base()
+                                            .font_medium()
+                                            .text_color(cx.theme().foreground),
+                                    ),
+                                ),
+                        )
+                        .content(
+                            EmptyContent::new().child(
+                                Button::new("servers-clear-search")
+                                    .outline()
+                                    .small()
+                                    .label(i18n_servers(cx, "clear_search"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.search_state.update(cx, |state, cx| {
+                                            state.set_value(SharedString::default(), window, cx);
+                                            state.focus(window, cx);
+                                        });
+                                        cx.notify();
+                                    })),
+                            ),
+                        ),
+                )
+            })
             .children(sections)
             .into_any_element()
     }

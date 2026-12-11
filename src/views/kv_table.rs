@@ -319,6 +319,11 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                     this.table_state
                         .update(cx, |state, _| state.delegate_mut().clear_selection());
                 }
+                ServerEvent::ErrorOccurred(_) => {
+                    this.loading = false;
+                    this.table_state
+                        .update(cx, |state, _| state.delegate_mut().clear_processing());
+                }
                 _ => {}
             }
         }));

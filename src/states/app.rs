@@ -127,6 +127,10 @@ pub enum SettingsAction {
 /// "Tools" dropdown so the bar itself does not need a button per route.
 #[derive(Clone, Copy, PartialEq, Debug, Deserialize, JsonSchema, Action)]
 pub enum ServerToolsAction {
+    Metrics,
+    MemoryAnalysis,
+    Clients,
+    Slowlog,
     Monitor,
     Config,
     Acl,

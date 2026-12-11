@@ -335,6 +335,8 @@ diag_hint_auth_required = "Le serveur exige un mot de passe, mais aucun n'est co
 diag_hint_auth_rejected = "Authentification refusée. Vérifiez le mot de passe et l'utilisateur (ACL) ; si le serveur n'a pas de mot de passe, laissez les deux champs vides."
 diag_hint_redis = "Le port a accepté la connexion mais l'échange Redis a échoué — est-ce vraiment un port Redis ? Le serveur est peut-être encore en cours de chargement."
 diag_capabilities_limited = "%{count} commandes limitées"
+no_matching_connections = "Aucune connexion correspondante"
+clear_search = "Effacer la recherche"
 
 [editor]
 title = "Éditeur de clés"
@@ -651,7 +653,7 @@ update_available = "Cliquer pour mettre à jour"
 update_dismiss = "Masquer jusqu'à la prochaine vérification"
 conn_connecting = "Connexion…"
 conn_reconnect_hint = "cliquez pour reconnecter"
-conn_disconnect_hint = "Cliquer pour déconnecter"
+conn_menu_hint = "cliquer pour les actions de connexion"
 conn_reason_auth = "Échec d’authentification"
 conn_reason_permission = "Permission refusée"
 conn_reason_timeout = "Délai de connexion dépassé"
@@ -703,6 +705,9 @@ compare_keys_menu = "Comparer avec un autre serveur…"
 metric_latency_hint = "Latence aller-retour"
 metric_memory_hint = "Mémoire utilisée"
 slowlog_stat_tooltip = "Entrées slow log nouvelles / chargées"
+conn_reconnect = "Reconnecter"
+conn_diagnose = "Diagnostiquer la connexion…"
+conn_disconnect = "Déconnecter"
 
 
 [list_editor]
@@ -1235,6 +1240,9 @@ kill_filter_confirm_prompt = "Exécuté sur chaque maître :\n%{command}\nContin
 kill_filter_ok = "Tuer"
 kill_filter_success = "%{count} connexion(s) client déconnectée(s)"
 kill_filter_failed = "CLIENT KILL a échoué : %{error}"
+readonly_blocked = "Mode lecture seule — les commandes client sont bloquées."
+idle_placeholder = "inactif >= s"
+age_placeholder = "âge >= s"
 
 [tray]
 header = "Zedis"
@@ -2427,6 +2435,14 @@ slot_stats_col_memory = "Mémoire"
 slot_stats_col_cpu = "CPU"
 slot_stats_col_net_in = "Entrée"
 slot_stats_col_net_out = "Sortie"
+cluster_readonly_blocked = "Mode lecture seule — les opérations de cluster sont bloquées."
+no_slots_to_move = "Aucun slot à déplacer."
+meet_placeholder = "hôte:port"
+replicate_target_placeholder = "hôte:port cible"
+replicate_master_placeholder = "node_id du maître"
+reshard_source_placeholder = "node_id source (optionnel)"
+reshard_target_placeholder = "node_id cible"
+reshard_count_placeholder = "ex. 100"
 
 
 [key_tag]

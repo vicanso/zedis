@@ -41,10 +41,11 @@ use crate::states::{
 use crate::views::export_to_file_global;
 use crate::views::placeholders::Placeholders;
 use gpui::{
-    ClipboardItem, Context, Entity, FocusHandle, Hsla, KeyDownEvent, SharedString, Subscription, Task, Window, div,
-    prelude::*, px, uniform_list,
+    ClipboardItem, Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent, ScrollStrategy, SharedString,
+    Subscription, Task, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 use gpui_kit::assets::IconName;
+use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Selectable, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
@@ -117,6 +118,13 @@ pub struct ZedisMultiSearch {
     pending_restore: bool,
     /// The query's placeholder, worded again after a language change.
     placeholders: Placeholders,
+    /// Keyboard-highlighted row index in `[exact..., scan...]` order.
+    selected: Option<usize>,
+    /// Query text last searched; `Enter` opens the selected hit only when the
+    /// input still matches `last_query` (otherwise it submits a fresh search).
+    last_query: SharedString,
+    exact_scroll: UniformListScrollHandle,
+    scan_scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -127,11 +135,14 @@ impl ZedisMultiSearch {
         placeholders.add(&query, |cx| i18n_multi_search(cx, "placeholder"), window, cx);
         let scan_count_input = cx.new(|cx| InputState::new(window, cx));
         let mut subscriptions = Vec::new();
-        // Enter in the query starts (or restarts) the search.
-        subscriptions.push(cx.subscribe(&query, |this, _state, event, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.start_search(cx);
+        // Enter in the query starts (or restarts) the search; editing clears row selection.
+        subscriptions.push(cx.subscribe(&query, |this, _state, event, cx| match event {
+            InputEvent::PressEnter { .. } => this.start_search(cx),
+            InputEvent::Change if this.selected.is_some() => {
+                this.selected = None;
+                cx.notify();
             }
+            _ => {}
         }));
         // Persist the scan cap as it's edited (quietly — no visual effect).
         subscriptions.push(cx.subscribe(&scan_count_input, |_this, state, event, cx| {
@@ -166,6 +177,10 @@ impl ZedisMultiSearch {
             page_focus,
             pending_restore: false,
             placeholders,
+            selected: None,
+            last_query: SharedString::default(),
+            exact_scroll: UniformListScrollHandle::new(),
+            scan_scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -241,6 +256,27 @@ impl ZedisMultiSearch {
         self.scan_ran = false;
         self.truncated = false;
         self.searching = false;
+        self.selected = None;
+    }
+
+    fn ordered_rows(&self) -> Vec<HitRow> {
+        let mut ordered = Vec::with_capacity(self.rows.len());
+        ordered.extend(self.rows.iter().filter(|r| r.exact).cloned());
+        ordered.extend(self.rows.iter().filter(|r| !r.exact).cloned());
+        ordered
+    }
+
+    fn scroll_to_selected(&self) {
+        let Some(selected) = self.selected else {
+            return;
+        };
+        let exact_len = self.rows.iter().filter(|r| r.exact).count();
+        if selected < exact_len {
+            self.exact_scroll.scroll_to_item(selected, ScrollStrategy::Nearest);
+        } else {
+            self.scan_scroll
+                .scroll_to_item(selected.saturating_sub(exact_len), ScrollStrategy::Nearest);
+        }
     }
 
     /// Persist the current UI scope (ids only for the explicit set).
@@ -319,6 +355,7 @@ impl ZedisMultiSearch {
             return;
         }
         self.clear_results();
+        self.last_query = query.clone().into();
         self.generation += 1;
         let generation = self.generation;
         let targets = self.targets(cx);
@@ -428,6 +465,9 @@ impl ZedisMultiSearch {
             }
         }
         self.has_exact |= exact && self.rows.iter().any(|r| r.exact);
+        if self.selected.is_none() && !self.rows.is_empty() {
+            self.selected = Some(0);
+        }
         cx.notify();
     }
 
@@ -640,12 +680,16 @@ impl ZedisMultiSearch {
         section_id: &'static str,
         title: SharedString,
         hits: Vec<HitRow>,
+        base_offset: usize,
+        scroll_handle: &UniformListScrollHandle,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let hover = cx.theme().list_hover;
+        let active = cx.theme().list_active;
         let radius = cx.theme().radius;
+        let selected_global = self.selected;
         // Same recipe as the key tree's leaf zebra (`key_tree/delegate.rs`):
         // faint white-on-dark / black-on-light on odd indices so dense
         // result lists stay scannable. Dark needs a higher alpha.
@@ -678,6 +722,7 @@ impl ZedisMultiSearch {
                 let copy_tip = copy_tooltip.clone();
                 // 2nd, 4th, … within this section (same leaf banding as key tree).
                 let is_stripe = ix % 2 == 1;
+                let is_selected = selected_global == Some(base_offset + ix);
                 out.push(
                     h_flex()
                         .id(row_id)
@@ -688,8 +733,9 @@ impl ZedisMultiSearch {
                         .px_1()
                         .rounded(radius)
                         .group(copy_group.clone())
-                        .when(is_stripe, |this| this.bg(stripe_bg))
-                        .hover(move |s| s.bg(hover))
+                        .when(is_selected, |this| this.bg(active))
+                        .when(!is_selected && is_stripe, |this| this.bg(stripe_bg))
+                        .when(!is_selected, |this| this.hover(move |s| s.bg(hover)))
                         .on_click(move |_, _, cx| {
                             let row = row_for_click.clone();
                             entity.update(cx, |this, cx| this.execute(&row, cx));
@@ -735,7 +781,8 @@ impl ZedisMultiSearch {
             out
         })
         .h(list_height)
-        .w_full();
+        .w_full()
+        .track_scroll(scroll_handle);
         v_flex()
             .w_full()
             .gap_0p5()
@@ -775,14 +822,19 @@ impl ZedisMultiSearch {
         // Exact first, then scan — each section is header + list so the
         // header stays content-height (no padded uniform-list slot).
         let mut body = v_flex().w_full().gap_2();
-        for (want_exact, header_key, section_id) in [(true, "section_exact", "exact"), (false, "section_scan", "scan")]
-        {
+        let mut base_offset = 0usize;
+        for (want_exact, header_key, section_id, scroll_handle) in [
+            (true, "section_exact", "exact", &self.exact_scroll),
+            (false, "section_scan", "scan", &self.scan_scroll),
+        ] {
             let hits: Vec<HitRow> = self.rows.iter().filter(|r| r.exact == want_exact).cloned().collect();
             if hits.is_empty() {
                 continue;
             }
-            let title: SharedString = format!("{} · {}", i18n_multi_search(cx, header_key), hits.len()).into();
-            body = body.child(self.render_hit_section(section_id, title, hits, cx));
+            let len = hits.len();
+            let title: SharedString = format!("{} · {}", i18n_multi_search(cx, header_key), len).into();
+            body = body.child(self.render_hit_section(section_id, title, hits, base_offset, scroll_handle, cx));
+            base_offset += len;
         }
         body.into_any_element()
     }
@@ -963,18 +1015,142 @@ impl Render for ZedisMultiSearch {
             // would pull it to half the window — same gotcha as the ⌘K palette).
             .items_start()
             .bg(overlay_backdrop_color())
+            .occlude()
             .track_focus(&self.focus_handle)
+            .focus_trap("multi-search-focus-trap", &self.focus_handle)
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.close(window, cx)),
             )
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key.as_str() == "escape" {
-                    this.close(window, cx);
-                    cx.stop_propagation();
-                }
-            }))
+            .capture_key_down(cx.listener(
+                |this, event: &KeyDownEvent, window, cx| match event.keystroke.key.as_str() {
+                    "escape" => {
+                        this.close(window, cx);
+                        cx.stop_propagation();
+                    }
+                    "down" if !this.rows.is_empty() => {
+                        let count = this.rows.len();
+                        let next = match this.selected {
+                            Some(ix) => (ix + 1).min(count - 1),
+                            None => 0,
+                        };
+                        this.selected = Some(next);
+                        this.scroll_to_selected();
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    "up" if !this.rows.is_empty() => {
+                        let next = match this.selected {
+                            Some(ix) => ix.saturating_sub(1),
+                            None => 0,
+                        };
+                        this.selected = Some(next);
+                        this.scroll_to_selected();
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    "enter" => {
+                        let query_matches = this.query.read(cx).value().trim() == this.last_query.as_ref();
+                        let scan_input_focused = this.scan_count_input.focus_handle(cx).is_focused(window);
+                        if !scan_input_focused
+                            && query_matches
+                            && let Some(ix) = this.selected
+                            && let Some(row) = this.ordered_rows().get(ix).cloned()
+                        {
+                            this.execute(&row, cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                    _ => {}
+                },
+            ))
             .child(panel)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, TestAppContext, size};
+    use gpui_kit::component::Root;
+    use gpui_kit::test::TestWindowExt;
+
+    #[gpui::test]
+    fn multi_search_traps_focus_navigates_rows_and_restores_on_escape(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let window = cx.open_window(size(px(900.), px(700.)), |window, cx| {
+            let page_focus = cx.focus_handle();
+            let view = cx.new(|cx| {
+                let mut palette = ZedisMultiSearch::new(page_focus, window, cx);
+                palette.toggle(cx);
+                palette.last_query = SharedString::from("user");
+                palette.rows = vec![
+                    HitRow {
+                        server_id: "s1".into(),
+                        server_name: "local".into(),
+                        db: 0,
+                        key: "user:1".into(),
+                        key_type: "string".into(),
+                        exact: true,
+                    },
+                    HitRow {
+                        server_id: "s1".into(),
+                        server_name: "local".into(),
+                        db: 0,
+                        key: "user:2".into(),
+                        key_type: "hash".into(),
+                        exact: false,
+                    },
+                ];
+                palette.selected = Some(0);
+                palette
+            });
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+
+        let handle: gpui::AnyWindowHandle = window.into();
+        let palette = cx
+            .update_window(handle, |root, window, cx| {
+                window.render_frame(cx);
+                let palette = root
+                    .downcast::<Root>()
+                    .expect("root")
+                    .read(cx)
+                    .view()
+                    .clone()
+                    .downcast::<ZedisMultiSearch>()
+                    .expect("multi_search");
+                assert!(palette.read(cx).open);
+                assert_eq!(palette.read(cx).selected, Some(0));
+                window.press("down", cx);
+                palette
+            })
+            .expect("open");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(palette.read(cx).selected, Some(1));
+            window.press("up", cx);
+        })
+        .expect("open");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(palette.read(cx).selected, Some(0));
+            window.press("escape", cx);
+        })
+        .expect("open");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(!palette.read(cx).open);
+        })
+        .expect("open");
     }
 }

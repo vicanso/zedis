@@ -335,6 +335,8 @@ diag_hint_auth_required = "Der Server verlangt ein Passwort, es ist aber keines 
 diag_hint_auth_rejected = "Authentifizierung abgelehnt. Prüfen Sie Passwort und Benutzername (ACL); hat der Server kein Passwort, lassen Sie beide Felder leer."
 diag_hint_redis = "Der Port hat die Verbindung akzeptiert, aber der Redis-Handshake schlug fehl — ist das wirklich ein Redis-Port? Der Server könnte auch noch laden."
 diag_capabilities_limited = "%{count} Befehle eingeschränkt"
+no_matching_connections = "Keine passenden Verbindungen"
+clear_search = "Suche löschen"
 
 [editor]
 title = "Schlüssel-Editor"
@@ -651,7 +653,7 @@ update_available = "Zum Aktualisieren klicken"
 update_dismiss = "Bis zur nächsten Prüfung ausblenden"
 conn_connecting = "Verbinden…"
 conn_reconnect_hint = "zum Wiederverbinden klicken"
-conn_disconnect_hint = "Zum Trennen klicken"
+conn_menu_hint = "für Verbindungsaktionen klicken"
 conn_reason_auth = "Authentifizierung fehlgeschlagen"
 conn_reason_permission = "Zugriff verweigert"
 conn_reason_timeout = "Zeitüberschreitung der Verbindung"
@@ -703,6 +705,9 @@ compare_keys_menu = "Mit anderem Server vergleichen…"
 metric_latency_hint = "Round-Trip-Latenz"
 metric_memory_hint = "Belegter Speicher"
 slowlog_stat_tooltip = "Neue / geladene Slow-Log-Einträge"
+conn_reconnect = "Neu verbinden"
+conn_diagnose = "Verbindung diagnostizieren…"
+conn_disconnect = "Trennen"
 
 
 [list_editor]
@@ -1234,6 +1239,9 @@ kill_filter_confirm_prompt = "Läuft auf jedem Master:\n%{command}\nFortfahren?"
 kill_filter_ok = "Beenden"
 kill_filter_success = "%{count} Client-Verbindung(en) getrennt"
 kill_filter_failed = "CLIENT KILL fehlgeschlagen: %{error}"
+readonly_blocked = "Schreibgeschützter Modus — Client-Befehle sind gesperrt."
+idle_placeholder = "Leerlauf >= s"
+age_placeholder = "Alter >= s"
 
 [tray]
 header = "Zedis"
@@ -2426,6 +2434,14 @@ slot_stats_col_memory = "Speicher"
 slot_stats_col_cpu = "CPU"
 slot_stats_col_net_in = "Netz ein"
 slot_stats_col_net_out = "Netz aus"
+cluster_readonly_blocked = "Schreibgeschützter Modus — Cluster-Operationen sind gesperrt."
+no_slots_to_move = "Keine Slots zum Verschieben."
+meet_placeholder = "Host:Port"
+replicate_target_placeholder = "Ziel-Host:Port"
+replicate_master_placeholder = "Master-node_id"
+reshard_source_placeholder = "Quell-node_id (optional)"
+reshard_target_placeholder = "Ziel-node_id"
+reshard_count_placeholder = "z. B. 100"
 
 
 [key_tag]

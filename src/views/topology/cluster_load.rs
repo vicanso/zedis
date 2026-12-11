@@ -107,7 +107,8 @@ impl ZedisTopology {
             }))
     }
 
-    pub(super) fn render_load_tab(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_load_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let dark = cx.theme().is_dark();
         let muted = cx.theme().muted_foreground;
         let warning = cx.theme().warning;
         let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
@@ -166,9 +167,9 @@ impl ZedisTopology {
         let mut cards: Vec<gpui::AnyElement> = Vec::new();
         for (n, share) in self.node_loads.iter().zip(&shares) {
             let ratio = metric_of(n) as f32 / max_val as f32;
-            let heat = heat_color(ratio);
+            let heat = heat_color(ratio, dark);
             let short_id = short_node_id(&n.node_id);
-            let stripe = master_color(n.color_index);
+            let stripe = master_color(n.color_index, dark);
             let id_for_fill = n.node_id.clone();
             let row = |label: SharedString, value: String, part: f32, flagged: bool| {
                 let tone = if flagged { warning } else { muted };
@@ -194,74 +195,87 @@ impl ZedisTopology {
                     )
             };
             cards.push(
-                v_flex()
-                    .id(SharedString::from(format!("load-card-{}", n.node_id)))
-                    .w(px(240.))
-                    .gap_1()
-                    .p_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg({
-                        let mut c = heat;
-                        c.a = 0.25;
-                        c
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        // Click load card → target for reshard (heavier masters
-                        // are the usual source; fill as source when above avg).
-                        this.fill_reshard_source(id_for_fill.clone(), window, cx);
-                        this.set_cluster_tab(ClusterTab::Reshard, cx);
-                    }))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(stripe))
-                            .child(Label::new(n.addr.clone()).font_semibold()),
-                    )
-                    .child(
-                        Label::new(SharedString::from(short_id))
-                            .text_xs()
-                            .text_color(muted)
-                            .font_family(get_mono_font_family()),
-                    )
-                    .child(
-                        v_flex()
-                            .pt_1()
-                            .gap_0p5()
-                            .child(row(
-                                i18n_topology(cx, "load_metric_mem"),
-                                humansize::format_size(n.used_memory, humansize::DECIMAL),
-                                share.memory,
-                                skewed(share.memory, share.slots),
-                            ))
-                            .child(row(
-                                i18n_topology(cx, "load_metric_ops"),
-                                group_thousands(n.ops_per_sec),
-                                share.ops,
-                                skewed(share.ops, share.slots),
-                            ))
-                            .child(row(
-                                i18n_topology(cx, "load_metric_keys"),
-                                group_thousands(n.keys),
-                                share.keys,
-                                skewed(share.keys, share.slots),
-                            ))
-                            .child(row(
-                                i18n_topology(cx, "load_slots"),
-                                n.slot_count.to_string(),
-                                share.slots,
-                                false,
-                            ))
-                            .child(row(
-                                i18n_topology(cx, "load_metric_clients"),
-                                group_thousands(n.connected_clients),
-                                share.clients,
-                                false,
-                            )),
-                    )
-                    .into_any_element(),
+                focus_button(
+                    SharedString::from(format!("load-card-{}", n.node_id)),
+                    n.addr.clone(),
+                    window,
+                    cx,
+                )
+                .w(px(240.))
+                .rounded_md()
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg({
+                    let mut c = heat;
+                    c.a = 0.25;
+                    c
+                })
+                .hover(move |s| {
+                    let mut c = heat;
+                    c.a = 0.35;
+                    s.bg(c)
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    // Click load card → target for reshard (heavier masters
+                    // are the usual source; fill as source when above avg).
+                    this.fill_reshard_source(id_for_fill.clone(), window, cx);
+                    this.set_cluster_tab(ClusterTab::Reshard, cx);
+                }))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .p_3()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(stripe))
+                                .child(Label::new(n.addr.clone()).font_semibold()),
+                        )
+                        .child(
+                            Label::new(SharedString::from(short_id))
+                                .text_xs()
+                                .text_color(muted)
+                                .font_family(get_mono_font_family()),
+                        )
+                        .child(
+                            v_flex()
+                                .pt_1()
+                                .gap_0p5()
+                                .child(row(
+                                    i18n_topology(cx, "load_metric_mem"),
+                                    humansize::format_size(n.used_memory, humansize::DECIMAL),
+                                    share.memory,
+                                    skewed(share.memory, share.slots),
+                                ))
+                                .child(row(
+                                    i18n_topology(cx, "load_metric_ops"),
+                                    group_thousands(n.ops_per_sec),
+                                    share.ops,
+                                    skewed(share.ops, share.slots),
+                                ))
+                                .child(row(
+                                    i18n_topology(cx, "load_metric_keys"),
+                                    group_thousands(n.keys),
+                                    share.keys,
+                                    skewed(share.keys, share.slots),
+                                ))
+                                .child(row(
+                                    i18n_topology(cx, "load_slots"),
+                                    n.slot_count.to_string(),
+                                    share.slots,
+                                    false,
+                                ))
+                                .child(row(
+                                    i18n_topology(cx, "load_metric_clients"),
+                                    group_thousands(n.connected_clients),
+                                    share.clients,
+                                    false,
+                                )),
+                        ),
+                )
+                .into_any_element(),
             );
         }
 

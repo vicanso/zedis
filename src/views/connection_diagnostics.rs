@@ -30,7 +30,9 @@ use crate::connection::{DiagHint, DiagOutcome, DiagStage, DiagStatus, RedisServe
 use crate::states::{i18n_common, i18n_servers};
 use gpui::{App, AsyncApp, Div, SharedString, Task, WeakEntity, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, label::Label, spinner::Spinner, v_flex};
+use gpui_kit::component::{
+    ActiveTheme, Icon, Sizable, clipboard::Clipboard, h_flex, label::Label, spinner::Spinner, v_flex,
+};
 use std::time::Duration;
 use zedis_ui::ZedisDialog;
 
@@ -235,16 +237,53 @@ impl Render for ZedisConnectionDiagnostics {
                     }),
             );
             if let Some(error) = parts.error {
-                row = row.child(Label::new(error).text_xs().text_color(red).ml_6());
+                row = row.child(
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .gap_1()
+                        .ml_6()
+                        .child(
+                            Label::new(error.clone())
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_xs()
+                                .text_color(red),
+                        )
+                        .child(
+                            Clipboard::new(("diag-copy-err", ix))
+                                .value(error)
+                                .tooltip(i18n_common(cx, "copy")),
+                        ),
+                );
             }
             if let Some((hint, warn)) = parts.hint {
                 let color = if warn { yellow } else { muted };
-                row = row.child(Label::new(hint).text_xs().text_color(color).ml_6());
+                row = row.child(Label::new(hint).whitespace_normal().text_xs().text_color(color).ml_6());
             }
             list = list.child(row);
         }
         list.when_some(self.failure.clone(), |list, failure| {
-            list.child(Label::new(failure).text_xs().text_color(red))
+            list.child(
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap_1()
+                    .child(
+                        Label::new(failure.clone())
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(red),
+                    )
+                    .child(
+                        Clipboard::new("diag-copy-failure")
+                            .value(failure)
+                            .tooltip(i18n_common(cx, "copy")),
+                    ),
+            )
         })
     }
 }

@@ -59,9 +59,9 @@ use crate::states::{
     fetch_cluster_node_loads, fetch_slot_migrations, i18n_common, i18n_hints, i18n_topology,
     plan_cluster_rebalance_moves, plan_cluster_reshard, source_owners_for_slots, update_app_state_and_save_quiet,
 };
-use crate::views::unavailable_chip;
 #[cfg(not(target_family = "wasm"))]
 use crate::views::{ZedisSentinelMonitorDialog, ZedisSentinelSetDialog};
+use crate::views::{focus_button, unavailable_chip};
 use gpui::{Entity, Hsla, SharedString, Subscription, Task, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
@@ -114,13 +114,13 @@ fn lag_for_addr<'a>(replicas: &'a [ReplicaInfo], addr: &str) -> Option<&'a Repli
     replicas.iter().find(|r| addr_key(r.addr.as_ref()) == key)
 }
 
-fn master_color(index: usize) -> Hsla {
-    topology_master_color(index)
+fn master_color(index: usize, dark: bool) -> Hsla {
+    topology_master_color(index, dark)
 }
 
 /// Heat colour: low → green, mid → amber, high → red (ratio in 0..=1).
-fn heat_color(ratio: f32) -> Hsla {
-    topology_heat_color(ratio)
+fn heat_color(ratio: f32, dark: bool) -> Hsla {
+    topology_heat_color(ratio, dark)
 }
 
 /// Three deployment shapes Redis exposes — mutually exclusive per
@@ -208,16 +208,21 @@ enum LoadMetric {
 
 impl ZedisTopology {
     pub fn new(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let meet_input = cx.new(|cx| InputState::new(window, cx).placeholder("host:port"));
-        let replicate_target_input = cx.new(|cx| InputState::new(window, cx).placeholder("target host:port"));
-        let replicate_master_input = cx.new(|cx| InputState::new(window, cx).placeholder("master node_id"));
+        let meet_input = cx.new(|cx| InputState::new(window, cx).placeholder(i18n_topology(cx, "meet_placeholder")));
+        let replicate_target_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n_topology(cx, "replicate_target_placeholder")));
+        let replicate_master_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n_topology(cx, "replicate_master_placeholder")));
         let replicaof_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n_topology(cx, "repl_make_replica_placeholder")));
         let addslots_target_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n_topology(cx, "slots_assign_placeholder")));
-        let reshard_source_input = cx.new(|cx| InputState::new(window, cx).placeholder("source node_id (optional)"));
-        let reshard_target_input = cx.new(|cx| InputState::new(window, cx).placeholder("target node_id"));
-        let reshard_count_input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. 100"));
+        let reshard_source_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n_topology(cx, "reshard_source_placeholder")));
+        let reshard_target_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n_topology(cx, "reshard_target_placeholder")));
+        let reshard_count_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n_topology(cx, "reshard_count_placeholder")));
 
         let subscriptions = vec![cx.subscribe(&server_state, |this, _state, event, cx| {
             // Live reshard ticks: mirror the server state's in-flight flag
@@ -435,8 +440,8 @@ impl ZedisTopology {
     fn render_cluster_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let body = match self.cluster_tab {
             ClusterTab::Nodes => self.render_nodes_tab(window, cx),
-            ClusterTab::Slots => self.render_slots_tab(cx),
-            ClusterTab::Load => self.render_load_tab(cx),
+            ClusterTab::Slots => self.render_slots_tab(window, cx),
+            ClusterTab::Load => self.render_load_tab(window, cx),
             ClusterTab::Reshard => self.render_reshard_tab(window, cx),
         };
         let mut col = v_flex().gap_3().child(self.render_cluster_tabs(cx));

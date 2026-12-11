@@ -205,9 +205,13 @@ pub(crate) use zset_editor::open_zmpop_dialog;
 
 use crate::connection::{CommandStatus, ServerCommand};
 use crate::states::{ServerView, ZedisGlobalStore, ZedisServerState, i18n_features};
-use gpui::{App, Entity, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, div};
+use gpui::{
+    App, ElementId, Entity, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, Window, div,
+    prelude::*,
+};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme, Icon, Sizable, label::Label, tag::Tag};
+use gpui_kit::base::Button as BaseButton;
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, ThemeStyled, label::Label, tag::Tag};
 use rust_i18n::t;
 
 /// The per-section "CONFIG SET unavailable — denied for this user (NOPERM)"
@@ -248,6 +252,27 @@ pub fn open_key_in_editor(server_state: &Entity<ZedisServerState>, key: SharedSt
     cx.global::<ZedisGlobalStore>()
         .clone()
         .update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
+}
+
+/// Keyboard-focusable unstyled button with a visible focus ring, shared by
+/// clickable cards, table headers, and row triggers across views.
+pub(crate) fn focus_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+) -> BaseButton {
+    let id = id.into();
+    let focus_key: SharedString = format!("{id}-focus").into();
+    let focus_handle = window
+        .use_keyed_state(focus_key, cx, |_, cx| cx.focus_handle())
+        .read(cx)
+        .clone();
+    let is_focused = focus_handle.is_focused(window);
+    BaseButton::new(id)
+        .accessibility_label(label)
+        .track_focus(&focus_handle)
+        .when(is_focused, |this| this.focus_ring_style(window, cx))
 }
 
 /// Shared "search in key tree": start a keyword scan (contains-match) on the

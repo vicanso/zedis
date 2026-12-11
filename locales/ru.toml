@@ -335,6 +335,8 @@ diag_hint_auth_required = "Сервер требует пароль, но он �
 diag_hint_auth_rejected = "Аутентификация отклонена. Проверьте пароль и имя пользователя (ACL); если на сервере нет пароля, оставьте оба поля пустыми."
 diag_hint_redis = "Порт принял подключение, но рукопожатие Redis не удалось — это точно порт Redis? Возможно, сервер ещё загружает данные."
 diag_capabilities_limited = "%{count} команд ограничено"
+no_matching_connections = "Нет подходящих подключений"
+clear_search = "Очистить поиск"
 
 [editor]
 title = "Редактор ключей"
@@ -651,7 +653,7 @@ update_available = "Нажмите, чтобы обновить"
 update_dismiss = "Скрыть до следующей проверки"
 conn_connecting = "Подключение…"
 conn_reconnect_hint = "нажмите для переподключения"
-conn_disconnect_hint = "Нажмите, чтобы отключиться"
+conn_menu_hint = "нажмите для действий с подключением"
 conn_reason_auth = "Ошибка аутентификации"
 conn_reason_permission = "Недостаточно прав"
 conn_reason_timeout = "Тайм-аут соединения"
@@ -703,6 +705,9 @@ compare_keys_menu = "Сравнить с другим сервером…"
 metric_latency_hint = "Задержка round-trip"
 metric_memory_hint = "Используемая память"
 slowlog_stat_tooltip = "Новые / загруженные записи slow log"
+conn_reconnect = "Переподключиться"
+conn_diagnose = "Диагностика подключения…"
+conn_disconnect = "Отключиться"
 
 
 [list_editor]
@@ -1234,6 +1239,9 @@ kill_filter_confirm_prompt = "Выполняется на каждом маст�
 kill_filter_ok = "Отключить"
 kill_filter_success = "Отключено подключений клиентов: %{count}"
 kill_filter_failed = "CLIENT KILL не выполнен: %{error}"
+readonly_blocked = "Режим только для чтения — команды управления клиентами заблокированы."
+idle_placeholder = "простой >= с"
+age_placeholder = "возраст >= с"
 
 [tray]
 header = "Zedis"
@@ -2426,6 +2434,14 @@ slot_stats_col_memory = "Память"
 slot_stats_col_cpu = "CPU"
 slot_stats_col_net_in = "Вход"
 slot_stats_col_net_out = "Выход"
+cluster_readonly_blocked = "Режим только для чтения — операции кластера заблокированы."
+no_slots_to_move = "Нет слотов для переноса."
+meet_placeholder = "хост:порт"
+replicate_target_placeholder = "целевой хост:порт"
+replicate_master_placeholder = "node_id мастера"
+reshard_source_placeholder = "исходный node_id (необязательно)"
+reshard_target_placeholder = "целевой node_id"
+reshard_count_placeholder = "напр. 100"
 
 
 [key_tag]

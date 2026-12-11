@@ -153,7 +153,7 @@ impl ZedisSearchManager {
 
     /// Compact schema panel: one row per indexed field with type chip
     /// + flags. Becomes a "no schema" hint when no index is selected yet.
-    pub(super) fn render_schema_panel(&self, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+    pub(super) fn render_schema_panel(&self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let body = if let Some(info) = &self.index_info {
             let key_type = info.key_type.clone();
@@ -193,7 +193,7 @@ impl ZedisSearchManager {
             let theme_red = cx.theme().red;
             let mut rows: Vec<gpui::AnyElement> = Vec::with_capacity(info.fields.len());
             for f in &info.fields {
-                rows.push(self.render_schema_row(f.clone(), cx).into_any_element());
+                rows.push(self.render_schema_row(f.clone(), window, cx).into_any_element());
             }
             let dropping = self.dropping_index;
             let altering = self.altering_index;
@@ -367,7 +367,12 @@ impl ZedisSearchManager {
             )
     }
 
-    pub(super) fn render_schema_row(&self, field: FieldSchema, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+    pub(super) fn render_schema_row(
+        &self,
+        field: FieldSchema,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl IntoElement {
         let kind = field.kind();
         let kind_color = match kind {
             FieldKind::Text => cx.theme().blue,
@@ -417,38 +422,51 @@ impl ZedisSearchManager {
         }
         let field_for_click = field.clone();
         let hover = cx.theme().table_hover;
+        let radius = cx.theme().radius;
+        let row_button = focus_button(
+            SharedString::from(format!("schema-row-{}", field.name)),
+            SharedString::from(field.name.clone()),
+            window,
+            cx,
+        )
+        .flex_1()
+        .min_w_0()
+        .justify_start()
+        .gap_2()
+        .px_2()
+        .py_0p5()
+        .rounded(radius)
+        .hover(move |s| s.bg(hover))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.insert_field_query(&field_for_click, window, cx);
+        }))
+        .child(
+            self.chip(field.kind_str.clone().into(), kind_color, cx)
+                .into_any_element(),
+        )
+        .child(Label::new(field.name.clone()).text_sm())
+        .children(flag_chips);
+
         h_flex()
-            .id(SharedString::from(format!("schema-row-{}", field.name)))
-            .gap_2()
+            .w_full()
             .items_center()
-            .px_2()
-            .rounded_sm()
-            .hover(move |s| s.bg(hover))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.insert_field_query(&field_for_click, window, cx);
-            }))
-            .child(
-                self.chip(field.kind_str.clone().into(), kind_color, cx)
-                    .into_any_element(),
-            )
-            .child(Label::new(field.name.clone()).text_sm())
-            .children(flag_chips)
+            .gap_1()
+            .child(row_button)
             // A TAG field's values are a finite list worth seeing: the
-            // button opens them under the schema (FT.TAGVALS).
+            // button opens them under the schema (FT.TAGVALS) as a sibling
+            // button so interactive controls are never nested.
             .when(matches!(field.kind(), FieldKind::Tag), |this| {
                 let name = field.name.clone();
                 let open = self.tag_values.as_ref().is_some_and(|open| open.field == name);
-                this.child(div().flex_1()).child(
+                this.child(
                     Button::new(SharedString::from(format!("schema-tagvals-{}", field.name)))
                         .ghost()
                         .xsmall()
                         .icon(IconName::List)
                         .selected(open)
+                        .aria_expanded(open)
                         .tooltip(i18n_search(cx, "tag_values_tooltip"))
                         .on_click(cx.listener(move |this, _, _window, cx| {
-                            // The row itself inserts `@field:{}`; this
-                            // button is its own action.
-                            cx.stop_propagation();
                             this.toggle_tag_values(name.clone(), cx);
                         })),
                 )

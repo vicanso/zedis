@@ -166,7 +166,8 @@ pub(super) fn group_section(
     group_servers: &[RedisServer],
     first_index: usize,
     last_used: &HashMap<String, i64>,
-    cx: &Context<ZedisServers>,
+    window: &mut Window,
+    cx: &mut Context<ZedisServers>,
 ) -> AnyElement {
     let &PageLook {
         cols,
@@ -212,6 +213,8 @@ pub(super) fn group_section(
     } else {
         IconName::ChevronDown
     };
+    let hover_bg = cx.theme().list_hover;
+    let radius = cx.theme().radius;
     v_flex()
         .id(section_id)
         .gap_2()
@@ -220,35 +223,43 @@ pub(super) fn group_section(
             // px_1 matches the `.m_1()` margin every
             // ZedisCard applies, so the group label lines
             // up with the cards' left edge. Whole header
-            // row toggles collapse on click.
-            h_flex()
-                .id(SharedString::from(format!("group-header-{group_key}")))
-                .items_center()
-                .gap_2()
-                .h(rems(1.5))
-                .px_1()
-                .child(Icon::new(chevron).text_color(cx.theme().muted_foreground))
-                .child(Label::new(group_name).text_sm().text_color(cx.theme().muted_foreground))
-                // Count as a theme-colored pill badge —
-                // same chip language as the sidebar tag
-                // chips, adapts to light/dark via theme
-                // tokens.
-                .child(
-                    Tag::secondary().small().rounded_full().px_1p5().py_0().child(
-                        Label::new(group_count)
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
-                    ),
-                )
-                // Divider line trailing the group label out to the
-                // right edge (design).
-                .child(Separator::horizontal().flex_1())
-                .on_click(cx.listener(move |_this, _, _window, cx| {
-                    let key = toggle_key.clone();
-                    update_app_state_and_save(cx, "toggle_server_group_collapsed", move |state, _| {
-                        state.toggle_server_group_collapsed(&key);
-                    });
-                })),
+            // row toggles collapse on click / Enter / Space.
+            focus_button(
+                SharedString::from(format!("group-header-{group_key}")),
+                group_name.clone(),
+                window,
+                cx,
+            )
+            .aria_expanded(!is_collapsed)
+            .w_full()
+            .justify_start()
+            .gap_2()
+            .h(rems(1.5))
+            .px_1()
+            .rounded(radius)
+            .hover(move |s| s.bg(hover_bg))
+            .child(Icon::new(chevron).text_color(cx.theme().muted_foreground))
+            .child(Label::new(group_name).text_sm().text_color(cx.theme().muted_foreground))
+            // Count as a theme-colored pill badge —
+            // same chip language as the sidebar tag
+            // chips, adapts to light/dark via theme
+            // tokens.
+            .child(
+                Tag::secondary().small().rounded_full().px_1p5().py_0().child(
+                    Label::new(group_count)
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                ),
+            )
+            // Divider line trailing the group label out to the
+            // right edge (design).
+            .child(Separator::horizontal().flex_1())
+            .on_click(cx.listener(move |_this, _, _window, cx| {
+                let key = toggle_key.clone();
+                update_app_state_and_save(cx, "toggle_server_group_collapsed", move |state, _| {
+                    state.toggle_server_group_collapsed(&key);
+                });
+            })),
         )
         .when(!is_collapsed, |this| {
             this.child(div().grid().grid_cols(cols).w_full().children(cards))

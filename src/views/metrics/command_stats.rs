@@ -28,7 +28,7 @@ use crate::states::{
     ServerEvent, ZedisGlobalStore, ZedisServerState, escalate_dangerous_body, i18n_common, i18n_server_load,
 };
 use crate::views::panel_poll::{PanelPoll, summary_chip};
-use crate::views::unavailable_chip;
+use crate::views::{focus_button, unavailable_chip};
 use gpui::{
     App, ClipboardItem, Context, Entity, ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px,
 };
@@ -593,7 +593,7 @@ impl ZedisServerLoad {
             .into_any_element()
     }
 
-    fn render_table(&self, filter_text: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_table(&self, filter_text: &str, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let muted = cx.theme().muted_foreground;
         let theme = cx.theme();
         if let Some(err) = self.cmd_error.clone() {
@@ -637,6 +637,24 @@ impl ZedisServerLoad {
         };
         let head_color = |col: SortBy| if active == col { fg } else { muted };
 
+        let hover_bg = theme.table_hover;
+        let radius = theme.radius;
+        let border_color = theme.border;
+        let stripe_bg = theme.table_even;
+        let warning = theme.warning;
+        let yellow = theme.yellow;
+        let sort_header =
+            |id: &'static str, label_key: &'static str, col: SortBy, window: &mut Window, cx: &mut Context<Self>| {
+                let text: SharedString = format!("{}{}", i18n_server_load(cx, label_key), arrow(col)).into();
+                focus_button(id, text.clone(), window, cx)
+                    .rounded(radius)
+                    .px_1()
+                    .py_0p5()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, _w, cx| this.set_sort(col, cx)))
+                    .child(Label::new(text).text_xs().text_color(head_color(col)))
+            };
+
         let header = h_flex()
             .w_full()
             .px_3()
@@ -644,79 +662,34 @@ impl ZedisServerLoad {
             .gap_2()
             .items_center()
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(border_color)
             .child(
-                div()
-                    .id("sl-hdr-command")
+                sort_header("sl-hdr-command", "col_command", SortBy::Command, window, cx)
                     .flex_1()
                     .min_w_0()
-                    .on_click(cx.listener(|this, _, _w, cx| this.set_sort(SortBy::Command, cx)))
-                    .child(
-                        Label::new(format!(
-                            "{}{}",
-                            i18n_server_load(cx, "col_command"),
-                            arrow(SortBy::Command)
-                        ))
-                        .text_xs()
-                        .text_color(head_color(SortBy::Command)),
-                    ),
+                    .justify_start(),
             )
             .child(
-                h_flex()
-                    .id("sl-hdr-rate")
+                sort_header("sl-hdr-rate", "col_rate", SortBy::Rate, window, cx)
                     .w(px(NUM_COL))
-                    .justify_end()
-                    .on_click(cx.listener(|this, _, _w, cx| this.set_sort(SortBy::Rate, cx)))
-                    .child(
-                        Label::new(format!("{}{}", i18n_server_load(cx, "col_rate"), arrow(SortBy::Rate)))
-                            .text_xs()
-                            .text_color(head_color(SortBy::Rate)),
-                    ),
+                    .justify_end(),
             )
             .child(
-                h_flex()
-                    .id("sl-hdr-avg")
+                sort_header("sl-hdr-avg", "col_avg", SortBy::AvgUs, window, cx)
                     .w(px(NUM_COL))
-                    .justify_end()
-                    .on_click(cx.listener(|this, _, _w, cx| this.set_sort(SortBy::AvgUs, cx)))
-                    .child(
-                        Label::new(format!("{}{}", i18n_server_load(cx, "col_avg"), arrow(SortBy::AvgUs)))
-                            .text_xs()
-                            .text_color(head_color(SortBy::AvgUs)),
-                    ),
+                    .justify_end(),
             )
             .child(
-                h_flex()
-                    .id("sl-hdr-share")
+                sort_header("sl-hdr-share", "col_share", SortBy::UsecShare, window, cx)
                     .w(px(PCT_COL))
-                    .justify_end()
-                    .on_click(cx.listener(|this, _, _w, cx| this.set_sort(SortBy::UsecShare, cx)))
-                    .child(
-                        Label::new(format!(
-                            "{}{}",
-                            i18n_server_load(cx, "col_share"),
-                            arrow(SortBy::UsecShare)
-                        ))
-                        .text_xs()
-                        .text_color(head_color(SortBy::UsecShare)),
-                    ),
+                    .justify_end(),
             )
             .child(
-                h_flex()
-                    .id("sl-hdr-calls")
+                sort_header("sl-hdr-calls", "col_calls", SortBy::Calls, window, cx)
                     .w(px(NUM_COL))
-                    .justify_end()
-                    .on_click(cx.listener(|this, _, _w, cx| this.set_sort(SortBy::Calls, cx)))
-                    .child(
-                        Label::new(format!("{}{}", i18n_server_load(cx, "col_calls"), arrow(SortBy::Calls)))
-                            .text_xs()
-                            .text_color(head_color(SortBy::Calls)),
-                    ),
+                    .justify_end(),
             );
 
-        let stripe_bg = theme.table_even;
-        let warning = theme.warning;
-        let yellow = theme.yellow;
         let mono = get_mono_font_family();
         let mut list = v_flex().w_full().child(header);
         for (row_ix, r) in display.into_iter().enumerate() {
@@ -796,7 +769,7 @@ impl ZedisServerLoad {
                     .px_3()
                     .py_1()
                     .border_t_1()
-                    .border_color(theme.border)
+                    .border_color(border_color)
                     .child(Label::new(footer).text_xs().text_color(muted)),
             )
             .into_any_element()
@@ -819,7 +792,7 @@ impl Render for ZedisServerLoad {
             window.push_notification(n, cx);
         }
         let filter_text = self.filter_text(cx);
-        let body = self.render_table(&filter_text, cx);
+        let body = self.render_table(&filter_text, window, cx);
         let summary = self.render_summary(&filter_text, cx);
         let toolbar = self.render_toolbar(cx);
 

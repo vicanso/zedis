@@ -57,12 +57,13 @@ impl ZedisTopology {
         // Master pickers: each row is a master with Source / Target buttons.
         // Selected side is highlighted so the free-text fields stay as power-user
         // fallback while the common path is one click.
+        let dark = cx.theme().is_dark();
         let mut master_chips: Vec<gpui::AnyElement> = Vec::new();
         for m in &desc.slot_map.masters {
             let id = m.node_id.clone();
             let id_as_source = id.clone();
             let id_as_target = id.clone();
-            let color = master_color(m.color_index);
+            let color = master_color(m.color_index, dark);
             let is_src = !selected_source.is_empty() && selected_source == id;
             let is_tgt = !selected_target.is_empty() && selected_target == id;
             let short_id = short_node_id(&m.node_id);

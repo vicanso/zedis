@@ -145,7 +145,7 @@ impl ZedisTopology {
             .collect()
     }
 
-    pub(super) fn render_slots_tab(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_slots_tab(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let desc = self.server_state.read(cx).nodes_description();
         let muted = cx.theme().muted_foreground;
         let slot_map = &desc.slot_map;
@@ -195,7 +195,7 @@ impl ZedisTopology {
                     ),
             )
             .child(self.render_slot_bar(slot_map, cx))
-            .child(self.render_slot_legend(slot_map, cx))
+            .child(self.render_slot_legend(slot_map, window, cx))
             .children(self.render_unassigned_repair(slot_map, cx))
             .child(self.render_migrations_list(slot_map, cx))
             .child(self.render_slot_stats_section(slot_map, cx))
@@ -298,6 +298,7 @@ impl ZedisTopology {
                 .into_any_element();
         }
 
+        let dark = theme.is_dark();
         // Owner color dots come from the same palette as the slot bar, so a
         // hot slot is visually traceable to its segment.
         let color_of = |addr: &str| -> Option<Hsla> {
@@ -305,7 +306,7 @@ impl ZedisTopology {
                 .masters
                 .iter()
                 .find(|m| m.addr.as_str() == addr)
-                .map(|m| master_color(m.color_index))
+                .map(|m| master_color(m.color_index, dark))
         };
         let num_col = px(96.);
         let header = h_flex()
@@ -477,11 +478,12 @@ impl ZedisTopology {
             .border_color(border)
             .overflow_hidden();
 
+        let dark = cx.theme().is_dark();
         for (i, (width, color_idx, label)) in segments.into_iter().enumerate() {
             if width == 0 {
                 continue;
             }
-            let bg = color_idx.map(master_color).unwrap_or_else(|| {
+            let bg = color_idx.map(|idx| master_color(idx, dark)).unwrap_or_else(|| {
                 let mut c = muted;
                 c.a = 0.15;
                 c
@@ -499,44 +501,54 @@ impl ZedisTopology {
         bar.into_any_element()
     }
 
-    pub(super) fn render_slot_legend(&self, slot_map: &ClusterSlotMap, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_slot_legend(
+        &self,
+        slot_map: &ClusterSlotMap,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let dark = cx.theme().is_dark();
         let muted = cx.theme().muted_foreground;
         let hover = cx.theme().table_hover;
         let border = cx.theme().border;
         let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
         let mut chips: Vec<gpui::AnyElement> = Vec::new();
         for m in &slot_map.masters {
-            let color = master_color(m.color_index);
+            let color = master_color(m.color_index, dark);
             let short_id = short_node_id(&m.node_id);
             let id_for_fill = m.node_id.clone();
             let slots_label =
                 rust_i18n::t!("topology.slots_count_label", count = m.slot_count, locale = locale).to_string();
+            let chip_label: SharedString = format!("{} · {}", m.addr, slots_label).into();
             chips.push(
-                h_flex()
-                    .id(SharedString::from(format!("legend-{}", m.node_id)))
-                    .gap_1()
-                    .items_center()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(border)
-                    .hover(move |s| s.bg(hover))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        // Click legend → fill reshard target and jump to Reshard.
-                        this.fill_reshard_target(id_for_fill.clone().into(), window, cx);
-                        this.set_cluster_tab(ClusterTab::Reshard, cx);
-                    }))
-                    .child(div().w(px(10.)).h(px(10.)).rounded_full().bg(color))
-                    .child(Label::new(m.addr.clone()).text_xs())
-                    .child(
-                        Label::new(SharedString::from(short_id))
-                            .text_xs()
-                            .text_color(muted)
-                            .font_family(get_mono_font_family()),
-                    )
-                    .child(Label::new(SharedString::from(slots_label)).text_xs().text_color(muted))
-                    .into_any_element(),
+                focus_button(
+                    SharedString::from(format!("legend-{}", m.node_id)),
+                    chip_label,
+                    window,
+                    cx,
+                )
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(border)
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    // Click legend → fill reshard target and jump to Reshard.
+                    this.fill_reshard_target(id_for_fill.clone().into(), window, cx);
+                    this.set_cluster_tab(ClusterTab::Reshard, cx);
+                }))
+                .child(div().w(px(10.)).h(px(10.)).rounded_full().bg(color))
+                .child(Label::new(m.addr.clone()).text_xs())
+                .child(
+                    Label::new(SharedString::from(short_id))
+                        .text_xs()
+                        .text_color(muted)
+                        .font_family(get_mono_font_family()),
+                )
+                .child(Label::new(SharedString::from(slots_label)).text_xs().text_color(muted))
+                .into_any_element(),
             );
         }
         h_flex().gap_2().flex_wrap().children(chips).into_any_element()

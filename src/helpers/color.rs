@@ -27,7 +27,7 @@ const CARD_LIGHTEN_DARK: f32 = 1.0;
 const CARD_DARKEN_LIGHT: f32 = 0.02;
 
 /// Master color palette for cluster slot bar and node load cards (cycled by node index).
-const TOPOLOGY_MASTER_PALETTE: [u32; 8] = [
+const TOPOLOGY_MASTER_PALETTE_DARK: [u32; 8] = [
     0x4c_8b_f5, // blue
     0x69_b0_83, // green
     0xe5_a5_4b, // amber
@@ -36,6 +36,17 @@ const TOPOLOGY_MASTER_PALETTE: [u32; 8] = [
     0x56_b6_c2, // cyan
     0xd1_9a_66, // orange
     0xab_b2_bf, // grey
+];
+
+const TOPOLOGY_MASTER_PALETTE_LIGHT: [u32; 8] = [
+    0x25_63_eb, // blue
+    0x15_80_3d, // green
+    0xb4_53_09, // amber
+    0xdc_26_26, // red
+    0x93_33_ea, // purple
+    0x0e_74_90, // cyan
+    0xc2_41_0c, // orange
+    0x47_55_69, // slate
 ];
 
 /// Shared card surface color: one small step off the theme background. Used by
@@ -89,7 +100,7 @@ pub fn prod_banner_colors(dark: bool) -> (Hsla, Hsla) {
 
 /// Warm amber for expiring-soon (`< 1h`) TTL chips, accessible on both light and dark rows.
 pub fn ttl_warning_color(dark: bool) -> Hsla {
-    rgb(if dark { 0xcba26a } else { 0x9a6700 }).into()
+    rgb(if dark { 0xcba26a } else { 0x8f5b00 }).into()
 }
 
 /// Monospace hex-dump address column foreground color.
@@ -97,7 +108,7 @@ pub fn hex_address_color(dark: bool) -> Hsla {
     if dark {
         hsla(0.108, 0.66, 0.69, 1.0)
     } else {
-        hsla(0.0892, 0.9462, 0.4373, 1.0)
+        rgb(0x9a5504).into()
     }
 }
 
@@ -120,30 +131,38 @@ pub fn geo_node_colors(dark: bool) -> (Hsla, Hsla) {
     if dark {
         (rgb(0x4fd1c5).into(), rgb(0x9af5ea).into())
     } else {
-        (rgb(0x0d9488).into(), rgb(0x14b8a6).into())
+        (rgb(0x0f766e).into(), rgb(0x0d9488).into())
     }
 }
 
 /// Deterministic palette color for a cluster master node by index.
-pub fn topology_master_color(index: usize) -> Hsla {
-    rgb(TOPOLOGY_MASTER_PALETTE[index % TOPOLOGY_MASTER_PALETTE.len()]).into()
+pub fn topology_master_color(index: usize, dark: bool) -> Hsla {
+    let palette = if dark {
+        &TOPOLOGY_MASTER_PALETTE_DARK
+    } else {
+        &TOPOLOGY_MASTER_PALETTE_LIGHT
+    };
+    rgb(palette[index % palette.len()]).into()
 }
 
 /// Heat color ramp for cluster load ratios in `0.0..=1.0` (green -> amber -> red).
-pub fn topology_heat_color(ratio: f32) -> Hsla {
+pub fn topology_heat_color(ratio: f32, dark: bool) -> Hsla {
     let r = ratio.clamp(0.0, 1.0);
-    if r < 0.5 {
-        let t = r * 2.0;
-        let g = 0xb0u8;
-        let red = (0x69u8 as f32 + t * (0xe5 - 0x69) as f32) as u8;
-        let blue = (0x83u8 as f32 * (1.0 - t)) as u8;
-        rgb(u32::from_be_bytes([0, red, g, blue])).into()
-    } else {
-        let t = (r - 0.5) * 2.0;
-        let red = 0xe5u8;
-        let green = (0xa5u8 as f32 * (1.0 - t) + 0x6c as f32 * t) as u8;
-        let blue = (0x4bu8 as f32 * (1.0 - t) + 0x75 as f32 * t) as u8;
+    let lerp_rgb = |from: (u8, u8, u8), to: (u8, u8, u8), t: f32| -> Hsla {
+        let red = (from.0 as f32 + t * (to.0 as f32 - from.0 as f32)) as u8;
+        let green = (from.1 as f32 + t * (to.1 as f32 - from.1 as f32)) as u8;
+        let blue = (from.2 as f32 + t * (to.2 as f32 - from.2 as f32)) as u8;
         rgb(u32::from_be_bytes([0, red, green, blue])).into()
+    };
+    let (low, mid, high) = if dark {
+        ((0x69, 0xb0, 0x83), (0xe5, 0xa5, 0x4b), (0xe0, 0x6c, 0x75))
+    } else {
+        ((0x15, 0x80, 0x3d), (0xb4, 0x53, 0x09), (0xdc, 0x26, 0x26))
+    };
+    if r < 0.5 {
+        lerp_rgb(low, mid, r * 2.0)
+    } else {
+        lerp_rgb(mid, high, (r - 0.5) * 2.0)
     }
 }
 
@@ -171,17 +190,21 @@ mod tests {
 
     #[test]
     fn shared_semantic_colors_meet_wcag_aa_contrast() {
-        let light_bg: Hsla = rgb(0xffffff).into();
-        let dark_bg: Hsla = rgb(0x0a0a0a).into();
+        let light_bgs: [Hsla; 2] = [rgb(0xffffff).into(), rgb(0xf4f4f5).into()];
+        let dark_bgs: [Hsla; 3] = [rgb(0x0a0a0a).into(), rgb(0x18181b).into(), rgb(0x1a1d21).into()];
 
-        assert!(contrast_ratio(healthy_color(false), light_bg) >= 4.5);
-        assert!(contrast_ratio(healthy_color(true), dark_bg) >= 4.5);
-
-        assert!(contrast_ratio(sidebar_accent_color(false), light_bg) >= 4.5);
-        assert!(contrast_ratio(sidebar_accent_color(true), dark_bg) >= 4.5);
-
-        assert!(contrast_ratio(ttl_warning_color(false), light_bg) >= 4.5);
-        assert!(contrast_ratio(ttl_warning_color(true), dark_bg) >= 4.5);
+        for bg in light_bgs {
+            assert!(contrast_ratio(healthy_color(false), bg) >= 4.5);
+            assert!(contrast_ratio(sidebar_accent_color(false), bg) >= 4.5);
+            assert!(contrast_ratio(ttl_warning_color(false), bg) >= 4.5);
+            assert!(contrast_ratio(hex_address_color(false), bg) >= 4.5);
+        }
+        for bg in dark_bgs {
+            assert!(contrast_ratio(healthy_color(true), bg) >= 4.5);
+            assert!(contrast_ratio(sidebar_accent_color(true), bg) >= 4.5);
+            assert!(contrast_ratio(ttl_warning_color(true), bg) >= 4.5);
+            assert!(contrast_ratio(hex_address_color(true), bg) >= 4.5);
+        }
 
         for dark in [false, true] {
             let (bg, fg) = prod_banner_colors(dark);
@@ -189,6 +212,38 @@ mod tests {
                 contrast_ratio(bg, fg) >= 4.5,
                 "prod_banner_colors(dark={dark}) failed 4.5:1"
             );
+        }
+    }
+
+    #[test]
+    fn graphical_palettes_meet_non_text_contrast() {
+        let light_bgs: [Hsla; 2] = [rgb(0xffffff).into(), rgb(0xf4f4f5).into()];
+        let dark_bgs: [Hsla; 3] = [rgb(0x0a0a0a).into(), rgb(0x18181b).into(), rgb(0x1a1d21).into()];
+
+        for (dark, bgs) in [(false, light_bgs.as_slice()), (true, dark_bgs.as_slice())] {
+            let (base, highlight) = geo_node_colors(dark);
+            for &bg in bgs {
+                assert!(contrast_ratio(base, bg) >= 3.0, "geo base failed dark={dark}");
+                assert!(contrast_ratio(highlight, bg) >= 3.0, "geo highlight failed dark={dark}");
+            }
+            for ix in 0..8 {
+                let c = topology_master_color(ix, dark);
+                for &bg in bgs {
+                    assert!(
+                        contrast_ratio(c, bg) >= 3.0,
+                        "topology_master_color({ix}, dark={dark}) failed 3.0:1"
+                    );
+                }
+            }
+            for step in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let c = topology_heat_color(step, dark);
+                for &bg in bgs {
+                    assert!(
+                        contrast_ratio(c, bg) >= 3.0,
+                        "topology_heat_color({step}, dark={dark}) failed 3.0:1"
+                    );
+                }
+            }
         }
     }
 }

@@ -31,7 +31,7 @@ use crate::states::server::report::ReportFinding;
 use crate::states::server::stat::{ClientPause, RedisInfo, client_pause_now, get_metrics_cache};
 use crate::states::{
     HINT_FIRST_CONNECT, QueryMode, ServerView, ZedisGlobalStore, ask_for_fresh_page_data, command_unavailable_message,
-    first_connect_hint, get_session_option, i18n_common, i18n_status_bar, save_session_option,
+    first_connect_hint, get_session_option, i18n_clients_manager, i18n_common, i18n_status_bar, save_session_option,
     update_app_state_and_save_quiet,
 };
 use ahash::AHashMap;
@@ -907,7 +907,7 @@ impl ZedisServerState {
     /// Idempotent and harmless where nothing is paused, so no question.
     pub fn unpause_clients(&mut self, cx: &mut Context<Self>) {
         if !self.can(Capability::KillClient) {
-            self.emit_warning_notification("Read-only mode — client commands blocked".into(), cx);
+            self.emit_warning_notification(i18n_clients_manager(cx, "readonly_blocked"), cx);
             return;
         }
         self.readings.clear_client_pause();
@@ -917,7 +917,11 @@ impl ZedisServerState {
             move || async move { Ok(client_unpause(&at).await?) },
             |this, result, cx| {
                 if result.is_ok() {
-                    this.emit_success_notification("CLIENT UNPAUSE".into(), "CLIENT UNPAUSE".into(), cx);
+                    this.emit_success_notification(
+                        i18n_clients_manager(cx, "unpause_success"),
+                        "CLIENT UNPAUSE".into(),
+                        cx,
+                    );
                     this.refresh_redis_info(cx);
                 }
             },

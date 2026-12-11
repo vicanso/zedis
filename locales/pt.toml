@@ -335,6 +335,8 @@ diag_hint_auth_required = "O servidor exige uma senha, mas nenhuma está configu
 diag_hint_auth_rejected = "Autenticação rejeitada. Verifique a senha e o usuário (ACL); se o servidor não tiver senha, deixe os dois campos vazios."
 diag_hint_redis = "A porta aceitou a conexão, mas o handshake do Redis falhou — é realmente uma porta Redis? O servidor também pode estar carregando dados."
 diag_capabilities_limited = "%{count} comandos limitados"
+no_matching_connections = "Nenhuma conexão correspondente"
+clear_search = "Limpar busca"
 
 [editor]
 title = "Editor de chaves"
@@ -651,7 +653,7 @@ update_available = "Clique para atualizar"
 update_dismiss = "Ocultar até a próxima verificação"
 conn_connecting = "Conectando…"
 conn_reconnect_hint = "clique para reconectar"
-conn_disconnect_hint = "Clique para desconectar"
+conn_menu_hint = "clique para ações da conexão"
 conn_reason_auth = "Falha na autenticação"
 conn_reason_permission = "Permissão negada"
 conn_reason_timeout = "Tempo de conexão esgotado"
@@ -703,6 +705,9 @@ compare_keys_menu = "Comparar com outro servidor…"
 metric_latency_hint = "Latência de ida e volta"
 metric_memory_hint = "Memória usada"
 slowlog_stat_tooltip = "Entradas novas / carregadas do slow log"
+conn_reconnect = "Reconectar"
+conn_diagnose = "Diagnosticar conexão…"
+conn_disconnect = "Desconectar"
 
 
 [list_editor]
@@ -1234,6 +1239,9 @@ kill_filter_confirm_prompt = "Executa em cada master:\n%{command}\nContinuar?"
 kill_filter_ok = "Matar"
 kill_filter_success = "%{count} conexão(ões) de cliente desconectada(s)"
 kill_filter_failed = "CLIENT KILL falhou: %{error}"
+readonly_blocked = "Modo somente leitura — comandos de clientes estão bloqueados."
+idle_placeholder = "ocioso >= s"
+age_placeholder = "idade >= s"
 
 [tray]
 header = "Zedis"
@@ -2426,6 +2434,14 @@ slot_stats_col_memory = "Memória"
 slot_stats_col_cpu = "CPU"
 slot_stats_col_net_in = "Entrada"
 slot_stats_col_net_out = "Saída"
+cluster_readonly_blocked = "Modo somente leitura — operações de cluster estão bloqueadas."
+no_slots_to_move = "Nenhum slot para mover."
+meet_placeholder = "host:porta"
+replicate_target_placeholder = "host:porta de destino"
+replicate_master_placeholder = "node_id do master"
+reshard_source_placeholder = "node_id origem (opcional)"
+reshard_target_placeholder = "node_id destino"
+reshard_count_placeholder = "ex. 100"
 
 
 [key_tag]

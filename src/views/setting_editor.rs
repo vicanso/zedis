@@ -22,7 +22,7 @@ use crate::helpers::{
     is_app_store_build, is_valid_proxy_setting, parse_duration, write_local_data_file,
 };
 #[cfg(not(target_family = "wasm"))]
-use crate::states::update_app_state_and_save_quiet;
+use crate::states::{i18n_common, update_app_state_and_save_quiet};
 #[cfg(not(target_family = "wasm"))]
 use crate::views::secondary_window::{active_window_display, open_secondary_window};
 use crate::{
@@ -51,7 +51,7 @@ use gpui_kit::component::{
     v_flex,
 };
 #[cfg(not(target_family = "wasm"))]
-use gpui_kit::component::{Sizable, button::Button, notification::Notification};
+use gpui_kit::component::{Sizable, button::Button, clipboard::Clipboard, notification::Notification};
 #[cfg(not(target_family = "wasm"))]
 use rust_i18n::t;
 #[cfg(not(target_family = "wasm"))]
@@ -799,7 +799,16 @@ impl Render for ZedisSettingEditor {
             .child(Self::render_setting_row(
                 cx,
                 "config_dir",
-                Input::new(&self.config_dir_state).disabled(true),
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .child(Input::new(&self.config_dir_state).flex_1())
+                    .child(
+                        Clipboard::new("copy-config-dir")
+                            .value(self.config_dir_state.read(cx).value())
+                            .tooltip(i18n_common(cx, "copy")),
+                    ),
             ))
             // Linux registers the scheme through the desktop entry and
             // Windows through the installer; only macOS has a runtime

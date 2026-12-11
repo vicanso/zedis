@@ -1043,8 +1043,7 @@ mod tests {
                 A::BatchTagSelectedKeys,
             ]
         );
-        // One pick: the key's own operations, and the export of the
-        // selection rather than of the key.
+        // One pick behaves as a single-key menu (keeps Export, Tag, Copy, Rename, and Favorite).
         pick(&list, &["a"], cx);
         assert_eq!(
             menu_actions(cx, handle, 0, &dispatched),
@@ -1052,7 +1051,12 @@ mod tests {
                 A::DeleteKey(id("a")),
                 A::SetTtlKey(id("a")),
                 A::PersistKey(id("a")),
-                A::ExportSelectedKeys,
+                A::ExportKey(id("a")),
+                A::EditKeyTag(id("a")),
+                A::CopyKeyName(id("a")),
+                A::CopyKeyLink(id("a")),
+                A::RenameKey(id("a")),
+                A::ToggleFavoriteKey(id("a")),
             ]
         );
         // A row outside the picks has its own menu.

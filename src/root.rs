@@ -66,7 +66,8 @@ use std::collections::{HashMap, HashSet};
 // server-side decorations — see the cfg at the open_window call).
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, InteractiveElementExt, Sizable, StyledExt, Theme, ThemeMode, WindowExt,
+    ActiveTheme, Disableable, Icon, InteractiveElementExt, Sizable, StyledExt, Theme, ThemeMode, ThemeStyled,
+    WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
     label::Label,
@@ -565,7 +566,7 @@ impl Render for Zedis {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .children(self.render_tab_bar(cx))
+                            .children(self.render_tab_bar(window, cx))
                             // `flex_1` + `min_h_0`: the content takes what's left
                             // after the strip and the status bar, and yields (rather
                             // than overflowing) instead of pushing the bar off-screen.

@@ -170,7 +170,7 @@ impl ZedisKeyTree {
     /// - Tree structure with keys and folders (normal state)
     /// - "Key not exists" message (Exact mode with expired key)
     /// - Error or "no keys found" message (empty state)
-    pub(super) fn render_tree(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(status_view) = self.get_tree_status_view(cx) {
             return status_view.into_any_element();
         }
@@ -238,9 +238,10 @@ impl ZedisKeyTree {
                     .collect::<Vec<_>>()
                     .join(separator.as_str())
                     .into();
+                let sticky_tooltip = path.clone();
+                let hover_bg = cx.theme().list_hover;
                 this.child(
-                    h_flex()
-                        .id("ktree-sticky-path")
+                    focus_button("ktree-sticky-path", path.clone(), window, cx)
                         .absolute()
                         // Anchor at the container's very top and re-create the
                         // `p_1` inset as own top padding — anchoring at top(4px)
@@ -255,12 +256,14 @@ impl ZedisKeyTree {
                         // Root indent + 3px for the rows' selection border so
                         // the icon lines up with top-level rows.
                         .pl(px(TREE_INDENT_OFFSET + 3.))
+                        .justify_start()
                         .gap_2()
-                        .items_center()
                         .font_family(get_mono_font_family())
                         .bg(sticky_bg)
+                        .hover(move |s| s.bg(hover_bg))
                         .border_b_1()
                         .border_color(border_color)
+                        .tooltip(move |window, cx| Tooltip::new(sticky_tooltip.clone()).build(window, cx))
                         .child(Icon::new(IconName::FolderOpen).text_color(icon_color))
                         .child(
                             Label::new(path)

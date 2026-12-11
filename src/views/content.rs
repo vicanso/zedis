@@ -699,6 +699,7 @@ impl Render for ZedisContent {
                     .on_action(cx.listener(move |this, event: &EditorAction, _window, cx| match event {
                         EditorAction::UpdateTtl
                         | EditorAction::Reload
+                        | EditorAction::Rename
                         | EditorAction::Create
                         | EditorAction::ReloadKeyTree => {
                             this.server_state.update(cx, move |state, cx| {

@@ -138,8 +138,16 @@ impl ZedisClientsManager {
                 .clean_on_escape()
                 .placeholder(i18n_common(cx, "keyword_placeholder"))
         });
-        let idle_state = cx.new(|cx| InputState::new(window, cx).clean_on_escape().placeholder("idle>=s"));
-        let age_state = cx.new(|cx| InputState::new(window, cx).clean_on_escape().placeholder("age>=s"));
+        let idle_state = cx.new(|cx| {
+            InputState::new(window, cx)
+                .clean_on_escape()
+                .placeholder(i18n_clients_manager(cx, "idle_placeholder"))
+        });
+        let age_state = cx.new(|cx| {
+            InputState::new(window, cx)
+                .clean_on_escape()
+                .placeholder(i18n_clients_manager(cx, "age_placeholder"))
+        });
 
         for state in [&keyword_state, &idle_state, &age_state] {
             subscriptions.push(cx.subscribe(state, |this, input, event, cx| match event {

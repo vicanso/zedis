@@ -335,6 +335,8 @@ diag_hint_auth_required = "The server requires a password, but none is configure
 diag_hint_auth_rejected = "Authentication was rejected. Check the password and username (ACL); if the server has no password, leave both fields empty."
 diag_hint_redis = "The port accepted the connection but the Redis handshake failed — is this really a Redis port? The server may also still be loading."
 diag_capabilities_limited = "%{count} commands limited"
+no_matching_connections = "No matching connections"
+clear_search = "Clear search"
 
 [editor]
 title = "Key editor"
@@ -651,7 +653,7 @@ update_available = "click to update"
 update_dismiss = "Hide until the next check"
 conn_connecting = "Connecting…"
 conn_reconnect_hint = "click to reconnect"
-conn_disconnect_hint = "click to disconnect"
+conn_menu_hint = "click for connection actions"
 conn_reason_auth = "Authentication failed"
 conn_reason_permission = "Permission denied"
 conn_reason_timeout = "Connection timed out"
@@ -703,6 +705,9 @@ compare_keys_menu = "Compare with another server…"
 metric_latency_hint = "Round-trip latency"
 metric_memory_hint = "Used memory"
 slowlog_stat_tooltip = "New / loaded slow-log entries"
+conn_reconnect = "Reconnect"
+conn_diagnose = "Diagnose connection…"
+conn_disconnect = "Disconnect"
 
 
 [list_editor]
@@ -1234,6 +1239,9 @@ kill_filter_confirm_prompt = "This runs on every master:\n%{command}\nContinue?"
 kill_filter_ok = "Kill"
 kill_filter_success = "Disconnected %{count} client connection(s)"
 kill_filter_failed = "CLIENT KILL failed: %{error}"
+readonly_blocked = "Read-only mode — client commands are blocked."
+idle_placeholder = "idle >= s"
+age_placeholder = "age >= s"
 
 [tray]
 header = "Zedis"
@@ -2430,6 +2438,14 @@ slot_stats_col_memory = "Memory"
 slot_stats_col_cpu = "CPU"
 slot_stats_col_net_in = "Net in"
 slot_stats_col_net_out = "Net out"
+cluster_readonly_blocked = "Read-only mode — cluster operations are blocked."
+no_slots_to_move = "No slots to move."
+meet_placeholder = "host:port"
+replicate_target_placeholder = "target host:port"
+replicate_master_placeholder = "master node_id"
+reshard_source_placeholder = "source node_id (optional)"
+reshard_target_placeholder = "target node_id"
+reshard_count_placeholder = "e.g. 100"
 
 [key_tag]
 dialog_title = "Tag & note"

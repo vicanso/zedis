@@ -46,7 +46,7 @@ use crate::connection::{
 };
 use crate::error::Error;
 use crate::helpers::channel;
-use crate::states::{ServerEvent, ServerTask, ZedisServerState, i18n_common};
+use crate::states::{ServerEvent, ServerTask, ZedisServerState, i18n_common, i18n_topology};
 use futures::future::try_join_all;
 use gpui::{SharedString, prelude::*};
 use tracing::warn;
@@ -114,7 +114,7 @@ impl ZedisServerState {
     /// graceful one.
     pub fn cluster_failover(&mut self, target_addr: SharedString, force: bool, cx: &mut Context<Self>) {
         if !self.can(Capability::ClusterWrite) {
-            self.emit_warning_notification("Read-only mode — cluster ops blocked".into(), cx);
+            self.emit_warning_notification(i18n_topology(cx, "cluster_readonly_blocked"), cx);
             return;
         }
         let server_id = self.server_id.clone();
@@ -149,7 +149,7 @@ impl ZedisServerState {
     /// by the cluster and learned via the next gossip round.
     pub fn cluster_meet(&mut self, host: SharedString, port: u16, cx: &mut Context<Self>) {
         if !self.can(Capability::ClusterWrite) {
-            self.emit_warning_notification("Read-only mode — cluster ops blocked".into(), cx);
+            self.emit_warning_notification(i18n_topology(cx, "cluster_readonly_blocked"), cx);
             return;
         }
         let at = self.at();
@@ -177,7 +177,7 @@ impl ZedisServerState {
     /// re-adds the node.
     pub fn cluster_forget(&mut self, node_id: SharedString, cx: &mut Context<Self>) {
         if !self.can(Capability::ClusterWrite) {
-            self.emit_warning_notification("Read-only mode — cluster ops blocked".into(), cx);
+            self.emit_warning_notification(i18n_topology(cx, "cluster_readonly_blocked"), cx);
             return;
         }
         let at = self.at_confirmed();
@@ -212,7 +212,7 @@ impl ZedisServerState {
         cx: &mut Context<Self>,
     ) {
         if !self.can(Capability::ClusterWrite) {
-            self.emit_warning_notification("Read-only mode — cluster ops blocked".into(), cx);
+            self.emit_warning_notification(i18n_topology(cx, "cluster_readonly_blocked"), cx);
             return;
         }
         let server_id = self.server_id.clone();
@@ -250,7 +250,7 @@ impl ZedisServerState {
     /// needs.
     pub fn cluster_stabilize_slot(&mut self, slot: u16, addrs: Vec<SharedString>, cx: &mut Context<Self>) {
         if !self.can(Capability::ClusterWrite) {
-            self.emit_warning_notification("Read-only mode — cluster ops blocked".into(), cx);
+            self.emit_warning_notification(i18n_topology(cx, "cluster_readonly_blocked"), cx);
             return;
         }
         let addrs: Vec<SharedString> = addrs.into_iter().filter(|addr| !addr.is_empty()).collect();
@@ -291,7 +291,7 @@ impl ZedisServerState {
     /// them.
     pub fn cluster_add_slots(&mut self, target_addr: SharedString, slots: Vec<u16>, cx: &mut Context<Self>) {
         if !self.can(Capability::ClusterWrite) {
-            self.emit_warning_notification("Read-only mode — cluster ops blocked".into(), cx);
+            self.emit_warning_notification(i18n_topology(cx, "cluster_readonly_blocked"), cx);
             return;
         }
         if slots.is_empty() {
@@ -336,7 +336,7 @@ impl ZedisServerState {
         cx: &mut Context<Self>,
     ) {
         if !self.can(Capability::ClusterWrite) {
-            self.emit_warning_notification("Read-only mode — cluster ops blocked".into(), cx);
+            self.emit_warning_notification(i18n_topology(cx, "cluster_readonly_blocked"), cx);
             return;
         }
         let jobs: Vec<(SharedString, Vec<(u16, u16)>)> = jobs
@@ -383,7 +383,7 @@ impl ZedisServerState {
     /// Redis, where the connection layer tells both ends).
     pub fn cluster_cancel_slot_migrations(&mut self, source_addrs: Vec<SharedString>, cx: &mut Context<Self>) {
         if !self.can(Capability::ClusterWrite) {
-            self.emit_warning_notification("Read-only mode — cluster ops blocked".into(), cx);
+            self.emit_warning_notification(i18n_topology(cx, "cluster_readonly_blocked"), cx);
             return;
         }
         let source_addrs: Vec<SharedString> = source_addrs.into_iter().filter(|a| !a.is_empty()).collect();
@@ -419,7 +419,7 @@ impl ZedisServerState {
     /// `SETSLOT` + `MIGRATE` loop.
     pub fn cluster_rebalance(&mut self, legs: Vec<RebalanceLeg>, atomic: bool, cx: &mut Context<Self>) {
         if !self.can(Capability::ClusterWrite) {
-            self.emit_warning_notification("Read-only mode — cluster ops blocked".into(), cx);
+            self.emit_warning_notification(i18n_topology(cx, "cluster_readonly_blocked"), cx);
             return;
         }
         let legs: Vec<RebalanceLeg> = legs.into_iter().filter(|leg| !leg.slots.is_empty()).collect();
@@ -556,11 +556,11 @@ impl ZedisServerState {
         cx: &mut Context<Self>,
     ) {
         if !self.can(Capability::ClusterWrite) {
-            self.emit_warning_notification("Read-only mode — cluster ops blocked".into(), cx);
+            self.emit_warning_notification(i18n_topology(cx, "cluster_readonly_blocked"), cx);
             return;
         }
         if slots.is_empty() {
-            self.emit_warning_notification("No slots to move".into(), cx);
+            self.emit_warning_notification(i18n_topology(cx, "no_slots_to_move"), cx);
             return;
         }
         // `spawn` refuses to run while manually disconnected (and warns) —

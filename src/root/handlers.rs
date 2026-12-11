@@ -107,6 +107,10 @@ pub(super) fn on_diagnostics(this: &mut Zedis, _: &DiagnosticsAction, window: &m
 /// tab's connection, or a dialog or window over it.
 pub(super) fn on_server_tool(this: &mut Zedis, e: &ServerToolsAction, window: &mut Window, cx: &mut Context<Zedis>) {
     let target = match e {
+        ServerToolsAction::Metrics => ServerView::Metrics,
+        ServerToolsAction::MemoryAnalysis => ServerView::MemoryAnalysis,
+        ServerToolsAction::Clients => ServerView::Clients,
+        ServerToolsAction::Slowlog => ServerView::Slowlog,
         ServerToolsAction::Monitor => ServerView::Monitor,
         ServerToolsAction::Config => ServerView::Config,
         ServerToolsAction::Acl => ServerView::Acl,

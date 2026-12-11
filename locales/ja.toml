@@ -335,6 +335,8 @@ diag_hint_auth_required = "サーバーはパスワードを要求していま�
 diag_hint_auth_rejected = "認証が拒否されました。パスワードとユーザー名 (ACL) を確認してください。サーバーにパスワードがない場合は両方とも空にしてください。"
 diag_hint_redis = "ポートは接続を受け入れましたが、Redis ハンドシェイクに失敗しました — 本当に Redis のポートですか？サーバーがまだロード中の可能性もあります。"
 diag_capabilities_limited = "%{count} 個のコマンドが制限あり"
+no_matching_connections = "一致する接続がありません"
+clear_search = "検索をクリア"
 
 [editor]
 title = "キーエディター"
@@ -651,7 +653,7 @@ update_available = "クリックして更新"
 update_dismiss = "次回のチェックまで非表示"
 conn_connecting = "接続中…"
 conn_reconnect_hint = "クリックで再接続"
-conn_disconnect_hint = "クリックで切断"
+conn_menu_hint = "クリックして接続操作を表示"
 conn_reason_auth = "認証失敗"
 conn_reason_permission = "権限がありません"
 conn_reason_timeout = "接続タイムアウト"
@@ -703,6 +705,9 @@ compare_keys_menu = "別のサーバーと比較…"
 metric_latency_hint = "往復レイテンシ"
 metric_memory_hint = "使用メモリ"
 slowlog_stat_tooltip = "新規 / 読み込み済みスローログ件数"
+conn_reconnect = "再接続"
+conn_diagnose = "接続を診断…"
+conn_disconnect = "切断"
 
 
 [list_editor]
@@ -1234,6 +1239,9 @@ kill_filter_confirm_prompt = "各マスターで実行します：\n%{command}\n
 kill_filter_ok = "切断"
 kill_filter_success = "%{count} 件のクライアント接続を切断しました"
 kill_filter_failed = "CLIENT KILL に失敗しました：%{error}"
+readonly_blocked = "読み取り専用モード — クライアント操作コマンドは無効です。"
+idle_placeholder = "アイドル >= 秒"
+age_placeholder = "接続 >= 秒"
 
 [tray]
 header = "Zedis"
@@ -2426,6 +2434,14 @@ slot_stats_col_memory = "メモリ"
 slot_stats_col_cpu = "CPU"
 slot_stats_col_net_in = "受信"
 slot_stats_col_net_out = "送信"
+cluster_readonly_blocked = "読み取り専用モード — クラスター操作は無効です。"
+no_slots_to_move = "移動するスロットがありません。"
+meet_placeholder = "host:port"
+replicate_target_placeholder = "対象 host:port"
+replicate_master_placeholder = "マスター node_id"
+reshard_source_placeholder = "移動元 node_id（任意）"
+reshard_target_placeholder = "移動先 node_id"
+reshard_count_placeholder = "例: 100"
 
 
 [key_tag]

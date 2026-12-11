@@ -142,7 +142,7 @@ pub(super) fn build_table(
 
     // The key cell is itself the link: click anywhere on it to open the key,
     // or click the clock button to open its single-key timeline.
-    let open_key: CellRenderer = Rc::new(move |row_ix, col_ix, cells, _window, cx| {
+    let open_key: CellRenderer = Rc::new(move |row_ix, col_ix, cells, window, cx| {
         if col_ix != KEY_COLUMN {
             return None;
         }
@@ -153,6 +153,8 @@ pub(super) fn build_table(
         let tooltip = i18n_common(cx, "open_key_tooltip");
         let timeline_tooltip = i18n_keyspace_notifications(cx, "open_timeline");
         let foreground = cx.theme().foreground;
+        let hover_bg = cx.theme().list_hover;
+        let radius = cx.theme().radius;
         Some(
             h_flex()
                 .size_full()
@@ -166,10 +168,13 @@ pub(super) fn build_table(
                     right: px(6.),
                 })
                 .child(
-                    div()
-                        .id(("ks-open-key", row_ix))
+                    focus_button(("ks-open-key", row_ix), key.clone(), window, cx)
                         .flex_1()
                         .min_w_0()
+                        .justify_start()
+                        .rounded(radius)
+                        .px_1()
+                        .hover(move |s| s.bg(hover_bg))
                         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
                         .on_click(move |_, _, cx: &mut App| {
                             open_key_in_editor(&server_state, key.clone(), cx);

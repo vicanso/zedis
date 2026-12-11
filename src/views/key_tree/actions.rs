@@ -125,7 +125,7 @@ impl Render for ZedisKeyTree {
             .h_full()
             .w_full()
             .child(self.render_keyword_input(window, cx))
-            .child(self.render_tree(cx))
+            .child(self.render_tree(window, cx))
             .on_action(cx.listener(on_query_mode))
             .on_action(cx.listener(on_type_filter))
             .on_action(cx.listener(on_tree_action))

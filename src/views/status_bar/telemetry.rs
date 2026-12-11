@@ -115,7 +115,7 @@ impl ZedisStatusBar {
             let reason = i18n_status_bar(cx, server_state.last_connection_error.reason_key());
             format!("{reason} · {hint}").into()
         } else if is_connected {
-            format!("{} · {}", health_label, i18n_status_bar(cx, "conn_disconnect_hint")).into()
+            format!("{} · {}", health_label, i18n_status_bar(cx, "conn_menu_hint")).into()
         } else {
             health_label.clone()
         };
@@ -162,42 +162,79 @@ impl ZedisStatusBar {
         let fit = self.bar_fit(window, cx);
         let link_label = fit < BarFit::LinkIconOnly;
         let compact_telemetry = fit >= BarFit::CompactTelemetry;
+        let server_state_entity = self.server_state.clone();
+        let server_id = server_state.server_id.clone();
+        let can_diagnose = !server_id.is_empty() && get_server(server_id.as_ref()).is_ok();
+        let conn_button = Button::new("zedis-status-bar-conn-health")
+            .ghost()
+            .small()
+            // Dense status-bar row: small's default px_3 leaves too much
+            // air between adjacent chips; compact → px_1p5.
+            .compact()
+            .disabled(!icon_clickable)
+            // Where the bar is short of room the icon says it alone,
+            // and the tooltip still in words.
+            .icon(
+                Icon::new(health_icon)
+                    .when(link_label, |icon| icon.mr_1())
+                    .text_color(health_color),
+            )
+            .when(link_label, |button| button.label(health_label))
+            .text_color(status_text)
+            .tooltip(health_tooltip);
+        let conn_control: gpui::AnyElement = if is_connected {
+            conn_button
+                .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _window, cx| {
+                    let reconnect_state = server_state_entity.clone();
+                    let disconnect_state = server_state_entity.clone();
+                    let diag_server_id = server_id.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(i18n_status_bar(cx, "conn_reconnect"))
+                            .icon(IconName::RotateCw)
+                            .on_click(move |_, _window, cx| {
+                                reconnect_state.update(cx, |state, cx| state.reconnect(cx));
+                            }),
+                    );
+                    if can_diagnose {
+                        menu = menu.item(
+                            PopupMenuItem::new(i18n_status_bar(cx, "conn_diagnose"))
+                                .icon(IconName::Activity)
+                                .on_click(move |_, window, cx| {
+                                    if let Ok(server) = get_server(diag_server_id.as_ref()) {
+                                        open_connection_diagnostics(server, window, cx);
+                                    }
+                                }),
+                        );
+                    }
+                    menu.separator().item(
+                        PopupMenuItem::new(i18n_status_bar(cx, "conn_disconnect"))
+                            .icon(IconName::Unlink)
+                            .danger()
+                            .on_click(move |_, _window, cx| {
+                                disconnect_state.update(cx, |state, cx| state.disconnect(cx));
+                            }),
+                    )
+                })
+                .into_any_element()
+        } else {
+            conn_button
+                .when(is_link_down, |button| {
+                    button.on_click(cx.listener(move |this, _, _window, cx| {
+                        this.server_state.update(cx, |state, cx| {
+                            state.reconnect(cx);
+                        });
+                    }))
+                })
+                .into_any_element()
+        };
         ZedisDivider::new()
             .compact()
             .child(
-                // One native ghost button covering icon + label, so the whole
-                // "Connected" chip is the click target (disconnect when up /
-                // reconnect when down) with the same hover background as the
-                // metric chips and the left-side buttons — the label used to sit
-                // outside the button and wasn't clickable. The icon keeps its own
-                // health color (`.text_color` colors only the label); inert while
-                // still connecting.
-                Button::new("zedis-status-bar-conn-health")
-                    .ghost()
-                    .small()
-                    // Dense status-bar row: small's default px_3 leaves too much
-                    // air between adjacent chips; compact → px_1p5.
-                    .compact()
-                    .disabled(!icon_clickable)
-                    // Where the bar is short of room the icon says it alone,
-                    // and the tooltip still in words.
-                    .icon(
-                        Icon::new(health_icon)
-                            .when(link_label, |icon| icon.mr_1())
-                            .text_color(health_color),
-                    )
-                    .when(link_label, |button| button.label(health_label))
-                    .text_color(status_text)
-                    .tooltip(health_tooltip)
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.server_state.update(cx, |state, cx| {
-                            if is_connected {
-                                state.disconnect(cx);
-                            } else {
-                                state.reconnect(cx);
-                            }
-                        });
-                    })),
+                // One native ghost button covering icon + label: when connected
+                // it opens a safe connection menu (Reconnect / Diagnose /
+                // Disconnect) instead of disconnecting on a stray click; when
+                // the link is down a click immediately triggers reconnect.
+                conn_control,
             )
             // The link is down because a script has the server: reconnecting
             // cannot help, the kill can — offered right where the reason is

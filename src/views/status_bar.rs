@@ -26,11 +26,12 @@ use crate::{
     states::{
         ConnectionErrorKind, ConnectionHealth, ErrorMessage, RedisKeySpaceStats, ReplicaInfo, SOFT_WRAP_MAX_BYTES,
         ServerEvent, ServerToolsAction, ServerView, ViewMode, ZedisGlobalStore, ZedisServerState, content_area_width,
-        get_session_option, i18n_acl, i18n_common, i18n_config_editor, i18n_functions, i18n_hotkeys, i18n_key_tree,
-        i18n_keyspace_notifications, i18n_lua_scripts, i18n_monitor, i18n_persistence, i18n_search, i18n_sidebar,
-        i18n_status_bar, i18n_timeseries, i18n_topology, i18n_value_search, save_session_option,
+        get_session_option, i18n_acl, i18n_clients_manager, i18n_common, i18n_config_editor, i18n_functions,
+        i18n_hotkeys, i18n_key_tree, i18n_keyspace_notifications, i18n_lua_scripts, i18n_memory_analysis, i18n_metrics,
+        i18n_monitor, i18n_persistence, i18n_search, i18n_sidebar, i18n_slowlog_editor, i18n_status_bar,
+        i18n_timeseries, i18n_topology, i18n_value_search, save_session_option,
     },
-    views::confirm_dangerous_command,
+    views::{confirm_dangerous_command, open_connection_diagnostics},
 };
 use gpui::{
     Anchor, App, Entity, Hsla, MouseButton, Pixels, SharedString, Subscription, Task, TextAlign, Window, div,
@@ -845,6 +846,10 @@ mod tests {
             groups,
             [
                 vec![
+                    "Metrics",
+                    "Memory analysis",
+                    "Clients",
+                    "Performance",
                     "Live monitor",
                     "Hot keys",
                     "Keyspace notifications",

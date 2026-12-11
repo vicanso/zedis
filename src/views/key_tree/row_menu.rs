@@ -33,9 +33,17 @@ pub(super) struct RowMenu {
 }
 
 impl RowMenu {
+    fn effective_multi_selection_count(&self) -> usize {
+        if self.selected && self.selected_items_count > 1 {
+            self.selected_items_count
+        } else {
+            0
+        }
+    }
+
     /// The row's menu, top to bottom.
     pub(super) fn build(&self, menu: PopupMenu, cx: &App) -> PopupMenu {
-        let multi_selection_count = if self.selected { self.selected_items_count } else { 0 };
+        let multi_selection_count = self.effective_multi_selection_count();
         let menu = self.operations(menu, cx);
         let menu = self.export(menu, multi_selection_count, cx);
         let menu = self.tag_and_note(menu, multi_selection_count, cx);
@@ -307,5 +315,30 @@ impl RowMenu {
             }
         }
         menu
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RowMenu;
+    use gpui::SharedString;
+
+    #[test]
+    fn single_selected_row_uses_single_key_menu_branches() {
+        let menu = RowMenu {
+            id: SharedString::from("user:1"),
+            is_folder: false,
+            selected: true,
+            selected_items_count: 1,
+            readonly: false,
+            may_expire: true,
+        };
+        assert_eq!(menu.effective_multi_selection_count(), 0);
+
+        let multi = RowMenu {
+            selected_items_count: 2,
+            ..menu
+        };
+        assert_eq!(multi.effective_multi_selection_count(), 2);
     }
 }

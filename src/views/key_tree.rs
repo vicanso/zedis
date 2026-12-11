@@ -36,8 +36,8 @@ use crate::{
         i18n_vector_set, key_tree_no_scan_body, save_session_option,
     },
     views::{
-        OnTagDialogDone, confirm_delete_key, open_batch_key_tag_dialog, open_batch_ttl_dialog, open_key_tag_dialog,
-        open_ttl_dialog, render_ttl_jitter_section,
+        OnTagDialogDone, confirm_delete_key, focus_button, open_batch_key_tag_dialog, open_batch_ttl_dialog,
+        open_key_tag_dialog, open_ttl_dialog, render_ttl_jitter_section,
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -61,6 +61,7 @@ use gpui_kit::component::{
 use gpui_kit::component::{
     list::{List, ListDelegate, ListEvent, ListItem, ListState},
     menu::DropdownMenu,
+    tooltip::Tooltip,
 };
 use indexmap::IndexMap;
 use regex::Regex;

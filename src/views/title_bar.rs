@@ -14,6 +14,8 @@
 
 #[cfg(target_family = "wasm")]
 use crate::assets::Assets;
+#[cfg(target_family = "wasm")]
+use crate::views::focus_button;
 // What only the desktop's menu lists: the application's own chores (settings,
 // updates, logs, diagnostics).
 #[cfg(not(target_family = "wasm"))]
@@ -31,10 +33,7 @@ use crate::{
         i18n_sidebar, i18n_status_bar,
     },
 };
-use gpui::{
-    Anchor, App, Context, Decorations, Div, MouseButton, Rems, Role, SharedString, Subscription, Window, div,
-    prelude::*, rems,
-};
+use gpui::{Anchor, App, Context, Decorations, Div, Rems, SharedString, Subscription, Window, prelude::*, rems};
 #[cfg(target_family = "wasm")]
 use gpui::{Image, ImageFormat, img, px};
 use gpui_kit::TestSupportExt;
@@ -349,7 +348,7 @@ impl ZedisTitleBar {
 /// A spacer, and only that: it balances `right_actions` so the centred title
 /// stays centred between them.
 #[cfg(not(target_family = "wasm"))]
-fn left_slot(_cx: &mut App) -> Div {
+fn left_slot(_window: &mut Window, _cx: &mut App) -> Div {
     h_flex().flex_1()
 }
 
@@ -389,7 +388,7 @@ fn logo(dark: bool) -> Arc<Image> {
 /// Still a spacer as well: `flex_1` with the pill inside it keeps the three
 /// slots equal, so the centred title does not drift.
 #[cfg(target_family = "wasm")]
-fn left_slot(cx: &mut App) -> Div {
+fn left_slot(window: &mut Window, cx: &mut App) -> Div {
     let is_home = cx.global::<ZedisGlobalStore>().read(cx).route() == Route::Home;
     let hover_bg = cx.theme().list_hover;
     let label_color = cx.theme().foreground;
@@ -401,10 +400,8 @@ fn left_slot(cx: &mut App) -> Div {
     // element. The pill's own inset is halved for the same reason; between
     // them the mark now starts at 14px, flush with the bar's own inset.
     h_flex().flex_1().items_center().child(
-        h_flex()
-            .id("title-bar-home")
-            .role(Role::Button)
-            .items_center()
+        focus_button("title-bar-home", tooltip.clone(), window, cx)
+            .justify_start()
             .gap_2()
             .px_1()
             .py_0p5()
@@ -536,8 +533,6 @@ impl Render for ZedisTitleBar {
                     Some(pct) => format!("{pct}%"),
                     None => format!("v{v}"),
                 };
-                let dismiss_hover_bg = cx.theme().list_hover;
-                let dismiss_fg = cx.theme().muted_foreground;
                 let dismiss_tooltip = i18n_status_bar(cx, "update_dismiss");
                 let prompt_open = cx.global::<ZedisGlobalStore>().read(cx).update_prompt_open();
                 // Outlined, unlike the title bar's other buttons: it is the
@@ -557,36 +552,29 @@ impl Render for ZedisTitleBar {
                     // Its tooltip would sit over its own popover.
                     .when(!prompt_open, |this| {
                         this.tooltip(i18n_status_bar(cx, "update_available"))
-                    })
-                    // Inline session-only dismiss (tab-pill pattern:
-                    // Button renders children after the label).
-                    // Clears the chip until the next check — the
-                    // persistent "skip this version" is the popover's.
-                    // Hidden while downloading: the chip is the only
-                    // progress surface once the popover is closed.
-                    // `stop_propagation` on mouse-down keeps the × from
-                    // also opening the popover.
-                    .when(download_progress.is_none(), |this| {
-                        this.child(
-                            div()
-                                .id("zedis-titlebar-update-dismiss")
-                                .role(Role::Button)
-                                .flex_none()
-                                .ml_0p5()
-                                .p_0p5()
-                                .rounded(cx.theme().radius)
-                                .hover(move |s| s.bg(dismiss_hover_bg))
-                                .tooltip(move |window, cx| Tooltip::new(dismiss_tooltip.clone()).build(window, cx))
-                                .child(Icon::new(IconName::Close).xsmall().text_color(dismiss_fg))
-                                .on_mouse_down(MouseButton::Left, |_, _window, cx| {
-                                    cx.stop_propagation();
-                                    cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                                        store.update(cx, |state, cx| state.set_available_update(None, cx));
-                                    });
-                                }),
-                        )
                     });
-                this.child(update_prompt(chip, cx))
+                this.child(
+                    h_flex()
+                        .items_center()
+                        .gap_0p5()
+                        .child(update_prompt(chip, cx))
+                        // Sibling dismiss button (not nested inside the trigger
+                        // button) so both controls are keyboard-reachable.
+                        .when(download_progress.is_none(), |this| {
+                            this.child(
+                                Button::new("zedis-titlebar-update-dismiss")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .tooltip(dismiss_tooltip)
+                                    .on_click(|_, _window, cx| {
+                                        cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
+                                            store.update(cx, |state, cx| state.set_available_update(None, cx));
+                                        });
+                                    }),
+                            )
+                        }),
+                )
             })
             .child(
                 Button::new("settings")
@@ -622,14 +610,14 @@ impl Render for ZedisTitleBar {
                 .border_color(cx.theme().title_bar_border)
                 .bg(cx.theme().tokens.title_bar)
                 .when(is_prod, |this| this.bg(prod_bg).border_t_2().border_color(prod_fg))
-                .child(left_slot(cx))
+                .child(left_slot(window, cx))
                 .child(center)
                 .child(right_actions)
                 .into_any_element()
         } else {
             TitleBar::new()
                 .when(is_prod, |this| this.bg(prod_bg).border_t_2().border_color(prod_fg))
-                .child(left_slot(cx))
+                .child(left_slot(window, cx))
                 .child(center)
                 .child(right_actions)
                 .into_any_element()

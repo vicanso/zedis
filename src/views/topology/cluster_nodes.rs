@@ -37,7 +37,8 @@ impl ZedisTopology {
         cx.notify();
     }
 
-    pub(super) fn render_nodes_tab(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_nodes_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let dark = cx.theme().is_dark();
         let desc = self.server_state.read(cx).nodes_description();
         let muted = cx.theme().muted_foreground;
         let success = cx.theme().success;
@@ -252,66 +253,71 @@ impl ZedisTopology {
                 .find(|m| m.node_id == m_node_id)
                 .map(|m| m.color_index)
                 .unwrap_or(0);
-            let stripe = master_color(color_idx);
+            let stripe = master_color(color_idx, dark);
 
             let id_for_fill = m_node_id.clone();
-            let mut master_row = h_flex()
-                .id(SharedString::from(format!("topo-mrow-{m_addr}")))
-                .items_center()
-                .gap_2()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .hover(move |s| s.bg(hover))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if !id_for_fill.is_empty() {
-                        this.fill_replicate_master(id_for_fill.clone().into(), window, cx);
-                    }
-                }))
-                .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(stripe))
-                .child(Label::new(m_role).text_xs().text_color(role_color))
-                .child(Label::new(m_addr.clone()).font_semibold())
-                .when(!short_id.is_empty(), |row| {
-                    row.child(
-                        Label::new(SharedString::from(short_id))
-                            .text_xs()
-                            .text_color(muted)
-                            .font_family(get_mono_font_family()),
-                    )
-                })
-                .when(!m_annot.is_empty(), |row| {
-                    row.child(Label::new(m_annot).text_xs().text_color(muted))
-                })
-                .when_some(
-                    node_zones
-                        .iter()
-                        .find(|(addr, _)| addr == &m_addr)
-                        .map(|(_, zone)| zone.clone()),
-                    |row, zone| {
-                        let tooltip = zone_tooltip.clone();
-                        row.child(
-                            div()
-                                .id(SharedString::from(format!("topo-zone-{m_addr}")))
-                                .px_1()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(muted)
-                                .child(Label::new(SharedString::from(zone)).text_xs().text_color(muted))
-                                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx)),
-                        )
-                    },
-                )
-                .when(slot_count > 0, |row| {
-                    row.child(
-                        Label::new(SharedString::from(
-                            rust_i18n::t!("topology.slots_count_label", count = slot_count, locale = locale)
-                                .to_string(),
-                        ))
+            let master_trigger = focus_button(
+                SharedString::from(format!("topo-mrow-{m_addr}")),
+                m_addr.clone(),
+                window,
+                cx,
+            )
+            .flex_1()
+            .min_w_0()
+            .justify_start()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .hover(move |s| s.bg(hover))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if !id_for_fill.is_empty() {
+                    this.fill_replicate_master(id_for_fill.clone().into(), window, cx);
+                }
+            }))
+            .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(stripe))
+            .child(Label::new(m_role).text_xs().text_color(role_color))
+            .child(Label::new(m_addr.clone()).font_semibold())
+            .when(!short_id.is_empty(), |row| {
+                row.child(
+                    Label::new(SharedString::from(short_id))
                         .text_xs()
-                        .text_color(muted),
+                        .text_color(muted)
+                        .font_family(get_mono_font_family()),
+                )
+            })
+            .when(!m_annot.is_empty(), |row| {
+                row.child(Label::new(m_annot).text_xs().text_color(muted))
+            })
+            .when_some(
+                node_zones
+                    .iter()
+                    .find(|(addr, _)| addr == &m_addr)
+                    .map(|(_, zone)| zone.clone()),
+                |row, zone| {
+                    let tooltip = zone_tooltip.clone();
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!("topo-zone-{m_addr}")))
+                            .px_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(muted)
+                            .child(Label::new(SharedString::from(zone)).text_xs().text_color(muted))
+                            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx)),
                     )
-                })
-                .child(div().flex_1());
+                },
+            )
+            .when(slot_count > 0, |row| {
+                row.child(
+                    Label::new(SharedString::from(
+                        rust_i18n::t!("topology.slots_count_label", count = slot_count, locale = locale).to_string(),
+                    ))
+                    .text_xs()
+                    .text_color(muted),
+                )
+            });
+            let mut master_row = h_flex().w_full().items_center().gap_2().child(master_trigger);
             if can_write && !m_node_id.is_empty() {
                 let id_for_click = m_node_id.clone();
                 let addr_for_click = m_addr.clone();
@@ -369,41 +375,46 @@ impl ZedisTopology {
                     (i18n_topology(cx, "replica_lag_unknown"), muted)
                 };
                 let lag_state = lag_info.map(|l| l.state.clone()).unwrap_or_default();
-                let mut replica_row = h_flex()
-                    .id(SharedString::from(format!("topo-rrow-{r_addr}")))
-                    .items_center()
-                    .gap_2()
-                    .pl_6()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .hover(move |s| s.bg(hover))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.fill_replicate_target(addr_for_fill.clone().into(), window, cx);
-                    }))
-                    .child(Label::new(r_role).text_xs().text_color(role_color))
-                    .child(Label::new(r_addr.clone()).text_color(muted))
-                    .when(!short_id.is_empty(), |row| {
-                        row.child(
-                            Label::new(SharedString::from(short_id))
-                                .text_xs()
-                                .text_color(muted)
-                                .font_family(get_mono_font_family()),
-                        )
-                    })
-                    .when(!r_annot.is_empty(), |row| {
-                        row.child(Label::new(r_annot).text_xs().text_color(muted))
-                    })
-                    .child(
-                        Label::new(lag_label)
+                let replica_trigger = focus_button(
+                    SharedString::from(format!("topo-rrow-{r_addr}")),
+                    r_addr.clone(),
+                    window,
+                    cx,
+                )
+                .flex_1()
+                .min_w_0()
+                .justify_start()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.fill_replicate_target(addr_for_fill.clone().into(), window, cx);
+                }))
+                .child(Label::new(r_role).text_xs().text_color(role_color))
+                .child(Label::new(r_addr.clone()).text_color(muted))
+                .when(!short_id.is_empty(), |row| {
+                    row.child(
+                        Label::new(SharedString::from(short_id))
                             .text_xs()
-                            .text_color(lag_color)
+                            .text_color(muted)
                             .font_family(get_mono_font_family()),
                     )
-                    .when(!lag_state.is_empty() && lag_state.as_ref() != "online", |row| {
-                        row.child(Label::new(lag_state).text_xs().text_color(warning))
-                    })
-                    .child(div().flex_1());
+                })
+                .when(!r_annot.is_empty(), |row| {
+                    row.child(Label::new(r_annot).text_xs().text_color(muted))
+                })
+                .child(
+                    Label::new(lag_label)
+                        .text_xs()
+                        .text_color(lag_color)
+                        .font_family(get_mono_font_family()),
+                )
+                .when(!lag_state.is_empty() && lag_state.as_ref() != "online", |row| {
+                    row.child(Label::new(lag_state).text_xs().text_color(warning))
+                });
+                let mut replica_row = h_flex().w_full().items_center().gap_2().pl_4().child(replica_trigger);
                 if can_write {
                     replica_row = replica_row
                         .child(

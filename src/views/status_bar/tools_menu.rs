@@ -114,6 +114,54 @@ impl ZedisStatusBar {
         // keyspace events, no Pub/Sub and no Topology, and an entry that
         // opened a page saying so was an entry to nothing.
         let observability: Vec<ToolEntry> = [
+            ServerView::Metrics
+                .in_this_build()
+                .then(|| {
+                    tool(
+                        i18n_metrics(cx, "title"),
+                        Icon::new(IconName::Activity),
+                        ServerToolsAction::Metrics,
+                        ServerView::Metrics.required_commands(),
+                        false,
+                    )
+                })
+                .flatten(),
+            ServerView::MemoryAnalysis
+                .in_this_build()
+                .then(|| {
+                    tool(
+                        i18n_memory_analysis(cx, "title"),
+                        Icon::new(IconName::MemoryStick),
+                        ServerToolsAction::MemoryAnalysis,
+                        ServerView::MemoryAnalysis.required_commands(),
+                        false,
+                    )
+                })
+                .flatten(),
+            ServerView::Clients
+                .in_this_build()
+                .then(|| {
+                    tool(
+                        i18n_clients_manager(cx, "title"),
+                        Icon::new(IconName::AudioWaveform),
+                        ServerToolsAction::Clients,
+                        ServerView::Clients.required_commands(),
+                        false,
+                    )
+                })
+                .flatten(),
+            ServerView::Slowlog
+                .in_this_build()
+                .then(|| {
+                    tool(
+                        i18n_slowlog_editor(cx, "panel_title"),
+                        Icon::new(IconName::Snail),
+                        ServerToolsAction::Slowlog,
+                        ServerView::Slowlog.required_commands(),
+                        false,
+                    )
+                })
+                .flatten(),
             ServerView::Monitor
                 .in_this_build()
                 .then(|| {
