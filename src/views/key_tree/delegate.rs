@@ -233,8 +233,9 @@ impl ListDelegate for KeyTreeDelegate {
         } else {
             cx.theme().sidebar
         };
+        let opaque_selected_bg = cx.theme().sidebar.blend(selected_row_bg);
         let opaque_hover_bg = if is_selected_row {
-            cx.theme().sidebar.blend(selected_row_bg)
+            opaque_selected_bg
         } else if selected {
             row_surface.blend(checked_row_bg).blend(hover_bg)
         } else {
@@ -323,8 +324,8 @@ impl ListDelegate for KeyTreeDelegate {
                         // quieter than selection.
                         .when(entry.stripe, |this| this.bg(stripe_bg))
                         .when(selected && !is_selected_row, |this| this.bg(checked_row_bg))
-                        .when(is_selected_row, |this| this.bg(selected_row_bg))
-                        .when(!is_selected_row, |this| this.hover(|s| s.bg(hover_bg)))
+                        .when(is_selected_row, |this| this.bg(opaque_selected_bg))
+                        .when(!is_selected_row, |this| this.hover(|s| s.bg(opaque_hover_bg)))
                         .children(guides)
                         .context_menu(move |menu, _window, cx| {
                             // This row's tooltip is withheld until the menu
@@ -381,7 +382,6 @@ impl ListDelegate for KeyTreeDelegate {
                                         show_inline_delete,
                                         &del_id,
                                         &delete_tooltip,
-                                        opaque_hover_bg,
                                     ))
                                 })
                                 .when(is_folder && is_scanning, |this| {
@@ -744,7 +744,6 @@ fn ttl_slot(
     show_inline_delete: bool,
     del_id: &SharedString,
     delete_tooltip: &SharedString,
-    opaque_hover_bg: Hsla,
 ) -> Div {
     div()
         // Hover scope limited to this chip slot
@@ -784,7 +783,6 @@ fn ttl_slot(
                 div()
                     .absolute()
                     .inset_0()
-                    .bg(opaque_hover_bg)
                     .pl_1()
                     .flex()
                     .items_center()
