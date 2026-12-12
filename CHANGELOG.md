@@ -1,5 +1,64 @@
 # Changelog
 
+## [0.19.0](https://github.com/vicanso/zedis/compare/v0.18.0..v0.19.0) - 2026-12-12
+
+### ⛰️  Features
+
+- *(codec,ttl,clients,docs)* Add nested wrapper peel & CBOR, batch TTL jitter, client aggregation, and docs sync - ([6ff52b0](https://github.com/vicanso/zedis/commit/6ff52b0270b8a95e1c552adc2b6d6de252035067))
+- *(ui)* Add friendly error formatting, dismissible status bar errors, and decision-oriented confirm dialogs - ([2bfd6f7](https://github.com/vicanso/zedis/commit/2bfd6f73044d39c8d124efd15d0eb52fda52bc89))
+- *(ui)* Overhaul key tree filtering, multi-select, truncation, and sidebar UX - ([94015af](https://github.com/vicanso/zedis/commit/94015af367ff12ab34e53872c6e55a48181309fb))
+- *(ui)* Add hex ASCII dump and readable text preview for binary values ([#300](https://github.com/orhun/git-cliff/issues/300)) - ([b48c1d0](https://github.com/vicanso/zedis/commit/b48c1d0eaafbf632403ae244d3eeff1a7a683396))
+
+### 🐛 Bug Fixes
+
+- *(deps)* Bump ahash to 0.8.16 for wasm32 and acknowledge rustls ring deprecation - ([e29aa3f](https://github.com/vicanso/zedis/commit/e29aa3f54814148065892d0e7b18010d861f74ca))
+- *(key-tree)* Preserve scroll position when selecting a visible key in the tree - ([029723c](https://github.com/vicanso/zedis/commit/029723c2ca3f5887e3b935842b45d921b62ceda5))
+- *(ui)* Scale inputs and shell chrome with rem, fix dialog/palette bugs, and align dialog buttons - ([c49ce80](https://github.com/vicanso/zedis/commit/c49ce80d4f4968999f72114d3e887c58d35eef64))
+- *(ui)* Resolve Batch 1 P0 accessibility, focus, contrast, and copy defects - ([bb46a56](https://github.com/vicanso/zedis/commit/bb46a563f9bc4fb2547ffc7dfc7aff1c4795099e))
+
+### 🚜 Refactor
+
+- *(ui)* Modernize spinners and cards, stabilize dynamic IDs, add LiveRegion, and update UI baseline - ([782a5b4](https://github.com/vicanso/zedis/commit/782a5b477fea5bddfbaf251e9055d2a9858392d0))
+- *(ui)* Standardize empty states with Empty and actionable CTAs across panels - ([ab16b8d](https://github.com/vicanso/zedis/commit/ab16b8dfc8c346645f3f889709f4e40c3c78be7a))
+- *(ui)* Migrate inline banners to Alert, add aria_expanded, and enable Editor focus highlight and folding - ([eb1d262](https://github.com/vicanso/zedis/commit/eb1d262bcda361abff9a5400f80804bde7469bf8))
+- *(ui)* Split crowded panel headers into two tiers and enforce single primary CTA - ([2f528dc](https://github.com/vicanso/zedis/commit/2f528dc25f388a69deac19325c6b0c899b9480de))
+- *(ui)* Unify value editor sub-bar, declutter status bar, and polish shell and kv table controls - ([4fb267d](https://github.com/vicanso/zedis/commit/4fb267df0a365399257ecf52567cf6dc2801461c))
+- *(ui)* Adopt TimeField, Diff, DescriptionList, focus traps, and clean a11y debt - ([c6d7857](https://github.com/vicanso/zedis/commit/c6d78574d11863e57378320976b1340b48fdf50e))
+- *(ui)* Adopt gpui-kit Alert, Progress, Empty, Tag, Separator, Kbd, and danger menu items - ([5b55f8b](https://github.com/vicanso/zedis/commit/5b55f8b961b533ddac6095a9fdc6d89fa811812b))
+- *(ui)* Unify icons on gpui-kit assets and simplify zedis-ui primitives - ([0d1acc9](https://github.com/vicanso/zedis/commit/0d1acc93f1ad46946252b7dca5eb0c1c5503ae05))
+- Trim workbench, benchmark, lua debugger and merge info panels into metrics - ([0c12c68](https://github.com/vicanso/zedis/commit/0c12c68c8612c7e4f99e121ec7e47f3dfd8187ca))
+
+### 📚 Documentation
+
+- *(agents)* Align UI standards and gpui-kit skills with gpui-kit 0.11.0 - ([15ea465](https://github.com/vicanso/zedis/commit/15ea46596d64ddd55bedf891701462e1b812c8dc))
+- *(readme)* Restore SignPath code signing policy credit and details - ([ddbe14c](https://github.com/vicanso/zedis/commit/ddbe14cf0916851d46bea5efa4bc7988df89c982))
+- Add custom decoder guide in English and Chinese - ([6a4506b](https://github.com/vicanso/zedis/commit/6a4506b2fb2785c229575dccc782f5c88967cbe0))
+
+### ⚡ Performance
+
+- *(editor)* Virtualize hex dump rows, release stale JSON tree DOM, and fast-path KvElement decoding - ([a5c694f](https://github.com/vicanso/zedis/commit/a5c694ff38fbb75438c8575d05d046b8e1d6db73))
+- *(key-tree)* Eliminate per-key segment allocations, share metadata via Arc, and bound palette top-k - ([4dc6839](https://github.com/vicanso/zedis/commit/4dc6839c47a4ad18c40eaa957aa9e79e52bafaa0))
+- *(state)* Narrow ServerInfoUpdated invalidations, skip idle metrics rebuilds, and trim monitor allocations - ([fb7c627](https://github.com/vicanso/zedis/commit/fb7c6276c6b3eb76f86b8279d9097f413d80fcb2))
+
+### 🧪 Testing
+
+- *(connection)* Restore volatile TTL before jitter NX live assertion - ([b098862](https://github.com/vicanso/zedis/commit/b0988625b72b4249d3d87482eceaedea1c205c2d))
+
+### ⚙️ Miscellaneous Tasks
+
+- *(i18n)* Unify ZH/EN terminology glossary and calm copy punctuation across locales - ([01850dd](https://github.com/vicanso/zedis/commit/01850ddcf5e3316d1e5c4ac2dc0410d02d5ba216))
+- Update dependencies - ([8e05946](https://github.com/vicanso/zedis/commit/8e059465b4ddfd4bec5d79bb83c9e91c951d797b))
+
+### Build
+
+- *(deps)* Bump the minor-and-patch group with 4 updates ([#306](https://github.com/orhun/git-cliff/issues/306)) - ([2f27aa5](https://github.com/vicanso/zedis/commit/2f27aa5516f137bbb380ee5273db565652640c85))
+- *(deps)* Bump the minor-and-patch group across 1 directory with 5 updates ([#305](https://github.com/orhun/git-cliff/issues/305)) - ([babf548](https://github.com/vicanso/zedis/commit/babf5482d9a45ccc8fcbe0f061e02b5a20a1f747))
+- *(deps)* Bump tray-icon from 0.26.1 to 0.27.0 ([#304](https://github.com/orhun/git-cliff/issues/304)) - ([c76cbe4](https://github.com/vicanso/zedis/commit/c76cbe4c4add81d236300deb7dbec6910f48fc67))
+- *(deps)* Bump curve25519-dalek to 5.1.0 ([#302](https://github.com/orhun/git-cliff/issues/302)) - ([cd5ba06](https://github.com/vicanso/zedis/commit/cd5ba0697ff7896dd274ed284a63b97203d6d38c))
+- *(deps)* Update redb to 5.0.0 and bump workspace dependencies ([#296](https://github.com/orhun/git-cliff/issues/296)) - ([e351ed1](https://github.com/vicanso/zedis/commit/e351ed141fcf760e9aa49e49b0593837c7822060))
+- *(deps)* Bump the minor-and-patch group across 1 directory with 9 updates ([#301](https://github.com/orhun/git-cliff/issues/301)) - ([dd453c9](https://github.com/vicanso/zedis/commit/dd453c9b47bc1842d743b5c45a3ecf5f49d78d81))
+- *(deps)* Upgrade gpui-kit to 0.11.0 and add libxkbcommon-x11-0 deb dep - ([671b0a2](https://github.com/vicanso/zedis/commit/671b0a242f7d5e6af1777557046f0a5438b013b3))
+
 ## [0.18.0](https://github.com/vicanso/zedis/compare/v0.17.0..v0.18.0) - 2026-11-22
 
 ### ⛰️  Features
