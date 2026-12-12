@@ -343,7 +343,7 @@ impl ZedisDialog {
                 {
                     cancel_focus.focus(window, cx);
                 }
-                apply_config!(dialog).close_button(true)
+                apply_config!(dialog)
             });
         } else {
             window.open_dialog(cx, move |dialog, _, _| {
@@ -474,5 +474,22 @@ mod tests {
             .expect("the window is open");
         assert!(!still_open, "Space closes the dialog");
         assert!(ran.get(), "and runs the destructive action");
+
+        // Pressing Tab twice wraps cleanly back to Cancel with no extra stop
+        // (such as a corner close button), regardless of button order.
+        let ran = ask(cx, handle, true);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("tab", cx);
+            window.render_frame(cx);
+            window.press("tab", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        assert!(
+            !press_return(cx, handle),
+            "Return closes the dialog after wrapping to Cancel"
+        );
+        assert!(!ran.get(), "and does not run the destructive action");
     }
 }
