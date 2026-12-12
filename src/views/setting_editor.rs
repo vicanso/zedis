@@ -38,7 +38,7 @@ use crate::{
 use gpui::PathPromptOptions;
 #[cfg(target_family = "wasm")]
 use gpui::div;
-use gpui::{AnyElement, App, Entity, FocusHandle, SharedString, Subscription, Window, prelude::*, px, rems};
+use gpui::{AnyElement, App, Entity, FocusHandle, Role, SharedString, Subscription, Window, prelude::*, px, rems};
 #[cfg(not(target_family = "wasm"))]
 use gpui::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, size};
 use gpui_kit::component::{
@@ -138,7 +138,7 @@ fn build_font_options(
 }
 
 /// Width of the section list down the left of the window in `rems`.
-const SECTION_NAV_WIDTH_REMS: f32 = 11.5;
+const SECTION_NAV_WIDTH_REMS: f32 = 10.5;
 
 /// A typed value is applied only when it is already a whole number inside
 /// the range, so a partial `"2"` (on the way to `"20"`) is ignored.
@@ -524,7 +524,7 @@ impl ZedisSettingEditor {
             .w_full()
             .justify_between()
             .items_center()
-            .gap_8()
+            .gap_5()
             .py_2()
             .child(
                 // `min_w_0` lets the text column shrink below its content
@@ -541,7 +541,7 @@ impl ZedisSettingEditor {
             // Right-align the control column so small controls (Switch) sit
             // flush right; full-width Input/Select already fill the rem box.
             // `flex_none` prevents a long description from squeezing controls.
-            .child(h_flex().w(rems(14.5)).flex_none().justify_end().child(input_element))
+            .child(h_flex().w(rems(13.0)).flex_none().justify_end().child(input_element))
     }
 
     fn render_section_header(cx: &Context<Self>, section: SettingsSection) -> impl IntoElement {
@@ -583,6 +583,8 @@ impl ZedisSettingEditor {
                     }))
             }));
         h_flex()
+            .id("settings-page")
+            .role(Role::Region)
             .track_focus(&self.focus_handle)
             .size_full()
             .items_start()
@@ -592,7 +594,7 @@ impl ZedisSettingEditor {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .px_6()
+                    .px_5()
                     .pb_4()
                     .children(page.rows)
                     .overflow_y_scrollbar(),
@@ -1045,7 +1047,7 @@ pub fn open_settings(window: &mut Window, cx: &mut App) {
 /// window of its own to open it from).
 #[cfg(not(target_family = "wasm"))]
 pub fn open_settings_window(cx: &mut App) {
-    let window_size = size(px(700.), px(560.));
+    let window_size = size(px(760.), px(580.));
     // Center on the monitor the main window is on (not always the primary).
     let display = active_window_display(cx);
     open_secondary_window(

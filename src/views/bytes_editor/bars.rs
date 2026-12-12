@@ -108,6 +108,7 @@ impl ZedisBytesEditor {
                         .small()
                         .compact()
                         .icon(IconName::FoldVertical)
+                        .accessibility_label(i18n_editor(cx, "fold_all"))
                         .tooltip(i18n_editor(cx, "fold_all"))
                         .on_click(cx.listener(|this, _, _w, cx| {
                             this.editor.update(cx, |state, cx| state.fold_all(cx));
@@ -119,6 +120,7 @@ impl ZedisBytesEditor {
                         .small()
                         .compact()
                         .icon(IconName::UnfoldVertical)
+                        .accessibility_label(i18n_editor(cx, "unfold_all"))
                         .tooltip(i18n_editor(cx, "unfold_all"))
                         .on_click(cx.listener(|this, _, _w, cx| {
                             this.editor.update(cx, |state, cx| state.unfold_all(cx));
@@ -166,6 +168,7 @@ impl ZedisBytesEditor {
                             .small()
                             .compact()
                             .icon(IconName::Braces)
+                            .accessibility_label(i18n_editor(cx, "format_json"))
                             .tooltip(i18n_editor(cx, "format_json"))
                             .on_click(cx.listener(|this, _, window, cx| this.reformat_json(true, window, cx))),
                     )
@@ -175,6 +178,7 @@ impl ZedisBytesEditor {
                             .small()
                             .compact()
                             .icon(IconName::ListChevronsDownUp)
+                            .accessibility_label(i18n_editor(cx, "minify_json"))
                             .tooltip(i18n_editor(cx, "minify_json"))
                             .on_click(cx.listener(|this, _, window, cx| this.reformat_json(false, window, cx))),
                     );
@@ -209,14 +213,16 @@ impl ZedisBytesEditor {
 
         h_flex()
             .w_full()
+            .flex_wrap()
+            .justify_between()
             .px_3()
             .py_1()
-            .gap_2()
+            .gap_x_2()
+            .gap_y_1()
             .items_center()
             .border_b_1()
             .border_color(cx.theme().border)
             .child(left)
-            .child(div().flex_1())
             .child(right)
     }
 

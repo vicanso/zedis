@@ -824,19 +824,20 @@ pub(super) fn append_top_level_load_more(items: &mut Vec<KeyTreeItem>, label: Sh
     });
 }
 
-/// True when a folder's subtree ends inside `items[from..limit]` — i.e. a row
-/// at or above the folder's own depth shows up — or the list itself runs out
-/// before `limit` (nothing left to scroll to). Used to trim sticky entries:
-/// when you can already see where a folder ends, pinning its name adds no
-/// context and just covers rows.
-pub(super) fn subtree_ends_before(items: &[KeyTreeItem], from: usize, folder_depth: usize, limit: usize) -> bool {
-    let limit = limit.min(items.len());
-    for item in &items[from..limit] {
-        if item.depth <= folder_depth {
-            return true;
-        }
-    }
-    limit == items.len()
+/// Number of rows occupied by the folder at `folder_ix` and all of its
+/// descendants (inclusive of the folder row itself).
+pub(super) fn subtree_row_count(items: &[KeyTreeItem], folder_ix: usize) -> usize {
+    let Some(folder) = items.get(folder_ix) else {
+        return 0;
+    };
+    let folder_depth = folder.depth;
+    let end = items
+        .iter()
+        .enumerate()
+        .skip(folder_ix + 1)
+        .find(|(_, item)| item.depth <= folder_depth)
+        .map_or(items.len(), |(ix, _)| ix);
+    end.saturating_sub(folder_ix)
 }
 
 /// Fills each row's `parent_ix` with the index of its nearest ancestor folder,
@@ -1355,23 +1356,23 @@ mod load_more_tests {
         assert_eq!(parents, vec![None, Some(0), Some(1), Some(0), None, Some(4)]);
     }
 
-    /// Sticky trimming: a folder whose subtree ends within the visible window
-    /// (or at the end of the list) should not pin.
+    /// Sticky trimming: measure each folder's total subtree span (nested
+    /// children included) up to the next sibling or ancestor boundary.
     #[test]
     fn subtree_end_visibility() {
         let items = vec![
             folder("bench", "bench", 0),
-            leaf("bench:1", 1),
+            folder("bench:sub", "sub", 1),
+            leaf("bench:sub:1", 2),
             leaf("bench:2", 1),
-            folder("other", "other", 0), // ends bench's subtree at index 3
+            folder("other", "other", 0), // ends bench's subtree at index 4
             leaf("other:1", 1),
         ];
-        // Scanning from bench's first child with the boundary in range → ends.
-        assert!(subtree_ends_before(&items, 1, 0, 4));
-        // Boundary (index 3) outside the window → subtree continues off-screen.
-        assert!(!subtree_ends_before(&items, 1, 0, 3));
-        // Window running past the end of the list counts as "end visible".
-        assert!(subtree_ends_before(&items, 4, 0, 10));
+        assert_eq!(subtree_row_count(&items, 0), 4);
+        assert_eq!(subtree_row_count(&items, 1), 2);
+        // Trailing folder extends through the end of the list.
+        assert_eq!(subtree_row_count(&items, 4), 2);
+        assert_eq!(subtree_row_count(&items, 99), 0);
     }
 
     #[test]

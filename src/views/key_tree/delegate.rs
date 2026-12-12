@@ -19,7 +19,7 @@
 use super::render::tag_color_label_key;
 use super::row_menu::RowMenu;
 use super::*;
-use crate::helpers::ttl_warning_color;
+use crate::helpers::{get_key_tree_widths, ttl_warning_color};
 use gpui::{AnyElement, DismissEvent, Div, rems};
 
 /// The selection checkbox of a key row, with the row's index.
@@ -180,7 +180,7 @@ impl ListDelegate for KeyTreeDelegate {
     fn render_item(
         &mut self,
         ix: IndexPath,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) -> Option<Self::Item> {
         let entry = self.items.get(ix.row)?;
@@ -269,6 +269,14 @@ impl ListDelegate for KeyTreeDelegate {
         // slot (hover the chip to swap it for the delete) instead of revealing
         // on hover of the whole row. Rows without a chip fall back to row-hover.
         let has_ttl_chip = ttl_chip.is_some();
+        let (pane_width, _, _) = get_key_tree_widths(cx.global::<ZedisGlobalStore>().read(cx).key_tree_width());
+        let max_label_cols = leaf_label_col_budget(
+            pane_width.as_f32(),
+            window.rem_size().as_f32(),
+            entry.depth,
+            show_check_icon,
+            has_ttl_chip,
+        );
         let delete_tooltip = i18n_key_tree(cx, "delete_key_tooltip");
         let guide_color = cx.theme().muted_foreground.alpha(0.5);
         let guides = depth_guides(entry.depth, guide_color);
@@ -302,9 +310,9 @@ impl ListDelegate for KeyTreeDelegate {
                         .px_2()
                         .pl(px(TREE_INDENT_BASE) * entry.depth + px(TREE_INDENT_OFFSET))
                         // Extra right padding so the floating scrollbar (16px
-                        // track) doesn't cover the right-aligned TTL / inline
-                        // delete button.
-                        .pr(px(14.))
+                        // track) doesn't cover folder counts, TTL chips, or the
+                        // inline delete button.
+                        .pr(px(ROW_RIGHT_PADDING_PX))
                         // 3px left bar carries the tag colour; transparent when
                         // untagged, so the row never shifts.
                         .border_l_3()
@@ -344,7 +352,7 @@ impl ListDelegate for KeyTreeDelegate {
                                 // takes its spot without overlapping it.
                                 .relative()
                                 .child(icon)
-                                .child(row_name(ix, entry, menu_open_here, cx))
+                                .child(row_name(ix, entry, menu_open_here, max_label_cols, cx))
                                 // A checkbox of its own, not a picture of one: it
                                 // picks the key whether or not the mode is on (a
                                 // selection made with modifier clicks shows it
@@ -456,37 +464,42 @@ fn load_more_row(ix: IndexPath, entry: &KeyTreeItem, cx: &App) -> ListItem {
     let muted = cx.theme().muted_foreground;
     let loaded_count = entry.children_count;
     let label = entry.label.clone();
-    ListItem::new(ix).w_full().py_1p5().px_2().child(
-        h_flex()
-            .w_full()
-            .gap_2()
-            .items_center()
-            // Indent to the folder's child level (same formula as
-            // normal rows) so the row visually belongs to its
-            // folder — centering it made nested folders' stacked
-            // "Load more" rows indistinguishable.
-            .pl(px(TREE_INDENT_BASE) * entry.depth + px(TREE_INDENT_OFFSET))
-            // Same as kv-table headers: body foreground + bold mono
-            // (no primary accent). System UI fonts often don't
-            // paint BOLD without a real family face.
-            .child(Icon::new(IconName::ChevronsDown).text_color(cx.theme().foreground))
-            .child(
-                Label::new(label)
-                    .text_sm()
-                    .font_family(get_mono_font_family())
-                    .font_weight(FontWeight::BOLD)
-                    .text_ellipsis(),
-            )
-            // Loaded-so-far count at the right edge, mirroring the
-            // folder rows' count column (bare number, no wording).
-            .when(loaded_count > 0, |this| {
-                this.child(div().flex_1()).child(
-                    Label::new(group_thousands(loaded_count as u64))
+    ListItem::new(ix)
+        .w_full()
+        .py_1p5()
+        .pl_2()
+        .pr(px(ROW_RIGHT_PADDING_PX))
+        .child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                // Indent to the folder's child level (same formula as
+                // normal rows) so the row visually belongs to its
+                // folder — centering it made nested folders' stacked
+                // "Load more" rows indistinguishable.
+                .pl(px(TREE_INDENT_BASE) * entry.depth + px(TREE_INDENT_OFFSET))
+                // Same as kv-table headers: body foreground + bold mono
+                // (no primary accent). System UI fonts often don't
+                // paint BOLD without a real family face.
+                .child(Icon::new(IconName::ChevronsDown).text_color(cx.theme().foreground))
+                .child(
+                    Label::new(label)
                         .text_sm()
-                        .text_color(muted),
+                        .font_family(get_mono_font_family())
+                        .font_weight(FontWeight::BOLD)
+                        .text_ellipsis(),
                 )
-            }),
-    )
+                // Loaded-so-far count at the right edge, mirroring the
+                // folder rows' count column (bare number, no wording).
+                .when(loaded_count > 0, |this| {
+                    this.child(div().flex_1()).child(
+                        Label::new(group_thousands(loaded_count as u64))
+                            .text_sm()
+                            .text_color(muted),
+                    )
+                }),
+        )
 }
 
 /// A key's type label, or a folder's icon, open or closed.
@@ -584,28 +597,77 @@ fn depth_guides(depth: usize, guide_color: Hsla) -> Vec<AnyElement> {
         .collect()
 }
 
-const MIDDLE_TRUNCATE_MAX_CHARS: usize = 42;
-const MIDDLE_TRUNCATE_HEAD_CHARS: usize = 18;
-const MIDDLE_TRUNCATE_TAIL_CHARS: usize = 22;
+const MIDDLE_TRUNCATE_MIN_COLS: usize = 8;
+const MIDDLE_TRUNCATE_MAX_COLS: usize = 64;
+const ROW_RIGHT_PADDING_PX: f32 = 20.0;
+
+fn char_display_width(c: char) -> usize {
+    if c.is_ascii() || c == '…' { 1 } else { 2 }
+}
+
+fn display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+/// Estimate how many monospace ASCII columns fit in a leaf row's label slot
+/// so middle truncation adapts to pane width, UI rem size, nesting depth, and
+/// trailing badges without colliding with trailing `.text_ellipsis()`.
+fn leaf_label_col_budget(pane_width_px: f32, rem_px: f32, depth: usize, has_checkbox: bool, has_ttl: bool) -> usize {
+    let rem = rem_px.max(10.0);
+    let indent_px = depth as f32 * TREE_INDENT_BASE + TREE_INDENT_OFFSET + 3.0;
+    let outer_and_pad = 0.5 * rem + ROW_RIGHT_PADDING_PX;
+    let icon_and_gap = (TYPE_BADGE_COL_REMS + 1.0) * rem;
+    let trailing = if has_checkbox { 1.5 * rem } else { 0.0 } + if has_ttl { 3.2 * rem } else { 0.0 };
+    let avail = (pane_width_px - indent_px - outer_and_pad - icon_and_gap - trailing).max(0.0);
+    let cols = (avail / (0.62 * rem)).floor() as usize;
+    cols.clamp(MIDDLE_TRUNCATE_MIN_COLS, MIDDLE_TRUNCATE_MAX_COLS)
+}
 
 /// Shorten very long leaf labels with a middle ellipsis so the distinguishing
 /// suffix remains readable in flat view and collapsed deep segments.
-fn middle_truncate_label(label: &str, max_chars: usize) -> SharedString {
-    let total = label.chars().count();
-    if total <= max_chars || max_chars < 8 {
+fn middle_truncate_label(label: &str, max_cols: usize) -> SharedString {
+    if display_width(label) <= max_cols || max_cols < MIDDLE_TRUNCATE_MIN_COLS {
         return label.to_string().into();
     }
-    let head_len = MIDDLE_TRUNCATE_HEAD_CHARS.min(max_chars / 2);
-    let tail_len = MIDDLE_TRUNCATE_TAIL_CHARS.min(max_chars.saturating_sub(head_len + 1));
-    let head: String = label.chars().take(head_len).collect();
-    let tail: String = label.chars().skip(total.saturating_sub(tail_len)).collect();
+    let usable = max_cols.saturating_sub(1);
+    let head_budget = usable / 2;
+    let tail_budget = usable - head_budget;
+
+    let mut head = String::new();
+    let mut head_used = 0;
+    for ch in label.chars() {
+        let w = char_display_width(ch);
+        if head_used + w > head_budget {
+            break;
+        }
+        head.push(ch);
+        head_used += w;
+    }
+
+    let mut tail_rev = Vec::new();
+    let mut tail_used = 0;
+    for ch in label.chars().rev() {
+        let w = char_display_width(ch);
+        if tail_used + w > tail_budget {
+            break;
+        }
+        tail_rev.push(ch);
+        tail_used += w;
+    }
+    let tail: String = tail_rev.into_iter().rev().collect();
     format!("{head}…{tail}").into()
 }
 
 /// A row's name — the last segment of its key or prefix — with the whole
 /// path in its tooltip, under it a key's note or a folder's tags; no
 /// tooltip while the row's menu is open.
-fn row_name(ix: IndexPath, entry: &KeyTreeItem, menu_open_here: bool, cx: &App) -> impl IntoElement {
+fn row_name(
+    ix: IndexPath,
+    entry: &KeyTreeItem,
+    menu_open_here: bool,
+    max_label_cols: usize,
+    cx: &App,
+) -> impl IntoElement {
     let is_folder = entry.is_folder;
     // Folders sit one brightness step below leaves; an *expanded* folder
     // steps back up to full foreground (with its open icon, see above) so
@@ -615,8 +677,8 @@ fn row_name(ix: IndexPath, entry: &KeyTreeItem, menu_open_here: bool, cx: &App) 
     } else {
         cx.theme().foreground
     };
-    let display_label = if !is_folder && entry.label.chars().count() > MIDDLE_TRUNCATE_MAX_CHARS {
-        middle_truncate_label(entry.label.as_ref(), MIDDLE_TRUNCATE_MAX_CHARS)
+    let display_label = if !is_folder && display_width(entry.label.as_ref()) > max_label_cols {
+        middle_truncate_label(entry.label.as_ref(), max_label_cols)
     } else {
         entry.label.clone()
     };
@@ -1213,15 +1275,29 @@ mod tests {
     #[test]
     fn middle_truncate_label_preserves_suffix_and_utf8_boundaries() {
         assert_eq!(middle_truncate_label("short:key", 42), "short:key");
-        let long_ascii = "session:prod:v2:users:profile:abcdef1234567890_end";
-        let truncated = middle_truncate_label(long_ascii, 42);
+        let long_ascii = "very_long_segment_name_for_middle_truncation_check_20261212_suffix";
+        let truncated = middle_truncate_label(long_ascii, 22);
         assert!(truncated.contains('…'), "{truncated}");
-        assert!(truncated.ends_with("def1234567890_end"), "{truncated}");
-        assert!(truncated.chars().count() <= 42);
+        assert!(truncated.ends_with("suffix"), "{truncated}");
+        assert!(display_width(truncated.as_ref()) <= 22, "{truncated}");
 
         let long_cjk = "用户会话缓存:生产环境:第一分区:订单详情数据记录:结尾标识_9981_最终版本";
         let cjk_out = middle_truncate_label(long_cjk, 20);
         assert!(cjk_out.contains('…'), "{cjk_out}");
-        assert!(cjk_out.ends_with("结尾标识_9981_最终版本") || cjk_out.ends_with("981_最终版本"));
+        assert!(cjk_out.ends_with("最终版本"), "{cjk_out}");
+        assert!(display_width(cjk_out.as_ref()) <= 20, "{cjk_out}");
+    }
+
+    #[test]
+    fn leaf_label_col_budget_scales_with_pane_and_rem() {
+        let wide = leaf_label_col_budget(500.0, 14.0, 1, false, false);
+        let default_16 = leaf_label_col_budget(330.0, 16.0, 1, false, false);
+        let narrow_18_ttl = leaf_label_col_budget(330.0, 18.0, 2, true, true);
+        assert!(wide > default_16, "wide={wide} default_16={default_16}");
+        assert!(
+            default_16 > narrow_18_ttl,
+            "default_16={default_16} narrow_18_ttl={narrow_18_ttl}"
+        );
+        assert!(narrow_18_ttl >= MIDDLE_TRUNCATE_MIN_COLS);
     }
 }

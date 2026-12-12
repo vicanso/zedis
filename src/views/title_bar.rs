@@ -566,6 +566,7 @@ impl Render for ZedisTitleBar {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Close)
+                                    .accessibility_label(dismiss_tooltip.clone())
                                     .tooltip(dismiss_tooltip)
                                     .on_click(|_, _window, cx| {
                                         cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
@@ -578,6 +579,7 @@ impl Render for ZedisTitleBar {
             })
             .child(
                 Button::new("settings")
+                    .accessibility_label(i18n_sidebar(cx, "settings_tooltip"))
                     .tooltip(i18n_sidebar(cx, "settings_tooltip"))
                     .icon(IconName::Settings2)
                     .small()
@@ -587,6 +589,7 @@ impl Render for ZedisTitleBar {
             )
             .child(
                 Button::new("github")
+                    .accessibility_label(i18n_sidebar(cx, "github_tooltip"))
                     .tooltip(i18n_sidebar(cx, "github_tooltip"))
                     .icon(IconName::Github)
                     .small()

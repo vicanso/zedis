@@ -35,8 +35,8 @@ use crate::views::placeholders::Placeholders;
 use crate::views::{ZedisExportServersDialog, export_filename, export_to_file_global, open_file};
 use crate::views::{focus_button, open_connection_diagnostics};
 use gpui::{
-    Action, Anchor, AnyElement, App, ClipboardItem, Entity, ExternalPaths, FocusHandle, Focusable, Hsla, SharedString,
-    Subscription, Window, div, prelude::*, px,
+    Action, Anchor, AnyElement, App, ClipboardItem, Entity, ExternalPaths, FocusHandle, Focusable, Hsla, Role,
+    SharedString, Subscription, Window, div, prelude::*, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -868,6 +868,8 @@ impl Render for ZedisServers {
         let toolbar = self.toolbar(&all_servers, sort, may_change, cx);
 
         gpui_kit::component::v_flex()
+            .id("servers-page")
+            .role(Role::Region)
             .gap_4()
             .w_full()
             .track_focus(&self.focus_handle)

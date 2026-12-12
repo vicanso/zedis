@@ -29,7 +29,7 @@ use crate::{
         ZedisUnsupportedPanel, ZedisValueSearch,
     },
 };
-use gpui::{AnyView, App, Entity, FocusHandle, Focusable, Pixels, Subscription, Window, div, prelude::*, rems};
+use gpui::{AnyView, App, Entity, FocusHandle, Focusable, Pixels, Role, Subscription, Window, div, prelude::*, rems};
 use gpui_kit::component::{
     resizable::{ResizableState, h_resizable, resizable_panel},
     v_flex,
@@ -613,6 +613,7 @@ impl Render for ZedisContent {
         self.was_busy = self.server_state.read(cx).is_busy();
         let base = v_flex()
             .id("main-container")
+            .role(Role::Main)
             .track_focus(&self.focus_handle)
             // Scope the Esc→back keybinding to the workspace only. The
             // command palette is a sibling of this view (see main.rs), so

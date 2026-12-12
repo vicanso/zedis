@@ -198,13 +198,14 @@ impl ZedisKeyTree {
             cur = items[ix].parent_ix;
         }
         chain.reverse();
-        // Trim (deepest first) every entry whose subtree end is already on
-        // screen below the overlay — a folder that fits in the viewport would
-        // otherwise flash a sticky row while scrolling past it. If the deepest
-        // survivor extends beyond the viewport, its ancestors necessarily do.
+        // Trim (deepest first) every folder whose entire subtree fits inside
+        // a single viewport — short folders would otherwise flash a sticky
+        // header while scrolling past them, while tall folders stay pinned
+        // until their last child scrolls above the overlay (even near the
+        // bottom of the list).
         let viewport_rows = (viewport_h / row_h).ceil() as usize;
-        while let Some((_, _, depth)) = chain.last() {
-            if subtree_ends_before(items, anchor, *depth, first_visible + viewport_rows) {
+        while let Some(&(folder_ix, _, _)) = chain.last() {
+            if subtree_row_count(items, folder_ix) <= viewport_rows {
                 chain.pop();
             } else {
                 break;

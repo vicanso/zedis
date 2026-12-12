@@ -1600,4 +1600,44 @@ mod tests {
             );
         });
     }
+
+    #[gpui::test]
+    fn value_bar_wraps_without_clipping_on_narrow_pane(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| state.select_key("doc:narrow".into(), cx));
+        cx.run_until_parked();
+        server_state.update(cx, |state, cx| {
+            state.show_value_for_test(json_value("{\n  \"user\": {\n    \"name\": \"zedis\"\n  }\n}"));
+            cx.emit(ServerEvent::ValueLoaded);
+        });
+
+        let handle = cx.open_window(size(px(420.), px(500.)), |window, cx| {
+            window.set_rem_size(px(18.0));
+            let editor = cx.new(|cx| ZedisBytesEditor::new(server_state.clone(), window, cx));
+            Root::new(editor, window, cx)
+        });
+        let handle = handle.into();
+
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("the window is open");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.set_rem_size(px(18.0));
+            window.render_frame(cx);
+            let format_btn = window.find("bytes-json-format");
+            let tree_btn = window.find("json-view-tree");
+            assert!(
+                format_btn.bounds().right() <= px(420.0),
+                "bytes-json-format right edge ({:?}) must stay inside 420px narrow pane",
+                format_btn.bounds().right()
+            );
+            assert!(
+                tree_btn.bounds().right() <= px(420.0),
+                "json-view-tree right edge ({:?}) must stay inside 420px narrow pane",
+                tree_btn.bounds().right()
+            );
+        })
+        .expect("the window is open");
+    }
 }
