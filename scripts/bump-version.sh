@@ -54,7 +54,8 @@ grep -q "^version = \"$NEXT\"" Cargo.toml || { echo "failed to bump Cargo.toml" 
 # the published manifests keep) — every one of them moves with the workspace.
 CURRENT="$CURRENT" NEXT="$NEXT" perl -pi -e \
   's|^(zedis-[a-z-]+ = \{ path = "crates/zedis-[a-z-]+", version = ")\Q$ENV{CURRENT}\E"|$1$ENV{NEXT}"|' Cargo.toml
-[ "$(grep -Ec "^zedis-[a-z-]+ = [{] path = \"crates/zedis-[a-z-]+\", version = \"$NEXT\"(,| [}])" Cargo.toml)" = 4 ] \
+IN_TREE_COUNT=$(NEXT="$NEXT" perl -ne '++$n if /^zedis-[a-z-]+ = \{ path = "crates\/zedis-[a-z-]+", version = "\Q$ENV{NEXT}\E"(?:,.*| \})$/; END { print $n + 0, "\n" }' Cargo.toml)
+[ "$IN_TREE_COUNT" = 4 ] \
   || { echo "failed to bump the in-tree dependency versions in Cargo.toml" >&2; exit 1; }
 
 cargo update --workspace --offline --quiet
