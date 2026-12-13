@@ -37,9 +37,13 @@ pub fn linux_app_id() -> String {
 }
 
 pub const SIDEBAR_WIDTH: Pixels = px(180.0);
+pub const SIDEBAR_MIN_WIDTH: Pixels = px(160.0);
+pub const SIDEBAR_MAX_WIDTH: Pixels = px(400.0);
 pub const SIDEBAR_COLLAPSED_WIDTH: Pixels = px(52.0);
+pub const CONTENT_MIN_WIDTH: Pixels = px(600.0);
 pub const KEY_TREE_MIN_WIDTH: Pixels = px(330.0);
 pub const KEY_TREE_MAX_WIDTH: Pixels = px(800.0);
+pub const EDITOR_MIN_WIDTH: Pixels = px(270.0);
 pub const STATUS_BAR_HEIGHT: Pixels = px(35.0);
 pub const EDITOR_KEY_BAR_HEIGHT: Pixels = px(40.0);
 
@@ -55,7 +59,109 @@ pub fn sidebar_width(rem_size: Pixels) -> Pixels {
     (rem_size * (180.0 / BASE_REM_PX)).max(SIDEBAR_WIDTH).round()
 }
 
+/// Scales [`SIDEBAR_MIN_WIDTH`] proportionally when UI font size grows beyond 14 px.
+pub fn sidebar_min_width(rem_size: Pixels) -> Pixels {
+    (rem_size * (160.0 / BASE_REM_PX)).max(SIDEBAR_MIN_WIDTH).round()
+}
+
+/// Maximum expanded sidebar width allowed for `viewport_width`, leaving at least
+/// [`CONTENT_MIN_WIDTH`] for the right content column when the viewport is known.
+pub fn sidebar_max_width(viewport_width: Pixels, min_width: Pixels) -> Pixels {
+    if viewport_width <= Pixels::ZERO {
+        return SIDEBAR_MAX_WIDTH.max(min_width);
+    }
+    SIDEBAR_MAX_WIDTH
+        .min((viewport_width - CONTENT_MIN_WIDTH).max(min_width))
+        .max(min_width)
+        .round()
+}
+
 /// Scales [`SIDEBAR_COLLAPSED_WIDTH`] proportionally when UI font size grows beyond 14 px.
 pub fn sidebar_collapsed_width(rem_size: Pixels) -> Pixels {
     (rem_size * (52.0 / BASE_REM_PX)).max(SIDEBAR_COLLAPSED_WIDTH).round()
+}
+
+/// Drag threshold (midpoint between minimum expanded width and collapsed rail)
+/// below which dragging the sidebar border snaps it into the collapsed rail.
+pub fn sidebar_collapse_threshold(rem_size: Pixels) -> Pixels {
+    ((sidebar_min_width(rem_size) + sidebar_collapsed_width(rem_size)) * 0.5).round()
+}
+
+/// Effective rendered width of the sidebar given collapse state, user-preferred
+/// width, current UI rem size, and window viewport width.
+pub fn effective_sidebar_width(
+    collapsed: bool,
+    saved_width: Option<Pixels>,
+    rem_size: Pixels,
+    viewport_width: Pixels,
+) -> Pixels {
+    if collapsed {
+        return sidebar_collapsed_width(rem_size);
+    }
+    let min_w = sidebar_min_width(rem_size);
+    let max_w = sidebar_max_width(viewport_width, min_w);
+    let preferred = saved_width.unwrap_or_else(|| sidebar_width(rem_size));
+    preferred.clamp(min_w, max_w).round()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_sidebar_width_handles_defaults_clamping_and_collapse() {
+        let base_rem = px(14.0);
+        let wide_viewport = px(1280.0);
+
+        // Default width without saved preference.
+        assert_eq!(effective_sidebar_width(false, None, base_rem, wide_viewport), px(180.0));
+        // Rem scaling at larger UI font size.
+        assert_eq!(effective_sidebar_width(false, None, px(18.0), wide_viewport), px(231.0));
+
+        // Custom widths clamp within [160, 400] on wide windows.
+        assert_eq!(
+            effective_sidebar_width(false, Some(px(120.0)), base_rem, wide_viewport),
+            px(160.0)
+        );
+        assert_eq!(
+            effective_sidebar_width(false, Some(px(260.0)), base_rem, wide_viewport),
+            px(260.0)
+        );
+        assert_eq!(
+            effective_sidebar_width(false, Some(px(500.0)), base_rem, wide_viewport),
+            px(400.0)
+        );
+
+        // Narrow viewports preserve at least CONTENT_MIN_WIDTH without dropping below min_w.
+        assert_eq!(
+            effective_sidebar_width(false, Some(px(400.0)), base_rem, px(960.0)),
+            px(360.0)
+        );
+        assert_eq!(
+            effective_sidebar_width(false, Some(px(400.0)), base_rem, px(720.0)),
+            px(160.0)
+        );
+        // Zero/unknown viewport falls back to static SIDEBAR_MAX_WIDTH.
+        assert_eq!(
+            effective_sidebar_width(false, Some(px(400.0)), base_rem, Pixels::ZERO),
+            px(400.0)
+        );
+
+        // Collapsed rail ignores saved expanded width.
+        assert_eq!(
+            effective_sidebar_width(true, Some(px(260.0)), base_rem, wide_viewport),
+            px(52.0)
+        );
+        assert_eq!(
+            effective_sidebar_width(true, Some(px(260.0)), px(18.0), wide_viewport),
+            px(67.0)
+        );
+    }
+
+    #[test]
+    fn sidebar_collapse_threshold_scales_with_rem() {
+        assert_eq!(sidebar_collapse_threshold(px(14.0)), px(106.0));
+        // At 18px rem: min = round(18 * 160 / 14) = 206, collapsed = round(18 * 52 / 14) = 67 -> 137
+        assert_eq!(sidebar_collapse_threshold(px(18.0)), px(137.0));
+    }
 }

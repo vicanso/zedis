@@ -21,7 +21,7 @@ use crate::connection::{
     DEFAULT_KEY_SCAN_COUNT, MAX_KEY_SCAN_COUNT, MIN_KEY_SCAN_COUNT, RedisServer, ReplyFormat, get_server, get_servers,
     save_servers,
 };
-use crate::constants::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH};
+use crate::constants::effective_sidebar_width;
 use crate::error::Error;
 #[cfg(not(target_family = "wasm"))]
 use crate::helpers::set_configured_proxy;
@@ -32,7 +32,7 @@ use crate::helpers::{
 use crate::helpers::{DEFAULT_DATE_FORMAT, TimeZonePref};
 use crate::startup::is_nightly_build;
 use crate::states::i18n_common;
-use gpui::{Action, App, AppContext, Bounds, Context, Entity, EventEmitter, Global, Pixels, SharedString, Window};
+use gpui::{Action, App, AppContext, Bounds, Context, Entity, EventEmitter, Global, Pixels, SharedString, Window, px};
 use gpui_kit::component::ThemeMode;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -482,6 +482,9 @@ pub struct ZedisAppState {
     /// Whether the navigation sidebar is collapsed to an icon-only rail.
     #[serde(default)]
     sidebar_collapsed: Option<bool>,
+    /// Preferred expanded width of the navigation sidebar (`None` = default `SIDEBAR_WIDTH`).
+    #[serde(default)]
+    sidebar_width: Option<Pixels>,
     /// Base URL of the OpenAI-compatible endpoint used by the AI
     /// memory-analysis feature, e.g. `https://api.openai.com/v1`.
     ai_base_url: Option<String>,
@@ -681,13 +684,17 @@ impl ZedisAppState {
     }
     /// The sidebar's *current* width — the icon rail is far narrower than the
     /// expanded panel, so anything sizing itself against the sidebar has to ask
-    /// rather than assume [`SIDEBAR_WIDTH`].
+    /// rather than assume `SIDEBAR_WIDTH`.
     pub fn sidebar_px(&self) -> Pixels {
-        if self.sidebar_collapsed() {
-            SIDEBAR_COLLAPSED_WIDTH
-        } else {
-            SIDEBAR_WIDTH
-        }
+        let rem_size = px(self.font_rem_px.unwrap_or(DEFAULT_UI_FONT_SIZE));
+        let viewport_width = self.bounds.map(|b| b.size.width).unwrap_or(Pixels::ZERO);
+        effective_sidebar_width(self.sidebar_collapsed(), self.sidebar_width, rem_size, viewport_width)
+    }
+    pub fn sidebar_width(&self) -> Option<Pixels> {
+        self.sidebar_width
+    }
+    pub fn set_sidebar_width(&mut self, width: Option<Pixels>) {
+        self.sidebar_width = width;
     }
     pub fn set_key_tree_width(&mut self, width: Pixels) {
         self.key_tree_width = width;
@@ -1124,6 +1131,9 @@ impl ZedisAppState {
     pub fn sidebar_collapsed(&self) -> bool {
         self.sidebar_collapsed.unwrap_or(false)
     }
+    pub fn set_sidebar_collapsed(&mut self, collapsed: bool) {
+        self.sidebar_collapsed = Some(collapsed);
+    }
     pub fn toggle_sidebar_collapsed(&mut self) {
         self.sidebar_collapsed = Some(!self.sidebar_collapsed());
     }
@@ -1291,7 +1301,7 @@ mod upgrade_fixtures {
     }
 
     use super::*;
-    use gpui::px;
+    use crate::constants::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, sidebar_width};
 
     const V0_4_0: &str = include_str!("fixtures/zedis-v0.4.0.toml");
     const V0_6_0: &str = include_str!("fixtures/zedis-v0.6.0.toml");
@@ -1401,6 +1411,37 @@ mod upgrade_fixtures {
         assert_eq!(state.window_placements.len(), 1);
         assert_eq!(state.soft_delete, Some(true));
         assert_eq!(state.sidebar_collapsed, Some(false));
+        assert_eq!(state.sidebar_width(), None);
+        assert_eq!(state.sidebar_px(), sidebar_width(px(15.0)));
+    }
+
+    #[test]
+    fn sidebar_width_round_trips_and_collapses_without_losing_preference() {
+        let mut state = ZedisAppState::default();
+        assert_eq!(state.sidebar_width(), None);
+        assert_eq!(state.sidebar_px(), SIDEBAR_WIDTH);
+
+        state.set_sidebar_width(Some(px(260.)));
+        assert_eq!(state.sidebar_width(), Some(px(260.)));
+        assert_eq!(state.sidebar_px(), px(260.));
+
+        let written = toml::to_string(&state).expect("serialize");
+        let again: ZedisAppState = toml::from_str(&written).expect("re-parse");
+        assert_eq!(again.sidebar_width(), Some(px(260.)));
+        assert_eq!(again.sidebar_px(), px(260.));
+
+        state.set_sidebar_collapsed(true);
+        assert_eq!(state.sidebar_px(), SIDEBAR_COLLAPSED_WIDTH);
+        assert_eq!(state.sidebar_width(), Some(px(260.)));
+
+        state.set_sidebar_collapsed(false);
+        assert_eq!(state.sidebar_px(), px(260.));
+
+        state.set_sidebar_width(None);
+        let written = toml::to_string(&state).expect("serialize");
+        let again: ZedisAppState = toml::from_str(&written).expect("re-parse");
+        assert_eq!(again.sidebar_width(), None);
+        assert_eq!(again.sidebar_px(), SIDEBAR_WIDTH);
     }
 
     #[test]

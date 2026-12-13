@@ -945,8 +945,7 @@ impl Render for ZedisSidebar {
             .test_support()
             .justify_start()
             .bg(sidebar_bg)
-            .border_r_1()
-            .border_color(sidebar_border)
+            .when(sidebar_collapsed, |this| this.border_r_1().border_color(sidebar_border))
             .when(show_pinned_home, |this| {
                 this.child(
                     div()

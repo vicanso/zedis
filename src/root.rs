@@ -18,7 +18,7 @@
 #[cfg(not(target_family = "wasm"))]
 use crate::connection::servers_toml_redacted;
 use crate::connection::{DangerKind, clear_expired_cache, get_server, get_servers};
-use crate::constants::{editor_key_bar_height, sidebar_collapsed_width, sidebar_width};
+use crate::constants::{editor_key_bar_height, effective_sidebar_width};
 use crate::db::{TRASH_RETENTION_MS, purge_all_trash};
 use crate::dialogs::*;
 #[cfg(not(target_family = "wasm"))]
@@ -87,10 +87,13 @@ use tracing::{error, info};
 #[cfg(not(target_family = "wasm"))]
 mod desktop;
 mod handlers;
+mod sidebar_resize;
 mod tabs;
 
 #[cfg(not(target_family = "wasm"))]
 use desktop::DesktopOnly;
+#[cfg(test)]
+use sidebar_resize::SIDEBAR_RESIZE_HANDLE_ID;
 #[cfg(test)]
 pub(crate) use tabs::WORKSPACE_NEW_TAB_ID;
 pub(crate) use tabs::{ContentTab, MAX_TABS, TabAction};
@@ -532,12 +535,17 @@ impl Render for Zedis {
         let status_bar = self.active_content().read(cx).status_bar();
         // Sidebar collapses to a narrow icon-only rail; the toggle saves state +
         // refreshes windows, so this re-reads the width on the next render.
-        let rem_size = window.rem_size();
-        let sidebar_width = if cx.global::<ZedisGlobalStore>().read(cx).sidebar_collapsed() {
-            sidebar_collapsed_width(rem_size)
-        } else {
-            sidebar_width(rem_size)
+        let (sidebar_collapsed, saved_sidebar_width) = {
+            let store = cx.global::<ZedisGlobalStore>().read(cx);
+            (store.sidebar_collapsed(), store.sidebar_width())
         };
+        let rem_size = window.rem_size();
+        let sidebar_width = effective_sidebar_width(
+            sidebar_collapsed,
+            saved_sidebar_width,
+            rem_size,
+            window.viewport_size().width,
+        );
 
         let content = v_flex()
             .id(PKG_NAME)
@@ -557,6 +565,7 @@ impl Render for Zedis {
                     .min_h_0()
                     .w_full()
                     .bg(cx.theme().background)
+                    .on_drag_move(cx.listener(Self::on_sidebar_drag_move))
                     .child(div().w(sidebar_width).flex_none().h_full().child(self.sidebar.clone()))
                     // Content column: tab strip on top, then the content itself,
                     // then the status bar. All three are bounded by the column, so
@@ -564,6 +573,7 @@ impl Render for Zedis {
                     // full-height strip to the left.
                     .child(
                         v_flex()
+                            .relative()
                             .flex_1()
                             .min_w_0()
                             .h_full()
@@ -572,7 +582,10 @@ impl Render for Zedis {
                             // after the strip and the status bar, and yields (rather
                             // than overflowing) instead of pushing the bar off-screen.
                             .child(div().flex_1().min_h_0().w_full().child(self.active_content()))
-                            .when(show_status_bar, |this| this.child(status_bar)),
+                            .when(show_status_bar, |this| this.child(status_bar))
+                            .when(!sidebar_collapsed, |this| {
+                                this.child(self.sidebar_resize_handle(saved_sidebar_width, cx))
+                            }),
                     ),
             )
             // Command palette overlays everything (absolute, full-size
@@ -678,20 +691,24 @@ mod ui_tests {
     use crate::connection::{RedisServer, set_servers_cache};
     use crate::states::ZedisAppState;
     use crate::test_support::{hold_the_server_list, init_ui};
-    use gpui::{AnyWindowHandle, TestAppContext, px, size};
+    use gpui::{AnyWindowHandle, MouseButton, TestAppContext, point, px, size};
     use gpui_kit::component::Root;
-    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::test::{TestEventExt, TestWindowExt};
 
-    fn open_root(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Zedis>) {
+    fn open_root_with_size(cx: &mut TestAppContext, width: Pixels, height: Pixels) -> (AnyWindowHandle, Entity<Zedis>) {
         cx.update(place_notifications);
         let mut root = None;
-        let handle = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
+        let handle = cx.open_window(size(width, height), |window, cx| {
             let view = cx.new(|cx| Zedis::new(window, cx));
             root = Some(view.clone());
             Root::new(view, window, cx)
         });
         cx.run_until_parked();
         (handle.into(), root.expect("the window built the root"))
+    }
+
+    fn open_root(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Zedis>) {
+        open_root_with_size(cx, px(1280.), px(800.))
     }
 
     /// Send `action` from inside the active page, as a key or a menu does.
@@ -1012,6 +1029,184 @@ mod ui_tests {
             strip(cx, &root).0.len(),
             MAX_TABS,
             "disabled new-tab button must not exceed MAX_TABS"
+        );
+    }
+
+    fn sidebar_width_px(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Pixels {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("sidebar-container").bounds().size.width
+        })
+        .expect("the window is open")
+    }
+
+    fn drag_sidebar_to(cx: &mut TestAppContext, handle: AnyWindowHandle, target_x: Pixels) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let center = window.find(SIDEBAR_RESIZE_HANDLE_ID).bounds().center();
+            window.drag(center, point(target_x, center.y), cx);
+            window.render_frame(cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn sidebar_border_drag_resizes_clamps_and_double_click_resets(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, _) = open_root(cx);
+
+        assert_eq!(sidebar_width_px(cx, handle), px(180.));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find(SIDEBAR_RESIZE_HANDLE_ID).visible());
+        })
+        .expect("the window is open");
+
+        drag_sidebar_to(cx, handle, px(280.));
+        assert_eq!(sidebar_width_px(cx, handle), px(280.));
+        assert_eq!(stored(cx, |s| s.sidebar_width()), Some(px(280.)));
+
+        // Upper clamp: 400px max.
+        drag_sidebar_to(cx, handle, px(500.));
+        assert_eq!(sidebar_width_px(cx, handle), px(400.));
+        assert_eq!(stored(cx, |s| s.sidebar_width()), Some(px(400.)));
+
+        // Lower clamp above collapse threshold (106px < 140px < 160px).
+        drag_sidebar_to(cx, handle, px(140.));
+        assert_eq!(sidebar_width_px(cx, handle), px(160.));
+        assert!(!stored(cx, |s| s.sidebar_collapsed()));
+        assert_eq!(stored(cx, |s| s.sidebar_width()), Some(px(160.)));
+
+        // Widen again, then double-click handle to reset to default 180px.
+        drag_sidebar_to(cx, handle, px(280.));
+        assert_eq!(sidebar_width_px(cx, handle), px(280.));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.double_click(SIDEBAR_RESIZE_HANDLE_ID, cx);
+            window.render_frame(cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        assert_eq!(stored(cx, |s| s.sidebar_width()), None);
+        assert_eq!(sidebar_width_px(cx, handle), px(180.));
+    }
+
+    #[gpui::test]
+    fn sidebar_drag_past_threshold_auto_collapses_reexpands_and_preserves_width(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, _) = open_root(cx);
+
+        drag_sidebar_to(cx, handle, px(260.));
+        assert_eq!(sidebar_width_px(cx, handle), px(260.));
+        assert_eq!(stored(cx, |s| s.sidebar_width()), Some(px(260.)));
+
+        // Begin a continuous drag gesture on the handle and pull left past 106px threshold.
+        let handle_center = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let center = window.find(SIDEBAR_RESIZE_HANDLE_ID).bounds().center();
+                window.pointer_move(center, None, cx);
+                window.pointer_down(center, MouseButton::Left, cx);
+                window.pointer_move(point(center.x - px(10.), center.y), Some(MouseButton::Left), cx);
+                window.pointer_move(point(px(80.), center.y), Some(MouseButton::Left), cx);
+                window.render_frame(cx);
+                center
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+
+        assert!(stored(cx, |s| s.sidebar_collapsed()));
+        assert_eq!(sidebar_width_px(cx, handle), px(52.));
+        assert_eq!(stored(cx, |s| s.sidebar_width()), Some(px(260.)));
+
+        // Without releasing, drag back right past the threshold to re-expand seamlessly.
+        cx.update_window(handle, |_, window, cx| {
+            window.pointer_move(point(px(220.), handle_center.y), Some(MouseButton::Left), cx);
+            window.render_frame(cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        assert!(!stored(cx, |s| s.sidebar_collapsed()));
+        assert_eq!(sidebar_width_px(cx, handle), px(220.));
+
+        // Pull left again past threshold and release pointer: collapses & restores pre-drag 260px.
+        cx.update_window(handle, |_, window, cx| {
+            window.pointer_move(point(px(80.), handle_center.y), Some(MouseButton::Left), cx);
+            window.pointer_up(point(px(80.), handle_center.y), MouseButton::Left, cx);
+            window.render_frame(cx);
+            assert!(window.try_find(SIDEBAR_RESIZE_HANDLE_ID).is_none());
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        assert!(stored(cx, |s| s.sidebar_collapsed()));
+        assert_eq!(sidebar_width_px(cx, handle), px(52.));
+        assert_eq!(stored(cx, |s| s.sidebar_width()), Some(px(260.)));
+
+        // Clicking the rail expand button restores the pre-drag 260px width.
+        cx.update_window(handle, |_, window, cx| {
+            window.click("sidebar-rail-toggle", cx);
+            window.render_frame(cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        assert!(!stored(cx, |s| s.sidebar_collapsed()));
+        assert_eq!(sidebar_width_px(cx, handle), px(260.));
+    }
+
+    #[gpui::test]
+    fn narrow_window_clamps_rendered_sidebar_without_overwriting_saved_width(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| {
+            cx.global::<ZedisGlobalStore>()
+                .clone()
+                .update(cx, |state, _| state.set_sidebar_width(Some(px(400.))));
+        });
+
+        let (handle, _) = open_root_with_size(cx, px(960.), px(600.));
+        assert_eq!(sidebar_width_px(cx, handle), px(360.));
+        assert_eq!(stored(cx, |s| s.sidebar_width()), Some(px(400.)));
+    }
+
+    #[gpui::test]
+    fn editor_key_tree_stays_stable_when_sidebar_resizes(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, _) = open_root(cx);
+
+        cx.update(|cx| {
+            cx.global::<ZedisGlobalStore>()
+                .clone()
+                .update(cx, |state, cx| state.connect_server("scratch".into(), 0, cx));
+        });
+        cx.run_until_parked();
+
+        let before_tree_width = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                window.find("key-tree-container").bounds().size.width
+            })
+            .expect("the window is open");
+
+        drag_sidebar_to(cx, handle, px(300.));
+        assert_eq!(sidebar_width_px(cx, handle), px(300.));
+
+        let after_tree_width = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                window.find("key-tree-container").bounds().size.width
+            })
+            .expect("the window is open");
+
+        assert!(
+            (after_tree_width - before_tree_width).abs() <= px(1.0),
+            "key tree width drifted during sidebar resize: before={before_tree_width:?}, after={after_tree_width:?}"
         );
     }
 }

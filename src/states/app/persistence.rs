@@ -16,6 +16,7 @@
 //! and shared dialog/layout helpers for [`ZedisAppState`].
 
 use super::*;
+use crate::constants::effective_sidebar_width;
 #[cfg(target_family = "wasm")]
 use crate::helpers::browser_store_path;
 #[cfg(not(target_family = "wasm"))]
@@ -116,8 +117,15 @@ pub fn save_app_state(state: &ZedisAppState) -> Result<()> {
 /// while such a view is already open won't re-lay it out until the view is
 /// rebuilt (it is dropped on route change).
 pub fn content_area_width(window: &Window, cx: &App) -> Pixels {
-    let sidebar = cx.global::<ZedisGlobalStore>().read(cx).sidebar_px();
-    window.viewport_size().width - sidebar
+    let store = cx.global::<ZedisGlobalStore>().read(cx);
+    let viewport_width = window.viewport_size().width;
+    let sidebar = effective_sidebar_width(
+        store.sidebar_collapsed(),
+        store.sidebar_width(),
+        window.rem_size(),
+        viewport_width,
+    );
+    (viewport_width - sidebar).max(Pixels::ZERO)
 }
 
 /// Debounce window for high-frequency config saves (panel drags, sliders).

@@ -24,6 +24,7 @@ use super::key_actions::{
 use super::*;
 use crate::states::{ModuleTypeId, update_app_state_and_save_quiet};
 use gpui::KeyDownEvent;
+use gpui_kit::TestSupportExt;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Action)]
 pub(super) enum KeyTreeAction {
@@ -129,6 +130,7 @@ impl Render for ZedisKeyTree {
         }
         v_flex()
             .id("key-tree-container")
+            .test_support()
             .track_focus(&self.focus_handle)
             .h_full()
             .w_full()

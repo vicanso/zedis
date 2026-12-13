@@ -14,7 +14,7 @@
 
 use super::{ByteEditorData, ZedisBytesEditor};
 use crate::helpers::{get_key_tree_widths, get_mono_font_family, hex_address_color};
-use crate::states::ZedisGlobalStore;
+use crate::states::{ZedisGlobalStore, content_area_width};
 use bytes::Bytes;
 use gpui::{AnyElement, App, Context, SharedString, Window, div, prelude::*, px, relative};
 use gpui_kit::component::label::Label;
@@ -88,9 +88,7 @@ fn hex_bytes_per_row_for_theme(pane_width_px: f32, cx: &App) -> usize {
 fn live_hex_pane_width(window: &Window, cx: &App) -> f32 {
     let store = cx.global::<ZedisGlobalStore>().read(cx);
     let (key_tree_width, _, _) = get_key_tree_widths(store.key_tree_width());
-    (window.viewport_size().width - store.sidebar_px() - key_tree_width)
-        .as_f32()
-        .max(0.0)
+    (content_area_width(window, cx) - key_tree_width).as_f32().max(0.0)
 }
 
 /// Pick a bytes-per-row that fits the current viewport and editor font size.

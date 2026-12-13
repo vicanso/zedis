@@ -17,10 +17,11 @@ use crate::views::ZedisProtoEditor;
 use crate::views::ZedisScriptEditor;
 use crate::views::{ZedisKeyspaceNotifications, ZedisMonitor, ZedisTopology};
 use crate::{
+    constants::EDITOR_MIN_WIDTH,
     helpers::{EditorAction, get_key_tree_widths},
     states::{
-        GlobalEvent, Route, ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, i18n_common,
-        update_app_state_and_save_quiet_debounced,
+        GlobalEvent, Route, ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, content_area_width,
+        i18n_common, update_app_state_and_save_quiet_debounced,
     },
     views::{
         ZedisAclManager, ZedisClientsManager, ZedisConfigEditor, ZedisEditor, ZedisFunctionEditor, ZedisHotkeys,
@@ -556,11 +557,13 @@ impl ZedisContent {
             })
             .clone();
 
-        let mut right_panel = resizable_panel();
-        if let Some(content_width) = cx.global::<ZedisGlobalStore>().read(cx).content_width() {
-            right_panel = right_panel.size(content_width);
-        }
         let (key_tree_width, min_width, max_width) = get_key_tree_widths(self.key_tree_width);
+        let available = content_area_width(window, cx);
+        let effective_max = if available > Pixels::ZERO {
+            max_width.min((available - EDITOR_MIN_WIDTH).max(min_width))
+        } else {
+            max_width
+        };
 
         let right_panel_content = if server_state.read(cx).is_terminal() {
             let terminal = self
@@ -585,11 +588,16 @@ impl ZedisContent {
         h_resizable("editor-container")
             .child(
                 resizable_panel()
-                    .size(key_tree_width)
-                    .size_range(min_width..max_width)
+                    .size(key_tree_width.min(effective_max))
+                    .size_range(min_width..effective_max)
+                    .fixed()
                     .child(key_tree),
             )
-            .child(right_panel.child(right_panel_content))
+            .child(
+                resizable_panel()
+                    .size_range(EDITOR_MIN_WIDTH..Pixels::MAX)
+                    .child(right_panel_content),
+            )
             .on_resize(cx.listener(move |this, event: &Entity<ResizableState>, _window, cx| {
                 let Some(width) = event.read(cx).sizes().first() else {
                     return;
