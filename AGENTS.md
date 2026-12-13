@@ -19,7 +19,7 @@ When working on any of the following subsystems, read the corresponding lines in
 - **GPUI Gotchas & UI Conventions**: `CLAUDE.md` lines 123–170
 - **GPUI Skills (`.claude/skills/gpui-kit` & `.claude/skills/gpui-kit-design-guides`) & UI Tests**: `CLAUDE.md` lines 180–208
 - **UI Design Standards (NSH-aligned)**: `docs/agents/ui-design-standards.md`
-- **Domain Vocabulary, ADRs & Plans**: `CONTEXT.md`, `docs/adr/`, `docs/agents/domain.md`, `docs/agents/issue-tracker.md`, `docs/agents/optimization-plan.md`
+- **Domain Vocabulary, ADRs & Plans**: `CONTEXT.md`, `docs/adr/`, `docs/agents/domain.md`, `docs/agents/issue-tracker.md`, `docs/agents/optimization-plan.md`, `docs/agents/product-polish-plan.md`
 - **Project Memory (`~/.gemini/projects/zedis/memory/`)**:
   - `MEMORY.md` — full index of historical decisions and verification recipes
   - `desktop-ui-click-test-recipe.md` — isolated `ZEDIS_CONFIG_DIR` + `osascript` clicks by PID + `screencapture` + AX tree

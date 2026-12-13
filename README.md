@@ -18,6 +18,7 @@
   <a href="#-installation">Install</a> ·
   <a href="#-web-version-self-hosted">Web version</a> ·
   <a href="https://zedis.vicanso.dev/">Live demo</a> ·
+  <a href="./docs/COMPARISON.md">Comparison</a> ·
   <a href="./docs/FEATURES.md">Full feature tour</a> ·
   <a href="https://zedis.net">Website</a>
 </p>
@@ -28,17 +29,15 @@ https://github.com/user-attachments/assets/d7007ecf-bbfd-4e68-bbaf-437091f711e7
 
 ## ✨ Features
 
-**Zedis** is a native Redis and Valkey GUI. [GPUI](https://zed.dev) — the engine behind the Zed editor — draws every frame on the GPU, and `SCAN` is virtual-scrolled, so a million keys stay at 60+ FPS on a small memory footprint.
+**Zedis** is a native Redis and Valkey GUI client built in Rust on [GPUI](https://zed.dev):
 
-- 🧠 **Reads your values** — peels nested Base64 + compression (LZ4 / Snappy / GZIP / ZSTD, including compressed Protobuf) and auto-decodes JSON, Protobuf, MessagePack, CBOR, BSON, JWT, images and custom scripts, plus native viewers for Vector Sets, RediSearch, TimeSeries, Bloom/Cuckoo/CMS/Top-K, Geo and Streams.
-- 📊 **Observability in the same window** — live metrics with threshold alerts, online + offline RDB memory analyzer (`Set TTL (NX)` remediation & Data Dictionary), hot keys, slow log, `MONITOR` (with sampling & read-only replay), `CLIENT LIST` IP/user aggregation with buffer alerts, `MEMORY`/`LATENCY DOCTOR`, troubleshooting reports and cluster health.
-- 🔐 **Safe on production** — Prod connections start write-locked, a destructive command there asks for the server's name, secrets are encrypted per machine, and there is no telemetry.
-- 🌐 **Connects to what you actually run** — TLS, SSH, Cluster, Sentinel; Redis and Valkey as first-class; Dragonfly, Garnet, KiviDB, proxies and managed clouds grey out what they lack, with the reason.
-- ⌨️ **For people who live in Redis** — ⌘K, a redis-cli with completion + AI assistant, Lua Script Library, batch TTL jitter to prevent stampedes, copy and diff across servers, self-hosted Web with RBAC, and a built-in read-only MCP server.
+- ⚡ **Opens million-key databases without lag** — native Rust rendered on the GPU with virtual scrolling over `SCAN`, keeping millions of keys responsive in a small memory footprint.
+- 🧠 **Reads your data** — peels up to two nested wrapper layers (Base64 and gzip / zlib / zstd / LZ4 / Snappy) and decodes automatically or manually (**View as**) across JSON, Java serialization, PHP `serialize()`, Python pickle, MessagePack, Protobuf (`.proto` schemas and raw wire decode), CBOR, BSON, JWT, compression (gzip, zlib, raw deflate, zstd, LZ4 block/frame, Snappy framed/raw/xerial, Brotli), float32/float64/float16/bfloat16 vectors, timestamps, images, and external custom script decoders.
+- 🔐 **Safe on production** — Prod connections start write-locked (15-minute unlock windows), destructive commands require typing the server name, connection secrets are encrypted per machine, and there is zero telemetry.
 
-Already on Redis Insight, ARDM or Tiny RDM? **Paste the export and every connection lands at once.**
+Coming from **Another Redis Desktop Manager**, **Tiny RDM**, or **Redis Insight**? Paste your export file or connection URI to bring every connection over at once.
 
-📖 **[Every panel, viewer and shortcut →](./docs/FEATURES.md)**
+📊 **[Compare Zedis vs ARDM, Tiny RDM & Redis Insight →](./docs/COMPARISON.md)** · 📖 **[Every panel, viewer, and shortcut →](./docs/FEATURES.md)**
 
 ## 📦 Installation
 
@@ -62,6 +61,15 @@ Arch Linux (AUR):
 ```bash
 yay -S zedis-bin
 ```
+
+Flatpak via [FlatPark](https://flatpark.org/apps/com.bigtree.zedis) (community-maintained; wraps the official `.deb` release):
+
+```bash
+flatpak remote-add --if-not-exists flatpark https://dl.flatpark.org/flatpark.flatpakrepo
+flatpak install flatpark com.bigtree.zedis
+```
+
+To read private keys from `~/.ssh` inside the Flatpak sandbox for SSH tunnels, grant read-only access: `flatpak override --user --filesystem=~/.ssh:ro com.bigtree.zedis`.
 
 Other distributions: `.deb`, `.rpm`, an AppImage and a plain tarball (x86_64 and aarch64) are attached to every [release](https://github.com/vicanso/zedis/releases/latest).
 
@@ -156,6 +164,7 @@ Valkey is first-class, not a compatibility mode. Whether a version-dependent fea
 ## 📚 Documentation
 
 - **[Full feature tour](./docs/FEATURES.md)** — every panel, viewer and shortcut.
+- **[Client comparison](./docs/COMPARISON.md)** — Zedis vs Another Redis Desktop Manager, Tiny RDM, and Redis Insight.
 - **[Custom decoders](./docs/CUSTOM_DECODER.md)** — external decode/encode scripts, placeholders, examples and JSON sharing.
 - **[Web version: self-hosting guide](./docs/WEB.md)** — deployment, accounts, SSO, the audit log and MCP.
 - **[Web version: PostgreSQL, MySQL and Redis storage](./docs/SQL_STORE.md)** — Docker commands, the database user, TLS, backups, upgrades and the schema.

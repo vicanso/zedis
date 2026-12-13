@@ -146,6 +146,7 @@ pub(super) fn open_folder_delete_dialog(
         .danger()
         .ok_text(i18n_common(cx, "delete"))
         .cancel_text(i18n_common(cx, "cancel"))
+        .ok_shortcut(humanize_keystroke("secondary-enter"))
         .on_ok(move |_, _, cx| {
             // Not before the number: the number is the question.
             if !preview.read(cx).counted() {

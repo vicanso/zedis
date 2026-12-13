@@ -52,6 +52,19 @@ pub fn decode(text: &str) -> Option<&str> {
     is_structured.then_some(text)
 }
 
+/// Validates YAML syntax for manual decoding, including single-line mappings/lists.
+pub fn decode_manual(text: &str) -> Result<&str, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input".to_string());
+    }
+    let docs = YamlLoader::load_from_str(trimmed).map_err(|err| err.to_string())?;
+    if docs.is_empty() {
+        return Err("no YAML documents found".to_string());
+    }
+    Ok(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::decode;

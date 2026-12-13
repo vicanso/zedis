@@ -876,6 +876,7 @@ impl ZedisTopology {
             .danger()
             .ok_text(i18n_topology(cx, "migrations_cancel"))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, window, cx| {
                 let sources = sources.clone();
                 server_state.update(cx, |state, cx| state.cluster_cancel_slot_migrations(sources, cx));

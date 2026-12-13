@@ -25,9 +25,9 @@ use crate::{
     },
     helpers::{
         DeepLink, EditorAction, TtlChipKind, TtlFilter, TtlJitter, clearing_an_applied_filter, folder_prefixes,
-        format_ttl_chip, get_mono_font_family, group_thousands, saves_files, single_child_expanded_set,
-        split_key_segments, theme_color_for_tag, ttl_chip_kind, ttl_secs, ttl_secs_range, validate_long_string,
-        with_hot_key,
+        format_ttl_chip, get_mono_font_family, group_thousands, humanize_keystroke, saves_files,
+        single_child_expanded_set, split_key_segments, theme_color_for_tag, ttl_chip_kind, ttl_secs, ttl_secs_range,
+        validate_long_string, with_hot_key,
     },
     states::{
         GlobalEvent, KeyType, KeyTypeFilter, LoadedKeys, ProbKind, QueryMode, ServerEvent, ServerView,
@@ -82,6 +82,7 @@ mod actions;
 mod add_key;
 mod bar_menus;
 mod build;
+pub(super) mod db_select;
 mod delegate;
 mod folder_delete;
 mod key_actions;
@@ -267,6 +268,9 @@ pub struct ZedisKeyTree {
 
     /// Reference to server state for Redis operations
     server_state: Entity<ZedisServerState>,
+
+    /// Header database selector (and shared DB list logic)
+    db_select: Entity<db_select::KeyTreeDbSelect>,
 
     /// Delegate for the key tree list
     // key_tree_delegate: Entity<KeyTreeDelegate>,
@@ -517,6 +521,7 @@ impl ZedisKeyTree {
 
         // Initialize keyword search input with placeholder
         let keyword_state = cx.new(|cx| InputState::new(window, cx).clean_on_escape());
+        let db_select = cx.new(|cx| db_select::KeyTreeDbSelect::new(server_state.clone(), window, cx));
         // Placeholder carries the focus shortcut (`EditorAction::Search` as
         // bound) so the affordance is discoverable right where it lands.
         // Single-line — a `\n` in a placeholder panics the wrapped-lines
@@ -637,6 +642,7 @@ impl ZedisKeyTree {
             keyword_state,
             placeholders,
             server_state,
+            db_select,
             should_enter_add_key_mode: None,
             auto_refresh_task: None,
             pending_tree_update: None,

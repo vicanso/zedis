@@ -16,6 +16,7 @@
 use crate::connection::classify_guarded_script;
 use crate::{
     connection::{ConfirmStrictness, DangerKind, RedisServer, WRITE_UNLOCK_SECS, confirm_strictness},
+    helpers::humanize_keystroke,
     states::{WriteGate, ZedisGlobalStore, dialog_button_props, escalate_dangerous_body, i18n_common},
 };
 use gpui::{App, Context, Entity, SharedString, Subscription, Window, div, prelude::*};
@@ -145,7 +146,11 @@ pub fn confirm_dangerous_command<F>(
     let dialog = ZedisDialog::new_alert(title, message);
     // What cannot be taken back is drawn as such, and Return declines it.
     let dialog = if kind.is_destructive() {
-        dialog.danger().ok_text(confirm_label).cancel_text(cancel_label)
+        dialog
+            .danger()
+            .ok_text(confirm_label)
+            .cancel_text(cancel_label)
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
     } else {
         dialog.button_props(dialog_button_props(cx).ok_text(confirm_label).cancel_text(cancel_label))
     };
@@ -173,6 +178,7 @@ where
         .danger()
         .ok_text(i18n_common(cx, "delete"))
         .cancel_text(i18n_common(cx, "cancel"))
+        .ok_shortcut(humanize_keystroke("secondary-enter"))
         .on_ok(move |_, window, cx| {
             on_ok(window, cx);
             true

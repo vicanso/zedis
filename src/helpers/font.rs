@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use arc_swap::ArcSwap;
-use gpui::{App, SharedString, px};
+use gpui::{App, FontFallbacks, SharedString, Styled, px};
 use gpui_kit::component::Theme;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
@@ -150,4 +150,71 @@ fn write_families(cx: &mut App, ui: String, mono: String) {
         *slot = Rc::new(config);
     }
     cx.refresh_windows();
+}
+
+#[cfg(target_os = "windows")]
+fn fallback_font_names() -> &'static [&'static str] {
+    &["Microsoft YaHei UI", "Microsoft YaHei", "Yu Gothic UI", "Malgun Gothic"]
+}
+
+#[cfg(target_os = "linux")]
+fn fallback_font_names() -> &'static [&'static str] {
+    &["Noto Sans CJK SC", "Noto Sans CJK JP", "WenQuanYi Micro Hei"]
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn fallback_font_names() -> &'static [&'static str] {
+    &[]
+}
+
+/// Returns platform CJK fallback fonts for UI and monospace text styles, or
+/// `None` on macOS and wasm where the host text system handles fallbacks.
+pub fn default_font_fallbacks() -> Option<FontFallbacks> {
+    let names = fallback_font_names();
+    if names.is_empty() {
+        return None;
+    }
+    Some(FontFallbacks::from_fonts(
+        names.iter().map(|name| (*name).to_string()).collect(),
+    ))
+}
+
+/// Applies platform CJK font fallbacks to a root or container element so UI and
+/// nested `.font_family(...)` monospace styles inherit them from `Window::text_style()`.
+pub fn apply_font_fallbacks<E: Styled>(mut element: E) -> E {
+    if let Some(fallbacks) = default_font_fallbacks() {
+        element.text_style().font_fallbacks = Some(fallbacks);
+    }
+    element
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Refineable, TextStyle, div};
+
+    #[test]
+    fn platform_fallback_behavior_and_mono_inheritance() {
+        let fallbacks = default_font_fallbacks();
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        assert!(fallbacks.is_some());
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        assert!(fallbacks.is_none());
+
+        let mut styled = apply_font_fallbacks(div());
+        assert_eq!(styled.text_style().font_fallbacks, fallbacks);
+
+        // Explicit FontFallbacks on a parent text style must survive child
+        // `.font_family(...)` overrides for monospace regions.
+        let sample = FontFallbacks::from_fonts(vec!["Microsoft YaHei UI".to_string(), "Microsoft YaHei".to_string()]);
+        let root_style = TextStyle {
+            font_fallbacks: Some(sample.clone()),
+            ..Default::default()
+        };
+        let mut mono_div = div().font_family("ZedMono Nerd Font");
+        let mut refined = root_style.clone();
+        refined.refine(mono_div.text_style());
+        assert_eq!(refined.font().fallbacks, Some(sample));
+        assert_eq!(refined.font().family.as_ref(), "ZedMono Nerd Font");
+    }
 }

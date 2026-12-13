@@ -29,13 +29,13 @@ Zedis 的界面由五层容器组成：
 | :---: | :---: | :--- | :--- | :--- | :--- | :---: |
 | #1 | **P0** | 应用根容器与多工作区标签栏 | `Zedis`, `ContentTab` | `src/root.rs`, `src/root/tabs.rs` | 常驻外壳 | ✅ 已完成 |
 | #2 | **P0** | 顶部标题栏与在线更新浮层 | `ZedisTitleBar`, `update_prompt` | `src/views/title_bar.rs`, `update_prompt.rs` | 常驻外壳 | ✅ 已完成 |
-| #3 | **P0** | 左侧服务器侧边栏 | `ZedisSidebar` | `src/views/sidebar.rs` + `sidebar/menu.rs` | 常驻外壳 | ✅ 已完成 |
-| #4 | **P0** | 底部状态栏与工具总菜单 | `ZedisStatusBar` | `src/views/status_bar.rs` + `status_bar/*` | 常驻外壳 | ✅ 已完成 |
+| #3 | **P0** | 左侧服务器侧边栏 | `ZedisSidebar` | `src/views/sidebar.rs` + `sidebar/{menu,tools}.rs` | 常驻外壳 | ✅ 已完成 |
+| #4 | **P0** | 底部状态栏与工具总菜单 | `ZedisStatusBar` | `src/views/status_bar.rs` + `status_bar/{server_status,telemetry,tools_menu}.rs` | 常驻外壳 | ✅ 已完成 |
 | #5 | **P0** | 内容区工作台路由与不支持占位页 | `ZedisContent`, `ZedisUnsupportedPanel` | `src/views/content.rs`, `unsupported_panel.rs` | 路由容器 | ✅ 已完成 |
 | #6 | **P0** | 首页服务器连接管理与诊断/导入导出 | `ZedisServers`, `ZedisConnectionDiagnostics` | `src/views/servers.rs` + `servers/*`, `connection_diagnostics.rs` | 顶层页面 + 弹窗 | ✅ 已完成 |
 | #7 | **P0** | 键树导航、过滤与批量模式操作 | `ZedisKeyTree` | `src/views/key_tree.rs` + `key_tree/*` | 核心主面板 | ✅ 已完成 |
 | #8 | **P0** | 键值编辑器外壳与版本/冲突管理 | `ZedisEditor` | `src/views/editor.rs` + `editor/*` | 核心主面板 | ✅ 已完成 |
-| #9 | **P0** | String / Bytes / JSON 树与多格式编辑器 | `ZedisBytesEditor`, `ZedisJsonTree` | `src/views/bytes_editor.rs`, `json_tree.rs` | 内嵌子编辑器 | ✅ 已完成 |
+| #9 | **P0** | String / Bytes / JSON 树与多格式编辑器 | `ZedisBytesEditor`, `ZedisJsonTree` | `src/views/bytes_editor.rs` + `bytes_editor/{bars,hex_dump,view_as}.rs`, `json_tree.rs` | 内嵌子编辑器 | ✅ 已完成 |
 | #10 | **P0** | 集合通用表格框架与 Hash / List / Set / ZSet 编辑器 | `ZedisKvTable`, `ZedisHashEditor` 等 | `src/views/kv_table.rs` + `hash/list/set/zset_editor.rs` | 内嵌子编辑器 | ✅ 已完成 |
 | #11 | **P0** | Stream 消息流、消费者组与 PEL 编辑器 | `ZedisStreamEditor` | `src/views/stream_editor.rs` + `stream_editor/*` | 内嵌子编辑器 | ✅ 已完成 |
 | #12 | **P1** | 内嵌交互式 CLI 终端 | `ZedisTerminal` | `src/views/terminal.rs` + `terminal/*` | 底部停靠面板 | ✅ 已完成 |
@@ -126,7 +126,7 @@ Zedis 的界面由五层容器组成：
 
 ### #3 左侧服务器侧边栏 (`ZedisSidebar`) — ✅ 已完成
 
-- **源码位置**：`src/views/sidebar.rs`、`src/views/sidebar/menu.rs`
+- **源码位置**：`src/views/sidebar.rs`、`src/views/sidebar/menu.rs`、`src/views/sidebar/tools.rs`
 - **入口与快捷键**：主窗口左侧常驻导航栏（可通过顶部折叠箭头或窄轨底部展开按钮持久化切换 `sidebar_collapsed`）。
 - **使用频率理由**：日常多环境（Dev / UAT / Prod）快速切换连接与新建标签页的主入口。
 - **布局结构**：采用主题 `sidebar` 面板表面与 `sidebar_border` 右分割线，顶部固定 `EDITOR_KEY_BAR_HEIGHT`（`40px`）品牌头（`ZEDIS` 回首页按钮 + `.small()` 折叠按钮）→ 可滚动分组/服务器列表（支持空闲态提示与折叠分组计数）→ 折叠窄轨底部固定 `STATUS_BAR_HEIGHT`（`35px`）展开控制栏。
@@ -145,10 +145,10 @@ Zedis 的界面由五层容器组成：
 
 ### #4 底部状态栏与工具总菜单 (`ZedisStatusBar`) ✅ 已完成
 
-- **源码位置**：`src/views/status_bar.rs`、`status_bar/editor_controls.rs`、`status_bar/server_status.rs`、`status_bar/telemetry.rs`、`status_bar/tools_menu.rs`
+- **源码位置**：`src/views/status_bar.rs`、`status_bar/server_status.rs`、`status_bar/telemetry.rs`、`status_bar/tools_menu.rs`（值编辑栏控制位于 `src/views/bytes_editor/bars.rs`）
 - **入口与快捷键**：连接服务器后常驻主窗口最底栏；`⌘J` 切换终端按钮位于左侧。
-- **使用频率理由**：承载 DB 切换、生产写锁解锁、**全部 20+ 个服务端工具面板的总入口（Tools 菜单）**、实时遥测跳转胶囊以及 String 编码查看器切换。
-- **布局结构**：采用四档响应式宽度预算 `BarFit`（`Full` → `NoUnits` 省略单位 → `FoldedEditorControls` 折叠右侧编辑器按钮为下拉框 → `LinkIconOnly` 仅保留连接图标），分左、中、右三区。
+- **使用频率理由**：承载 DB 切换、生产写锁解锁、**全部服务端工具面板的总入口（Tools 菜单）**以及实时遥测跳转胶囊。
+- **布局结构**：采用四档响应式宽度预算 `BarFit`（`Full` → `NoUnits` 省略单位 → `LinkIconOnly` 仅保留连接图标 → `CompactTelemetry` 紧凑遥测），分左、中、右三区。
 - **完整功能与交互**：
   - **左区（会话控制与工具箱）**：
     - 环境标签、`Replica` 从库只读徽章、CLI 终端开关（`⌘J`）；
@@ -161,13 +161,12 @@ Zedis 的界面由五层容器组成：
       - *Keys & Data（键与数据）*：Import Keys、Export Keys、Compare DBs、Recycle Bin；
       - *Administration（运维管理）*：Persistence、Keyspace Notifications、Config、ACL、`FLUSHDB`、`FLUSHALL`；
       - *顶层直达*：Topology（集群/哨兵/主从拓扑）、`Server Capabilities… · N limited`（能力受限计数提示）、`Troubleshooting Report…`（一键排障报告）；
-      - 对当前服务器版本不支持或命令被代理禁用的菜单项，自动灰显并附带原因说明。
+      - 对当前服务器缺少能力或不支持的菜单项（`CommandStatus::Missing`，如未加载模块、低于版本下限或 `unknown command`）直接从菜单中**隐藏**（与 `⌘K` 一致）；仅对当前 ACL 账号被拒绝（`Denied`）或只读连接受限的写入项保留展示并禁用，同时附带原因说明。
     - 键扫描进度胶囊：`ChevronsDown` 继续扫描按钮 + `已加载 / 总键数` 计数器 + 集群/主从 `masters / replicas` 拓扑摘要。
   - **中区**：右对齐瞬态错误提示文案。
-  - **右区（链路控制、遥测胶囊与格式器）**：
+  - **右区（链路控制与遥测胶囊）**：
     - 连接状态开关（`Connected` / `Reconnecting` / `Offline` 点击断开或重连）+ **慢脚本熔断按钮**（当服务端返回 `BUSY` 时亮起红色 `Kill Script`，一键执行 `SCRIPT KILL` / `FUNCTION KILL`）；
-    - **4 个实时遥测跳转胶囊**：延迟 ms（点击进 `Metrics`，存在活跃阈值告警时显示黄色警示图标）、内存占用（进 `MemoryAnalysis`）、连接/阻塞客户端数（进 `Clients`）、慢日志计数（进 `Slowlog`）；
-    - **String 编辑器专属控制**：自动换行（`Soft Wrap`）开关、自动识别的 `DataFormat` 格式徽章、`Auto | Plain | Hex` 查看模式切换。
+    - **4 个实时遥测跳转胶囊**：延迟 ms（点击进 `Metrics`，存在活跃阈值告警时显示黄色警示图标）、内存占用（进 `MemoryAnalysis`）、连接/阻塞客户端数（进 `Clients`）、慢日志计数（进 `Slowlog`）。（注：String 编辑器的 `Soft Wrap`、`DataFormat` 徽章、`Auto | Plain | Hex` 与 `View as` 已统一在 `src/views/bytes_editor/bars.rs` 顶部值控制栏中呈现。）
 - **UI 优化关注点**：
   - 状态栏信息密度极高，需重点在最小窗口宽度与放大 UI 字号（如 `18px`）下验证 `BarFit` 四档折叠阈值是否出现文字截断或按钮挤压。
   - 确保整条状态栏所有控件统一使用同一尺寸档位（`.xsmall()` / `.small()`），消除高低参差。
@@ -190,7 +189,7 @@ Zedis 的界面由五层容器组成：
 
 ### #6 首页服务器连接管理与诊断/导入导出 (`ZedisServers` 套件) ✅ 已完成
 
-- **源码位置**：`src/views/servers.rs`（1,745 行）、`servers/form.rs`、`servers/transfer.rs`、`export_servers_dialog.rs`、`connection_diagnostics.rs`
+- **源码位置**：`src/views/servers.rs`（1,288 行）、`servers/form.rs`、`servers/grid.rs`、`servers/quick_connect.rs`、`servers/transfer.rs`、`export_servers_dialog.rs`、`connection_diagnostics.rs`
 - **入口与快捷键**：`Route::Home`（应用启动默认首页、点击左上角 `ZEDIS` 标志）。
 - **使用频率理由**：每次新增环境、修改密码/SSH 隧道、排查连不上服务器或团队分享连接配置时的必经入口。
 - **布局结构**：顶部工具栏（连接总数/筛选数徽章、实时搜索框、排序选择器、新建/导入/导出按钮）+ 可折叠分组卡片网格（响应式 1 / 2 / 3 列 `ZedisCard`）；无连接时展示居中大图引导空状态。
@@ -198,7 +197,7 @@ Zedis 的界面由五层容器组成：
   - **快速检索与连接**：搜索框支持按名称、地址、分组实时过滤；当过滤结果仅剩 **1 台服务器**时，按 `Enter` 直接发起连接；支持按手动顺序（`Manual`，悬停卡片显示 `↑` / `↓` 微调按钮）、名称（`Name`）、最近使用（`LastUsed`）排序。
   - **卡片信息与操作**：显示连接地址、DB、环境色标（Dev / Test / UAT / Staging / Prod）、相对最后访问/编辑时间、一键 `Edit` 与 `⋯` 更多菜单（克隆、单连接导出、二次确认删除）。
   - **6 标签页新建/编辑连接弹窗（`servers/form.rs`）**：
-    1. *General*：名称、分组、单机/集群/哨兵地址、用户名/密码、默认 DB；Web 模式下支持管理员勾选 `Shared` 共享给团队；
+    1. *General*：名称（可选，留空默认取 `host:port` / socket / 集群首地址）、单机/集群/哨兵地址、Port 与**默认 DB**（紧接在 Port 之后）、用户名/密码、备注、分组；Web 模式下支持管理员勾选 `Shared` 共享给团队；
     2. *TLS*：启用 TLS、跳过证书校验、SNI 覆盖、mTLS 客户端证书/私钥与 CA 证书选择；
     3. *SSH*：SSH 跳板机隧道地址、端口、用户名、密码或私钥文件及口令；
     4. *Advanced*：连接类型覆盖、Sentinel 主节点名称自动拉取（`Fetch Masters`）、连接/响应超时覆盖；
@@ -210,7 +209,7 @@ Zedis 的界面由五层容器组成：
     - 支持导入 Zedis JSON、多行 `redis://` / `rediss://` URI、Redis Insight、Another Redis Desktop Manager (`.ano`)、TinyRDM (`.yaml`) 以及 `ZEDIS1.…` 口令加密分享串（支持文件选择或直接拖拽进入弹窗）；
     - 导出弹窗支持多选服务器、开关“包含密码/私钥敏感信息”、设置口令生成 `ZEDIS1.…` 加密短令牌或保存 JSON 文件。
 - **UI 优化关注点**：
-  - **单文件超限**：`servers.rs` 已达 1,745 行（超过 1,500 行红线），做 UI 优化时应顺带将卡片网格渲染或分组管理拆入 `servers/` 子模块。
+  - `servers.rs` 已按子模块拆分（`servers/grid.rs`、`servers/form.rs`、`servers/transfer.rs`、`servers/quick_connect.rs`），目前约 1,288 行（909 生产代码行，低于 1,500 行上限）。
   - **悬停专属操作隐患**：手动排序下的 `↑` / `↓` 按钮目前仅在悬停时浮现，需确保键盘焦点同样可达且不引起卡片内部布局抖动（无位移原则）。
   - 统一顶部工具栏搜索框、排序下拉框与 `New / Import / Export` 按钮高度与间距（最多保留 `New` 一个 `.primary()` 按钮）。
 
@@ -218,10 +217,10 @@ Zedis 的界面由五层容器组成：
 
 ### #7 键树导航、过滤与批量模式操作 (`ZedisKeyTree`) ✅ 已完成
 
-- **源码位置**：`src/views/key_tree.rs`、`key_tree/render.rs`、`bar_menus.rs`、`row_menu.rs`、`add_key.rs`、`delegate.rs`、`pattern_ops.rs`、`folder_delete.rs`、`key_actions.rs`
+- **源码位置**：`src/views/key_tree.rs`、`key_tree/render.rs`、`db_select.rs`、`bar_menus.rs`、`row_menu.rs`、`add_key.rs`、`delegate.rs`、`pattern_ops.rs`、`folder_delete.rs`、`key_actions.rs`
 - **入口与快捷键**：`ServerView::Editor` 左侧核心面板；`⌘R` 刷新键树。
 - **使用频率理由**：Zedis 使用时长排名第一的交互控件，承载十万级键空间的命名空间折叠浏览、多维过滤与批量管理。
-- **布局结构**：顶部搜索与过滤操作栏 → 活跃过滤条件胶囊栏（仅激活过滤时显示）/ 多选计数条 / 正则语法错误提示条 → 吸顶父级命名空间面包屑（`ktree-sticky-path`）→ 虚拟化滚动树列表（`List`）+ 右上角轻量刷新 Spinner。
+- **布局结构**：顶部 DB 切换器（`db_select.rs`，含各库键数及未知库数时的 **Other database…** 弹窗）+ 搜索与过滤操作栏 → 活跃过滤条件胶囊栏（仅激活过滤时显示）/ 多选计数条 / 正则语法错误提示条 → 吸顶父级命名空间面包屑（`ktree-sticky-path`）→ 虚拟化滚动树列表（`List`）+ 右上角轻量刷新 Spinner。
 - **完整功能与交互**：
   - **多维组合过滤器（`FilterMenu`）**：
     - 搜索历史、最近打开的键、收藏夹（Favorites）快捷回填；
@@ -243,9 +242,9 @@ Zedis 的界面由五层容器组成：
     - *模式批量操作弹窗（`PatternOpsForm`）*：输入 `SCAN MATCH` 通配符先执行 Dry-Run 统计命中键数，再一键执行批量删除（`DEL`/`UNLINK`）、批量设过期（`EXPIRE` 支持 `NX/XX/GT/LT`）或批量持久化（`PERSIST`）；
     - *顶栏 `⋯` 更多菜单（`TreeMoreMenu`）*：刷新、全部折叠、开启多选模式、批量模式操作、自动定时刷新（`0–120s`）、切换 `Pub/Sub` 模式、切换扁平列表视图（`Flat View`）、开启客户端正则二次过滤（`Regex Filter`）。
 - **UI 优化关注点**：
-  - **【高优】修复暗色模式 Hover 喧宾夺主问题**：`src/views/key_tree/delegate.rs` 中暗色主题下树节点悬停底色使用了高纯度 `blue.alpha(0.3)`，视觉权重反而强于选中态 `foreground.alpha(0.1)`，直接违背设计规范“Hover 必须弱于 Selected（统一采用 `list_hover` 与 `list_active`）”。
+  - 暗色模式 Hover 对比度问题已在 `src/views/key_tree/delegate.rs`（`list_hover` < `list_active`）整改完成，无需再作为待办保留。
   - 检查悬停时右侧 `TTL` 切换为删除图标时是否保持固定列宽，杜绝键名发生哪怕 1–2px 的水平跳动。
-  - 核查顶部过滤输入栏 + `+` 按钮 + `⋯` 按钮 + 活跃过滤胶囊在窄侧边栏宽度（如 `220px`）下的折行与留白。
+  - 核查顶部 DB 选择器 + 过滤输入栏 + `+` 按钮 + `⋯` 按钮 + 活跃过滤胶囊在窄侧边栏宽度（如 `330px`）下的折行与留白。
 
 ---
 
@@ -279,10 +278,10 @@ Zedis 的界面由五层容器组成：
 
 ### #9 String / Bytes / JSON 树与多格式编辑器 (`ZedisBytesEditor`, `ZedisJsonTree`) ✅ 已完成
 
-- **源码位置**：`src/views/bytes_editor.rs`（1,457 行）、`src/views/json_tree.rs`、`src/views/jsonpath_completion.rs`
+- **源码位置**：`src/views/bytes_editor.rs`、`bytes_editor/bars.rs`、`bytes_editor/hex_dump.rs`、`bytes_editor/view_as.rs`、`src/views/json_tree.rs`、`src/views/jsonpath_completion.rs`
 - **入口与快捷键**：打开任意 `String` 或 `ReJSON-RL` 键自动挂载；`⌘F` 页内查找。
 - **使用频率理由**：Redis 中占比最高的缓存对象（JSON、Protobuf、压缩字节流、序列化数据、图片验证码）均在此查看与编辑。
-- **布局结构**：可选顶部解码链路/只读提示条 → 主编辑视口（`Text` 代码编辑器 / `Tree` 结构化树 / `Image` 图片预览 / `Hex` 十六进制视图）→ 可折叠底部 `JSONPath` 实时查询拆分栏。
+- **布局结构**：统一单行顶部控制栏（`bytes_editor/bars.rs`：`DataFormat` 格式徽章、`Auto | Plain | Hex`、`View as` 手动解码选择器 `view_as.rs`、`Soft Wrap` 开关、折叠/展开、JSON 格式化/压缩、`JSONPath`、`Text | Tree` 与 Hex `Dump | Edit`）→ 可选解码链路/只读/错误提示条 → 主编辑视口（`Text` 代码编辑器 / `Tree` 结构化树 / `Image` 图片预览 / `Hex` 十六进制视图）→ 可折叠底部 `JSONPath` 实时查询拆分栏。
 - **完整功能与交互**：
   - **6 阶自动嗅探与多层解包管线**：自动探测并链式解包 `Gzip / Zstd / Snappy / LZ4 / Zlib / Brotli` 压缩层 + `JSON / MsgPack / Protobuf（关联 Route::Protos）/ PHP Serialize / Java & Python Pickle / 自定义外部脚本解码器（Route::Scripts）/ PNG·JPEG·GIF·WebP·SVG 图像 / 原始二进制 Hex`。
   - **四大视图形态无缝切换**：
@@ -292,8 +291,7 @@ Zedis 的界面由五层容器组成：
     4. *虚拟化十六进制编辑器（`Hex`）*：支持只读 `Dump`（偏移量 + 十六进制 + ASCII 对照）与可写回原始字节流的 `Edit` 模式切换。
   - **带自动补全的 `JSONPath` 查询栏**：输入 `$..` 表达式时由 `JsonPathCompletionProvider` 根据当前 JSON 结构实时补全字段名，右侧/下方分栏即时展示提取结果。
 - **UI 优化关注点**：
-  - `bytes_editor.rs` 已接近 1,500 行上限（1,457 行），后续优化工具条或 Hex/Image 子视图时建议拆分为 `bytes_editor/` 子模块。
-  - 检查 `Text | Tree` 切换开关、解码提示条与底部状态栏右侧 `Auto | Plain | Hex` 控件之间的职责边界，避免用户困惑两处模式切换的关系。
+  - 已将控制栏与 Hex 视图拆至 `bytes_editor/bars.rs`、`bytes_editor/hex_dump.rs` 及 `bytes_editor/view_as.rs`；同时检查 `Auto | Plain | Hex`、`View as`、`Text | Tree` 与解码提示条在同一控制栏内的间距与换行表现（`bytes_editor.rs` 若含测试仍超 1,500 行需确保生产代码保持在上限内）。
 
 ---
 
@@ -493,7 +491,7 @@ Zedis 的界面由五层容器组成：
 
 ### #30 客户端连接管理与暂停/查杀 (`ZedisClientsManager`, `client_dialogs`) ✅ 已完成
 
-- **源码位置**：`src/views/clients_manager.rs`（1,458 行）、`src/views/client_dialogs.rs`
+- **源码位置**：`src/views/clients_manager.rs`（1,106 行）、`src/views/client_dialogs.rs`
 - **入口与快捷键**：`ServerView::Clients`（点击状态栏连接数胶囊或 Tools → Observability → Clients）。
 - **使用频率理由**：排查连接池泄漏、哪个微服务实例占满连接、阻塞命令挂起以及紧急流量止血（`CLIENT PAUSE` / 批量 `CLIENT KILL`）的核心运维视图。
 - **布局结构**：顶栏 + 多条件筛选与批量操作栏 → 12 列虚拟化全宽客户端表。
@@ -505,7 +503,7 @@ Zedis 的界面由五层容器组成：
     2. `Batch Kill` 一键查杀当前筛选出的全部非复制客户端；
     3. **高级条件查杀弹窗（`ZedisClientKillFilterDialog`）**（按 ID 列表、远端地址、本地端口、ACL 用户名、客户端类型、最大存活秒数、`SKIPME` 组合执行 `CLIENT KILL`）与 **客户端暂停弹窗（`ZedisClientPauseDialog`）**（执行 `CLIENT PAUSE <ms> [WRITE|ALL]`，开启后底部状态栏同步亮起一键恢复按钮）。
 - **UI 优化关注点**：
-  - `clients_manager.rs` 已达 1,458 行，后续改动应将筛选栏或表格列定义抽入 `clients_manager/` 子模块。
+  - `clients_manager.rs` 已拆分至 `clients_manager/{aggregate,model,table}.rs`，当前 1,106 行（低于 1,500 行上限）。
   - 移除根容器全局等宽字体（`clients_manager.rs#L1178`），并将手写 `h(px(40.))` 顶栏统一替换为 `panel_header`。
 
 ---
@@ -515,7 +513,7 @@ Zedis 的界面由五层容器组成：
 | 排名 | 视图与源码 | 入口与平台门控 | 完整功能与交互说明 | UI 优化关注点 |
 | :---: | :--- | :--- | :--- | :--- |
 | **#31** | **实时命令流监控与流量回放**<br>`monitor.rs` + `summary.rs`, `replay.rs` (`ZedisMonitor`, `MonitorReplayDialog`) | `ServerView::Monitor`（**仅桌面端**） | 在集群所有主节点开启专属 `MONITOR` 流（10,000 行环形缓冲，生产环境弹出性能损耗确认；当命令速率 `>5,000/s` 时自动熔断断开底层连接防拖垮服务端与 UI）；**默认自动过滤隐藏 Zedis 自身连接池发出的探针命令**（通过 `CLIENT LIST` 识别自身端口）；支持多词过滤、点击首参数直跳键编辑器；内置 **有界采样分析模式**（限定采 `5s/10s/30s` 或 `1k/5k/10k` 条后自动停止，切换 `Summary | Lines` 查看高频命令、热点前缀与最吵客户端排行）；支持 **只读流量回放器（`MonitorReplayDialog`）**，将捕获到的真实读请求按 `1x / 2x / Max` 倍速回放到测试环境并生成延迟对比报告。 | 已采用 `panel_header`，重点检查采样模式切换条与 `Summary` 三栏统计表在窄窗下的横向留白。 |
-| **#32** | **键值内容全文检索**<br>`value_search.rs`（1,497 行）+ `preview.rs` (`ZedisValueSearch`) | `ServerView::ValueSearch`（声明 `survives_navigation`） | 带严格安全护栏的**值内子串搜索**（覆盖 `String / Hash / List / Set / ZSet`）：强制填写键名前缀（如 `session:`）拒绝全库裸扫，可调扫描键数上限、耗时预算与命中数上限，自动跳过 `>1MB` 或 `>10,000` 元素的超大集合；预算耗尽后支持点击 **Continue** 从上次游标无缝续扫；左栏虚拟化列表展示命中键与精确命中位置（字段名 / 索引 `[idx]` / 成员），右栏内嵌只读 `Editor` / `ZedisJsonTree` 实时预览与一键在主编辑器打开，支持导出 CSV。 | `value_search.rs` 达 1,497 行（触及拆分红线）；移除根容器全局等宽字体（`#L1178`）并迁移至统一 `panel_header`。 |
+| **#32** | **键值内容全文检索**<br>`value_search.rs`（1,517 行）+ `preview.rs` (`ZedisValueSearch`) | `ServerView::ValueSearch`（声明 `survives_navigation`） | 带严格安全护栏的**值内子串搜索**（覆盖 `String / Hash / List / Set / ZSet`）：强制填写键名前缀（如 `session:`）拒绝全库裸扫，可调扫描键数上限、耗时预算与命中数上限，自动跳过 `>1MB` 或 `>10,000` 元素的超大集合；预算耗尽后支持点击 **Continue** 从上次游标无缝续扫；左栏虚拟化列表展示命中键与精确命中位置（字段名 / 索引 `[idx]` / 成员），右栏内嵌只读 `Editor` / `ZedisJsonTree` 实时预览与一键在主编辑器打开，支持导出 CSV。 | `value_search.rs` 总计 1,517 行（含测试，生产代码低于 1,500 行上限）；移除根容器全局等宽字体（`#L1178`）并迁移至统一 `panel_header`。 |
 | **#33** | **Pub/Sub 实时消息订阅与发布**<br>`pubsub_editor.rs`, `pubsub_channels_dialog.rs` | 键树菜单 `Pub/Sub Mode` 或 Tools → Query → Pub/Sub | 接管右侧编辑区：顶栏输入空格分隔的通配频道执行 `PSUBSCRIBE`，或开启 **Redis 7+ `Sharded` 分片频道模式** 执行 `SSUBSCRIBE`；实时跳动显示 `"已订阅 5m · 最后消息 12s 前"` 心跳状态；点击 `Channels…` 弹出活跃频道探测器（`ZedisPubsubChannelsDialog`，调用 `PUBSUB CHANNELS`/`NUMSUB` 或 `SHARDCHANNELS` 一键勾选订阅）；中部 1,000 条自动解码消息表；底部 `PUBLISH` / `SPUBLISH` 消息发送栏，支持导出 CSV/JSON。 | 检查底部发布输入栏与底部全局 `ZedisStatusBar` 相邻时的双边框与内边距节奏。 |
 | **#34** | **服务端原始 `INFO` 浏览器与快照对比（Metrics 子页签）**<br>`metrics/raw_info.rs` (`ZedisServerInfo`) | `ServerView::Metrics` → `Raw INFO`（旧 `serverinfo` 路由自动映射） | 拉取集群各主节点 `INFO everything`，按 `节点 · 分节 / 字段名 / 值` 三列展示并支持实时关键字过滤；核心亮点是内置 **会话级快照对比（Take Snapshot & Compare）**：调优前后各拍一张快照，一键切换至差异模式展示新增/变更/移除的指标及 `旧值 → 新值` 变化，支持导出 CSV。 | 整体克制干净，仅需核查快照对比模式下 `old → new` 颜色在亮色主题下的对比度。 |
 | **#35** | **服务端命令吞吐负载分析（Metrics 子页签）**<br>`metrics/command_stats.rs` (`ZedisServerLoad`) | `ServerView::Metrics` → `Command Stats`（旧 `serverload` 路由自动映射） | 定时轮询 `INFO commandstats` 计算真实区间增量速率（每秒调用 `calls/s`、平均单次微秒耗时 `avg µs`、累计调用次数、占总 CPU 耗时百分比条）；默认智能隐藏区间 0 调用的静默命令及 Zedis 自身心跳命令；提供 `Top 25 / Top 50 / All` 档位切换、列头点击排序、复制 CSV 及 `CONFIG RESETSTAT` 重置统计。 | 检查百分比进度条列与右侧等宽数字列的固定槽位对齐。 |
@@ -533,7 +531,7 @@ Zedis 的界面由五层容器组成：
 
 ### #39 运行时参数配置编辑器与跨库对比 (`ZedisConfigEditor`) ✅ 已完成
 
-- **源码位置**：`src/views/config_editor.rs`（1,616 行）、`src/views/config_doc.rs`
+- **源码位置**：`src/views/config_editor.rs`（1,325 行）、`src/views/config_doc.rs`
 - **入口与快捷键**：`ServerView::Config`（Tools → Administration → Config）。
 - **使用频率理由**：调优内存淘汰策略、持久化阈值、慢日志参数及比对测试/生产环境配置差异的标准界面。
 - **布局结构**：顶部搜索、分组筛选、跨服比对与 `CONFIG REWRITE` 工具栏 → 13 个语义折叠分组 + 紧凑 1/2/3 列自适应参数行网格。
@@ -543,7 +541,7 @@ Zedis 的界面由五层容器组成：
   - **类型推断内联编辑器**：根据参数语义自动渲染枚举下拉框（如 `maxmemory-policy`，含 Redis 8.6 新增策略门控）、布尔开关、数值框或文本框（支持 `Esc` 取消编辑）；保存时经高危确认执行 `CONFIG SET`；若实例以无配置文件模式启动则自动提示修改仅内存生效，否则提供 `CONFIG REWRITE` 落盘按钮。
   - **跨服务器配置差异对比（Compare with Server）**：选择另一台实例后切换为差异表，高亮列出两台实例不一致的所有运行参数。
 - **UI 优化关注点**：
-  - **单文件超限**：`config_editor.rs` 已达 1,616 行（超 1,500 行红线），做 UI 优化时应将跨服配置对比视图与类型推断输入控件拆入 `config_editor/` 子模块，并统一顶栏为 `panel_header`。
+  - `config_editor.rs` 已拆出 `config_editor/` 子模块，当前 1,325 行（低于 1,500 行上限），已统一顶栏为 `panel_header`。
 
 ---
 
@@ -595,7 +593,7 @@ Zedis 的界面由五层容器组成：
 
 ### #43 RediSearch 全文与向量索引管理器 (`ZedisSearchManager`) ✅ 已完成
 
-- **源码位置**：`src/views/search_manager.rs`（1,552 行）、`search_manager/render.rs`、`search_manager/cursor.rs`
+- **源码位置**：`src/views/search_manager.rs`（1,193 行）、`search_manager/render.rs`、`search_manager/cursor.rs`
 - **入口与快捷键**：`ServerView::Search`（Tools → Query & Scripting → RediSearch）。
 - **使用频率理由**：覆盖 Redis Stack / Redis 8 RediSearch (`FT.*`) 全文检索、聚合分析与向量 KNN 查询的一站式面板。
 - **布局结构**：顶栏（索引下拉选择器 `FT._LIST`、刷新、新建索引、新增字段、删除索引）→ 可折叠 **Schema Inspector（`FT.INFO` 字段结构与索引体积统计面板）** → 查询输入栏（带字段名快捷点击填入胶囊、`Search | Aggregate` 模式切换、动态 `$param` 参数绑定行、LIMIT/RETURN/SORTBY/HIGHLIGHT/GROUPBY/REDUCE/DIALECT 选项栏）→ 可选内联执行计划面板（`FT.EXPLAIN` / `FT.PROFILE`）→ 结构化结果表。
@@ -606,7 +604,7 @@ Zedis 的界面由五层容器组成：
   - **执行计划剖析与零命中拼写纠错**：一键查看 `FT.EXPLAIN` 查询树或 `FT.PROFILE` 算子耗时树；当搜索 0 命中时自动调用 `FT.SPELLCHECK` 给出拼写纠错建议胶囊，点击一键替换原查询词重试。
   - **内联索引生命周期管理**：支持可视化表单新建索引（`FT.CREATE` ON HASH/JSON，配置前缀与 TEXT/NUMERIC/TAG/GEO 字段属性）、在线追加新字段（`FT.ALTER … SCHEMA ADD`）及安全删除索引（`FT.DROPINDEX` 默认不带 `DD`，保护底层源数据键不被连带抹除）。
 - **UI 优化关注点**：
-  - **单文件超限与输入密集度最高**：`search_manager.rs` 达 1,552 行，且面板内同时包含多达 12 个条件输入框（LIMIT、RETURN、HIGHLIGHT、GROUPBY、REDUCE、SORTBY、DIALECT 等）；做 UI 优化时建议将索引创建/修改表单拆为独立子模块，并将高级查询子句默认收拢进干净的可折叠高级选项区（Progressive Disclosure），大幅降低首屏视觉压迫感。
+  - **输入密集度最高**：`search_manager.rs` 已拆分至 `search_manager/{cursor,index_forms,render}.rs`（当前 1,193 行），面板内同时包含多达 12 个条件输入框（LIMIT、RETURN、HIGHLIGHT、GROUPBY、REDUCE、SORTBY、DIALECT 等），后续改动注意保持高级查询子句的渐进式折叠呈现。
 
 ---
 
@@ -615,9 +613,9 @@ Zedis 的界面由五层容器组成：
 | 排名 | 视图与源码 | 入口与平台门控 | 完整功能与交互说明 | UI 优化关注点 |
 | :---: | :--- | :--- | :--- | :--- |
 | **#44** | **Lua 脚本库**<br>`lua_script_library.rs` + `render.rs` | `ServerView::LuaScripts` | 管理本地 `redb`（或 Web 团队共享）Lua 脚本库：预计算 SHA1、探测服务端 `SCRIPT EXISTS` 缓存状态并支持一键预热（`SCRIPT LOAD`）、清空缓存（`SCRIPT FLUSH`）、终止慢脚本（`SCRIPT KILL`）、累计调用与 `EVALSHA` 命中率统计、4 套常用脚手架模板、带 `KEYS[n]` 数量校验与默认参数保存的 `EVALSHA` / `EVALSHA_RO`（7.0+）执行器、剪贴板 JSON 导入导出。 | **【中优】** 修复 `lua_script_library/render.rs#L346` 代码预览区使用 `.disabled(true)` 导致代码文字半透明发灰的问题，应改为清晰只读 `Editor`。 |
-| **#45** | **Redis 7+ Functions 函数库管理器**<br>`function_editor.rs`（1,446 行） | `ServerView::Functions`（需 Redis 7.0+） | 基于 `FUNCTION LIST WITHCODE` 与 `FUNCTION STATS`（运行中函数横幅 + 一键 `FUNCTION KILL`）管理服务端持久化函数库：可展开查看库源码、带 `#!lua name=` 头部语法校验与 4 套模板的新建/覆盖加载编辑器（`FUNCTION LOAD [REPLACE]`）、单函数内联 `FCALL` / `FCALL_RO` 试运行面板、`FUNCTION DELETE`、`FUNCTION FLUSH` 以及基于 Base64 剪贴板的 `FUNCTION DUMP` / `FUNCTION RESTORE` 跨实例迁移。 | `function_editor.rs` 已达 1,446 行，后续优化时可将新建/编辑表单与试运行器拆入 `function_editor/` 子模块。 |
-| **#46** | **键空间事件实时订阅器**<br>`keyspace_notifications.rs`（1,534 行） | `ServerView::KeyspaceNotifications`（**仅桌面端**；亦可从键树目录右键 `Watch This Prefix` 带前缀直达） | 订阅 `__keyspace@*__:*` 与 `__keyevent@*__:*` 实时捕获服务端发生的改键、删键、自然过期与内存驱逐事件；自动检查服务端 `notify-keyspace-events` 配置，未开启时提供一键配置预设按钮（如开启全事件或仅监听过期/驱逐事件）；支持按事件类型胶囊（`set / del / expired / evicted` 等）、DB 胶囊、消息源（`Both | Keyevent | Keyspace`）与键名关键字实时过滤，显示每秒事件速率 `events/s`，支持暂停、导出 CSV，点击任意事件直接打开该键或调起单键时间线 `ZedisKeyTimelineDialog`。 | `keyspace_notifications.rs` 达 1,534 行（超 1,500 行红线），建议拆分订阅后台流与表格渲染，并将顶栏对齐至 `panel_header`。 |
-| **#47** | **数据导入 / 导出 / 跨实例迁移与增量跟随**<br>`migration_window.rs`（1,832 行）+ `sections.rs`, `key_export.rs`, `export.rs` | Tools → Keys & Data → Import / Export，键树右键导出，比对页一键同步 | **桌面端独立窗口 `ZedisMigrationWindow`（760×680）**：三合一引擎——导出至本地文件（`.zedis-dump` 二进制保真包、`.json`、`.csv`、`.redis` 命令脚本）、从文件导入、或 **跨服务器直连在线迁移**；支持仅已加载键或流式多模式 `SCAN` + 类型过滤、`Skip | Overwrite | Abort` 三种冲突策略、执行前 **Dry-Run 冲突预检**、最大速率限流阀（`keys/s` 保护线上网卡与主线程）、基于本地 `redb` 的 **断点续传任务检查点**、复制完成后自动抽样校验（`verify_copied_keys`）与一键跳往全量比对，以及全量复制结束后基于键空间通知的 **实时增量跟随模式（Follow Mode）**。Web 端自动适配为基于内存分块的 `ZedisKeyExport` 模态框（上限 64 MB 下载或桥接端直传）。 | **全库最大单文件（1,832 行）**：强烈建议在优化迁移向导分步表单视觉层级时，按 Export / Import / Copy / Follow 拆分为清晰子模块。 |
+| **#45** | **Redis 7+ Functions 函数库管理器**<br>`function_editor.rs`（1,477 行） | `ServerView::Functions`（需 Redis 7.0+） | 基于 `FUNCTION LIST WITHCODE` 与 `FUNCTION STATS`（运行中函数横幅 + 一键 `FUNCTION KILL`）管理服务端持久化函数库：可展开查看库源码、带 `#!lua name=` 头部语法校验与 4 套模板的新建/覆盖加载编辑器（`FUNCTION LOAD [REPLACE]`）、单函数内联 `FCALL` / `FCALL_RO` 试运行面板、`FUNCTION DELETE`、`FUNCTION FLUSH` 以及基于 Base64 剪贴板的 `FUNCTION DUMP` / `FUNCTION RESTORE` 跨实例迁移。 | `function_editor.rs` 达 1,477 行（接近 1,500 行上限），后续优化时可将新建/编辑表单与试运行器拆入 `function_editor/` 子模块。 |
+| **#46** | **键空间事件实时订阅器**<br>`keyspace_notifications.rs`（1,303 行） | `ServerView::KeyspaceNotifications`（**仅桌面端**；亦可从键树目录右键 `Watch This Prefix` 带前缀直达） | 订阅 `__keyspace@*__:*` 与 `__keyevent@*__:*` 实时捕获服务端发生的改键、删键、自然过期与内存驱逐事件；自动检查服务端 `notify-keyspace-events` 配置，未开启时提供一键配置预设按钮（如开启全事件或仅监听过期/驱逐事件）；支持按事件类型胶囊（`set / del / expired / evicted` 等）、DB 胶囊、消息源（`Both | Keyevent | Keyspace`）与键名关键字实时过滤，显示每秒事件速率 `events/s`，支持暂停、导出 CSV，点击任意事件直接打开该键或调起单键时间线 `ZedisKeyTimelineDialog`。 | `keyspace_notifications.rs` 已拆分子模块（当前 1,303 行），已对齐 `panel_header`。 |
+| **#47** | **数据导入 / 导出 / 跨实例迁移与增量跟随**<br>`migration_window.rs`（1,510 行）+ `sections.rs`, `key_export.rs`, `export.rs` | Tools → Keys & Data → Import / Export，键树右键导出，比对页一键同步 | **桌面端独立窗口 `ZedisMigrationWindow`（760×680）**：三合一引擎——导出至本地文件（`.zedis-dump` 二进制保真包、`.json`、`.csv`、`.redis` 命令脚本）、从文件导入、或 **跨服务器直连在线迁移**；支持仅已加载键或流式多模式 `SCAN` + 类型过滤、`Skip | Overwrite | Abort` 三种冲突策略、执行前 **Dry-Run 冲突预检**、最大速率限流阀（`keys/s` 保护线上网卡与主线程）、基于本地 `redb` 的 **断点续传任务检查点**、复制完成后自动抽样校验（`verify_copied_keys`）与一键跳往全量比对，以及全量复制结束后基于键空间通知的 **实时增量跟随模式（Follow Mode）**。Web 端自动适配为基于内存分块的 `ZedisKeyExport` 模态框（上限 64 MB 下载或桥接端直传）。 | `migration_window.rs` 总计 1,510 行（含测试，生产代码低于 1,500 行上限），后续改动请继续拆入 `migration_window/` 子模块。 |
 | **#49** | **跨数据库全量键比对工具**<br>`compare_window.rs` (`ZedisCompareWindow`) | Tools → Keys & Data → Compare DBs（桌面独立窗口 / Web 弹窗） | 对任意两个 `(server, db)` 在指定前缀与扫描上限（默认 `10,000` 键）下执行三阶段实时比对（扫描源库 → 扫描目标库 → 逐键摘要比对）；结果分为 **`Only in Source`（仅源库有）**、**`Only in Target`（仅目标库有）**、**`Differing`（值不一致或类型不匹配）** 三个可排序/搜索标签页；支持复制差异键名清单，或点击 **`Copy to Target (N)`** 一键带着差异键列表拉起迁移窗口执行覆盖同步。 | 检查源库与目标库选择器左右对称排版，以及三结果页签的数字角标样式与全局 `Tab` 组件对齐。 |
 
 ---
@@ -628,10 +626,10 @@ Zedis 的界面由五层容器组成：
 
 ### 50.1 专有数据结构与模块内嵌视图（7 个）
 
-1. **地理位置雷达地图视图 (`ZedisGeoMap`)** — `src/views/geo_map.rs`（1,510 行）
+1. **地理位置雷达地图视图 (`ZedisGeoMap`)** — `src/views/geo_map.rs`（1,195 行）
    - **入口**：检测到包含有效经纬度 Geohash 分数的 `ZSet` 键时，点击工具栏 `View on Map`。
    - **功能**：自绘 Web Mercator 投影暗色网格雷达画布（最多渲染 2,000 个坐标点），支持滚轮缩放、拖拽平移、一键自适应视野（Fit）；支持 **`Shift+Click` 两点球面测距尺（Haversine 距离实时标尺）**；内置 `GEOSEARCH` 圆形半径 / 矩形框空间检索栏、`GEOADD` 新增坐标点与 `GEODIST` 测距弹窗；右侧虚拟化成员列表与画布双向悬停联动高亮，并单独归类越界无效坐标成员。
-   - **UI 关注点**：单文件 1,510 行触及红线；检查亮色主题下暗色雷达画布与外围浅色边框/列表的过渡协调性。
+   - **UI 关注点**：已拆分至 `geo_map/` 子模块（当前 1,195 行）；检查亮色主题下暗色雷达画布与外围浅色边框/列表的过渡协调性。
 
 2. **单键时序编辑器 (`ZedisTimeSeriesEditor`) & 多序列对齐探索器 (`ZedisTimeSeriesExplorer`)** — `src/views/timeseries_editor.rs`、`src/views/timeseries_explorer.rs`
    - **入口**：打开 `TSDB-TYPE` 键进入单键编辑器；Tools → Observability → TimeSeries Explorer 进入跨键对齐探索器。

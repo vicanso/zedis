@@ -30,7 +30,7 @@ use crate::{
     },
     db::{LuaScript, LuaScriptExport, LuaScriptManager},
     error::Error,
-    helpers::{parse_lines, unix_ts},
+    helpers::{humanize_keystroke, parse_lines, unix_ts},
     states::{
         GlobalEvent, ServerEvent, ZedisGlobalStore, ZedisServerState, ask_for_fresh_page_data, dialog_button_props,
         escalate_dangerous_body, i18n_common, i18n_lua_scripts,
@@ -431,6 +431,7 @@ impl ZedisLuaScriptLibrary {
             .danger()
             .ok_text(i18n_lua_scripts(cx, "delete_confirm"))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, _w, cx| {
                 let Some(this) = entity.upgrade() else { return true };
                 let id_clone = id_for_task.clone();
@@ -686,6 +687,7 @@ impl ZedisLuaScriptLibrary {
             .danger()
             .ok_text(i18n_lua_scripts(cx, "flush_confirm"))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, _w, cx| {
                 let Some(this) = entity.upgrade() else { return true };
                 let server_id_inner = server_id.clone();

@@ -107,8 +107,14 @@ pub fn looks_like(bytes: &[u8]) -> bool {
 /// `"@parsed"` with the reason under `"@error"`; nothing readable at all
 /// is `None`.
 pub fn decode(bytes: &[u8]) -> Option<Value> {
+    decode_result(bytes).ok()
+}
+
+/// Decodes a Java `ObjectInputStream` payload (`AC ED 00 05`), returning the
+/// parse failure reason if the stream header is missing or nothing decodes.
+pub fn decode_result(bytes: &[u8]) -> Result<Value, String> {
     if !looks_like(bytes) {
-        return None;
+        return Err("missing AC ED 00 05 header".to_string());
     }
     let mut reader = Reader {
         bytes,
@@ -129,14 +135,14 @@ pub fn decode(bytes: &[u8]) -> Option<Value> {
         }
     }
     if contents.is_empty() {
-        return None;
+        return Err(error.unwrap_or_else(|| "empty Java serialized stream".to_string()));
     }
     let value = if contents.len() == 1 {
         contents.remove(0)
     } else {
         Value::Array(contents)
     };
-    Some(match error {
+    Ok(match error {
         Some(error) => json!({ "@parsed": value, "@error": error }),
         None => value,
     })

@@ -62,6 +62,16 @@ impl ZedisAppState {
         self.skipped_version = if version.is_empty() { None } else { Some(version) };
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub fn last_seen_version(&self) -> Option<&str> {
+        self.last_seen_version.as_deref()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn set_last_seen_version(&mut self, version: String) {
+        self.last_seen_version = if version.is_empty() { None } else { Some(version) };
+    }
+
     /// The pending update in full (version, changelog, per-arch asset) — the
     /// check already fetched all of it, so the prompt can open straight from
     /// here instead of going back to the network.

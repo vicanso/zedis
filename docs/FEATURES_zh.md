@@ -2,7 +2,7 @@
 
 # Zedis —— 完整功能介绍
 
-Zedis 会自动识别值的格式，并实时格式化显示。本页是详尽参考——先是完整的功能矩阵，再逐个领域展开。精简版见 [README](../README_zh.md)；Web 版的部署见[自托管指南](./WEB_zh.md)，Redis 与 Valkey 的差异见 [Redis 与 Valkey](./REDIS_VALKEY_zh.md)。
+Zedis 会自动识别值的格式，并实时格式化显示。本页是详尽参考——先是完整的功能矩阵，再逐个领域展开。精简版见 [README](../README_zh.md)；与 ARDM、Tiny RDM、Redis Insight 的对比见[客户端对比](./COMPARISON_zh.md)；Web 版的部署见[自托管指南](./WEB_zh.md)，Redis 与 Valkey 的差异见 [Redis 与 Valkey](./REDIS_VALKEY_zh.md)。
 
 ---
 
@@ -11,13 +11,13 @@ Zedis 会自动识别值的格式，并实时格式化显示。本页是详尽�
 | 领域 | 包含内容 |
 | --- | --- |
 | 🚀 **原生 & 快** | GPU 渲染 · `SCAN` + 虚拟滚动，百万键 60+ FPS · macOS / Windows / Linux · 浅色 / 深色 / 跟随系统 + 6 套内置主题 · 界面与等宽字体可自选 |
-| 🧠 **智能数据查看器** | 自动解压与两层嵌套包装剥离(Base64 ⇄ LZ4 / Snappy / GZIP / ZSTD，含压缩 Protobuf)· JSON & RedisJSON + JSONPath · Protobuf · MessagePack · CBOR · Java / PHP / pickle 序列化 · BSON · JWT · Base64 · URL 编码 · 时间戳 · 图片 · Hex · 自定义脚本——Hash / List / Set / ZSet 的元素同样适用，编辑的仍是存储的字节；Stream 的字段值也会解码显示 |
+| 🧠 **智能数据查看器** | 自动解压与两层嵌套包装剥离（`Base64` ⇄ `gzip` / `zlib` / `zstd` / `LZ4` block & frame / `Snappy` framed & xerial）+ 手动 **View as** 选择器（`Auto \| Plain \| Hex` + 28 种格式 [含 `Auto` 共 29 项]，含 `raw deflate`、`Brotli`、`raw Snappy`、`Protobuf (raw)`、`float32`/`float64`/`float16`/`bfloat16` LE 向量、`Pickle` 0–5、`MessagePack` 标量）· JSON & RedisJSON + JSONPath · `.proto` 与无 schema 原始 Protobuf · CBOR · Java / PHP / pickle 序列化 · BSON · JWT · Base64 · URL 编码 · 时间戳 · 图片 · Hex · 桌面端自定义脚本——支持 String 键与 Hash / List / Set / ZSet 元素详情面板（编辑仍作用于存储的字节），Stream 字段值也同样解码 |
 | 🗂️ **类型 & 模块查看器** | 位图（`BITOP`）· HyperLogLog（`PFMERGE`）· 向量集(KNN)· 地理地图（`GEOADD` / `GEODIST`，半径 + 矩形搜索）· Bloom / Cuckoo / Count-Min / Top-K（支持 `BF.RESERVE` / `CF.RESERVE` 新建）· 时间序列（`TS.CREATE` / `TS.ADD` / `TS.ALTER` / 聚合规则，以及基于 `TS.MRANGE` 的多序列浏览器）· Streams(实时跟踪 + `XREADGROUP` 消费组跟踪、`XSETID`、消费者管理)· Pub/Sub(含分片)· RediSearch（索引大小、`FT.TAGVALS` 取值、`FT.SPELLCHECK` 拼写建议、`FT.CURSOR` 聚合游标分页）· Functions |
 | 📊 **可观测性** | 实时指标 + 7 天历史（可导出 CSV）+ 命令统计与原始 INFO 浏览器 · `MEMORY DOCTOR` / `MEMORY STATS` 与 `LATENCY DOCTOR` 报告 · 内存分析（在线扫描或离线 RDB 文件），含类型/编码占比、逐级下钻前缀、一键治理动作（`MEMORY PURGE`、模式批量操作、`Set TTL (NX)…` 补全永久 key 过期、跳转配置）+ 数据字典 + AI 建议 · 慢日志 ↔ Latency（含 Valkey `COMMANDLOG` 大请求 / 大回复）· `MONITOR` · `CLIENT LIST` 连接检查（All / By IP / By User 聚合与 `qbuf`/`omem`/`tot-mem` 缓冲异常告警）· 按值搜索 · 集群健康、重分片 / 槽位修复 / 再平衡 · 主从复制（`REPLICAOF` / `FAILOVER`）· 持久化 & 键事件 · 按参数类型编辑的 CONFIG 编辑器（含 `CONFIG REWRITE`） · 可粘贴、可发送的排查报告（Markdown / HTML，不含值） |
-| 🔑 **Keys & 数据** | 带 TTL chip 的命名空间树 · 超大字符串分块分页浏览（`GETRANGE` 字节窗口）· 分页加载的 Hash / List / Set / ZSet 编辑器（`HSCAN`/`SSCAN`/`ZSCAN`）· 多选批量删除与防雪崩批量随机抖动 TTL（`±10%` / `±20%` / `±30%` 与 `min..max` 区间如 `1h..2h`）· 类型原生操作（`LTRIM` / `LPOP` / `LMOVE` / `LMPOP` / `ZINCRBY` / `ZPOPMIN` / `ZMPOP` / `HINCRBY` / `INCRBY` / `APPEND` / `GETEX`）· ZSet 分数区间筛选（`ZRANGEBYSCORE`）· 标签 / 备注 / 收藏 · 重命名 · 字段级 TTL · 绝对到期时刻（`EXPIREAT`）· 键栏显示存储编码 / 空闲时间 · 版本历史 · 会话变更记录（集合类型带结构化 diff）· 值编辑器查找替换 · JSON 树视图与路径级操作（`JSON.SET` / `JSON.DEL` / `JSON.NUMINCRBY` / `JSON.TOGGLE` / `JSON.ARRAPPEND` / `JSON.STRAPPEND` / `JSON.CLEAR`，对普通字符串里的 JSON 则在本地执行）· 保存前 JSON 校验、格式化与压缩 · 本地回收站(24h)· 文件导入导出 · 批量操作(Tools 导出、前缀过滤、二进制 / JSON / CSV / `.redis` CLI 命令脚本)· 跨服务器复制 & 对比——单键或整个前缀：`DUMP`/`RESTORE` 直传批量复制，以及两库对比 |
-| 🔐 **安全 & 隐私** | 环境标签，Prod 上确认更严格 · 只读锁 · Prod 默认锁写、每次解锁 15 分钟 · ACL 编辑（安全日志、DRYRUN 权限测试、`ACL GENPASS` 生成密码、aclfile 保存/载入）· TLS/SSL & SSH · 分阶段连接诊断 · 断线自愈并跟随 Sentinel/Cluster 故障转移 · 凭据按机器加密 · 纯本地、无遥测 |
-| 🧭 **受限服务端** | 连接后自动探测服务端支持哪些命令：在代理（Twemproxy / Codis / Envoy）、云托管（ElastiCache / Azure / Tair）和 Redis 兼容服务端（Valkey / Dragonfly / KeyDB / Kvrocks / Garnet / KiviDB）上，依赖缺失命令的面板与按钮会灰显并*说明原因*（`CONFIG GET` 不支持、`SLOWLOG` 无权限）而不是报错 · 没有 `SCAN` 时键编辑器仍可按键名打开 · 完整命令矩阵在 工具 → 服务端能力 中查看 |
-| ⌨️ **效率** | 多连接工作区标签页 · ⌘K 面板 · ⌘P 最近打开的键 · ⌘⇧F 多数据库键搜索 · ⌘/ 快捷键速查 · 自定义快捷键（`keybindings.toml`）· ⌘+/− 缩放 · 单实例 + `redis://` 与 `zedis://` 深度链接 · redis-cli 带补全、按服务器的历史与 `Ctrl+R` 反向搜索 · AI 命令助手（终端内 `?`）· 多行 Batch 模式 · Lua 脚本库 · 可关闭的更新检查（下载带校验和验证，可含预发布 / nightly）· 时区与日期格式 · 本地数据备份（标签、收藏、脚本）· 可选系统托盘（macOS / Windows）· 应用自身请求可走 HTTP / SOCKS5 代理 · 滚动文件日志 · 导出诊断包（日志、崩溃报告、脱敏配置、连接状态打成一个 zip） |
+| 🔑 **Keys & 数据** | 键树顶栏 DB 切换器（显示各库键数，当 `CONFIG` 被禁用时提供 **其他数据库…** 弹窗输入 DB 索引）· 带 TTL chip 的命名空间树 · 超大字符串分块分页浏览（`GETRANGE` 字节窗口）· 分页加载的 Hash / List / Set / ZSet 编辑器（`HSCAN`/`SSCAN`/`ZSCAN`）· 多选批量删除与防雪崩批量随机抖动 TTL（`±10%` / `±20%` / `±30%` 与 `min..max` 区间如 `1h..2h`）· 类型原生操作（`LTRIM` / `LPOP` / `LMOVE` / `LMPOP` / `ZINCRBY` / `ZPOPMIN` / `ZMPOP` / `HINCRBY` / `INCRBY` / `APPEND` / `GETEX`）· ZSet 分数区间筛选（`ZRANGEBYSCORE`）· 标签 / 备注 / 收藏 · 重命名 · 字段级 TTL · 绝对到期时刻（`EXPIREAT`）· 键栏显示存储编码 / 空闲时间 · 版本历史 · 会话变更记录（集合类型带结构化 diff）· 值编辑器查找替换 · JSON 树视图与路径级操作（`JSON.SET` / `JSON.DEL` / `JSON.NUMINCRBY` / `JSON.TOGGLE` / `JSON.ARRAPPEND` / `JSON.STRAPPEND` / `JSON.CLEAR`，对普通字符串里的 JSON 则在本地执行）· 保存前 JSON 校验、格式化与压缩 · 本地回收站(24h)· 文件导入导出 · 批量操作(Tools 导出、前缀过滤、二进制 / JSON / CSV / `.redis` CLI 命令脚本)· 跨服务器复制 & 对比——单键或整个前缀：`DUMP`/`RESTORE` 直传批量复制，以及两库对比 |
+| 🔐 **安全 & 隐私** | 环境标签，Prod 上确认更严格 · 只读锁 · Prod 默认锁写、每次解锁 15 分钟 · `.danger()` 弹窗支持 `⌘↩ / Ctrl+↩` 确认（Prod 使用 `TypedConfirm`）· ACL 编辑（安全日志、DRYRUN 权限测试、`ACL GENPASS` 生成密码、aclfile 保存/载入）· TLS/SSL & SSH · 分阶段连接诊断 · 断线自愈并跟随 Sentinel/Cluster 故障转移 · 凭据按机器加密 · 纯本地、无遥测 |
+| 🧭 **受限服务端** | 连接后自动探测服务端支持哪些命令：在代理（Twemproxy / Codis / Envoy）、云托管（ElastiCache / Azure / Tair）和 Redis 兼容服务端（Valkey / Dragonfly / KeyDB / Kvrocks / Garnet / KiviDB）上，服务端不支持的面板会从 Tools 菜单中隐藏，当前用户无权限或只读受限的项与操作按钮会禁用并*说明原因*（`CONFIG GET` 不支持、`SLOWLOG` 无权限）而不是报错 · 没有 `SCAN` 时键编辑器仍可按键名打开 · 完整命令矩阵在 工具 → 服务端能力 中查看 |
+| ⌨️ **效率** | 空态快捷连接（Quick connect）+ 可选连接名 + 新建保存后立即连接 · 侧边栏活跃连接下方的面板快捷入口（`Keys`、`Terminal`、`Metrics`、`性能诊断`、`Memory analysis`、`Clients`、`All tools…`）· 多连接工作区标签页 · ⌘K 面板（含切库）· ⌘P 最近打开的键 · ⌘⇧F 多数据库键搜索 · ⌘/ 快捷键速查 · 自定义快捷键（`keybindings.toml`）· ⌘+/− 缩放 · 单实例 + `redis://` 与 `zedis://` 深度链接 · redis-cli 带补全、按服务器的历史与 `Ctrl+R` 反向搜索 · AI 命令助手（终端内 `?`）· 多行 Batch 模式 · Lua 脚本库 · 可关闭的更新检查（下载带校验和验证，可含预发布 / nightly）与桌面端升级后“更新说明”弹窗 · 时区与日期格式 · 本地数据备份（标签、收藏、脚本）· 可选系统托盘（macOS / Windows）· 应用自身请求可走 HTTP / SOCKS5 代理 · 滚动文件日志 · 导出诊断包（日志、崩溃报告、脱敏配置、连接状态打成一个 zip） |
 
 > 🔐 **连接凭据存放位置：** 密码与 SSH 私钥用每台机器**唯一的随机密钥**加密 —— macOS 存 **钥匙串(Keychain)**、Windows 存 **凭据管理器**、**Linux** 存配置目录下 `0600` 权限的密钥文件(不依赖 Secret Service / D-Bus，headless 也能用)。密钥不离开本机，所以直接把配置文件拷到别的机器是解不开的 —— 跨机迁移请用带口令的导出功能。
 
@@ -40,33 +40,35 @@ Zedis 会自动识别值的格式，并实时格式化显示。本页是详尽�
 ## 🧠 智能数据查看器
 
 ### 自动解压缩
-**LZ4、SNAPPY、GZIP、ZSTD 压缩的值自动解压，无需任何操作。**
+**自动解压 gzip、zlib、zstd、LZ4（block 与 frame）及 Snappy（framed 与 xerial）；并可通过 “View as” 手动解压 raw deflate、Brotli 与 raw Snappy。**
 
-压缩过的值会直接解压显示，你看到的是真实内容，而不是一团二进制。
+带有明确文件头/魔数的压缩格式（`gzip`、`zlib`、`zstd`、`LZ4` frame `04 22 4D 18` 与长度前缀 block、`Snappy` framed 与 `xerial` snappy-java `82 53 4E 41 50 50 59 00`）会在统一的解压体积上限内就地解包，直接呈现内层载荷。无魔数的格式（`raw deflate`、`Brotli`、`raw Snappy`）可在 **View as** 中手动选择，解压后同样进入内层自动解码管线。
 
 ### 丰富内容解码
-**JSON/RedisJSON、Protobuf、MessagePack、Unix 时间戳、媒体 & Hex。**
+**JSON/RedisJSON、Protobuf（schema 与无 schema 原始线格式）、MessagePack、float32/float64/float16/bfloat16 向量、Unix 时间戳、媒体 & Hex。**
 
-**JSON & RedisJSON** 支持美化、语法高亮，保存时只把改动的字段作为 `JSON.MERGE` 补丁发送（RFC 7396）——**JSONPath**（`$.user.email`、`$.items[?(@.price > 100)]`）对普通 string 键也适用，无需模块。**MessagePack** 零配置反序列化，**Protobuf** 在你注册 `.proto` schema 后解码（按服务器以精确 / 前缀 / 后缀 / 正则匹配键名）；10/13 位 **Unix 时间戳** 预览为本地 + UTC；**图片**（`PNG/JPG/WEBP/SVG/GIF`）与完全可编辑的 **Hex** 视图一应俱全。
+**JSON & RedisJSON** 支持美化、语法高亮，保存时只把改动的字段作为 `JSON.MERGE` 补丁发送（RFC 7396）——**JSONPath**（`$.user.email`、`$.items[?(@.price > 100)]`）对普通 string 键也适用，无需模块。**MessagePack** 零配置反序列化（并支持手动解码标量值）。**Protobuf** 在注册 `.proto` schema 后按服务器以精确 / 前缀 / 后缀 / 正则匹配键名解码；未匹配 `.proto` 时还提供尽力而为的无 schema **`protobuf (raw)`** 线格式解码（输出按字段号组织的对象如 `{"1": 42, "2": {"1": "abc"}}`；仅在非 UTF-8、长度大于 10 且严格遍历消耗 100% 字节时自动识别，否则可在 **View as** 手动选择）。**float32 LE / float64 LE / float16 LE / bfloat16 LE 向量** 视图（手动 **View as**）展示维度数、min / max / L2 范数与数值列表。10/13 位 **Unix 时间戳** 预览为本地 + UTC；**图片**（`PNG/JPG/WEBP/SVG/GIF`）与完全可编辑的 **Hex** 视图一应俱全。
 
 ### 自定义脚本查看器
-**通过外部 Shell 命令对任意值做自定义解码与可选回写编码。**
+**通过外部 Shell 命令对 String 值与集合元素详情做自定义解码，并支持 String 键的可选回写编码。**
 
-配置含占位符（`{KEY}`、`{VALUE}`、`{HEX}`、`{HEX_FILE}`、`{RAW_FILE}`）的命令模板，Zedis 用 `sh -c` / `cmd /c` 执行并将 stdout 作为格式化结果，按服务器精确 / 前缀 / 后缀 / 正则匹配键名。配置可选的**编码命令**（`encode_command`）即可在值编辑器中直接编辑解码后的文本并保存：保存时会将修改后的文本通过 `{RAW_FILE}` / `{VALUE}` 传入编码命令，并将标准输出的原始字节写回 Redis（若命令非零退出则弹出错误提示并取消写入）。**起步模板 chip** 可一键填入常见工具的可用命令（需该工具已在 `PATH` 中），并支持将脚本视图规则**导入 / 导出**为 JSON 以便团队共享。键名与值以环境变量传入，绝不拼接进命令行，因此恶意键名无法变成 shell 命令。占位符、示例与运行限制详见 [自定义解码器使用指南](./CUSTOM_DECODER_zh.md)。
+配置含占位符（`{KEY}`、`{VALUE}`、`{HEX}`、`{HEX_FILE}`、`{RAW_FILE}`）的命令模板，Zedis 用 `sh -c` / `cmd /c` 执行并将 stdout 作为格式化结果，按服务器精确 / 前缀 / 后缀 / 正则匹配键名。桌面端不仅支持 **String** 键，也会在 Hash / List / Set / ZSet **元素详情面板** 中运行匹配的脚本查看器（仅在检查单个元素时触发，不在表格每个单元格批量启动子进程；Web 版不提供外部脚本执行）。为 String 键配置可选的**编码命令**（`encode_command`）即可在值编辑器中直接编辑解码后的文本并保存：保存时会将修改后的文本通过 `{RAW_FILE}` / `{VALUE}` 传入编码命令，并将标准输出的原始字节写回 Redis（若命令非零退出则弹出错误提示并取消写入）。**起步模板 chip** 可一键填入常见工具的可用命令（需该工具已在 `PATH` 中），并支持将脚本视图规则**导入 / 导出**为 JSON 以便团队共享。键名与值以环境变量传入，绝不拼接进命令行，因此恶意键名无法变成 shell 命令。占位符、示例与运行限制详见 [自定义解码器使用指南](./CUSTOM_DECODER_zh.md)。
 
-### 解码管线
-**顺序明确且可预期——你配置的查看器永远优先。**
+### 解码管线与手动 “View as” 选择器
+**顺序明确且可预期——自动识别跳过时，还可通过按会话生效的 “View as” 手动指定解码器。**
 
-每个字符串值都会经过同一条管线，按受限深度先剥离最多两层外层包装（`Base64` ⇄ `GZIP` / `ZSTD` / `Snappy` / `LZ4`），并保持优先级从高到低：
+每个字符串值都会经过同一条管线，按受限深度先剥离最多两层外层包装（`Base64` ⇄ `gzip` / `zlib` / `zstd` / `Snappy` / `LZ4`），并保持优先级从高到低：
 
 1. **Protobuf 查看器**——匹配该键的已注册 `.proto` schema（同时支持原始字节与压缩/Base64 包装后的 Protobuf）
-2. **自定义脚本查看器**——匹配该键的已配置脚本
-3. **原生格式检测**——MessagePack · **CBOR**（严格按 RFC 8949 解析并标注格式链路如 `gzip → messagepack`、`zstd → cbor`）· GZIP · ZSTD · Snappy · Unix 时间戳 · 图片(`PNG/JPG/WEBP/SVG/GIF`)· **Java 序列化**(`AC ED 00 05`,`HashMap` / `ArrayList` / 装箱类型直接读成普通 JSON)· **Python pickle**(协议 2 及以上)· **BSON**(ObjectId、日期、二进制按扩展 JSON 写法)
-4. **LZ4**(带长度前缀)——针对非 UTF-8 数据
+2. **自定义脚本查看器**——匹配该键的已配置脚本（桌面端）
+3. **原生格式检测**——MessagePack · **CBOR**（严格按 RFC 8949 解析并标注格式链路如 `gzip → messagepack`、`zstd → cbor`）· gzip · zlib · zstd · Snappy（framed 与 xerial）· LZ4（frame `04 22 4D 18` 与长度前缀）· Unix 时间戳 · 图片(`PNG/JPG/WEBP/SVG/GIF`)· **Java 序列化**(`AC ED 00 05`,`HashMap` / `ArrayList` / 装箱类型直接读成普通 JSON)· **Python pickle**(协议 2 及以上自动；协议 0–1 可经 **View as** 手动选择)· **BSON**(ObjectId、日期、二进制按扩展 JSON 写法)
+4. **Protobuf 原始线格式**（`protobuf (raw)`）——在未命中 `.proto` 绑定且非 UTF-8、长度 > 10 字节并 100% 消耗字节时的严格线格式解析
 5. **文本编码**——对不是 JSON 的 UTF-8 值依次尝试 **JWT**(头部、载荷,`exp` / `iat` / `nbf` 显示为日期;签名只展示不校验)· **PHP `serialize()`** · **URL / 表单编码**(表单键值对显示为对象)· **Base64**(仅当解出来是可读文本、JSON 或第 3 步/剥离后的格式时才算;解出噪声的 token 仍按文本显示)
 6. **文本 / 美化 JSON** 兜底
 
-每个解码器同时也是检测器：必须完整读完整个值并恰好在格式规定的位置结束，所以只是长得像的字符串（落在 Base64 字母表里的十六进制摘要、`i:1;` 或仅前缀匹配 CBOR 的随机字节）不会被误判。所有解码视图（包括多层包装剥离与 CBOR 展示）始终遵循只读原则，改字节请用 hex 视图。查看器匹配但解码失败时会回退到原生处理，坏脚本不会让值显示空白。手动切换：**hex** 视图始终展示原始字节，内容不可读的小字符串还提供 **bitmap** 视图开关。
+每个解码器同时也是检测器：必须完整读完整个值并恰好在格式规定的位置结束，所以只是长得像的字符串（落在 Base64 字母表里的十六进制摘要、`i:1;` 或仅前缀匹配 CBOR 的随机字节）不会被误判。所有解码视图（包括多层包装剥离与 CBOR 展示）始终遵循只读原则，改字节请用 hex 视图。查看器匹配但解码失败时会回退到原生处理，坏脚本不会让值显示空白。
+
+**手动切换（`Auto | Plain | Hex` + “View as”）：** 值编辑栏的 `Auto | Plain | Hex` 旁（以及集合元素详情面板内）新增按当前键会话生效的 **View as** 下拉选择器，可对原始字节强制指定解码器（含 `Auto` 共 29 项，即 `Auto` 加 28 种格式：`JSON`、`XML`、`YAML`、`MessagePack` 含标量、`CBOR`、`BSON`、`Java`、`Pickle` 0–5、`PHP`、`Protobuf (raw)`、`JWT`、`URL`、`Base64`、`gzip`、`zlib`、`raw deflate`、`Brotli`、`zstd`、`Snappy` framed/raw/xerial、`LZ4` block/frame、`float32 LE` / `float64 LE` / `float16 LE` / `bfloat16 LE` 向量、`Unix 时间戳`）。选择压缩格式会在大小上限内解压后再运行内层自动解码管线；手动解码失败时会在界面内联展示原因并保持 hex 视图可见。内容不可读的小字符串还提供 **bitmap** 视图开关。
 
 ---
 
@@ -75,7 +77,7 @@ Zedis 会自动识别值的格式，并实时格式化显示。本页是详尽�
 ### 集合编辑器
 **Hash、List、Set、Sorted Set 以可分页、可编辑的表格打开——绝不用一条 `HGETALL` 把服务端拖死。**
 
-所有集合都增量加载（`HSCAN` / `SSCAN` / `ZSCAN`，List 用 `LRANGE` 窗口），配无限滚动与"已加载 / 总数"计数，因此百万字段的 hash 和十个字段的一样秒开。关键字过滤用于收窄表格——hash / set / sorted set 走扫描的 `MATCH`、在服务端完成，list 则在已加载的窗口上本地过滤。行可在右侧可调宽的面板中就地增删改，Hash 在服务端支持时带**字段级 TTL** 列，List 可选 `RPUSH` / `LPUSH`。Sorted Set 按分数顺序读取（`ZRANGE` / `ZREVRANGE`），工具栏可切换升序 / 降序。**批量添加**支持粘贴 TSV/CSV（每行一条），可见表格可导出 CSV/JSON。元素**与字符串值同样解码**——MessagePack、gzip、JWT 都认，图片只给出名字而不绘制——因此一张塞满二进制的表也能读成文本；而写入与删除送回的始终是**存储的原始字节**，既非文本又不属于已知格式的元素以 hex 编辑。JSON 元素的表单上方有和字符串编辑器一样的 **Text / Tree** 切换——树上的操作改写表单文本，由 Save 写回；MessagePack 或 gzip 解出 JSON 的元素也有同一棵树，但只读。行可**多选**批量删除，工具栏直接调用该类型自己的操作（`LTRIM` / `LPOP` / `ZINCRBY` / `ZPOPMIN` / `HINCRBY`），省去读出、修改、写回的往返。Sorted Set 在排序之外还支持**分数区间过滤**（`ZRANGEBYSCORE`）。
+所有集合都增量加载（`HSCAN` / `SSCAN` / `ZSCAN`，List 用 `LRANGE` 窗口），配无限滚动与"已加载 / 总数"计数，因此百万字段的 hash 和十个字段的一样秒开。关键字过滤用于收窄表格——hash / set / sorted set 走扫描的 `MATCH`、在服务端完成，list 则在已加载的窗口上本地过滤。行可在右侧可调宽的面板中就地增删改，Hash 在服务端支持时带**字段级 TTL** 列，List 可选 `RPUSH` / `LPUSH`。Sorted Set 按分数顺序读取（`ZRANGE` / `ZREVRANGE`），工具栏可切换升序 / 降序。**批量添加**支持粘贴 TSV/CSV（每行一条），可见表格可导出 CSV/JSON。元素**与字符串值同样解码**——并在元素详情面板中提供 **View as** 手动选择与（桌面端）**自定义脚本查看器**（仅在检查单个元素时运行，不在列表单元格中批量派生子进程）——因此一张塞满二进制的表也能读成文本；而写入与删除送回的始终是**存储的原始字节**，既非文本又不属于已知格式的元素以 hex 编辑。JSON 元素的表单上方有和字符串编辑器一样的 **Text / Tree** 切换——树上的操作改写表单文本，由 Save 写回；MessagePack 或 gzip 解出 JSON 的元素也有同一棵树，但只读。行可**多选**批量删除，工具栏直接调用该类型自己的操作（`LTRIM` / `LPOP` / `ZINCRBY` / `ZPOPMIN` / `HINCRBY`），省去读出、修改、写回的往返。Sorted Set 在排序之外还支持**分数区间过滤**（`ZRANGEBYSCORE`）。
 
 ### 专项类型查看器
 **原始字节看不出含义的值，都用专用的交互式查看器打开。**
@@ -196,7 +198,7 @@ Redis 无法索引值，所以这种 `O(keyspace)` 的搜索加了几道限制�
 ### 连接安全
 **环境标签 + 在生产环境上更严格的确认对话框。**
 
-为每台服务器选择预设环境 —— **Dev / UAT / Prod** —— 以颜色 chip 显示在侧栏与状态栏；标题栏同时显示当前 **db**，高风险连接上还有一个不显眼的 **Prod** 徽章。状态栏 **DB 下拉** 会列出各库及其 **key 数量**（来自 `INFO keyspace`），便于一眼选到非空库；每台服务器还可**固定打开的数据库**（留空则沿用上次使用的库）。并可把任意连接锁为**只读** —— 既可写进该服务器的配置，也可在状态栏只对当前会话生效。**Prod** 服务器的写入默认**锁定**（任何服务器都可在“安全”标签页的“写入”里选择）：点状态栏的锁并输入服务器名，可解锁 **15 分钟**，期间显示剩余时间，到点自动重新锁上——Web 版里由它的服务端（bridge）强制执行同一时限，直接调接口的脚本也绕不过去。浏览器里发往已锁定或 **Prod** 服务器的 Lua 脚本或函数调用（`EVAL` / `EVALSHA` / `FCALL`，`_RO` 形式除外）每次都要确认，解锁期间也一样，**Prod** 上还要输入服务器名——因为脚本会写入什么，从命令本身看不出来。破坏性操作（`FLUSHALL` / `FLUSHDB`、`CONFIG SET` / `REWRITE` / `RESETSTAT`、`SHUTDOWN`、`DEBUG`、`SCRIPT FLUSH`、`FUNCTION FLUSH` / `DELETE`、`SWAPDB`、`KEYS *`、一次删 50 个以上 key 的 `DEL`、key/服务器删除、`XGROUP DESTROY`、cluster 操作…）执行前拦截，对 **Prod** 服务器使用更严肃的确认文案。每台服务器还有一个 **Confirm Writes** 开关，把确认范围扩大到终端里输入的*所有*写命令 —— 用在"任何改动都不该是手滑"的连接上。
+为每台服务器选择预设环境 —— **Dev / UAT / Prod** —— 以颜色 chip 显示在侧栏与状态栏；标题栏同时显示当前 **db**，高风险连接上还有一个不显眼的 **Prod** 徽章。**DB 切换器**直接位于**键树顶栏最左侧**（与状态栏 DB 下拉及 `⌘K` 的 `Switch to database N` / `Switch database…` 共用同一状态），列出各库及其 **key 数量**（来自 `INFO keyspace`）；当服务端禁用 `CONFIG GET databases` 导致库数量未知时，仍会显示已发现的数据库并提供 **“其他数据库…”** 入口手动输入库号。每台服务器可在 **General（常规）** 页签端口之后固定**默认数据库**（留空则沿用上次使用的库）；连接**名称**为可选项（留空默认取 `host:port`、socket 路径或集群首个种子地址），新增连接保存后会自动打开。并可把任意连接锁为**只读** —— 既可写进该服务器的配置，也可在状态栏只对当前会话生效。**Prod** 服务器的写入默认**锁定**（任何服务器都可在“安全”标签页的“写入”里选择）：点状态栏的锁并输入服务器名，可解锁 **15 分钟**，期间显示剩余时间，到点自动重新锁上——Web 版里由它的服务端（bridge）强制执行同一时限，直接调接口的脚本也绕不过去。浏览器里发往已锁定或 **Prod** 服务器的 Lua 脚本或函数调用（`EVAL` / `EVALSHA` / `FCALL`，`_RO` 形式除外）每次都要确认，解锁期间也一样，**Prod** 上还要输入服务器名——因为脚本会写入什么，从命令本身看不出来。破坏性操作（`FLUSHALL` / `FLUSHDB`、`CONFIG SET` / `REWRITE` / `RESETSTAT`、`SHUTDOWN`、`DEBUG`、`SCRIPT FLUSH`、`FUNCTION FLUSH` / `DELETE`、`SWAPDB`、`KEYS *`、一次删 50 个以上 key 的 `DEL`、key/服务器删除、`XGROUP DESTROY`、cluster 操作…）执行前拦截（`.danger()` 弹窗默认焦点停在取消，可用 **`⌘↩` / `Ctrl+↩`** 确认；**Prod** 服务器则升级为 `TypedConfirm` 输入服务器名确认）。每台服务器还有一个 **Confirm Writes** 开关，把确认范围扩大到终端里输入的*所有*写命令 —— 用在"任何改动都不该是手滑"的连接上。
 
 ### ACL 用户管理（Redis 6+）
 **覆盖完整 ACL 生命周期的 GUI。**
@@ -273,10 +275,10 @@ Valkey 从 Redis 7.2.4 分叉，版本号走自己的节奏，所以为 Redis �
 
 浮层式搜索面板，范围三选一：所有已打开标签页的连接、某个服务器分组、或逐个勾选的服务器集合（支持全选；范围与每服务器扫描上限都会记住）。开销很小的精确查找先执行，结果立即显示；完全无精确命中时自动执行带上限的 `SCAN`，有精确命中时扫描则收在按钮后面——快的结果永远不会被慢的拖住。点击命中直接跳到对应服务器、db 和 key。
 
-### 命令面板与快捷键
-**⌘K 模糊导航、⌘P 最近打开的键，以及 ⌘/ 快捷键速查。**
+### 侧边栏快捷入口、命令面板与快捷键
+**活跃连接侧边栏快捷入口、⌘K 模糊导航、⌘P 最近打开的键，以及 ⌘/ 快捷键速查。**
 
-**⌘K** 模糊搜索服务器、各面板与当前连接已加载的键（方向键移动、Enter 执行、Esc 关闭）。**⌘P** 是当前连接"最近打开的键"的快速打开面板 —— 用法和 Zed / VS Code 里的一样，在工具页里同样可用。**⌘/** 打开只读的分组浮层，按平台符号列出所有快捷键：⌘N 新建键、⌘S 保存、⌘R 重载键树、⌘⇧R 重载当前值、⌘T 设置 TTL、⌘⌫ 删除、⌘E 重命名、⌘F 过滤、⌘J 终端、⌘1–8 切换工作区标签页、Esc 返回。**⌘+ / ⌘− / ⌘0** 缩放整个界面（与设置里的字号是同一个值）。所有快捷键都可以**自定义**：设置 → *键盘快捷键* 会打开配置目录下的 `keybindings.toml`，每个动作一行 `id = "按键"`，重启后速查浮层显示的就是你的按键。
+在侧边栏**当前活跃连接**下方，Zedis 直接列出常用面板入口——**Keys**、**Terminal**、**Metrics**、**性能诊断**、**Memory analysis**、**Clients** 以及 **全部工具…**（打开 Tools 菜单并沿用完全相同的服务端能力过滤规则）；侧边栏折叠为 52 px 窄轨时以紧凑图标按钮和 Tooltip 呈现。**⌘K** 模糊搜索服务器、各面板、数据库（`Switch to database N` / `Switch database…`）与当前连接已加载的键（方向键移动、Enter 执行、Esc 关闭）。**⌘P** 是当前连接"最近打开的键"的快速打开面板 —— 用法和 Zed / VS Code 里的一样，在工具页里同样可用。**⌘/** 打开只读的分组浮层，按平台符号列出所有快捷键：⌘N 新建键、⌘S 保存、⌘R 重载键树、⌘⇧R 重载当前值、⌘T 设置 TTL、⌘⌫ 删除、⌘E 重命名、⌘F 过滤、⌘J 终端、⌘1–8 切换工作区标签页、Esc 返回。**⌘+ / ⌘− / ⌘0** 缩放整个界面（与设置里的字号是同一个值）。所有快捷键都可以**自定义**：设置 → *键盘快捷键* 会打开配置目录下的 `keybindings.toml`，每个动作一行 `id = "按键"`，重启后速查浮层显示的就是你的按键。
 
 ### 内置 redis-cli 终端
 **带补全的 redis-cli 终端、文本 / 表格 / JSON 三种回复视图、多行 Batch 模式 + AI 命令助手。**
@@ -289,9 +291,9 @@ Valkey 从 Redis 7.2.4 分叉，版本号走自己的节奏，所以为 Redis �
 本地保存的具名 Lua 脚本库（源码 + 预先算好的 SHA1），带起步模板，一键 **EVALSHA 优先** 执行（Redis 7.0+ 可切换 `EVALSHA_RO`，服务器会拒绝脚本内的写命令），预填 `KEYS` / `ARGS` 默认值便于一键重跑，并记录累计命中 / 未命中次数，以发现总被清出 Redis 缓存的脚本——外加缓存控制（**预热** = 仅 `SCRIPT LOAD` 不执行，及带确认保护的 `SCRIPT FLUSH`）与脚本库导入导出。（与 **Functions** 不同——后者管理服务端 `FUNCTION` library。）**终止脚本**按钮发送 `SCRIPT KILL`（Functions 面板对应有**终止函数**，发 `FUNCTION KILL`），走一条 `BUSY` 状态的服务器仍会应答的新连接——平时用的那条连接此时已被脚本卡住；状态栏在链路因 `BUSY` 断开时也提供同一个按钮。每个数据节点都会收到命令（集群里任何一个 master 都可能是忙的那个）；已经写入过数据的脚本只会提示无法终止，不会替你执行 SHUTDOWN。
 
 ### 首次启动与引导
-**首次运行有欢迎卡片，需要先交代背景的面板上有只出现一次的提示。**
+**单层空状态引导配合快捷连接，外加仅在需要交代背景的面板上出现一次的提示。**
 
-首次启动会显示三步走的欢迎卡片——添加服务器、浏览自动解码的值、打开命令面板。有学习成本的面板（拓扑、内存分析器）会展示一次性横幅，说明它采样了什么、结果该怎么读。每条提示只出现一次，之后不再打扰。
+空配置首次打开时，界面只保留单一引导层——空状态主页中的**快捷连接（Quick connect）**输入框（`127.0.0.1:6379 or redis://…`，回车立即保存并连接）、**添加连接**、**导入连接**（提示支持 Another Redis Desktop Manager、Tiny RDM、Redis Insight 与 `redis://` URI）以及三步简介——不再同时弹出模态欢迎框或更新提示条。首次连上服务器后，响应式的快捷键引导卡片会提示可通过侧边栏入口、工具菜单或 `⌘K` 打开所有面板。有学习成本的面板（拓扑、内存分析器）仍会展示一次性横幅，说明它采样了什么、结果该怎么读。每条提示只出现一次，之后不再打扰。
 
 ### 诊断与恢复
 **一键导出诊断包、崩溃报告，以及本地文件损坏时的修复入口。**
@@ -303,7 +305,7 @@ Valkey 从 Redis 7.2.4 分叉，版本号走自己的节奏，所以为 Redis �
 
 Zedis 启动时会检查 GitHub 上是否有新版本 —— 最多每两天一次，可按版本跳过，也可在设置里彻底关掉（标题栏另有手动的**检查更新**）。GitHub 的发布 CDN 在中国大陆很慢甚至不可达，因此检查、清单、更新说明与下载都会回落到 **[Gitee 镜像](https://gitee.com/vicanso/zedis)** —— 它从同一个 release 逐个文件复制而来。发现新版本时标题栏出现更新 chip。点击它会重新获取一次发布信息（期间 chip 转圈），随后在它下方弹出说明：自当前版本以来的变更，以及**忽略此版本**和**更新并重启**。无论文件是从哪边下载的，都会先用发布清单里的 **SHA-256** 校验安装包。**macOS 上随后原地完成安装**：静默挂载 DMG、校验 bundle 标识、把新版覆盖到旧版位置（旧包移入临时目录暂存，绝不在进程运行期间删除），然后 Zedis **自动重启进新版本**；任何阻碍原地安装的情况都会回落到经典的拖拽安装窗口，Zedis 随即退出以便安装完成。Windows 交给 MSI 安装程序，出于同样原因也会退出；Linux 交给桌面环境的默认程序打开，Zedis 继续运行。进度显示在弹出说明里（取代按钮）和 chip 的百分比上。
 
-设置里的**包含预发布版本**开关会把预发布版和滚动构建的 **nightly** 也纳入检查（nightly 构建默认开启，并按构建时间比较，新的 nightly 一发布就会提示）。
+设置里的**包含预发布版本**开关会把预发布版和滚动构建的 **nightly** 也纳入检查（nightly 构建默认开启，并按构建时间比较，新的 nightly 一发布就会提示）。桌面端版本升级后首次启动时（全新安装或空状态引导可见时不打扰），会显示一条非模态通知（`Updated to vX.Y — see what's new`），点击后在弹窗中展示对应版本的更新日志。
 
 macOS 与 Windows 上还有可选的**系统托盘**图标，显示当前连接及其内存与 OPS，并可快速连接到任一已配置的服务器。应用自身的出站请求（更新检查与 AI）默认跟随系统代理，也支持在设置里显式指定 **HTTP / SOCKS5 代理** —— 或填 `none` 强制直连。
 

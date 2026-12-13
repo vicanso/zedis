@@ -536,6 +536,7 @@ impl ZedisTopology {
                 .danger()
                 .ok_text(i18n_topology(cx, "force_failover_button"))
                 .cancel_text(i18n_common(cx, "cancel"))
+                .ok_shortcut(humanize_keystroke("secondary-enter"))
         } else {
             dialog.button_props(dialog_button_props(cx).ok_text(i18n_common(cx, "confirm")))
         };
@@ -606,6 +607,7 @@ impl ZedisTopology {
             .danger()
             .ok_text(i18n_topology(cx, "forget_button"))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, window, cx| {
                 let id = node_id.clone();
                 server_state.update(cx, |state, cx| state.cluster_forget(id, cx));

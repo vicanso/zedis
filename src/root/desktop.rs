@@ -37,6 +37,8 @@ pub(crate) struct DesktopOnly {
     /// The crash report the previous run left behind, if it ended in a panic.
     /// Consumed in `render` (which has the `Window` needed for the dialog).
     pub(crate) pending_crash: Option<CrashReport>,
+    /// Post-update version queued for a one-shot non-modal "What's new" toast.
+    pub(crate) pending_whats_new: Option<String>,
     /// Counts down from the moment the main window stops being the active
     /// one; when it runs out the app is unattended (`pacing::unattended`) and
     /// its heartbeats relax. Dropped — cancelled — when the window comes back.
@@ -55,6 +57,7 @@ impl DesktopOnly {
             download_task: None,
             save_task: None,
             pending_crash: None,
+            pending_whats_new: None,
             idle_task: None,
             _activation: activation,
         }
@@ -96,11 +99,15 @@ impl Zedis {
     }
 
     /// Open whatever the desktop queued for the first frame that has a
-    /// `Window`: the crash report the previous run left behind.
+    /// `Window`: the crash report the previous run left behind and any
+    /// post-update "What's new" notification.
     pub(super) fn open_desktop_prompts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(report) = self.desktop.pending_crash.take() {
-            // Deferred for the same focus reason as the welcome card.
+            // Deferred so focus lands cleanly once startup views finish mounting.
             window.defer(cx, move |window, cx| open_crash_dialog(&report, window, cx));
+        }
+        if let Some(version) = self.desktop.pending_whats_new.take() {
+            window.push_notification(whats_new_notification(&version, cx), cx);
         }
     }
 
@@ -185,9 +192,11 @@ impl Zedis {
                             store.update(cx, |state, cx| state.set_available_update(Some(info), cx));
                             if then_prompt {
                                 open_prompt = true;
-                            } else {
+                            } else if manual || !get_servers().map(|servers| servers.is_empty()).unwrap_or(false) {
                                 // ...and fire a one-time toast so the user notices
-                                // it, spelling out that updating is manual.
+                                // it, spelling out that updating is manual. Suppress
+                                // on silent startup checks when no servers exist yet
+                                // (the title-bar chip still lights up).
                                 this.pending_notification = Some(Notification::info(format!(
                                     "{}: v{version}\n{}",
                                     i18n_update(cx, "found"),

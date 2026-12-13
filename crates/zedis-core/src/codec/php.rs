@@ -29,13 +29,26 @@ pub fn decode(bytes: &[u8]) -> Option<Value> {
     if !matches!(bytes.first(), Some(b'a' | b'O' | b'C' | b's')) {
         return None;
     }
+    decode_result(bytes).ok()
+}
+
+/// Decodes any PHP serialized value (containers or scalars), requiring 100% consumption.
+pub fn decode_result(bytes: &[u8]) -> Result<Value, String> {
+    if bytes.is_empty() {
+        return Err("empty input".to_string());
+    }
     let mut parser = Parser {
         bytes,
         pos: 0,
         depth: 0,
     };
-    let value = parser.value().ok()?;
-    (parser.pos == bytes.len()).then_some(value)
+    let value = parser
+        .value()
+        .map_err(|()| format!("invalid PHP serialization near byte {}", parser.pos))?;
+    if parser.pos != bytes.len() {
+        return Err(format!("trailing bytes at offset {}", parser.pos));
+    }
+    Ok(value)
 }
 
 struct Parser<'a> {

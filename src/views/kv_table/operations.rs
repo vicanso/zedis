@@ -201,6 +201,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
             .danger()
             .ok_text(i18n_common(cx, "delete"))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, window, cx| {
                 fetcher.remove_many(&rows, cx);
                 table_state.update(cx, |state, _| state.delegate_mut().clear_selection());
@@ -293,6 +294,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
             .danger()
             .ok_text(i18n_common(cx, "delete"))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, window, cx| {
                 fetcher.remove(row_ix, cx);
                 entity.update(cx, |this, _cx| {

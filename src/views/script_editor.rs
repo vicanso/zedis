@@ -15,7 +15,7 @@
 use crate::connection::get_servers;
 use crate::db::{MatchMode, ScriptConfig, ScriptManager};
 use crate::error::Error;
-use crate::helpers::{get_mono_font_family, opens_files, saves_files};
+use crate::helpers::{get_mono_font_family, humanize_keystroke, opens_files, saves_files};
 use crate::states::ZedisGlobalStore;
 use crate::states::i18n_script_editor;
 use crate::states::{GlobalEvent, NotificationAction, ZedisServerState, content_area_width, i18n_common};
@@ -536,6 +536,7 @@ impl ZedisScriptEditor {
             .danger()
             .ok_text(i18n_common(cx, "delete"))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, _window, cx| {
                 let id = id.clone();
                 let view_handle = view_handle.clone();

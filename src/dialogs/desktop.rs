@@ -22,16 +22,36 @@
 
 use crate::connection::{HostKeyPrompt, set_host_key_approver};
 use crate::helpers::channel;
-use crate::helpers::{CrashReport, get_mono_font_family, logs_dir};
-use crate::states::{ZedisGlobalStore, i18n_crash, i18n_servers};
-use gpui::{App, SharedString, Window, div, prelude::*};
+use crate::helpers::{CrashReport, card_background, get_mono_font_family, logs_dir};
+use crate::states::{ZedisGlobalStore, i18n_common, i18n_crash, i18n_servers, i18n_update};
+use gpui::{App, Pixels, SharedString, Window, div, prelude::*, px, rems};
+use gpui_kit::TestSupportExt;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme, v_flex};
+use gpui_kit::component::{
+    ActiveTheme, Sizable,
+    button::Button,
+    notification::Notification,
+    scroll::ScrollableElement,
+    text::{TextView, TextViewStyle},
+    v_flex,
+};
 use rust_i18n::t;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::error;
 use zedis_ui::ZedisDialog;
+
+const CHANGELOG_MD: &str = include_str!("../../CHANGELOG.md");
+
+#[cfg(test)]
+pub(crate) const WHATS_NEW_NOTIFICATION_ACTION_ID: &str = "whats-new-notification-action";
+#[cfg(not(test))]
+const WHATS_NEW_NOTIFICATION_ACTION_ID: &str = "whats-new-notification-action";
+
+#[cfg(test)]
+pub(crate) const WHATS_NEW_DIALOG_NOTES_ID: &str = "whats-new-dialog-notes";
+#[cfg(not(test))]
+const WHATS_NEW_DIALOG_NOTES_ID: &str = "whats-new-dialog-notes";
 
 /// "Zedis closed unexpectedly last time": the panic message and where the full
 /// report (with backtrace) was written, plus a one-click way to the folder so it
@@ -150,4 +170,172 @@ pub(crate) fn open_host_key_dialog(
             let _ = answer.try_send(false);
         })
         .open(window, cx);
+}
+
+/// Decides whether startup should show the post-update "What's new" toast:
+/// only when a previous launch already recorded a different version AND the
+/// user has servers configured (never on a fresh install or empty config).
+pub(crate) fn evaluate_whats_new_on_launch(
+    last_seen: Option<&str>,
+    current: &str,
+    has_servers: bool,
+) -> Option<String> {
+    let prev = last_seen.map(str::trim).filter(|s| !s.is_empty())?;
+    let cur = current.trim();
+    if cur.is_empty() || prev == cur || !has_servers {
+        return None;
+    }
+    Some(cur.to_string())
+}
+
+/// Extracts the release-notes body for `version` (e.g. `"0.19.0"`) from
+/// `CHANGELOG.md`, stopping at the next `## ` section heading.
+pub(crate) fn changelog_section(changelog: &str, version: &str) -> Option<String> {
+    let target = version.trim().trim_start_matches('v');
+    if target.is_empty() {
+        return None;
+    }
+    let mut collecting = false;
+    let mut lines = Vec::new();
+    for line in changelog.lines() {
+        if let Some(rest) = line.strip_prefix("## ") {
+            if collecting {
+                break;
+            }
+            let token = rest.trim_start();
+            let heading_ver = if let Some(inner) = token.strip_prefix('[') {
+                inner.split(']').next().unwrap_or("")
+            } else {
+                token
+                    .split(|c: char| c.is_whitespace() || c == '(')
+                    .next()
+                    .unwrap_or("")
+            };
+            if heading_ver.trim().trim_start_matches('v') == target {
+                collecting = true;
+            }
+            continue;
+        }
+        if collecting {
+            lines.push(line);
+        }
+    }
+    let body = lines.join("\n");
+    let trimmed = body.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn whats_new_notes_style() -> TextViewStyle {
+    TextViewStyle::default()
+        .paragraph_gap(rems(0.45))
+        .heading_font_size(|level, base: Pixels| match level {
+            1 => base * 1.2,
+            2 => base * 1.12,
+            3 => base * 1.04,
+            _ => base,
+        })
+}
+
+pub(crate) fn open_whats_new_dialog(version: &str, window: &mut Window, cx: &mut App) {
+    let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+    let title: SharedString = t!("update.whats_new_title", version = version, locale = &locale)
+        .to_string()
+        .into();
+    let body = changelog_section(CHANGELOG_MD, version)
+        .unwrap_or_else(|| t!("update.whats_new_empty", version = version, locale = &locale).to_string());
+    let border = cx.theme().border;
+    let radius = cx.theme().radius;
+    let bg = card_background(cx);
+    let long = body.lines().count() > 16 || body.chars().count() > 900;
+    ZedisDialog::new(title)
+        .icon(IconName::Info)
+        .w(px(580.))
+        .child(move || {
+            let markdown = TextView::markdown("whats-new-markdown", body.clone()).style(whats_new_notes_style());
+            let card = div()
+                .id(WHATS_NEW_DIALOG_NOTES_ID)
+                .test_support()
+                .w_full()
+                .rounded(radius)
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .overflow_hidden();
+            if long {
+                card.child(div().w_full().h(rems(22.)).p_3().child(markdown).overflow_y_scrollbar())
+                    .into_any_element()
+            } else {
+                card.p_3().child(markdown).into_any_element()
+            }
+        })
+        .ok_text(i18n_common(cx, "close"))
+        .open(window, cx);
+}
+
+/// Non-modal post-update toast offering a one-click jump to this version's
+/// changelog notes.
+pub(crate) fn whats_new_notification(version: &str, cx: &App) -> Notification {
+    let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+    let notice = t!("update.whats_new_notice", version = version, locale = &locale).to_string();
+    let action_label = i18n_update(cx, "whats_new_action");
+    let version = version.to_string();
+    struct WhatsNewNotification;
+    Notification::info(notice)
+        .id::<WhatsNewNotification>()
+        .action(move |_notification, _window, cx| {
+            let version = version.clone();
+            Button::new(WHATS_NEW_NOTIFICATION_ACTION_ID)
+                .outline()
+                .xsmall()
+                .label(action_label.clone())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.dismiss(window, cx);
+                    let version = version.clone();
+                    window.defer(cx, move |window, cx| open_whats_new_dialog(&version, window, cx));
+                }))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CHANGELOG_MD, changelog_section, evaluate_whats_new_on_launch};
+
+    #[test]
+    fn changelog_section_extracts_matching_release_and_stops_at_next() {
+        let sample = "\
+# Changelog
+
+## [0.20.0](https://example.com) - 2026-12-20
+
+### Features
+- New thing
+
+## [0.19.0](https://example.com) - 2026-12-12
+
+### Bug Fixes
+- Fixed thing
+";
+        assert_eq!(
+            changelog_section(sample, "0.20.0").as_deref(),
+            Some("### Features\n- New thing")
+        );
+        assert_eq!(
+            changelog_section(sample, "v0.19.0").as_deref(),
+            Some("### Bug Fixes\n- Fixed thing")
+        );
+        assert_eq!(changelog_section(sample, "0.18.0"), None);
+        assert!(changelog_section(CHANGELOG_MD, "0.19.0").is_some());
+    }
+
+    #[test]
+    fn whats_new_only_fires_after_prior_version_with_configured_servers() {
+        assert_eq!(evaluate_whats_new_on_launch(None, "0.19.0", false), None);
+        assert_eq!(evaluate_whats_new_on_launch(None, "0.19.0", true), None);
+        assert_eq!(evaluate_whats_new_on_launch(Some("0.19.0"), "0.19.0", true), None);
+        assert_eq!(evaluate_whats_new_on_launch(Some("0.18.0"), "0.19.0", false), None);
+        assert_eq!(
+            evaluate_whats_new_on_launch(Some("0.18.0"), "0.19.0", true).as_deref(),
+            Some("0.19.0")
+        );
+    }
 }

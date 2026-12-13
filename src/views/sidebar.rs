@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod menu;
+mod tools;
 
 pub(crate) use menu::open_new_group_dialog;
 
@@ -25,12 +26,12 @@ use crate::{
         sidebar_accent_color, unique_monograms,
     },
     states::{
-        ConnectionHealth, GlobalEvent, Route, ZedisGlobalStore, i18n_servers, i18n_sidebar, i18n_status_bar,
-        update_app_state_and_save,
+        ConnectionHealth, GlobalEvent, Route, ServerEvent, ZedisGlobalStore, ZedisServerState, i18n_servers,
+        i18n_sidebar, i18n_status_bar, update_app_state_and_save,
     },
 };
 use gpui::{
-    AnyElement, App, ClickEvent, Context, ElementId, FontWeight, Hsla, Image, ImageFormat, Modifiers, Pixels,
+    AnyElement, App, ClickEvent, Context, ElementId, Entity, FontWeight, Hsla, Image, ImageFormat, Modifiers, Pixels,
     SharedString, Subscription, Window, div, img, prelude::*, relative, rems,
 };
 use gpui_kit::TestSupportExt;
@@ -55,7 +56,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::info;
 
-const SIDEBAR_CONTAINER_ID: &str = "sidebar-container";
+pub(super) const SIDEBAR_CONTAINER_ID: &str = "sidebar-container";
 const SIDEBAR_LIST_ID: &str = "sidebar-redis-servers";
 const SIDEBAR_HOME_ROW_ID: &str = "sidebar-home-row";
 const SIDEBAR_HOME_ITEM_ID: &str = "sidebar-home-item";
@@ -91,7 +92,7 @@ struct SidebarState {
 }
 
 #[derive(Clone, Default)]
-struct SidebarSection {
+pub(super) struct SidebarSection {
     /// Stable collapse key — the trimmed group name, or `"__none__"`
     /// for ungrouped. Matches the key the servers page passes to
     /// `is_server_group_collapsed` / `toggle_server_group_collapsed`.
@@ -103,7 +104,7 @@ struct SidebarSection {
 }
 
 #[derive(Clone, Default)]
-struct SidebarServerEntry {
+pub(super) struct SidebarServerEntry {
     id: SharedString,
     name: SharedString,
     /// Host / port summary shown in row tooltips.
@@ -119,6 +120,12 @@ pub struct ZedisSidebar {
     /// Internal state with cached server list.
     state: SidebarState,
 
+    /// Active tab's live server state used to track terminal state and tool gates.
+    server_state: Option<Entity<ZedisServerState>>,
+
+    /// Subscription to the bound tab's [`ZedisServerState`].
+    _server_subscription: Option<Subscription>,
+
     /// App logo (`icon.png`), decoded lazily by gpui's image cache.
     logo: Arc<Image>,
 
@@ -127,6 +134,9 @@ pub struct ZedisSidebar {
 
     /// Event subscriptions for reactive updates.
     _subscriptions: Vec<Subscription>,
+
+    #[cfg(test)]
+    test_features_override: Option<Arc<crate::connection::ServerFeatures>>,
 }
 
 /// Whether the Home control belongs to the sidebar's top band.
@@ -165,15 +175,61 @@ impl ZedisSidebar {
         };
         let mut this = Self {
             state: SidebarState::default(),
+            server_state: None,
+            _server_subscription: None,
             logo: load_logo("icon.png"),
             logo_light: load_logo("icon-light.png"),
             _subscriptions: subscriptions,
+            #[cfg(test)]
+            test_features_override: None,
         };
 
         info!("Creating new sidebar view");
 
         this.update_server_names(cx);
         this
+    }
+
+    /// Bind the sidebar to the active tab's [`ZedisServerState`] so nested tool
+    /// availability and terminal active state track the live connection.
+    pub fn bind_to_tab(&mut self, server_state: Entity<ZedisServerState>, cx: &mut Context<Self>) {
+        if self
+            .server_state
+            .as_ref()
+            .is_some_and(|current| current.entity_id() == server_state.entity_id())
+        {
+            return;
+        }
+        self._server_subscription = Some(cx.subscribe(&server_state, |_, _, event, cx| {
+            if matches!(
+                event,
+                ServerEvent::TerminalToggled(_)
+                    | ServerEvent::ServerInfoUpdated
+                    | ServerEvent::FeaturesProbed
+                    | ServerEvent::ServerSelected(_)
+                    | ServerEvent::ConnectionHealthChanged
+            ) {
+                cx.notify();
+            }
+        }));
+        self.server_state = Some(server_state);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_sections_for_test(&mut self, sections: Vec<SidebarSection>, cx: &mut Context<Self>) {
+        self.state.sections = sections;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_features_for_test(
+        &mut self,
+        features: crate::connection::ServerFeatures,
+        cx: &mut Context<Self>,
+    ) {
+        self.test_features_override = Some(Arc::new(features));
+        cx.notify();
     }
 
     /// Replace the link health map for all open tabs, keyed by server id.
@@ -333,6 +389,24 @@ impl ZedisSidebar {
                     window,
                     cx,
                 ));
+
+                if is_current && matches!(health, ConnectionHealth::Connected | ConnectionHealth::Reconnecting) {
+                    let active_server_state = self
+                        .server_state
+                        .clone()
+                        .filter(|state| server.id == state.read(cx).server_id());
+                    #[cfg(test)]
+                    let test_features = self.test_features_override.clone();
+                    #[cfg(not(test))]
+                    let test_features = None;
+                    rows.push(tools::render_active_server_tools(
+                        active_server_state,
+                        test_features,
+                        look,
+                        window,
+                        cx,
+                    ));
+                }
             }
         }
 
@@ -577,7 +651,7 @@ fn server_row(input: ServerRowInput<'_>, window: &mut Window, cx: &mut App) -> A
 }
 
 /// Build a focusable sidebar row button with concentric radius, surface states, and focus ring.
-fn sidebar_focus_button(
+pub(super) fn sidebar_focus_button(
     id: impl Into<ElementId>,
     label: SharedString,
     selected: bool,
@@ -791,24 +865,26 @@ fn toggle_sidebar_collapsed(cx: &mut App) {
 }
 
 /// Shared visual tokens computed once per sidebar render pass.
-struct ListLook {
-    sidebar_collapsed: bool,
+pub(super) struct ListLook {
+    pub(super) sidebar_collapsed: bool,
     new_tab_hint: SharedString,
     dup_tab_hint: SharedString,
     selected_bg: Hsla,
     selected_fg: Hsla,
+    pub(super) list_active_bg: Hsla,
+    pub(super) list_active_fg: Hsla,
     hover_bg: Hsla,
     pressed_bg: Hsla,
-    row_fg: Hsla,
-    muted_fg: Hsla,
+    pub(super) row_fg: Hsla,
+    pub(super) muted_fg: Hsla,
     divider_color: Hsla,
-    accent_color: Hsla,
+    pub(super) accent_color: Hsla,
     connected_color: Hsla,
     reconnecting_color: Hsla,
     offline_color: Hsla,
     dot_ring_color: Hsla,
     dark: bool,
-    radius: Pixels,
+    pub(super) radius: Pixels,
 }
 
 fn list_look(cx: &App) -> ListLook {
@@ -846,6 +922,8 @@ fn list_look(cx: &App) -> ListLook {
         dup_tab_hint,
         selected_bg,
         selected_fg: theme.sidebar_accent_foreground,
+        list_active_bg: theme.list_active,
+        list_active_fg: theme.foreground,
         hover_bg: theme.list_hover,
         pressed_bg: selected_bg.opacity(0.8),
         row_fg: theme.sidebar_foreground,

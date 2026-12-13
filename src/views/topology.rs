@@ -51,7 +51,8 @@ use crate::connection::{
 };
 use crate::error::Error;
 use crate::helpers::{
-    format_lag_bytes, get_mono_font_family, group_thousands, pacing, topology_heat_color, topology_master_color,
+    format_lag_bytes, get_mono_font_family, group_thousands, humanize_keystroke, pacing, topology_heat_color,
+    topology_master_color,
 };
 use crate::states::{
     ClusterMasterRanges, ClusterNodeLoad, HINT_TOPOLOGY, RebalanceLeg, ReplicaInfo, ServerEvent, ServerView,

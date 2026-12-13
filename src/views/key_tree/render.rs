@@ -429,6 +429,7 @@ impl ZedisKeyTree {
         let same_keyword_in_flight = scanning && self.keyword_state.read(cx).value() == self.state.keyword;
         let search_btn = Button::new("key-tree-search-btn")
             .ghost()
+            .xsmall()
             .loading(scanning)
             .disabled(same_keyword_in_flight)
             .tooltip(i18n_common(cx, "search"))
@@ -439,8 +440,10 @@ impl ZedisKeyTree {
             }));
         // keyword input
         let keyword_input = Input::new(&self.keyword_state)
+            .small()
             .w_full()
             .flex_1()
+            .min_w_0()
             .px_0()
             .prefix(query_mode_dropdown)
             .suffix(search_btn)
@@ -466,6 +469,7 @@ impl ZedisKeyTree {
         };
         let more_dropdown = Button::new("key-tree-more-dropdown")
             .outline()
+            .small()
             .icon(Icon::new(IconName::Ellipsis))
             .tooltip(i18n_key_tree(cx, "more_tooltip"))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
@@ -478,15 +482,17 @@ impl ZedisKeyTree {
         // emptying the tree: half a pattern is a normal state while typing.
         let regex_error = self.state.regex_error.clone();
         let danger = cx.theme().danger;
+        let show_db_select = self.db_select.read(cx).should_show(cx);
         let bar = h_flex()
             .flex_shrink_0()
-            .px_2()
+            .px_1p5()
             // Subtract the outer container's 1px bottom border so the total
             // bar height matches `ZedisEditor`'s border-box bar height.
             .h(editor_key_bar_height(window.rem_size()) - px(1.))
             .items_center()
             .w_full()
-            .gap_x_2()
+            .gap_x_1()
+            .when(show_db_select, |this| this.child(self.db_select.clone()))
             .child(keyword_input)
             .child(add_key_button(readonly, cx))
             .child(more_dropdown);
@@ -731,6 +737,7 @@ impl ZedisKeyTree {
 fn add_key_button(readonly: bool, cx: &Context<ZedisKeyTree>) -> Button {
     let can_create = Capability::CreateKey.allowed(readonly);
     Button::new("key-tree-add-btn")
+        .small()
         .disabled(!can_create)
         .when(!can_create, |this| this.tooltip(i18n_common(cx, "disable_in_readonly")))
         .when(can_create, |this| {

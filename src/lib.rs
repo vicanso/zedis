@@ -25,10 +25,14 @@ extern crate gpui_kit as gpui;
 #[cfg(all(feature = "gpui-fast", target_family = "wasm"))]
 compile_error!("`gpui-fast` is a desktop build: zedis-web names the default engine's web platform");
 
-use crate::connection::{get_server, get_servers};
+use crate::connection::get_server;
+#[cfg(not(target_family = "wasm"))]
+use crate::connection::get_servers;
 use crate::db::{LuaScriptManager, ProtoManager};
 #[cfg(not(target_family = "wasm"))]
 use crate::db::{ScriptManager, init_database, open_failure_kind};
+#[cfg(not(target_family = "wasm"))]
+use crate::dialogs::evaluate_whats_new_on_launch;
 #[cfg(not(target_family = "wasm"))]
 use crate::helpers::{
     BuildVariant, CrashContext, InstanceMessage, InstanceRole, UpdateAction, claim_instance, get_or_create_config_dir,
@@ -38,12 +42,13 @@ use crate::helpers::{
 };
 use crate::helpers::{
     MemuAction, MultiSearchAction, PaletteAction, RecentKeysAction, ShortcutsAction, apply_editor_font_size,
-    apply_fonts, load_keybinding_overrides, new_hot_keys, set_datetime_prefs, take_config_recoveries,
-    with_app_identity,
+    apply_font_fallbacks, apply_fonts, load_keybinding_overrides, new_hot_keys, set_datetime_prefs,
+    take_config_recoveries, with_app_identity,
 };
+#[cfg(not(target_family = "wasm"))]
+use crate::states::update_app_state_and_save_quiet;
 use crate::states::{
-    GlobalEvent, HINT_WELCOME, NotificationAction, Route, ServerView, ZedisAppState, ZedisGlobalStore,
-    flush_app_state_on_quit, update_app_state_and_save_quiet,
+    GlobalEvent, NotificationAction, Route, ServerView, ZedisAppState, ZedisGlobalStore, flush_app_state_on_quit,
 };
 use crate::views::open_about_window;
 use gpui::{App, WindowBounds, WindowOptions, prelude::*, px};
@@ -206,7 +211,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         true
                     });
                     let view = cx.new(|_| DatabaseErrorView::new(failure, app_state));
-                    cx.new(|cx| Root::new(view, window, cx))
+                    cx.new(|cx| apply_font_fallbacks(Root::new(view, window, cx)))
                 },
             );
             if opened.is_err() {
@@ -729,21 +734,27 @@ pub fn launch(cx: &mut App, app_state: ZedisAppState) {
                         zedis.desktop.pending_crash = take_pending_crash();
                     }
                 });
-                // One-shot welcome card, and only for a truly fresh start
-                // (no server configured — an upgrading user needs no tour).
-                // Dismissed on this first evaluation either way, so it can
-                // never pop up later (e.g. after deleting every server).
-                if !cx.global::<ZedisGlobalStore>().read(cx).hint_dismissed(HINT_WELCOME) {
-                    update_app_state_and_save_quiet(cx, "dismiss_hint_welcome", |state, _| {
-                        state.dismiss_hint(HINT_WELCOME)
-                    });
-                    // An unreadable config counts as configured: don't greet
-                    // an existing user just because the file failed to parse.
-                    if get_servers().map(|servers| servers.is_empty()).unwrap_or(false) {
-                        zedis_view.update(cx, |zedis, _| zedis.pending_welcome = true);
+                // Desktop "What's new" after an update: always silently record the
+                // current version, and queue a non-modal toast only when a prior
+                // launch recorded an older version and servers are configured.
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    let last_seen = cx
+                        .global::<ZedisGlobalStore>()
+                        .read(cx)
+                        .last_seen_version()
+                        .map(str::to_string);
+                    let has_servers = get_servers().is_ok_and(|servers| !servers.is_empty());
+                    if let Some(version) = evaluate_whats_new_on_launch(last_seen.as_deref(), VERSION, has_servers) {
+                        zedis_view.update(cx, |zedis, _| zedis.desktop.pending_whats_new = Some(version));
+                    }
+                    if last_seen.as_deref() != Some(VERSION) {
+                        update_app_state_and_save_quiet(cx, "record_last_seen_version", |state, _| {
+                            state.set_last_seen_version(VERSION.to_string())
+                        });
                     }
                 }
-                cx.new(|cx| Root::new(zedis_view, window, cx))
+                cx.new(|cx| apply_font_fallbacks(Root::new(zedis_view, window, cx)))
             },
         )?;
 

@@ -30,9 +30,8 @@ use crate::states::server::history::{KeyHistories, ValueHistoryEntry};
 use crate::states::server::report::ReportFinding;
 use crate::states::server::stat::{ClientPause, RedisInfo, client_pause_now, get_metrics_cache};
 use crate::states::{
-    HINT_FIRST_CONNECT, QueryMode, ServerView, ZedisGlobalStore, ask_for_fresh_page_data, command_unavailable_message,
-    first_connect_hint, get_session_option, i18n_clients_manager, i18n_common, i18n_status_bar, save_session_option,
-    update_app_state_and_save_quiet,
+    QueryMode, ServerView, ZedisGlobalStore, ask_for_fresh_page_data, command_unavailable_message, get_session_option,
+    i18n_clients_manager, i18n_common, i18n_status_bar, save_session_option,
 };
 use ahash::AHashMap;
 use ahash::AHashSet;
@@ -1342,6 +1341,11 @@ impl ZedisServerState {
     /// Get the total number of databases
     pub fn databases(&self) -> usize {
         self.facts.databases()
+    }
+
+    /// Whether the database count came from config or `CONFIG GET`.
+    pub fn databases_known(&self) -> bool {
+        self.facts.databases_known()
     }
 
     /// Get whether to soft wrap the editor

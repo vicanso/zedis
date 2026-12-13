@@ -19,20 +19,18 @@
 
 #[cfg(not(target_family = "wasm"))]
 mod desktop;
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) use desktop::{WHATS_NEW_DIALOG_NOTES_ID, WHATS_NEW_NOTIFICATION_ACTION_ID};
 #[cfg(not(target_family = "wasm"))]
-pub(crate) use desktop::{install_host_key_prompt, open_crash_dialog};
+pub(crate) use desktop::{
+    evaluate_whats_new_on_launch, install_host_key_prompt, open_crash_dialog, whats_new_notification,
+};
 
-use crate::helpers::{ConfigRecovery, with_hot_key};
-use crate::states::{ZedisGlobalStore, i18n_hints};
-use gpui::{App, SharedString, Window, prelude::*};
-use gpui_kit::assets::IconName;
-use gpui_kit::component::v_flex;
+use crate::helpers::ConfigRecovery;
+use crate::states::ZedisGlobalStore;
+use gpui::{App, SharedString};
 use rust_i18n::t;
-use zedis_ui::ZedisDialog;
 
-/// First-launch onboarding: a one-shot card walking through the three steps to
-/// get productive. Only opened when no server is configured yet, and never
-/// twice — `HINT_WELCOME` is dismissed the moment startup decides to show it.
 /// Localized one-line account of a startup config recovery: which file, what
 /// happened, and where the damaged copy was kept (the full path, so the user
 /// can hand it over or inspect it).
@@ -51,18 +49,4 @@ pub(crate) fn config_recovery_message(recovery: &ConfigRecovery, cx: &App) -> Sh
     t!(key, file = file, corrupt = corrupt, locale = locale)
         .to_string()
         .into()
-}
-
-pub(crate) fn open_welcome_dialog(window: &mut Window, cx: &mut App) {
-    let intro = i18n_hints(cx, "welcome_intro");
-    let steps: [SharedString; 3] = [
-        i18n_hints(cx, "welcome_step_connect"),
-        i18n_hints(cx, "welcome_step_browse"),
-        with_hot_key("command_palette", &i18n_hints(cx, "welcome_step_palette")).into(),
-    ];
-    ZedisDialog::new(i18n_hints(cx, "welcome_title"))
-        .icon(IconName::Info)
-        .child(move || v_flex().gap_2().child(intro.clone()).children(steps.iter().cloned()))
-        .ok_text(i18n_hints(cx, "welcome_ok"))
-        .open(window, cx);
 }

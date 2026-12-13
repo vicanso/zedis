@@ -49,6 +49,7 @@ use bytes::Bytes;
 use gpui::{
     ClipboardItem, Entity, FocusHandle, Focusable, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
+use gpui_kit::TestSupportExt;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
@@ -60,6 +61,7 @@ use gpui_kit::component::{
     label::Label,
     menu::{DropdownMenu, PopupMenuItem},
     notification::Notification,
+    scroll::ScrollableElement,
     spinner::Spinner,
     tooltip::Tooltip,
     v_flex,
@@ -1183,6 +1185,51 @@ mod tests {
                 labels.len() >= min_expected,
                 "expected at least {min_expected} distinct Role::Label nodes, got {}: {values:?}",
                 labels.len()
+            );
+            let panels_tip = values
+                .iter()
+                .find(|v| v.contains("sidebar"))
+                .expect("panels tip should be present");
+            assert!(
+                !panels_tip.contains("⌘ K"),
+                "panels tip hotkey must use non-breaking space instead of splitting across lines: {panels_tip:?}"
+            );
+        })
+        .expect("the window is open");
+    }
+
+    #[gpui::test]
+    fn no_key_screen_wraps_guide_card_inside_scroll_container_at_minimum_size_and_enlarged_font(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{ScrollDelta, point};
+
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let handle = cx.open_window(size(px(450.), px(525.)), |window, cx| {
+            window.set_rem_size(px(18.));
+            let view = cx.new(|cx| ZedisEditor::new(server_state.clone(), window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let scroll = window.find("editor-no-key-scroll");
+            assert!(
+                scroll.bounds().size.height <= px(525.),
+                "scroll container must fit inside viewport: {:?}",
+                scroll.bounds()
+            );
+            let before_y = window.find("empty-guide-tip-panels").bounds().origin.y;
+            window.scroll(
+                "editor-no-key-scroll",
+                ScrollDelta::Pixels(point(px(0.), px(-200.))),
+                cx,
+            );
+            window.render_frame(cx);
+            let after_y = window.find("empty-guide-tip-panels").bounds().origin.y;
+            assert!(
+                after_y < before_y,
+                "scrolling down should move bottom tip into view: before={before_y:?}, after={after_y:?}"
             );
         })
         .expect("the window is open");

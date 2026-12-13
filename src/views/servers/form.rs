@@ -114,7 +114,11 @@ impl ZedisServers {
                 let redis_server = RedisServer::from_form_data(&server_id, &values);
                 cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
                     store.update(cx, |state, cx| {
-                        state.upsert_server(redis_server, cx);
+                        if is_new {
+                            state.upsert_server_and_connect(redis_server, cx);
+                        } else {
+                            state.upsert_server(redis_server, cx);
+                        }
                     })
                 });
                 true
@@ -123,7 +127,7 @@ impl ZedisServers {
     }
 }
 
-/// The General tab's first run: the name, the address and the credentials.
+/// The General tab's first run: the optional name, address, default DB, and credentials.
 fn address_fields(redis_server: &RedisServer, cx: &App) -> Vec<ZedisFormField> {
     let host_invalid_msg = i18n_common(cx, "host_invalid");
     let validate_host = move |s: &str| {
@@ -132,13 +136,24 @@ fn address_fields(redis_server: &RedisServer, cx: &App) -> Vec<ZedisFormField> {
         }
         Some(host_invalid_msg.clone())
     };
+    let default_db_invalid_msg = i18n_servers(cx, "default_db_invalid");
+    // Empty unpins; anything else must be a u16. The upper bound can't be
+    // checked here — the server's real DB count is only known once
+    // connected — so an in-range-but-nonexistent DB is left to Redis to
+    // reject at SELECT.
+    let validate_default_db = move |s: &str| {
+        let s = s.trim();
+        if s.is_empty() || s.parse::<u16>().is_ok() {
+            return None;
+        }
+        Some(default_db_invalid_msg.clone())
+    };
     vec![
         ZedisFormField::new("name", i18n_common(cx, "name"))
             .default_value(redis_server.name.clone())
-            .placeholder(i18n_common(cx, "name_placeholder"))
+            .placeholder(i18n_servers(cx, "name_placeholder"))
             .focus()
-            .tab_index(0)
-            .required(),
+            .tab_index(0),
         ZedisFormField::new("host", i18n_common(cx, "host"))
             .default_value(redis_server.host.clone())
             .placeholder(i18n_common(cx, "host_placeholder"))
@@ -163,6 +178,11 @@ fn address_fields(redis_server: &RedisServer, cx: &App) -> Vec<ZedisFormField> {
             .default_value(redis_server.port.to_string())
             .placeholder(i18n_common(cx, "port_placeholder"))
             .span(3)
+            .tab_index(0),
+        ZedisFormField::new("default_db", i18n_servers(cx, "default_db"))
+            .default_value(redis_server.default_db.map(|n| n.to_string()).unwrap_or_default())
+            .placeholder(i18n_servers(cx, "default_db_placeholder"))
+            .validate(validate_default_db)
             .tab_index(0),
         ZedisFormField::new("username", i18n_common(cx, "username"))
             .default_value(redis_server.username.clone().unwrap_or_default())
@@ -351,31 +371,14 @@ fn ssh_fields(redis_server: &RedisServer, cx: &App) -> Vec<ZedisFormField> {
     ]
 }
 
-/// The Advanced tab's second run: the databases, the timeouts, reading from replicas.
+/// The Advanced tab's second run: the databases, timeouts, reading from replicas.
 fn connection_fields(redis_server: &RedisServer, cx: &App) -> Vec<ZedisFormField> {
-    let default_db_invalid_msg = i18n_servers(cx, "default_db_invalid");
-    // Empty unpins; anything else must be a u16. The upper bound can't be
-    // checked here — the server's real DB count is only known once
-    // connected — so an in-range-but-nonexistent DB is left to Redis to
-    // reject at SELECT.
-    let validate_default_db = move |s: &str| {
-        let s = s.trim();
-        if s.is_empty() || s.parse::<u16>().is_ok() {
-            return None;
-        }
-        Some(default_db_invalid_msg.clone())
-    };
     vec![
         // tab advanced (the server type and what follows it are defined
         // above, next to each other)
         ZedisFormField::new("databases", i18n_servers(cx, "databases"))
             .default_value(redis_server.databases.map(|n| n.to_string()).unwrap_or_default())
             .placeholder(i18n_servers(cx, "databases_placeholder"))
-            .tab_index(3),
-        ZedisFormField::new("default_db", i18n_servers(cx, "default_db"))
-            .default_value(redis_server.default_db.map(|n| n.to_string()).unwrap_or_default())
-            .placeholder(i18n_servers(cx, "default_db_placeholder"))
-            .validate(validate_default_db)
             .tab_index(3),
         ZedisFormField::new("connection_timeout", i18n_servers(cx, "connection_timeout"))
             .default_value(
@@ -865,5 +868,101 @@ mod tests {
             },
             entry
         );
+    }
+
+    #[gpui::test]
+    fn blank_name_defaults_to_host_port_and_new_server_connects_on_save(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let _list = hold_the_server_list();
+        crate::connection::set_servers_cache(Vec::new());
+        let mut servers = None;
+        let handle = cx.open_window(size(px(1000.), px(900.)), |window, cx| {
+            let view = cx.new(|cx| ZedisServers::new(window, cx));
+            servers = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let servers = servers.expect("the window built the list");
+        let new_server = RedisServer {
+            port: DEFAULT_REDIS_PORT,
+            ..Default::default()
+        };
+        cx.update_window(handle.into(), |_, window, cx| {
+            servers.update(cx, |servers, cx| {
+                servers.add_or_update_server_dialog(&new_server, window, cx)
+            });
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        let field = |name: &str| ElementId::NamedChild(Arc::new("dialog-form".into()), format!("field-{name}").into());
+        let saved = std::rc::Rc::new(std::cell::Cell::new(false));
+        cx.update(|cx| {
+            let global = cx.global::<ZedisGlobalStore>().state();
+            let saved = saved.clone();
+            cx.subscribe(&global, move |_, event, _| {
+                if matches!(event, GlobalEvent::ServerListUpdated) {
+                    saved.set(true);
+                }
+            })
+            .detach();
+        });
+        cx.executor().allow_parking();
+        cx.write_to_clipboard(ClipboardItem::new_string("10.0.0.12".to_string()));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.find(field("default_db")).visible(),
+                "default_db sits on the General tab right after port"
+            );
+            window.click(field("host"), cx);
+            window.press("secondary-v", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        cx.write_to_clipboard(ClipboardItem::new_string("2".to_string()));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(field("default_db"), cx);
+            window.press("secondary-v", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(
+                ElementId::NamedChild(Arc::new("dialog-form".into()), "confirm".into()),
+                cx,
+            );
+        })
+        .expect("the window is open");
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            cx.run_until_parked();
+            if saved.get() || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saved.get(), "the new server was saved");
+        let list = crate::connection::get_servers().expect("saved servers readable");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "10.0.0.12:6379");
+        assert_eq!(list[0].host, "10.0.0.12");
+        assert_eq!(list[0].default_db, Some(2));
+        let expected_id = list[0].id.clone();
+        cx.update(|cx| {
+            let state = cx.global::<ZedisGlobalStore>().read(cx);
+            assert_eq!(
+                state.route(),
+                crate::states::Route::Server {
+                    id: expected_id.into(),
+                    db: 2,
+                    view: crate::states::ServerView::Editor,
+                }
+            );
+        });
     }
 }

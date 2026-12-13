@@ -59,6 +59,7 @@ pub use persistence::{
     update_app_state_and_save_quiet_debounced,
 };
 pub use route::{MetricsTab, Route, ServerView};
+pub use servers::default_server_name;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub enum FontSize {
@@ -209,11 +210,9 @@ pub const EDIT_SERVER_QUERY: &str = "edit";
 /// pre-filled from one entry; its value is the server id
 /// (`ZedisAppState::clone_server`).
 pub const CLONE_SERVER_QUERY: &str = "clone";
-pub const HINT_WELCOME: &str = "welcome";
 /// The shortcut / tips card under the editor's "no key selected" screen,
 /// once its close button has been used.
 pub const HINT_EDITOR_GUIDE: &str = "editor_guide";
-pub const HINT_FIRST_CONNECT: &str = "first_connect";
 pub const HINT_TOPOLOGY: &str = "topology";
 pub const HINT_MEMORY_ANALYSIS: &str = "memory_analysis";
 
@@ -528,8 +527,12 @@ pub struct ZedisAppState {
     /// A version the user chose to skip (e.g. `"0.5.0"`). Suppresses the silent
     /// startup prompt for exactly that version; a manual check ignores it.
     skipped_version: Option<String>,
-    /// One-time onboarding hints (welcome card, first-connect toast, panel
-    /// banners) the user has already seen — see the `HINT_*` constants.
+    /// The app version that was running on the previous desktop launch, used
+    /// to show a one-time "What's new" notification right after an update.
+    #[serde(default)]
+    last_seen_version: Option<String>,
+    /// One-time onboarding hints (panel banners, editor tips card) the user
+    /// has already seen — see the `HINT_*` constants.
     dismissed_hints: Option<Vec<String>>,
     /// A newer release found by a check, awaiting the user's action. Runtime
     /// only (never persisted) — it's re-discovered on the next check. Drives

@@ -15,7 +15,7 @@
 use crate::connection::get_servers;
 use crate::db::{ProtoConfig, ProtoManager};
 use crate::error::Error;
-use crate::helpers::{PickFailure, get_mono_font_family, has_file_dialogs, opens_files};
+use crate::helpers::{PickFailure, get_mono_font_family, has_file_dialogs, humanize_keystroke, opens_files};
 use crate::states::i18n_proto_editor;
 use crate::states::{GlobalEvent, ZedisGlobalStore};
 use crate::states::{ZedisServerState, content_area_width, i18n_common};
@@ -608,6 +608,7 @@ impl ZedisProtoEditor {
             .danger()
             .ok_text(i18n_common(cx, "delete"))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, _window, cx| {
                 let id = id.clone();
                 let view_handle = view_handle.clone();

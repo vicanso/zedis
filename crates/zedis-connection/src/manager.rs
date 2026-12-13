@@ -661,6 +661,7 @@ pub struct RedisClient {
     access_mode: AccessMode,
     db: usize,
     databases: usize,
+    databases_known: bool,
     modules: Vec<(String, Version)>,
     server_type: ServerType,
     nodes: Vec<RedisNode>,

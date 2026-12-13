@@ -36,7 +36,7 @@ use crate::{
         floors, split_acl_rules,
     },
     error::Error,
-    helpers::{format_duration, format_unix_secs, get_mono_font_family},
+    helpers::{format_duration, format_unix_secs, get_mono_font_family, humanize_keystroke},
     states::{
         ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, back_to_editor_tooltip, content_area_width,
         dialog_button_props, escalate_dangerous_body, i18n_acl, i18n_common,
@@ -438,6 +438,7 @@ impl ZedisAclManager {
             .danger()
             .ok_text(i18n_common(cx, "delete"))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, _, cx| {
                 let Some(this) = entity.upgrade() else { return true };
                 let user = username_for_run.clone();
@@ -538,6 +539,7 @@ impl ZedisAclManager {
             .danger()
             .ok_text(i18n_acl(cx, op.label_key()))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, _window, cx| {
                 if let Some(this) = entity.upgrade() {
                     this.update(cx, |this, cx| this.run_acl_op(op, cx));

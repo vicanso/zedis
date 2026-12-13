@@ -137,6 +137,7 @@ impl ZedisServerState {
                             description: nodes_description,
                             version,
                             databases,
+                            databases_known,
                             access_mode,
                             supports_rejson,
                             supports_search,
@@ -151,6 +152,7 @@ impl ZedisServerState {
                             this.facts.note_connect(
                                 version.into(),
                                 databases,
+                                databases_known,
                                 facts::ModuleFlags {
                                     rejson: supports_rejson,
                                     search: supports_search,
@@ -187,21 +189,6 @@ impl ZedisServerState {
                                 this.scan.scanning = false;
                             }
                             cx.notify();
-                            // One-time onboarding toast on the very first
-                            // successful connection: point at the two global
-                            // entry points (palette, cross-db search) a new
-                            // user won't discover from the key tree alone.
-                            if !cx
-                                .global::<ZedisGlobalStore>()
-                                .read(cx)
-                                .hint_dismissed(HINT_FIRST_CONNECT)
-                            {
-                                update_app_state_and_save_quiet(cx, "dismiss_hint_first_connect", |state, _| {
-                                    state.dismiss_hint(HINT_FIRST_CONNECT)
-                                });
-                                let message = first_connect_hint(cx);
-                                this.emit_info_notification(message, cx);
-                            }
                             // Auto-scan keys if not exact mode — and not on a
                             // server already known to lack SCAN (the key tree
                             // shows its open-by-name banner instead).

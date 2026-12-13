@@ -41,6 +41,8 @@ pub struct ServerSummary {
     pub version: String,
     /// How many databases `SELECT` accepts.
     pub databases: usize,
+    /// Whether `databases` is a known configured/`CONFIG GET` value or an estimate/fallback.
+    pub databases_known: bool,
     pub access_mode: AccessMode,
     pub supports_rejson: bool,
     pub supports_search: bool,
@@ -57,6 +59,7 @@ pub async fn server_summary(at: &ServerDb) -> Result<ServerSummary> {
         description: client.nodes_description(),
         version: client.version(),
         databases: client.databases(),
+        databases_known: client.databases_known(),
         access_mode: client.access_mode(),
         supports_rejson: client.supports_rejson(),
         supports_search: client.supports_search(),

@@ -26,7 +26,7 @@
 //! operation to its local document instead of sending it.
 
 use crate::connection::{FromEnd, KeyOp};
-use crate::helpers::{KeyOpAction, ttl_secs};
+use crate::helpers::{KeyOpAction, humanize_keystroke, ttl_secs};
 use crate::states::{ZedisServerState, dialog_button_props, i18n_common, i18n_key_ops};
 use gpui::{App, Entity, SharedString, Subscription, Window, div, prelude::*, px};
 use gpui_kit::TestSupportExt;
@@ -368,6 +368,7 @@ pub fn run_key_op_confirmed(
         .danger()
         .ok_text(i18n_common(cx, "delete"))
         .cancel_text(i18n_common(cx, "cancel"))
+        .ok_shortcut(humanize_keystroke("secondary-enter"))
         .on_ok(move |_, window, cx| {
             run(cx);
             window.close_dialog(cx);

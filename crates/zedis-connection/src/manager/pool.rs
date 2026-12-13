@@ -359,7 +359,17 @@ fn configured_count(reply: &[String]) -> Option<usize> {
     reply.get(1).and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0)
 }
 
-async fn get_databases(mut conn: RedisAsyncConn, is_cluster: bool) -> Result<usize> {
+/// What the database probe learned about a server's addressable DB count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DatabaseProbe {
+    /// Highest count of databases inferred or configured (`>= 1`).
+    pub count: usize,
+    /// `true` when from explicit server config or `CONFIG GET`, `false` when
+    /// estimated from `INFO keyspace` or the 1-DB fallback after `CONFIG` failed.
+    pub known: bool,
+}
+
+async fn get_databases(mut conn: RedisAsyncConn, is_cluster: bool) -> Result<DatabaseProbe> {
     // Step 0 — a cluster is asked `cluster-databases` first. Valkey 9 lets a
     // cluster hold more than one database, sized by that setting (default
     // 1, immutable at run time), and leaves `databases` at its standalone
@@ -380,7 +390,10 @@ async fn get_databases(mut conn: RedisAsyncConn, is_cluster: bool) -> Result<usi
             .query_async(&mut conn)
             .await;
         if let Ok(reply) = reply {
-            return Ok(configured_count(&reply).unwrap_or(1));
+            return Ok(DatabaseProbe {
+                count: configured_count(&reply).unwrap_or(1),
+                known: true,
+            });
         }
     }
 
@@ -391,7 +404,7 @@ async fn get_databases(mut conn: RedisAsyncConn, is_cluster: bool) -> Result<usi
     if let Ok(reply) = config_reply
         && let Some(count) = configured_count(&reply)
     {
-        return Ok(count);
+        return Ok(DatabaseProbe { count, known: true });
     }
 
     // Step 2 — CONFIG blocked (e.g. AWS ElastiCache) → degrade to INFO
@@ -412,13 +425,17 @@ async fn get_databases(mut conn: RedisAsyncConn, is_cluster: bool) -> Result<usi
             }
         }
         if let Some(n) = max_db {
-            return Ok(if is_cluster { n + 1 } else { (n + 1).max(16) });
+            return Ok(DatabaseProbe {
+                count: if is_cluster { n + 1 } else { (n + 1).max(16) },
+                known: false,
+            });
         }
     }
 
     // Both probes inconclusive (CONFIG blocked + every DB empty). Fall back to
-    // 1 — the user can still set an explicit count in the server config.
-    Ok(1)
+    // 1 — the user can still set an explicit count in the server config or
+    // switch manually from the UI.
+    Ok(DatabaseProbe { count: 1, known: false })
 }
 /// A server that has been reached, before anything is asked of it.
 ///
@@ -836,16 +853,17 @@ impl ConnectionManager {
         // Prefer the user-configured count — it works on managed clouds that
         // block `CONFIG` (ElastiCache) and on Valkey cluster (multi-db). Only
         // probe `CONFIG GET databases` when the server config leaves it unset.
-        let databases = match config.databases {
-            Some(n) => n,
+        let probe = match config.databases {
+            Some(n) => DatabaseProbe { count: n, known: true },
             None => get_databases(connection.clone(), server_type == ServerType::Cluster)
                 .await
-                .unwrap_or(1),
+                .unwrap_or(DatabaseProbe { count: 1, known: false }),
         };
         let mut client = RedisClient {
             server_id: config.id.clone(),
             db,
-            databases,
+            databases: probe.count,
+            databases_known: probe.known,
             modules,
             access_mode,
             server_type: server_type.clone(),

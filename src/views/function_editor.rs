@@ -19,7 +19,7 @@
 //! `FCALL_RO`. New library and Edit share the same Lua editor; the
 //! only difference is pre-fill and whether `REPLACE` defaults on.
 
-use crate::helpers::{kills_runaway_scripts, reads_clipboard_on_demand};
+use crate::helpers::{humanize_keystroke, kills_runaway_scripts, reads_clipboard_on_demand};
 use crate::views::{bridge_danger, confirm_dangerous_command, unavailable_chip};
 use crate::{
     connection::{
@@ -495,6 +495,7 @@ impl ZedisFunctionEditor {
             .danger()
             .ok_text(i18n_functions(cx, "delete_confirm"))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, _w, cx| {
                 let Some(this) = entity.upgrade() else { return true };
                 let lib = library_for_task.clone();
@@ -542,6 +543,7 @@ impl ZedisFunctionEditor {
             .danger()
             .ok_text(i18n_functions(cx, "flush_confirm"))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, _w, cx| {
                 let Some(this) = entity.upgrade() else { return true };
                 let server_id_inner = server_id.clone();
@@ -631,6 +633,7 @@ impl ZedisFunctionEditor {
             .danger()
             .ok_text(i18n_functions(cx, "restore_confirm"))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, _w, cx| {
                 let Some(this) = entity.upgrade() else { return true };
                 let server_id_inner = server_id.clone();

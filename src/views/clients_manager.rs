@@ -26,7 +26,7 @@ use crate::connection::{
     client_unpause, floors,
 };
 use crate::error::Error;
-use crate::helpers::{channel, format_duration_units};
+use crate::helpers::{channel, format_duration_units, humanize_keystroke};
 use crate::states::{
     ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, back_to_editor_tooltip, content_area_width,
     dialog_button_props, escalate_dangerous_body, i18n_clients_manager, i18n_common,

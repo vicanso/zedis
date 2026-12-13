@@ -18,6 +18,7 @@
   <a href="#-安装">安装</a> ·
   <a href="#-web-版自托管">Web 版</a> ·
   <a href="https://zedis.vicanso.dev/">在线演示</a> ·
+  <a href="./docs/COMPARISON_zh.md">功能对比</a> ·
   <a href="./docs/FEATURES_zh.md">完整功能介绍</a> ·
   <a href="https://zedis.net/zh/">官网</a>
 </p>
@@ -28,17 +29,15 @@ https://github.com/user-attachments/assets/d7007ecf-bbfd-4e68-bbaf-437091f711e7
 
 ## ✨ 功能
 
-**Zedis** 是原生的 Redis / Valkey GUI。[GPUI](https://zed.dev)（Zed 编辑器的渲染引擎）在 GPU 上画每一帧，`SCAN` 结果虚拟滚动，百万 key 也能保持 60+ FPS 和很低的内存占用。
+**Zedis** 是基于 Rust 与 [GPUI](https://zed.dev) 构建的原生 Redis / Valkey GUI 客户端：
 
-- 🧠 **看得懂你的数据** —— 自动剥离两层 Base64 与压缩包装（LZ4 / Snappy / GZIP / ZSTD，含压缩 Protobuf），自动解码 JSON、Protobuf、MessagePack、CBOR、BSON、JWT、图片及自定义脚本，并为 Vector Sets、RediSearch、TimeSeries、Bloom/Cuckoo/CMS/Top-K、Geo 与 Streams 提供专用查看器。
-- 📊 **可观测性就在同一个窗口** —— 实时指标与阈值告警、在线 + 离线 RDB 内存分析（含 `Set TTL (NX)` 治理与数据字典）、热点 key、慢日志、`MONITOR`（带采样与只读回放）、`CLIENT LIST` 按 IP / 用户聚合与缓冲异常标记、`MEMORY`/`LATENCY DOCTOR`、排查报告与集群健康。
-- 🔐 **生产环境锁得住** —— Prod 连接默认锁写，破坏性命令要输入服务器名，密码和私钥按机器加密，没有任何遥测。
-- 🌐 **连你真正在跑的东西** —— TLS、SSH、Cluster、Sentinel；Redis 与 Valkey 同为一等公民；Dragonfly、Garnet、KiviDB、代理和云托管缺什么会灰显并说明原因。
-- ⌨️ **给天天盯着 Redis 的人** —— ⌘K、带补全与 AI 助手的 redis-cli、Lua 脚本库、防雪崩批量 TTL 抖动、跨服务器复制与对比，以及带 RBAC 的自托管 Web 版与内置只读 MCP 服务。
+- ⚡ **百万级 key 不卡顿** —— 原生 Rust 配合 GPU 渲染与基于 `SCAN` 的虚拟滚动，百万键依然流畅且内存占用低。
+- 🧠 **看得懂你的数据** —— 自动剥离最多两层嵌套包装（Base64 与 gzip / zlib / zstd / LZ4 / Snappy），支持自动检测或手动选择（**View as**）解码 JSON、Java 序列化、PHP `serialize()`、Python pickle、MessagePack、Protobuf（`.proto` schema 与无 schema 原始线格式）、CBOR、BSON、JWT、压缩格式（gzip、zlib、raw deflate、zstd、LZ4 block/frame、Snappy framed/raw/xerial、Brotli）、float32/float64/float16/bfloat16 向量、时间戳、图片及外部自定义脚本解码器。
+- 🔐 **生产环境更安全** —— Prod 连接默认锁写（每次解锁 15 分钟），危险命令需输入服务器名确认，连接凭据按机器加密存储，且零遥测。
 
-已经在用 Redis Insight、ARDM 或 Tiny RDM？**粘贴导出文件，所有连接一次迁入。**
+正在使用 **Another Redis Desktop Manager**、**Tiny RDM** 或 **Redis Insight**？直接粘贴导出文件或连接 URI，即可一次性迁入全部连接。
 
-📖 **[每个面板、查看器和快捷键 →](./docs/FEATURES_zh.md)**
+📊 **[功能对比：Zedis vs ARDM / Tiny RDM / Redis Insight →](./docs/COMPARISON_zh.md)** · 📖 **[每个面板、查看器和快捷键 →](./docs/FEATURES_zh.md)**
 
 ## 📦 安装
 
@@ -62,6 +61,15 @@ Arch Linux（AUR）：
 ```bash
 yay -S zedis-bin
 ```
+
+Flatpak（通过 [FlatPark](https://flatpark.org/apps/com.bigtree.zedis)，社区维护；基于官方 `.deb` 包封装）：
+
+```bash
+flatpak remote-add --if-not-exists flatpark https://dl.flatpark.org/flatpark.flatpakrepo
+flatpak install flatpark com.bigtree.zedis
+```
+
+如需在 Flatpak 沙箱内读取 `~/.ssh` 中的私钥用于 SSH 隧道，可执行：`flatpak override --user --filesystem=~/.ssh:ro com.bigtree.zedis`。
 
 其他发行版：每个 [release](https://github.com/vicanso/zedis/releases/latest) 都附带 `.deb`、`.rpm`、AppImage 和普通 tarball（x86_64 与 aarch64）。
 
@@ -156,6 +164,7 @@ Valkey 在这里是一等公民，不是兼容模式。依赖版本的功能能�
 ## 📚 文档
 
 - **[完整功能介绍](./docs/FEATURES_zh.md)** —— 每个面板、查看器和快捷键。
+- **[客户端对比](./docs/COMPARISON_zh.md)** —— Zedis 与 Another Redis Desktop Manager、Tiny RDM、Redis Insight 的能力对比。
 - **[自定义解码器](./docs/CUSTOM_DECODER_zh.md)** —— 外部解码/回写脚本、占位符、实用示例与 JSON 规则共享。
 - **[Web 版：自托管指南](./docs/WEB_zh.md)** —— 部署、账号、SSO、审计日志与 MCP。
 - **[Web 版：PostgreSQL、MySQL 与 Redis 存储](./docs/SQL_STORE_zh.md)** —— Docker 启动命令、数据库用户、TLS、备份、升级与建表语句。

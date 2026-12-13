@@ -23,8 +23,8 @@ use crate::connection::{
 use crate::error::Error;
 use crate::helpers::{
     EditorAction, PickFailure, card_background, decrypt_share, format_duration_units, format_unix_secs,
-    get_mono_font_family, has_file_dialogs, is_share_token, opens_files, resolve_path, resolve_tag_chip, saves_files,
-    unix_ts,
+    get_mono_font_family, has_file_dialogs, humanize_keystroke, is_share_token, opens_files, resolve_path,
+    resolve_tag_chip, saves_files, unix_ts,
 };
 use crate::states::{
     CLONE_SERVER_QUERY, EDIT_SERVER_QUERY, GlobalEvent, NotificationAction, Route, ZedisGlobalStore,
@@ -66,9 +66,10 @@ use zedis_ui::ZedisCard;
 use zedis_ui::ZedisDialog;
 use zedis_ui::{ZedisFormField, ZedisFormFieldType, ZedisFormOptions};
 
-// The form and the import / export dialogs are their own files.
+// The form, quick connect hero, card grid, and import/export dialogs are their own files.
 mod form;
 mod grid;
+mod quick_connect;
 mod transfer;
 
 use grid::{PageLook, group_section};
@@ -213,6 +214,7 @@ pub(crate) fn confirm_remove_server(server_id: &str, window: &mut Window, cx: &m
     .danger()
     .ok_text(i18n_common(cx, "delete"))
     .cancel_text(i18n_common(cx, "cancel"))
+    .ok_shortcut(humanize_keystroke("secondary-enter"))
     .on_ok(move |_, _window, cx| {
         cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
             store.update(cx, |state, cx| state.remove_server(&server_id, cx));
@@ -263,6 +265,10 @@ pub struct ZedisServers {
     /// Toolbar search box — live-filters the card grid by name / host /
     /// description.
     search_state: Entity<InputState>,
+    /// One-line empty-hero quick connect target (`host:port` or `redis://…`).
+    quick_connect_state: Entity<InputState>,
+    /// Syntax/URI error shown inline under the quick-connect input.
+    quick_connect_error: Option<SharedString>,
     /// Re-words the placeholders above after a language change (#198).
     placeholders: Placeholders,
     _subscriptions: Vec<Subscription>,
@@ -338,8 +344,15 @@ impl ZedisServers {
         // Toolbar search box — re-render the grid on each change so the
         // filter is live.
         let search_state = cx.new(|cx| InputState::new(window, cx).clean_on_escape());
+        let quick_connect_state = cx.new(|cx| InputState::new(window, cx).clean_on_escape());
         let mut placeholders = Placeholders::new(cx);
         placeholders.add(&search_state, |cx| i18n_servers(cx, "search_placeholder"), window, cx);
+        placeholders.add(
+            &quick_connect_state,
+            |cx| i18n_servers(cx, "quick_connect_placeholder"),
+            window,
+            cx,
+        );
         subscriptions.push(
             cx.subscribe_in(&search_state, window, |this, _state, event, _window, cx| match event {
                 InputEvent::Change => cx.notify(),
@@ -349,6 +362,19 @@ impl ZedisServers {
                 _ => {}
             }),
         );
+        subscriptions.push(cx.subscribe_in(
+            &quick_connect_state,
+            window,
+            |this, _state, event, window, cx| match event {
+                InputEvent::Change => {
+                    if this.quick_connect_error.take().is_some() {
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => this.submit_quick_connect(window, cx),
+                _ => {}
+            },
+        ));
 
         // Focused up front so `cmd-f` works on arrival, without a click first —
         // an action is only offered to the elements on the focus path.
@@ -361,6 +387,8 @@ impl ZedisServers {
             pending_server_form: None,
             focus_handle,
             search_state,
+            quick_connect_state,
+            quick_connect_error: None,
             placeholders,
             _subscriptions: subscriptions,
             import_input_sub: None,
@@ -392,91 +420,6 @@ impl ZedisServers {
                 state.connect_server(id.clone(), db, cx);
             });
         });
-    }
-
-    /// Show confirmation dialog and remove server from configuration
-    /// Welcoming empty state for the Home view when no servers are configured.
-    ///
-    /// The first thing a brand-new user saw was otherwise a near-blank page
-    /// (only the floating Add/Import action cards). A centered hero — muted
-    /// icon, one-line orientation, a primary "add connection" CTA and an
-    /// import shortcut — gives an obvious next step and surfaces the Redis
-    /// Insight migration path right where it matters. `min_h` keeps it
-    /// vertically centered even though the parent scroll viewport sizes to
-    /// its content.
-    ///
-    /// A read-only bridge account (the web version) adds no connection — the
-    /// bridge refuses it — so it is told who does, and offered nothing.
-    fn render_empty(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let may_change = !account_is_read_only();
-        let add_label = i18n_servers(cx, "empty_add");
-        let import_label = i18n_servers(cx, "empty_import");
-        // Stay a touch shorter than the viewport so centering doesn't add a
-        // scrollbar (the parent scroll box wraps us in its own padding).
-        let min_h = (window.viewport_size().height - px(96.)).max(px(380.));
-
-        v_flex()
-            .w_full()
-            .min_h(min_h)
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .child(
-                Icon::new(IconName::DatabaseZap)
-                    .with_size(px(56.))
-                    .text_color(muted.alpha(0.5)),
-            )
-            .child(
-                Label::new(i18n_servers(cx, "empty_title"))
-                    .text_lg()
-                    .font_medium()
-                    .text_color(cx.theme().foreground),
-            )
-            .child(
-                Label::new(i18n_servers(
-                    cx,
-                    if may_change {
-                        "empty_hint"
-                    } else {
-                        "empty_hint_read_only"
-                    },
-                ))
-                .text_sm()
-                .text_color(muted),
-            )
-            .when(may_change, |page| {
-                page.child(
-                    h_flex()
-                        .gap_2()
-                        .pt_2()
-                        .child(
-                            Button::new(SERVERS_EMPTY_ADD_ID)
-                                .primary()
-                                .icon(IconName::Plus)
-                                .label(add_label)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.add_or_update_server_dialog(
-                                        &RedisServer {
-                                            port: DEFAULT_REDIS_PORT,
-                                            ..Default::default()
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            Button::new("servers-empty-import")
-                                .outline()
-                                .icon(IconName::Asterisk)
-                                .label(import_label)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.import_server_dialog(window, cx);
-                                })),
-                        ),
-                )
-            })
     }
 }
 
@@ -528,8 +471,7 @@ impl ImportServersBody {
                                 .iter()
                                 .any(|allowed| ext.eq_ignore_ascii_case(allowed))
                         });
-                        let text = String::from_utf8(file.bytes)
-                            .map_err(|_| FileImportError::ReadFailed("not UTF-8 text".to_string()))?;
+                        let text = String::from_utf8(file.bytes).map_err(|_| FileImportError::NotUtf8)?;
                         Ok(known.then_some(text))
                     });
                 match loaded {
@@ -651,6 +593,8 @@ const MAX_IMPORT_FILE_BYTES: u64 = 5 * 1024 * 1024;
 enum FileImportError {
     /// The file exists but exceeds [`MAX_IMPORT_FILE_BYTES`].
     TooLarge,
+    /// The file is not valid UTF-8 text.
+    NotUtf8,
     /// The file exists but couldn't be read (detail = io error).
     ReadFailed(String),
 }
@@ -704,6 +648,7 @@ fn import_file_error_message(cx: &gpui::App, err: &FileImportError) -> SharedStr
             MAX_IMPORT_FILE_BYTES / 1024 / 1024
         )
         .into(),
+        FileImportError::NotUtf8 => i18n_servers(cx, "import_file_not_utf8"),
         FileImportError::ReadFailed(e) => format!("{}: {e}", i18n_servers(cx, "import_file_read_failed")).into(),
     }
 }

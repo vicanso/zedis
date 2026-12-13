@@ -17,6 +17,7 @@
 //! Whole-keyspace search (a fresh SCAN per query) stays out of scope and is
 //! served by the ⌘F key-tree filter instead.
 
+use super::key_tree::db_select::{open_switch_db_dialog, selectable_db_indices, should_show_db_switcher};
 use crate::connection::get_servers;
 use crate::db::get_favorites_manager;
 use crate::helpers::{
@@ -24,8 +25,8 @@ use crate::helpers::{
     saves_files,
 };
 use crate::states::{
-    LoadedKeys, MetricsTab, Route, ServerToolsAction, ServerView, SettingsAction, ZedisGlobalStore, ZedisServerState,
-    command_status_label, i18n_command_palette, i18n_features, i18n_shortcuts,
+    LoadedKeys, MetricsTab, RedisKeySpaceStats, Route, ServerToolsAction, ServerView, SettingsAction, ZedisGlobalStore,
+    ZedisServerState, command_status_label, i18n_command_palette, i18n_features, i18n_shortcuts,
 };
 use crate::states::{i18n_status_bar, i18n_trash, i18n_troubleshoot};
 // The application's own chores: About is a window and the rest are about an
@@ -36,11 +37,14 @@ use crate::{
     helpers::{DiagnosticsAction, MemuAction, UpdateAction, is_app_store_build},
     states::i18n_sidebar,
 };
-use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    App, Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, SharedString, Window, div, prelude::*, px,
+};
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, kbd::Kbd, label::Label, v_flex};
-use std::collections::BinaryHeap;
+use rust_i18n::t;
+use std::collections::{BinaryHeap, HashMap};
 use std::mem::take;
 use tracing::warn;
 
@@ -126,6 +130,10 @@ enum PaletteCommand {
     /// Jump to a loaded key on the active server (select it + open the
     /// editor). Only built for a non-empty query in a server context.
     Key(gpui::SharedString),
+    /// Switch the active server connection to database `usize`.
+    SwitchDatabase(usize),
+    /// Open the manual database index prompt ("Switch database…").
+    OpenSwitchDatabaseDialog,
     /// Open the keyboard-shortcuts reference overlay (⌘/). Handed off
     /// to the global `ShortcutsAction` handler so the palette stays
     /// decoupled from the overlay entity.
@@ -227,6 +235,42 @@ pub struct ZedisCommandPalette {
     items_signature: Option<(Scope, String, String)>,
     /// The search field's placeholder, worded again after a language change.
     placeholders: Placeholders,
+}
+
+/// Source parameters for populating database switch commands.
+struct DbCommandSource<'a> {
+    databases: usize,
+    databases_known: bool,
+    is_cluster: bool,
+    current_db: usize,
+    keyspace: Option<&'a HashMap<String, RedisKeySpaceStats>>,
+}
+
+/// Push `"Switch to database N"` and `"Switch database…"` commands for the active server.
+fn push_database_commands(items: &mut Vec<PaletteItem>, src: &DbCommandSource<'_>, locale: &str, cx: &App) {
+    if !should_show_db_switcher(src.databases, src.databases_known, src.is_cluster) {
+        return;
+    }
+    for db in selectable_db_indices(src.databases, src.databases_known, src.current_db, src.keyspace) {
+        let label: SharedString = t!("command_palette.cmd_switch_db_n", db = db, locale = locale).into();
+        let search = format!("{label} db{db} database select switch");
+        items.push(PaletteItem {
+            label,
+            hint: SharedString::default(),
+            search,
+            prescore: None,
+            command: PaletteCommand::SwitchDatabase(db),
+        });
+    }
+    let switch_label = i18n_command_palette(cx, "cmd_switch_db");
+    let switch_search = format!("{switch_label} db database switch select other");
+    items.push(PaletteItem {
+        label: switch_label,
+        hint: SharedString::default(),
+        search: switch_search,
+        prescore: None,
+        command: PaletteCommand::OpenSwitchDatabaseDialog,
+    });
 }
 
 impl ZedisCommandPalette {
@@ -626,6 +670,29 @@ impl ZedisCommandPalette {
                     command: PaletteCommand::Tool(action),
                 });
             }
+            let (databases, databases_known, is_cluster, current_db, keyspace) = {
+                let s = self.server_state.read(cx);
+                (
+                    s.databases(),
+                    s.databases_known(),
+                    s.is_cluster(),
+                    s.db(),
+                    s.redis_info().map(|info| info.keyspace.clone()),
+                )
+            };
+            let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+            push_database_commands(
+                items,
+                &DbCommandSource {
+                    databases,
+                    databases_known,
+                    is_cluster,
+                    current_db,
+                    keyspace: keyspace.as_ref(),
+                },
+                &locale,
+                cx,
+            );
         }
         let shortcuts_label = i18n_shortcuts(cx, "title");
         items.push(PaletteItem {
@@ -748,6 +815,12 @@ impl ZedisCommandPalette {
             self.close(cx);
             return;
         }
+        if let PaletteCommand::OpenSwitchDatabaseDialog = &command {
+            self.close(cx);
+            open_switch_db_dialog(self.server_state.clone(), window, cx);
+            return;
+        }
+        let active_server_id = self.server_state.read(cx).server_id().to_string();
         cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
             store.update(cx, |state, cx| match command {
                 PaletteCommand::Server(id) => {
@@ -768,6 +841,12 @@ impl ZedisCommandPalette {
                 PaletteCommand::MetricsTab(tab) => {
                     state.go_to_metrics_tab(tab, cx);
                 }
+                PaletteCommand::SwitchDatabase(db) => {
+                    if !active_server_id.is_empty() && state.selected_server() != Some(&(active_server_id.clone(), db))
+                    {
+                        state.set_selected_server((active_server_id.clone(), db), cx);
+                    }
+                }
                 // Handled above (early return); arms kept for exhaustiveness.
                 PaletteCommand::ShowShortcuts => {}
                 PaletteCommand::OpenSettings => {}
@@ -776,6 +855,7 @@ impl ZedisCommandPalette {
                 PaletteCommand::AppChore(_) => {}
                 PaletteCommand::Key(_) => {}
                 PaletteCommand::PubsubMode => {}
+                PaletteCommand::OpenSwitchDatabaseDialog => {}
             });
         });
         self.close(cx);
@@ -1249,5 +1329,135 @@ mod tests {
         let top = top_matching_keys(&keys, query);
         assert_eq!(top.len(), KEY_RESULT_CAP);
         assert_eq!(top, full);
+    }
+
+    #[gpui::test]
+    fn database_switch_commands_reflect_known_fallback_and_cluster(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt;
+
+        struct DbPaletteHost(gpui::Entity<ZedisCommandPalette>);
+        impl gpui::Render for DbPaletteHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.clone()
+            }
+        }
+
+        init_ui(cx);
+        let mut palette_entity: Option<gpui::Entity<ZedisCommandPalette>> = None;
+        let handle = cx.open_window(gpui::size(px(960.), px(600.)), |window, cx| {
+            let server_state = cx.new(|_| ZedisServerState::new());
+            let page_focus = cx.focus_handle();
+            let palette = cx.new(|cx| ZedisCommandPalette::new(server_state, page_focus, window, cx));
+            palette_entity = Some(palette.clone());
+            let view = cx.new(|_| DbPaletteHost(palette));
+            Root::new(view, window, cx)
+        });
+        let palette = palette_entity.expect("palette created");
+
+        cx.update(|cx| {
+            // Known 4-DB server exposes Switch to database 0..3 + Switch database….
+            let mut items = Vec::new();
+            push_database_commands(
+                &mut items,
+                &DbCommandSource {
+                    databases: 4,
+                    databases_known: true,
+                    is_cluster: false,
+                    current_db: 0,
+                    keyspace: None,
+                },
+                "en",
+                cx,
+            );
+            let labels: Vec<String> = items.iter().map(|i| i.label.to_string()).collect();
+            assert_eq!(
+                labels,
+                vec![
+                    "Switch to database 0",
+                    "Switch to database 1",
+                    "Switch to database 2",
+                    "Switch to database 3",
+                    "Switch database…",
+                ]
+            );
+
+            // Fallback (CONFIG blocked, empty keyspace) still exposes db 0 + Switch database….
+            let mut items = Vec::new();
+            push_database_commands(
+                &mut items,
+                &DbCommandSource {
+                    databases: 1,
+                    databases_known: false,
+                    is_cluster: false,
+                    current_db: 0,
+                    keyspace: None,
+                },
+                "en",
+                cx,
+            );
+            let labels: Vec<String> = items.iter().map(|i| i.label.to_string()).collect();
+            assert_eq!(labels, vec!["Switch to database 0", "Switch database…"]);
+
+            // Fallback with INFO keyspace db0 & db7 includes both + Switch database….
+            let mut items = Vec::new();
+            let ks = HashMap::from([
+                (
+                    "db0".into(),
+                    RedisKeySpaceStats {
+                        keys: 5,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "db7".into(),
+                    RedisKeySpaceStats {
+                        keys: 2,
+                        ..Default::default()
+                    },
+                ),
+            ]);
+            push_database_commands(
+                &mut items,
+                &DbCommandSource {
+                    databases: 16,
+                    databases_known: false,
+                    is_cluster: false,
+                    current_db: 0,
+                    keyspace: Some(&ks),
+                },
+                "en",
+                cx,
+            );
+            let labels: Vec<String> = items.iter().map(|i| i.label.to_string()).collect();
+            assert_eq!(
+                labels,
+                vec!["Switch to database 0", "Switch to database 7", "Switch database…"]
+            );
+
+            // Single-DB cluster exposes nothing.
+            let mut items = Vec::new();
+            push_database_commands(
+                &mut items,
+                &DbCommandSource {
+                    databases: 1,
+                    databases_known: true,
+                    is_cluster: true,
+                    current_db: 0,
+                    keyspace: None,
+                },
+                "en",
+                cx,
+            );
+            assert!(items.is_empty());
+        });
+
+        // Executing "Switch database…" opens the Switch database dialog.
+        cx.update_window(handle.into(), |_, window, cx| {
+            palette.update(cx, |this, cx| {
+                this.execute(&PaletteCommand::OpenSwitchDatabaseDialog, window, cx);
+            });
+            assert!(window.has_active_dialog(cx));
+        })
+        .expect("window open");
     }
 }

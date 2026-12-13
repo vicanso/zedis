@@ -24,17 +24,29 @@ use serde_json::{Map, Value};
 
 /// `{ "header", "payload", "signature", … }` for a compact JWS, else `None`.
 pub fn decode(text: &str) -> Option<Value> {
+    decode_result(text).ok()
+}
+
+/// Decodes a compact JWS token with explicit validation failures.
+pub fn decode_result(text: &str) -> Result<Value, String> {
     let text = text.trim();
+    if text.is_empty() {
+        return Err("empty input".to_string());
+    }
     let mut parts = text.split('.');
-    let (header, payload, signature) = (parts.next()?, parts.next()?, parts.next()?);
-    if parts.next().is_some() || header.is_empty() || payload.is_empty() {
-        return None;
+    let (Some(header_seg), Some(payload_seg), Some(signature), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err("expected 3 dot-separated JWT segments".to_string());
+    };
+    if header_seg.is_empty() || payload_seg.is_empty() {
+        return Err("empty JWT header or payload segment".to_string());
     }
-    let header = json_object(header)?;
+    let header = json_object(header_seg).ok_or_else(|| "invalid base64url JSON in JWT header".to_string())?;
     if !header.contains_key("alg") {
-        return None;
+        return Err("missing \"alg\" claim in JWT header".to_string());
     }
-    let payload = json_object(payload)?;
+    let payload = json_object(payload_seg).ok_or_else(|| "invalid base64url JSON in JWT payload".to_string())?;
 
     let mut out = Map::new();
     out.insert("header".into(), Value::Object(header));
@@ -54,7 +66,7 @@ pub fn decode(text: &str) -> Option<Value> {
             signature.to_string()
         }),
     );
-    Some(Value::Object(out))
+    Ok(Value::Object(out))
 }
 
 /// A base64url segment (padding tolerated, the standard alphabet too)

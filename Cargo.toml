@@ -13,7 +13,6 @@ documentation.workspace = true
 # build embeds: assets/ (rust-embed + `include_bytes!` in tray.rs), locales/
 # (build.rs) and icons/zedis.ico (winres) all ship.
 exclude = [
-    "CHANGELOG.md",
     "test/*",
     "build-aux/*",
     "flatpak/*",
@@ -85,7 +84,7 @@ base64 = { workspace = true }
 bitflags = "2.13.2"
 bytes = "1.12.2"
 dashmap = {workspace = true}
-flate2 = "1.1.11"
+flate2 = { workspace = true }
 futures = { workspace = true }
 gpui = { workspace = true, optional = true }
 gpui_platform = { workspace = true, optional = true }
@@ -94,30 +93,12 @@ gpui_macros = { workspace = true, optional = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
 humansize = "2.1.3"
 jiff = { workspace = true }
-infer = "0.22.0"
-# `default-features = false` keeps the `frame` codec (and its twox-hash
-# dependency) out — we only ever decode raw LZ4 blocks — so the features we
-# do want are named one by one:
-#   alloc          — 0.14 moved the allocating block API behind it (0.13 had
-#                    no such feature), and `decompress_size_prepended` is it.
-#   safe-decode    — the `forbid(unsafe_code)` decoder. We hand this arbitrary
-#                    bytes read from Redis (`string.rs` tries LZ4 on anything
-#                    that is not valid UTF-8), so the unsafe decoder is the
-#                    wrong trade for a one-shot decode of a value about to be
-#                    displayed.
-#   checked-decode — upstream's default set still lists it; it gates nothing
-#                    in 0.14 (the bounds checks became unconditional in
-#                    0.11), kept so intent survives if it is ever rewired.
-lz4_flex = { version = "0.14.2", default-features = false, features = [
-    "alloc",
-    "safe-decode",
-    "checked-decode",
-] }
+infer = { workspace = true }
+lz4_flex = { workspace = true }
 parking_lot = "0.13.0"
 regex = { workspace = true }
-rmp-serde = "1.3.1"
 rust-i18n = "4.2.4"
-ruzstd = "0.9.1"
+ruzstd = { workspace = true }
 schemars = "1.2.3"
 semver = { workspace = true }
 serde = { workspace = true }
@@ -126,7 +107,7 @@ serde_json = { workspace = true }
 # Pinned to gpui-component's transitive version so the `CompletionProvider`
 # trait's `lsp_types` types unify (used by the JSONPath autocomplete).
 lsp-types = "=0.97.0"
-snap = "1.1.2"
+snap = { workspace = true }
 substring = "1.4.5"
 sys-locale = "0.3.2"
 toml = { workspace = true }
@@ -142,7 +123,7 @@ zedis-db = { workspace = true }
 zedis-ui = { workspace = true }
 indexmap = { workspace = true }
 snafu = { workspace = true }
-simdutf8 = "0.1.5"
+simdutf8 = { workspace = true }
 shlex = { workspace = true }
 imbl = { workspace = true }
 
@@ -250,6 +231,7 @@ rust-embed = { version = "8.12.0", default-features = false, features = [
 # 0.12.0 forwards `test-support` to whichever engine feature (`gpui-pre` or
 # `gpui-fast`) is active, so Fast tests never drag upstream `gpui-pre` in.
 gpui-kit = { workspace = true, features = ["test-support"] }
+rmp-serde = { workspace = true }
 
 [features]
 default = ["gpui-pre"]
@@ -392,6 +374,26 @@ uuid = { version = "1.29.3", features = ["v7"] }
 # everywhere. Native-only files (the updater, the file logger) keep std.
 web-time = "1.1.0"
 webpki-roots = "1.0.12"
+# Codec & compression crates shared between `zedis-core` and root app/tests:
+brotli-decompressor = "6.4.2"
+flate2 = "1.1.11"
+infer = "0.22.0"
+# `default-features = false` turns off the `unsafe-decode` paths so arbitrary
+# Redis bytes are decoded strictly under `forbid(unsafe_code)`. Features listed:
+#   alloc          — `decompress_size_prepended` block API in 0.14
+#   frame          — LZ4 frame format (`04 22 4D 18`) via `FrameDecoder` + `twox-hash`
+#   safe-decode    — safe bounds-checked decoder
+#   checked-decode — kept to preserve bounds-checked intent across 0.14+
+lz4_flex = { version = "0.14.2", default-features = false, features = [
+    "alloc",
+    "frame",
+    "safe-decode",
+    "checked-decode",
+] }
+rmp-serde = "1.3.1"
+ruzstd = "0.9.1"
+simdutf8 = "0.1.5"
+snap = "1.1.2"
 # GPUI comes from crates.io as the `gpui-pre-*` family: zed publishes `gpui`
 # too slowly for gpui-kit, so gpui-kit ships a matching snapshot under those
 # names (0.3.15) and depends on it itself. The `package =`

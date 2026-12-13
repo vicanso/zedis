@@ -28,7 +28,9 @@ use crate::connection::{
 };
 use crate::error::Error;
 use crate::helpers::saves_files;
-use crate::helpers::{SlowlogAction, build_csv, djb2_hash, format_unix_secs, get_mono_font_family, pacing};
+use crate::helpers::{
+    SlowlogAction, build_csv, djb2_hash, format_unix_secs, get_mono_font_family, humanize_keystroke, pacing,
+};
 use crate::states::{
     ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, back_to_editor_tooltip, content_area_width,
     dialog_button_props, escalate_dangerous_body, i18n_common, i18n_hotkeys, i18n_monitor, i18n_slowlog_editor,

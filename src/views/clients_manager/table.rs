@@ -102,6 +102,7 @@ pub(super) fn confirm_kill(
         .danger()
         .ok_text(i18n_clients_manager(cx, "kill_filter_ok"))
         .cancel_text(i18n_common(cx, "cancel"))
+        .ok_shortcut(humanize_keystroke("secondary-enter"))
         .on_ok(on_ok)
         .open(window, cx);
 }

@@ -2,7 +2,7 @@
 
 # 自定义解码器（Custom Decoders）
 
-Zedis 已内置支持 MessagePack、Protobuf、Java 原生序列化（`0xAC ED 00 05`）、Python Pickle、BSON、PHP `serialize()`、JWT、Base64、URL 编码、XML、YAML、Unix 时间戳、图片以及 GZIP / ZSTD / Snappy / LZ4 自动解压。当你的业务使用了私有二进制协议、自定义包头，或尚未内置的序列化格式（例如 Java FST、Kryo、Hessian、CBOR、Ruby Marshal、Brotli 等）时，可以在桌面端配置**自定义解码器**，通过外部命令或脚本完成解码，并支持可选的编辑回写。
+Zedis 已内置支持 MessagePack、Protobuf（支持绑定 `.proto` 或无 schema 的 `protobuf (raw)`）、Java 原生序列化（`0xAC ED 00 05`）、Python Pickle（0–5 协议）、BSON、CBOR、PHP `serialize()`、JWT、Base64、URL 编码、XML、YAML、Unix 时间戳、浮点向量、图片以及 GZIP / Zlib / Deflate / Brotli / ZSTD / Snappy（framed、raw、xerial）/ LZ4 解压。当你的业务使用了私有二进制协议、自定义包头，或需要业务类表才能反序列化的格式（例如 Java FST、Kryo、Redisson 自定义封包、Hessian、Ruby Marshal 等）时，可以在桌面端配置**自定义解码器**，通过外部命令或脚本完成解码，并支持可选的编辑回写。
 
 > **仅桌面端支持。** 自定义解码器会在本机执行外部 Shell 命令，因此浏览器 / Web 版不提供此功能。
 
@@ -22,12 +22,14 @@ Zedis 已内置支持 MessagePack、Protobuf、Java 原生序列化（`0xAC ED 0
 - **作用于 String 键**：打开 String 类型的键时，Zedis 按固定优先级依次执行解码管线：
   1. **Protobuf 查看器** —— 匹配该键的已注册 `.proto` schema
   2. **自定义解码器** —— 匹配该键的已配置 Shell 命令
-  3. **原生格式检测** —— MessagePack、GZIP、ZSTD、Snappy、Unix 时间戳、图片、Java 原生序列化、Python Pickle、BSON
-  4. **LZ4（带长度前缀）** —— 针对非 UTF-8 数据
+  3. **原生格式检测与两层嵌套剥离** —— 自动剥离最多两层外层包装（`Base64` ⇄ `gzip` / `zlib` / `zstd` / `LZ4` frame 与长度前缀 block / `Snappy` framed 与 `xerial` Snappy），并识别 MessagePack、CBOR、Unix 时间戳、图片、Java 原生序列化、Python Pickle（2–5 协议）与 BSON
+  4. **Protobuf 原始线格式**（`protobuf (raw)`）—— 未命中 `.proto` 绑定且非 UTF-8、长度 > 10 字节并 100% 消耗字节时严格解析
   5. **文本编码** —— JWT、PHP `serialize()`、URL / 表单编码、Base64、XML、YAML
   6. **纯文本 / 美化 JSON** 兜底
-- **关于集合元素**：Hash、List、Set、Sorted Set 的单元格与详情目前仅走 Zedis 内置解码管线（第 3 步起），**暂不触发**外部自定义脚本解码器。
-- **默认只读**：未配置**编码命令（可选）**时，解码结果为只读预览（格式徽章显示 `script`；如需修改原始字节可切到 **Hex** 视图）。配置**编码命令**后，值编辑器会解锁编辑并支持保存回写。
+- **关于集合元素（`Hash`、`List`、`Set`、`Sorted Set`）**：
+  - **表格单元格**仍只走 Zedis 快速内置解码管线，绝不会逐行/逐单元格派生外部脚本进程。
+  - **元素详情面板**（在桌面端点击查看单条记录/成员详情时）：若某个自定义解码器的**匹配模式**命中当前集合键名，Zedis 会对该元素的原始字节执行 **Shell 命令**，并在详情预览中以只读 `script` 徽章展示结果（输出为 JSON 时自动支持语法高亮与树形视图；若执行失败或超时则自动回退到原生解码）。在详情面板手动切换 **查看为（View as）** 格式时，会在当前会话内临时覆盖自定义脚本。
+- **默认只读**：未配置**编码命令（可选）**时，解码结果为只读预览（格式徽章显示 `script`；如需修改原始字节可切到 **Hex** 视图）。在 String 键配置**编码命令**后，值编辑器会解锁编辑并支持保存回写。
 
 ---
 
@@ -145,13 +147,61 @@ print(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
   /usr/bin/python3 /path/to/decode_cbor.py {RAW_FILE}
   ```
 
-### 4. 调用 Java / 自定义 CLI 工具（例如 Java FST / Kryo / Hessian）
+### 4. 使用 Python 或 Java CLI 解析 Java / Redisson / Kryo 二进制数据
 
-如果你已经有带业务 POJO 依赖的可执行 JAR 或二进制工具，能够把字节反序列化成 JSON 打印到标准输出：
+Redisson 的 `SerializationCodec`（`0xAC ED 00 05`）和 `SnappyCodecV2`（`0x82 SNAPPY 00`）已由 Zedis 内置自动识别并解码。对于其他 JVM 编码器 —— 例如 **Kryo**（`Kryo5Codec`）、**Java FST**，或带 4 字节大端解压长度前缀的 **Redisson `LZ4Codec`** —— 可以通过自定义解码器查看：
 
-- **Shell 命令**：
+- **零依赖 Python 3 检查脚本**（已在 Python 3.14 验证：解析 4 字节大端头，若本机安装了 `pip install lz4` 则自动解压 Redisson 大端 LZ4 数据块，并提取 Kryo/Java 字节流中的类名与可读文本片段输出为 JSON）：
+
+```python
+#!/usr/bin/env python3
+import json
+import re
+import struct
+import sys
+
+with open(sys.argv[1], "rb") as f:
+    raw = f.read()
+
+result = {"byte_len": len(raw)}
+if len(raw) >= 4:
+    prefix = struct.unpack(">I", raw[:4])[0]
+    result["be_u32_prefix"] = prefix
+    # Redisson LZ4Codec 会在块前写入 4 字节大端未压缩长度
+    if 0 < prefix <= 32 * 1024 * 1024:
+        try:
+            import lz4.block
+            body = lz4.block.decompress(raw[4:], uncompressed_size=prefix)
+            result["lz4_text"] = body.decode("utf-8", errors="replace")
+        except ImportError:
+            pass
+        except Exception as exc:
+            result["lz4_note"] = str(exc)
+
+strings = [
+    m.group(0).decode("utf-8", errors="replace")
+    for m in re.finditer(rb"[\x20-\x7e]{4,}", raw)
+]
+if strings:
+    result["readable_strings"] = strings
+
+if len(raw) > 4 and raw[4:].lstrip().startswith((b"{", b"[")):
+    try:
+        result["payload"] = json.loads(raw[4:].decode("utf-8"))
+    except Exception:
+        pass
+
+print(json.dumps(result, indent=2, ensure_ascii=False))
+```
+
+- **Shell 命令**（同时适用于 String 键和 Hash / List / Set / ZSet 元素详情面板）：
   ```sh
-  /path/to/java -jar /path/to/fst-cli.jar {RAW_FILE}
+  /usr/bin/python3 /path/to/inspect_jvm_blob.py {RAW_FILE}
+  ```
+
+- **通过 Java CLI 做完整 POJO 反序列化**：Kryo 与 FST 流通常会引用业务代码里注册的数字类 ID，完整还原字段结构需使用包含业务 POJO 依赖与类注册表的辅助 JAR 或编译二进制工具：
+  ```sh
+  /path/to/java -jar /path/to/kryo-fst-cli.jar {RAW_FILE}
   ```
 
 > **注意 5 秒超时限制。** 较重的 JVM 冷启动在首次调用时可能会接近甚至超过 5 秒。建议尽量减小依赖体积、编译为 GraalVM `native-image` 原生可执行文件，或者在本地起一个常驻解码服务并通过 `curl` 调用（如 `curl -sf --data-binary @{RAW_FILE} http://127.0.0.1:18080/decode`）。

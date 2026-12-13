@@ -684,6 +684,7 @@ impl ZedisConfigEditor {
         .danger()
         .ok_text(i18n_config_editor(cx, "rewrite"))
         .cancel_text(i18n_common(cx, "cancel"))
+        .ok_shortcut(humanize_keystroke("secondary-enter"))
         .on_ok(move |_, window, cx| {
             if let Some(this) = entity.upgrade() {
                 this.update(cx, |this, cx| this.rewrite_config(cx));

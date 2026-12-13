@@ -52,13 +52,27 @@ pub fn decode(bytes: &[u8]) -> Option<Value> {
     if !looks_like(bytes) {
         return None;
     }
+    decode_result(bytes).ok()
+}
+
+/// Decodes any complete CBOR data item (scalars or containers), rejecting
+/// truncated items or trailing bytes.
+pub fn decode_result(bytes: &[u8]) -> Result<Value, String> {
+    if bytes.is_empty() {
+        return Err("empty input".to_string());
+    }
     let mut reader = Reader {
         bytes,
         pos: 0,
         depth: 0,
     };
-    let value = reader.read_value().ok()?;
-    (reader.pos == bytes.len()).then_some(value)
+    let value = reader
+        .read_value()
+        .map_err(|()| format!("invalid CBOR item near byte {}", reader.pos))?;
+    if reader.pos != bytes.len() {
+        return Err(format!("trailing bytes at offset {}", reader.pos));
+    }
+    Ok(value)
 }
 
 type Parsed<T> = Result<T, ()>;

@@ -29,7 +29,7 @@ use crate::helpers::{BuildVariant, CrashReport, UpdateInfo, get_or_create_config
 use crate::helpers::{
     ConfigRecovery, DEFAULT_UI_FONT_SIZE, DiagnosticsAction, EditorAction, MemuAction, NavAction, SidebarServerAction,
     UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, WindowAction, WorkspaceTabAction, ZoomAction, apply_default_ui_font_size,
-    get_mono_font_family, humanize_keystroke, is_quiet_tag, resolve_tag_color, unix_ts_millis,
+    apply_font_fallbacks, get_mono_font_family, humanize_keystroke, is_quiet_tag, resolve_tag_color, unix_ts_millis,
     workspace_tab_bar_background,
 };
 #[cfg(not(target_family = "wasm"))]
@@ -126,9 +126,6 @@ pub struct Zedis {
     /// build drops the feature set in one place (`root/desktop.rs`).
     #[cfg(not(target_family = "wasm"))]
     pub(crate) desktop: DesktopOnly,
-    /// First launch with nothing configured — show the one-time welcome card.
-    /// Consumed in `render` (which has the `Window` needed for the dialog).
-    pub(crate) pending_welcome: bool,
     /// Config files that were damaged and recovered (or reset) while loading
     /// at startup — before any window existed to report it. Consumed in
     /// `render`, one notification each.
@@ -192,6 +189,7 @@ impl Zedis {
             let content = tabs[active_tab].content.read(cx);
             (content.server_state(), content.focus_handle())
         };
+        sidebar.update(cx, |sidebar, cx| sidebar.bind_to_tab(server_state.clone(), cx));
         let command_palette =
             cx.new(|cx| ZedisCommandPalette::new(server_state.clone(), page_focus.clone(), window, cx));
         let recent_keys_palette =
@@ -227,7 +225,6 @@ impl Zedis {
             theme_update_task: None,
             _clear_expired_cache: clear_expired_cache,
             last_bounds: Bounds::default(),
-            pending_welcome: false,
             pending_config_recoveries: Vec::new(),
         }
     }
@@ -336,6 +333,8 @@ impl Zedis {
             let content = self.tabs[self.active_tab].content.read(cx);
             (content.server_state(), content.focus_handle())
         };
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.bind_to_tab(server_state.clone(), cx));
         self.command_palette.update(cx, |palette, _| {
             palette.bind_to_tab(server_state.clone(), page_focus.clone());
         });
@@ -599,6 +598,7 @@ impl Render for Zedis {
         // model as the palette; rendered last so it stacks on top.
         let content = content.child(self.shortcuts_overlay.clone());
         content
+            .map(apply_font_fallbacks)
             .on_action(cx.listener(handlers::on_theme))
             .on_action(cx.listener(handlers::on_select_theme))
             .on_action(cx.listener(handlers::on_locale))
@@ -644,19 +644,9 @@ impl Zedis {
             };
             window.push_notification(notification, cx);
         }
-        // The crash report, the install-quit prompt and the update prompt.
-        // Before the welcome card, so the two deferred dialogs keep their
-        // order (crash report first).
+        // The crash report, the install-quit prompt, and the What's New toast.
         #[cfg(not(target_family = "wasm"))]
         self.open_desktop_prompts(window, cx);
-        if std::mem::take(&mut self.pending_welcome) {
-            // Defer past this frame: opening the dialog focuses it, but the
-            // views built later in this same first frame steal that focus
-            // back (the servers page focuses itself in `new` so ⌘F works on
-            // arrival) — leaving Esc/Enter dispatched to the page behind the
-            // overlay. Deferring makes the dialog the last focus claimant.
-            window.defer(cx, open_welcome_dialog);
-        }
         if let Some(font_size) = cx.global::<ZedisGlobalStore>().read(cx).font_rem_px() {
             window.set_rem_size(font_size);
         }
@@ -931,25 +921,16 @@ mod ui_tests {
         assert_eq!(restored, (owned(&[("", 0), ("tab-a", 1), ("tab-b", 2)]), 2));
     }
 
-    /// What the root was left to open, it opens on its next frame — the
-    /// welcome card — and Esc closes a dialog before it goes anywhere; the
-    /// server tools that are dialogs open over the page.
+    /// First frame stays dialog-free (welcome modal removed); Esc closes an
+    /// active dialog without leaving the route, and server tools open cleanly.
     #[gpui::test]
     fn the_root_opens_its_dialogs(cx: &mut TestAppContext) {
         init_ui(cx);
         let (handle, root) = open_root(cx);
-        root.update(cx, |root, cx| {
-            root.pending_welcome = true;
-            cx.notify();
-        });
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .expect("the window is open");
         cx.run_until_parked();
-        assert!(dialog_open(cx, handle), "the welcome card");
-        let route = stored(cx, |s| s.route());
-        send(cx, handle, &root, NavAction::Back);
-        assert!(!dialog_open(cx, handle), "Esc closes it");
-        assert_eq!(stored(cx, |s| s.route()), route, "and goes nowhere");
+        assert!(!dialog_open(cx, handle), "no welcome modal on empty launch");
 
         cx.update(|cx| {
             cx.global::<ZedisGlobalStore>()
@@ -957,13 +938,46 @@ mod ui_tests {
                 .update(cx, |state, cx| state.connect_server("scratch".into(), 0, cx));
         });
         cx.run_until_parked();
-        for tool in [ServerToolsAction::Capabilities, ServerToolsAction::Trash] {
-            send(cx, handle, &root, tool);
-            assert!(dialog_open(cx, handle), "{tool:?}");
-            cx.update_window(handle, |_, window, cx| window.close_all_dialogs(cx))
-                .expect("the window is open");
-            cx.run_until_parked();
-        }
+        send(cx, handle, &root, ServerToolsAction::Capabilities);
+        assert!(dialog_open(cx, handle), "Capabilities dialog opens");
+        let route = stored(cx, |s| s.route());
+        send(cx, handle, &root, NavAction::Back);
+        assert!(!dialog_open(cx, handle), "Esc closes it");
+        assert_eq!(stored(cx, |s| s.route()), route, "and goes nowhere");
+
+        send(cx, handle, &root, ServerToolsAction::Trash);
+        assert!(dialog_open(cx, handle), "Trash dialog opens");
+        cx.update_window(handle, |_, window, cx| window.close_all_dialogs(cx))
+            .expect("the window is open");
+        cx.run_until_parked();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn whats_new_notification_opens_changelog_dialog(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, root) = open_root(cx);
+        root.update(cx, |root, cx| {
+            root.desktop.pending_whats_new = Some("0.19.0".to_string());
+            cx.notify();
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("the window is open");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(!window.notifications(cx).is_empty(), "post-update toast is shown");
+            assert!(window.find(WHATS_NEW_NOTIFICATION_ACTION_ID).visible());
+            window.click(WHATS_NEW_NOTIFICATION_ACTION_ID, cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        assert!(dialog_open(cx, handle), "clicking action opens changelog dialog");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find(WHATS_NEW_DIALOG_NOTES_ID).visible());
+        })
+        .expect("the window is open");
     }
 
     /// The workspace tab strip is hidden with a single tab; with two or more,

@@ -1,0 +1,695 @@
+// Copyright 2026 Tree xie.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::{ListLook, sidebar_focus_button};
+use crate::connection::ServerFeatures;
+use crate::states::{
+    ServerView, ZedisGlobalStore, ZedisServerState, i18n_clients_manager, i18n_memory_analysis, i18n_metrics,
+    i18n_sidebar, i18n_slowlog_editor,
+};
+use crate::views::ZedisStatusBar;
+use gpui::{Anchor, AnyElement, App, ClickEvent, Entity, SharedString, Window, div, prelude::*};
+use gpui_kit::TestSupportExt;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    Icon, Sizable, StyledExt,
+    button::{Button, ButtonVariants},
+    h_flex,
+    label::Label,
+    menu::DropdownMenu,
+    tooltip::Tooltip,
+    v_flex,
+};
+use std::sync::Arc;
+
+const SIDEBAR_TOOLS_ID: &str = "sidebar-active-tools";
+const SIDEBAR_TOOL_KEYS_ID: &str = "sidebar-tool-keys";
+const SIDEBAR_TOOL_TERMINAL_ID: &str = "sidebar-tool-terminal";
+const SIDEBAR_TOOL_METRICS_ID: &str = "sidebar-tool-metrics";
+const SIDEBAR_TOOL_SLOWLOG_ID: &str = "sidebar-tool-slowlog";
+const SIDEBAR_TOOL_MEMORY_ID: &str = "sidebar-tool-memory";
+const SIDEBAR_TOOL_CLIENTS_ID: &str = "sidebar-tool-clients";
+const SIDEBAR_TOOL_ALL_ID: &str = "sidebar-tool-all";
+
+#[derive(Clone, Copy)]
+enum ToolTarget {
+    Keys,
+    Terminal,
+    Panel(ServerView),
+}
+
+struct SidebarToolSpec {
+    id: &'static str,
+    icon: IconName,
+    label: SharedString,
+    target: ToolTarget,
+}
+
+fn tool_specs(cx: &App) -> [SidebarToolSpec; 6] {
+    [
+        SidebarToolSpec {
+            id: SIDEBAR_TOOL_KEYS_ID,
+            icon: IconName::KeyRound,
+            label: i18n_sidebar(cx, "tool_keys"),
+            target: ToolTarget::Keys,
+        },
+        SidebarToolSpec {
+            id: SIDEBAR_TOOL_TERMINAL_ID,
+            icon: IconName::SquareTerminal,
+            label: i18n_sidebar(cx, "tool_terminal"),
+            target: ToolTarget::Terminal,
+        },
+        SidebarToolSpec {
+            id: SIDEBAR_TOOL_METRICS_ID,
+            icon: IconName::Activity,
+            label: i18n_metrics(cx, "title"),
+            target: ToolTarget::Panel(ServerView::Metrics),
+        },
+        SidebarToolSpec {
+            id: SIDEBAR_TOOL_SLOWLOG_ID,
+            icon: IconName::Snail,
+            label: i18n_slowlog_editor(cx, "panel_title"),
+            target: ToolTarget::Panel(ServerView::Slowlog),
+        },
+        SidebarToolSpec {
+            id: SIDEBAR_TOOL_MEMORY_ID,
+            icon: IconName::MemoryStick,
+            label: i18n_memory_analysis(cx, "title"),
+            target: ToolTarget::Panel(ServerView::MemoryAnalysis),
+        },
+        SidebarToolSpec {
+            id: SIDEBAR_TOOL_CLIENTS_ID,
+            icon: IconName::AudioWaveform,
+            label: i18n_clients_manager(cx, "title"),
+            target: ToolTarget::Panel(ServerView::Clients),
+        },
+    ]
+}
+
+fn go_to_server_view(view: ServerView, cx: &mut App) {
+    cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
+        store.update(cx, |state, cx| {
+            if state.route().server_view() != Some(view) {
+                state.toggle_view(view, cx);
+            }
+        });
+    });
+}
+
+fn activate_tool(target: ToolTarget, server_state: Option<Entity<ZedisServerState>>, cx: &mut App) {
+    match target {
+        ToolTarget::Keys => {
+            if let Some(state) = server_state
+                && state.read(cx).is_terminal()
+            {
+                state.update(cx, |state, cx| state.toggle_terminal(cx));
+            }
+            go_to_server_view(ServerView::Editor, cx);
+        }
+        ToolTarget::Terminal => {
+            let on_editor = cx.global::<ZedisGlobalStore>().read(cx).route().server_view() == Some(ServerView::Editor);
+            if let Some(state) = server_state {
+                let is_terminal = state.read(cx).is_terminal();
+                // Keep terminal open when returning from another panel; toggle only when
+                // already on the editor view or opening from closed state.
+                if on_editor || !is_terminal {
+                    state.update(cx, |state, cx| state.toggle_terminal(cx));
+                }
+            }
+            if !on_editor {
+                go_to_server_view(ServerView::Editor, cx);
+            }
+        }
+        ToolTarget::Panel(view) => {
+            go_to_server_view(view, cx);
+        }
+    }
+}
+
+fn resolve_gate(
+    target: ToolTarget,
+    state_ref: Option<&ZedisServerState>,
+    test_features: Option<&Arc<ServerFeatures>>,
+    cx: &App,
+) -> Option<Result<(), SharedString>> {
+    match target {
+        ToolTarget::Keys => ZedisStatusBar::server_view_gate(ServerView::Editor, state_ref, cx),
+        ToolTarget::Terminal => Some(Ok(())),
+        ToolTarget::Panel(view) => {
+            #[cfg(test)]
+            if let Some(features) = test_features {
+                let readonly = state_ref.is_some_and(ZedisServerState::readonly);
+                return ZedisStatusBar::server_view_gate_for_features(view, features.clone(), readonly, cx);
+            }
+            let _ = test_features;
+            ZedisStatusBar::server_view_gate(view, state_ref, cx)
+        }
+    }
+}
+
+fn is_tool_active(target: ToolTarget, active_view: Option<ServerView>, is_terminal: bool) -> bool {
+    match target {
+        ToolTarget::Keys => active_view == Some(ServerView::Editor) && !is_terminal,
+        ToolTarget::Terminal => active_view == Some(ServerView::Editor) && is_terminal,
+        ToolTarget::Panel(view) => active_view == Some(view),
+    }
+}
+
+fn render_destination_row(
+    spec: SidebarToolSpec,
+    active: bool,
+    disabled_reason: Option<SharedString>,
+    server_state: Option<Entity<ZedisServerState>>,
+    look: &ListLook,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let disabled = disabled_reason.is_some();
+    let (icon_color, text_color) = if disabled {
+        let dim = look.muted_fg.opacity(0.5);
+        (dim, dim)
+    } else if active {
+        (look.accent_color, look.list_active_fg)
+    } else {
+        (look.muted_fg, look.row_fg)
+    };
+    let tooltip_text = match &disabled_reason {
+        Some(reason) => Some(SharedString::from(format!("{} · {reason}", spec.label))),
+        None if look.sidebar_collapsed => Some(spec.label.clone()),
+        None => None,
+    };
+
+    let target = spec.target;
+    let button = sidebar_focus_button(spec.id, spec.label.clone(), active, false, look, window, cx)
+        .aria_selected(active)
+        .disabled(disabled)
+        .when(active, |this| this.bg(look.list_active_bg))
+        .when(!disabled, |this| {
+            this.on_click(move |_: &ClickEvent, _window, cx| {
+                activate_tool(target, server_state.clone(), cx);
+            })
+        })
+        .when_some(tooltip_text, |this, tip| {
+            let hover_tip = tip.clone();
+            this.aria_description(tip)
+                .tooltip(move |window, cx| Tooltip::new(hover_tip.clone()).build(window, cx))
+        });
+
+    if look.sidebar_collapsed {
+        return h_flex()
+            .w_full()
+            .justify_center()
+            .child(
+                button
+                    .size_7()
+                    .flex_none()
+                    .justify_center()
+                    .child(Icon::new(spec.icon).xsmall().text_color(icon_color)),
+            )
+            .into_any_element();
+    }
+
+    button
+        .w_full()
+        .h_7()
+        .pl_5()
+        .pr_2()
+        .justify_start()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_none()
+                        .child(Icon::new(spec.icon).xsmall().text_color(icon_color)),
+                )
+                .child(
+                    Label::new(spec.label)
+                        .text_xs()
+                        .when(active, |label| label.font_semibold())
+                        .text_color(text_color)
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .flex_1()
+                        .min_w_0(),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_all_tools_trigger(server_state: Option<Entity<ZedisServerState>>, look: &ListLook, cx: &App) -> AnyElement {
+    let label = i18n_sidebar(cx, "all_tools");
+    let anchor = if look.sidebar_collapsed {
+        Anchor::LeftCenter
+    } else {
+        Anchor::TopLeft
+    };
+    let menu_state = server_state;
+
+    let trigger = if look.sidebar_collapsed {
+        Button::new(SIDEBAR_TOOL_ALL_ID)
+            .ghost()
+            .small()
+            .rounded(look.radius)
+            .size_7()
+            .flex_none()
+            .icon(Icon::new(IconName::Menu).xsmall().text_color(look.muted_fg))
+            .tooltip(label)
+    } else {
+        Button::new(SIDEBAR_TOOL_ALL_ID)
+            .ghost()
+            .small()
+            .rounded(look.radius)
+            .w_full()
+            .h_7()
+            .pl_5()
+            .pr_2()
+            .accessibility_label(label.clone())
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(Icon::new(IconName::Menu).xsmall().text_color(look.muted_fg)),
+                    )
+                    .child(
+                        Label::new(label)
+                            .text_xs()
+                            .text_color(look.muted_fg)
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .flex_1()
+                            .min_w_0(),
+                    ),
+            )
+    }
+    .dropdown_menu_with_anchor(anchor, move |this, window, cx| {
+        ZedisStatusBar::render_server_tools_menu(this, menu_state.as_ref(), window, cx)
+    });
+
+    if look.sidebar_collapsed {
+        h_flex().w_full().justify_center().child(trigger).into_any_element()
+    } else {
+        div().w_full().child(trigger).into_any_element()
+    }
+}
+
+/// Render the nested destination list (`Keys`, `Terminal`, `Metrics`, `Slow log`,
+/// `Memory analysis`, `Clients`, and `All tools…`) beneath the active connected
+/// server row, or square icon triggers when the sidebar is collapsed to the rail.
+pub(super) fn render_active_server_tools(
+    server_state: Option<Entity<ZedisServerState>>,
+    test_features: Option<Arc<ServerFeatures>>,
+    look: &ListLook,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let active_view = cx.global::<ZedisGlobalStore>().read(cx).route().server_view();
+    let is_terminal = server_state
+        .as_ref()
+        .is_some_and(|entity| entity.read(cx).is_terminal());
+
+    let mut rows = Vec::with_capacity(7);
+    for spec in tool_specs(cx) {
+        let gate = {
+            let state_ref = server_state.as_ref().map(|entity| entity.read(cx));
+            resolve_gate(spec.target, state_ref, test_features.as_ref(), cx)
+        };
+        let Some(gate) = gate else {
+            continue;
+        };
+        let active = is_tool_active(spec.target, active_view, is_terminal);
+        rows.push(render_destination_row(
+            spec,
+            active,
+            gate.err(),
+            server_state.clone(),
+            look,
+            window,
+            cx,
+        ));
+    }
+    rows.push(render_all_tools_trigger(server_state, look, cx));
+
+    let container = v_flex().id(SIDEBAR_TOOLS_ID).test_support().gap_0p5().my_0p5();
+    if look.sidebar_collapsed {
+        container.w_full().items_center().children(rows).into_any_element()
+    } else {
+        container.mx_2().children(rows).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::{CommandStatus, ServerCommand};
+    use crate::constants::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH};
+    use crate::states::{ConnectionHealth, ZedisGlobalStore, update_app_state_and_save};
+    use crate::test_support::init_ui;
+    use crate::views::sidebar::{SIDEBAR_CONTAINER_ID, SidebarSection, SidebarServerEntry, ZedisSidebar};
+    use gpui::{AnyWindowHandle, Entity, Pixels, TestAppContext, px, size};
+    use gpui_kit::component::{Root, Theme, ThemeMode};
+    use gpui_kit::test::TestWindowExt;
+    use std::collections::HashMap;
+
+    const TOOL_IDS: [&str; 7] = [
+        SIDEBAR_TOOL_KEYS_ID,
+        SIDEBAR_TOOL_TERMINAL_ID,
+        SIDEBAR_TOOL_METRICS_ID,
+        SIDEBAR_TOOL_SLOWLOG_ID,
+        SIDEBAR_TOOL_MEMORY_ID,
+        SIDEBAR_TOOL_CLIENTS_ID,
+        SIDEBAR_TOOL_ALL_ID,
+    ];
+
+    fn open_tools_sidebar(
+        cx: &mut TestAppContext,
+        width: Pixels,
+        height: Pixels,
+    ) -> (AnyWindowHandle, Entity<ZedisSidebar>, Entity<ZedisServerState>) {
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let mut sidebar = None;
+        let handle = cx.open_window(size(width, height), |window, cx| {
+            let view = cx.new(|cx| ZedisSidebar::new(window, cx));
+            sidebar = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let sidebar = sidebar.expect("sidebar view created");
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.bind_to_tab(server_state.clone(), cx);
+            sidebar.set_sections_for_test(
+                vec![SidebarSection {
+                    key: "__none__".into(),
+                    group: None,
+                    servers: vec![
+                        SidebarServerEntry {
+                            id: "a".into(),
+                            name: "Alpha".into(),
+                            endpoint: "127.0.0.1:6379".into(),
+                            tag: String::new().into(),
+                            tag_color_key: None,
+                        },
+                        SidebarServerEntry {
+                            id: "b".into(),
+                            name: "Beta".into(),
+                            endpoint: "127.0.0.1:6380".into(),
+                            tag: String::new().into(),
+                            tag_color_key: None,
+                        },
+                    ],
+                }],
+                cx,
+            );
+        });
+        server_state.update(cx, |state, cx| state.select("a".into(), 0, cx));
+        cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
+            store.update(cx, |state, cx| state.connect_server("a".to_string(), 0, cx));
+        });
+        cx.run_until_parked();
+        (handle.into(), sidebar, server_state)
+    }
+
+    fn set_health(cx: &mut TestAppContext, sidebar: &Entity<ZedisSidebar>, id: &str, health: ConnectionHealth) {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_health(HashMap::from([(id.to_string(), health)]), cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn active_connected_server_renders_tools_and_switches_server_view(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, sidebar, server_state) = open_tools_sidebar(cx, SIDEBAR_WIDTH, px(700.));
+
+        // Unknown/offline connections do not show nested tools.
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(SIDEBAR_TOOLS_ID).is_none());
+        })
+        .expect("window is open");
+
+        set_health(cx, &sidebar, "a", ConnectionHealth::Offline);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(SIDEBAR_TOOLS_ID).is_none());
+        })
+        .expect("window is open");
+
+        // Connected active server renders all 6 destinations + All tools…, with Keys active.
+        set_health(cx, &sidebar, "a", ConnectionHealth::Connected);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(SIDEBAR_TOOLS_ID).is_some());
+            for id in TOOL_IDS {
+                assert!(window.try_find(id).is_some(), "expected {id} to render");
+            }
+            assert_eq!(window.find(SIDEBAR_TOOL_KEYS_ID).selected(), Some(true));
+            assert_ne!(window.find(SIDEBAR_TOOL_TERMINAL_ID).selected(), Some(true));
+
+            window.click(SIDEBAR_TOOL_METRICS_ID, cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        cx.read(|cx| {
+            assert_eq!(
+                cx.global::<ZedisGlobalStore>().read(cx).route().server_view(),
+                Some(ServerView::Metrics)
+            );
+        });
+
+        // Verify remaining panels and Terminal toggle/restore.
+        for (id, expected) in [
+            (SIDEBAR_TOOL_SLOWLOG_ID, ServerView::Slowlog),
+            (SIDEBAR_TOOL_MEMORY_ID, ServerView::MemoryAnalysis),
+            (SIDEBAR_TOOL_CLIENTS_ID, ServerView::Clients),
+        ] {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(
+                    window.find(id).selected(),
+                    Some(false),
+                    "{id} should start unselected before click"
+                );
+                window.click(id, cx);
+            })
+            .expect("window is open");
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(window.find(id).selected(), Some(true));
+                assert_eq!(
+                    cx.global::<ZedisGlobalStore>().read(cx).route().server_view(),
+                    Some(expected)
+                );
+            })
+            .expect("window is open");
+        }
+
+        // Terminal switches from Clients to Editor + opens terminal; Keys returns to Key editor.
+        cx.update_window(handle, |_, window, cx| {
+            window.click(SIDEBAR_TOOL_TERMINAL_ID, cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(server_state.read(cx).is_terminal());
+            assert_eq!(
+                cx.global::<ZedisGlobalStore>().read(cx).route().server_view(),
+                Some(ServerView::Editor)
+            );
+            assert_eq!(window.find(SIDEBAR_TOOL_TERMINAL_ID).selected(), Some(true));
+            assert_eq!(window.find(SIDEBAR_TOOL_KEYS_ID).selected(), Some(false));
+
+            // Clicking Terminal again while already on Editor toggles terminal off.
+            window.click(SIDEBAR_TOOL_TERMINAL_ID, cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(!server_state.read(cx).is_terminal());
+            assert_eq!(window.find(SIDEBAR_TOOL_KEYS_ID).selected(), Some(true));
+        })
+        .expect("window is open");
+
+        // All tools… opens the shared PopupMenu anchored there.
+        cx.update_window(handle, |_, window, cx| {
+            window.click(SIDEBAR_TOOL_ALL_ID, cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("popup-menu").is_some());
+            window.press("escape", cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        // Keyboard Tab traversal + Enter activation across nested tools.
+        cx.update_window(handle, |_, window, cx| {
+            window.click(SIDEBAR_TOOL_KEYS_ID, cx);
+            window.render_frame(cx);
+            assert_eq!(window.find(SIDEBAR_TOOL_KEYS_ID).focused(), Some(true));
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        for _ in 0..4 {
+            let reached = cx
+                .update_window(handle, |_, window, cx| {
+                    window.press("tab", cx);
+                    window.find(SIDEBAR_TOOL_METRICS_ID).focused() == Some(true)
+                })
+                .expect("window is open");
+            cx.run_until_parked();
+            if reached {
+                break;
+            }
+        }
+        cx.update_window(handle, |_, window, cx| {
+            assert_eq!(window.find(SIDEBAR_TOOL_METRICS_ID).focused(), Some(true));
+            window.press("enter", cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert_eq!(
+                cx.global::<ZedisGlobalStore>().read(cx).route().server_view(),
+                Some(ServerView::Metrics)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn gates_hide_missing_commands_disable_denied_and_fit_collapsed_and_enlarged(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, sidebar, _server_state) = open_tools_sidebar(cx, SIDEBAR_WIDTH, px(700.));
+        set_health(cx, &sidebar, "a", ConnectionHealth::Connected);
+
+        // Missing SLOWLOG GET hides Slow log; NOPERM CLIENT LIST disables Clients with reason tooltip.
+        sidebar.update(cx, |sidebar, cx| {
+            let mut features = ServerFeatures::default();
+            features.set(ServerCommand::SlowlogGet, CommandStatus::Missing);
+            features.set(ServerCommand::ClientList, CommandStatus::Denied);
+            sidebar.set_features_for_test(features, cx);
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(SIDEBAR_TOOL_SLOWLOG_ID).is_none());
+            assert!(window.try_find(SIDEBAR_TOOL_CLIENTS_ID).is_some());
+            assert_eq!(window.find(SIDEBAR_TOOL_CLIENTS_ID).disabled(), Some(true));
+            assert!(window.find(SIDEBAR_TOOL_CLIENTS_ID).description().is_some());
+
+            // Verify 180 px width layout does not exceed sidebar container bounds.
+            let container = window.find(SIDEBAR_CONTAINER_ID).bounds();
+            for id in [
+                SIDEBAR_TOOL_KEYS_ID,
+                SIDEBAR_TOOL_TERMINAL_ID,
+                SIDEBAR_TOOL_METRICS_ID,
+                SIDEBAR_TOOL_MEMORY_ID,
+                SIDEBAR_TOOL_CLIENTS_ID,
+                SIDEBAR_TOOL_ALL_ID,
+            ] {
+                let bounds = window.find(id).bounds();
+                assert!(bounds.left() - container.left() >= px(3.));
+                assert!(container.right() - bounds.right() >= px(3.));
+                assert!(bounds.size.width > px(100.), "{id} should fill row width");
+            }
+        })
+        .expect("window is open");
+
+        // Enlarged 18 px UI font at 180 px width must remain clipped safely inside container.
+        cx.update_window(handle, |_, window, cx| {
+            window.set_rem_size(px(18.));
+            window.render_frame(cx);
+            let container = window.find(SIDEBAR_CONTAINER_ID).bounds();
+            for id in [
+                SIDEBAR_TOOL_KEYS_ID,
+                SIDEBAR_TOOL_METRICS_ID,
+                SIDEBAR_TOOL_MEMORY_ID,
+                SIDEBAR_TOOL_ALL_ID,
+            ] {
+                let bounds = window.find(id).bounds();
+                assert!(bounds.right() <= container.right());
+                assert!(bounds.left() >= container.left());
+            }
+            window.set_rem_size(px(14.));
+        })
+        .expect("window is open");
+
+        // Collapsed 52 px rail renders compact square icon buttons with tooltips and focus clearance,
+        // and renders cleanly under dark theme too.
+        cx.update(|cx| {
+            Theme::change(ThemeMode::Dark, None, cx);
+            update_app_state_and_save(cx, "collapse_sidebar_for_test", |state, _| {
+                state.toggle_sidebar_collapsed();
+            });
+        });
+        let (rail_handle, rail_sidebar, _) = open_tools_sidebar(cx, SIDEBAR_COLLAPSED_WIDTH, px(700.));
+        set_health(cx, &rail_sidebar, "a", ConnectionHealth::Connected);
+
+        cx.update_window(rail_handle, |_, window, cx| {
+            window.render_frame(cx);
+            let container = window.find(SIDEBAR_CONTAINER_ID).bounds();
+            for id in [
+                SIDEBAR_TOOL_KEYS_ID,
+                SIDEBAR_TOOL_TERMINAL_ID,
+                SIDEBAR_TOOL_METRICS_ID,
+                SIDEBAR_TOOL_MEMORY_ID,
+                SIDEBAR_TOOL_CLIENTS_ID,
+            ] {
+                let element = window.find(id);
+                assert!(element.description().is_some(), "{id} needs rail tooltip");
+                let bounds = element.bounds();
+                assert!(bounds.left() - container.left() >= px(3.));
+                assert!(container.right() - bounds.right() >= px(3.));
+                assert!(
+                    (bounds.size.width - bounds.size.height).abs() < px(1.5),
+                    "{id} should be square in rail: {bounds:?}"
+                );
+            }
+            let all_element = window.find(SIDEBAR_TOOL_ALL_ID);
+            assert!(all_element.description().is_some(), "All tools needs rail tooltip");
+            let all_bounds = all_element.bounds();
+            assert!(all_bounds.left() - container.left() >= px(3.));
+            assert!(container.right() - all_bounds.right() >= px(3.));
+            assert!(
+                (all_bounds.size.width - all_bounds.size.height).abs() < px(1.5),
+                "All tools should be square in rail: {all_bounds:?}"
+            );
+            window.click(SIDEBAR_TOOL_ALL_ID, cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+        cx.update_window(rail_handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("popup-menu").is_some());
+        })
+        .expect("window is open");
+    }
+}

@@ -140,6 +140,7 @@ impl ZedisSlowlogEditor {
             .danger()
             .ok_text(i18n_slowlog_editor(cx, "slowlog_reset"))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, window, cx| {
                 if let Some(editor) = editor.upgrade() {
                     editor.update(cx, |this, cx| this.run_reset_slowlog(cx));

@@ -243,6 +243,7 @@ impl ZedisAccount {
                     .danger()
                     .ok_text(ok)
                     .cancel_text(i18n_common(cx, "cancel"))
+                    .ok_shortcut(humanize_keystroke("secondary-enter"))
                     .on_ok(move |_, _, cx| {
                         let owner = owner.clone();
                         let _ = entity.update(cx, |this, cx| {
@@ -265,6 +266,7 @@ impl ZedisAccount {
             .danger()
             .ok_text(ok)
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, _, cx| {
                 let Some(disposition) = form.read(cx).disposition() else {
                     return false;

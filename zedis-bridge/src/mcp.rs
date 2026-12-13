@@ -953,6 +953,7 @@ mod tests {
                 nodes: (1, 2),
                 dbsize: 42,
                 databases: 16,
+                databases_known: true,
                 access_mode: zedis_connection::AccessMode::ReadWrite,
                 supports_rejson: false,
                 supports_search: false,

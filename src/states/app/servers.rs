@@ -20,7 +20,22 @@
 use super::*;
 use crate::helpers::DeepLink;
 use rust_i18n::t;
+use zedis_core::string::format_host_port;
 use zedis_db::get_alert_rules_manager;
+
+/// Default display name for a connection when the user leaves Name blank:
+/// `host:port` (or the Unix socket path, or the primary seed endpoint).
+pub fn default_server_name(server: &RedisServer) -> String {
+    if server.is_unix_socket() {
+        return server.host.trim().to_string();
+    }
+    let (host, port) = server.primary_endpoint();
+    let host = host.trim();
+    if host.is_empty() {
+        return String::new();
+    }
+    format_host_port(host, port)
+}
 
 impl ZedisAppState {
     pub fn selected_server(&self) -> Option<&(String, usize)> {
@@ -359,6 +374,19 @@ impl ZedisAppState {
         self.upsert_server_then(server, cx, |_, _| {});
     }
 
+    /// Persist a server and immediately open and connect its workspace.
+    pub fn upsert_server_and_connect(&mut self, mut server: RedisServer, cx: &mut Context<Self>) {
+        if server.id.is_empty() {
+            server.id = Uuid::now_v7().to_string();
+        }
+        let id = server.id.clone();
+        let db = server.default_db.map(usize::from);
+        self.upsert_server_then(server, cx, move |state, cx| {
+            let db = db.unwrap_or_else(|| state.open_db_for(&id));
+            state.connect_server(id, db, cx);
+        });
+    }
+
     /// [`Self::upsert_server`] plus a continuation that runs once the list
     /// is saved — the moment a freshly added server can be selected.
     pub(super) fn upsert_server_then(
@@ -371,12 +399,20 @@ impl ZedisAppState {
             server.id = Uuid::now_v7().to_string();
         }
         server.updated_at = Some(jiff::ZonedDateTime::now().to_string());
+        let missing_host_message = t!("servers.import_err_missing_host", locale = self.locale()).to_string();
         cx.spawn(async move |handle, cx| {
             let task = cx.background_spawn(async move {
-                if server.name.is_empty() {
+                let host = server.host.trim().to_string();
+                if host.is_empty() {
                     return Err(Error::Invalid {
-                        message: "Server name is required".to_string(),
+                        message: missing_host_message,
                     });
+                }
+                server.host = host;
+                if server.name.trim().is_empty() {
+                    server.name = default_server_name(&server);
+                } else {
+                    server.name = server.name.trim().to_string();
                 }
                 let _ = get_alert_rules_manager().set_enabled(&server.id, server.alerts_enabled.unwrap_or(false));
                 let mut servers = get_servers()?;
@@ -449,9 +485,12 @@ impl ZedisAppState {
             let task = cx.background_spawn(async move {
                 let mut current = get_servers()?;
                 for mut server in servers {
-                    // Skip nameless entries rather than abort the whole batch.
-                    if server.name.is_empty() {
+                    // Skip hostless entries rather than abort the whole batch.
+                    if server.host.trim().is_empty() {
                         continue;
+                    }
+                    if server.name.trim().is_empty() {
+                        server.name = default_server_name(&server);
                     }
                     if server.id.is_empty() {
                         server.id = Uuid::now_v7().to_string();
@@ -522,8 +561,43 @@ fn move_to_group(servers: &mut [RedisServer], server_id: &str, group: Option<Str
 
 #[cfg(test)]
 mod tests {
-    use super::move_to_group;
+    use super::{default_server_name, move_to_group};
     use crate::connection::RedisServer;
+
+    #[test]
+    fn default_server_name_formats_endpoints() {
+        assert_eq!(
+            default_server_name(&RedisServer {
+                host: "127.0.0.1".to_string(),
+                port: 6379,
+                ..Default::default()
+            }),
+            "127.0.0.1:6379"
+        );
+        assert_eq!(
+            default_server_name(&RedisServer {
+                host: "::1".to_string(),
+                port: 6380,
+                ..Default::default()
+            }),
+            "[::1]:6380"
+        );
+        assert_eq!(
+            default_server_name(&RedisServer {
+                host: "/var/run/redis.sock".to_string(),
+                ..Default::default()
+            }),
+            "/var/run/redis.sock"
+        );
+        assert_eq!(
+            default_server_name(&RedisServer {
+                host: "node-a:7000, node-b:7001".to_string(),
+                port: 6379,
+                ..Default::default()
+            }),
+            "node-a:7000"
+        );
+    }
 
     fn entry(id: &str, group: Option<&str>) -> RedisServer {
         RedisServer {

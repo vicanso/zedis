@@ -21,7 +21,7 @@ use crate::states::MAX_INLINE_VALUE_SIZE;
 use crate::states::{
     DataFormat, JsonView, RedisBytesValue, SOFT_WRAP_MAX_BYTES, ServerEvent, ViewMode, ZedisGlobalStore,
     ZedisServerState, get_session_option, i18n_common, i18n_editor, i18n_status_bar, save_session_option,
-    soft_wrap_fits,
+    session_view_as, soft_wrap_fits,
 };
 use crate::views::placeholders::Placeholders;
 use bytes::Bytes;
@@ -34,6 +34,7 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::label::Label;
 use gpui_kit::component::list::ListState;
+use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Disableable, Selectable, Sizable, h_flex, v_flex};
 use std::cell::RefCell;
@@ -44,15 +45,20 @@ use super::jsonpath_completion::{JsonDoc, JsonPathCompletionProvider};
 use super::{JsonTreeEvent, JsonTreeTarget, ZedisJsonTree};
 mod bars;
 mod hex_dump;
+pub(crate) mod view_as;
 #[cfg(test)]
 use hex_dump::{HEX_ASCII_ID_PREFIX, HEX_HSCROLL_ID};
 use hex_dump::{HexViewerListDelegate, hex_bytes_per_row, hex_dump_data};
+use view_as::{
+    ViewAsOption, new_view_as_select, render_vector_stats_bar, render_view_as_error_banner, sync_view_as_select,
+};
 
 use crate::connection::Capability;
 use crate::states::KeyType;
 use rust_i18n::t;
 use serde_json::Value;
 use tracing::info;
+use zedis_core::codec::{DecodeFormat, VectorStats};
 use zedis_core::json::{JsonSyntaxError, format_json, minify_json, numbers_survive_round_trip};
 
 // Constants for editor configuration
@@ -107,7 +113,7 @@ pub struct ZedisBytesEditor {
     soft_wrap: bool,
 
     /// Whether the editor is readonly
-    readonly: bool,
+    pub(super) readonly: bool,
 
     /// Whether to update the editor
     should_update_editor: bool,
@@ -162,6 +168,12 @@ pub struct ZedisBytesEditor {
     data_format: Option<SharedString>,
     /// Active viewer mode (`Auto` / `Plain` / `Hex`) mirrored from the loaded bytes value.
     view_mode: ViewMode,
+    /// Session-scoped manual `"View as"` selection and its result state.
+    pub(super) view_as: DecodeFormat,
+    pub(super) view_as_error: Option<SharedString>,
+    pub(super) vector_stats: Option<VectorStats>,
+    pub(super) view_as_select: Entity<SelectState<Vec<ViewAsOption>>>,
+    view_as_select_dirty: bool,
 
     /// The Hex format is asked for. It opens on the read-only dump —
     /// offset, bytes, ASCII — and the bytes are edited as hex text only
@@ -257,6 +269,10 @@ fn format_byte_editor_data(value: &Arc<RedisBytesValue>, display_offset: usize, 
         }
 
         _ => {
+            if value.view_as_error.is_some() {
+                return create_hex_view();
+            }
+
             if value.is_image() {
                 let format = match value.format {
                     DataFormat::Png => gpui::ImageFormat::Png,
@@ -265,12 +281,16 @@ fn format_byte_editor_data(value: &Arc<RedisBytesValue>, display_offset: usize, 
                     DataFormat::Svg => gpui::ImageFormat::Svg,
                     _ => gpui::ImageFormat::Jpeg,
                 };
-                let data = Image::from_bytes(format, value.bytes.to_vec());
+                let data = Image::from_bytes(format, value.display_bytes().to_vec());
                 return ByteEditorData::Image(Arc::new(data));
             }
 
             if let Some(text) = &value.text {
                 return ByteEditorData::Text(text.clone());
+            }
+
+            if let Some(decoded_bytes) = &value.decoded_bytes {
+                return hex_dump_data(decoded_bytes.clone(), 0, cx);
             }
 
             create_hex_view()
@@ -474,6 +494,19 @@ impl ZedisBytesEditor {
                 .active_line_only_when_focused(true)
         });
 
+        let view_as_select = new_view_as_select(DecodeFormat::Auto, window, cx);
+        subscriptions.push(cx.subscribe_in(
+            &view_as_select,
+            window,
+            |this, _state, event: &SelectEvent<Vec<ViewAsOption>>, _window, cx| {
+                if let SelectEvent::Confirm(Some(format)) = event
+                    && *format != this.view_as
+                {
+                    this.set_view_as(*format, cx);
+                }
+            },
+        ));
+
         let mut this = Self {
             value_modified: false,
             soft_wrap,
@@ -500,6 +533,11 @@ impl ZedisBytesEditor {
             is_hex_text: false,
             data_format: None,
             view_mode: ViewMode::Auto,
+            view_as: DecodeFormat::Auto,
+            view_as_error: None,
+            vector_stats: None,
+            view_as_select,
+            view_as_select_dirty: false,
             hex_mode: false,
             hex_editing: false,
             hex_editable: false,
@@ -544,6 +582,30 @@ impl ZedisBytesEditor {
     /// Resets the modification flag after updating to the new value.
     fn update_editor_data(&mut self, cx: &mut Context<Self>) {
         // Prevent editor flickering by skipping value updates while loading
+        let restore_format = {
+            let server_state = self.server_state.read(cx);
+            let value = server_state.value();
+            if value.map(|value| value.is_loading()).unwrap_or(false) {
+                return;
+            }
+            match (server_state.key(), value.and_then(|v| v.bytes_value())) {
+                (Some(key), Some(bytes_value)) => Some((
+                    server_state.server_id().to_string(),
+                    server_state.db(),
+                    key,
+                    bytes_value.view_as,
+                )),
+                _ => None,
+            }
+        };
+        if let Some((server_id, db, key, current_view_as)) = restore_format {
+            let saved = session_view_as(cx, self.server_state.entity_id(), &server_id, db, key.as_str());
+            if saved != current_view_as {
+                self.server_state
+                    .update(cx, |state, cx| state.restore_bytes_value_view_as(saved, cx));
+            }
+        }
+
         let server_state = self.server_state.read(cx);
         let value = server_state.value();
         if value.map(|value| value.is_loading()).unwrap_or(false) {
@@ -571,6 +633,10 @@ impl ZedisBytesEditor {
             }
             self.data_format = Some(format.into());
             self.view_mode = redis_bytes_value.view_mode.clone();
+            self.view_as = redis_bytes_value.view_as;
+            self.view_as_error = redis_bytes_value.view_as_error.clone();
+            self.vector_stats = redis_bytes_value.vector_stats;
+            self.view_as_select_dirty = self.view_as_select.read(cx).selected_value().copied() != Some(self.view_as);
 
             // Hex mode is always editable — even for binary keys — because
             // we round-trip through hex text on save.
@@ -610,6 +676,11 @@ impl ZedisBytesEditor {
         } else {
             self.data_format = None;
             self.view_mode = ViewMode::Auto;
+            self.view_as = DecodeFormat::Auto;
+            self.view_as_error = None;
+            self.vector_stats = None;
+            self.view_as_select_dirty =
+                self.view_as_select.read(cx).selected_value().copied() != Some(DecodeFormat::Auto);
             self.hex_editable = false;
             self.hex_disabled_reason = None;
             self.readonly = readonly;
@@ -633,7 +704,7 @@ impl ZedisBytesEditor {
         self.is_hex_text = hex_mode && (self.hex_editing || matches!(self.data, ByteEditorData::Text(_)));
 
         // JSON detection is meaningless on hex-encoded text — skip it.
-        self.is_json_value = if hex_mode {
+        self.is_json_value = if hex_mode || self.view_as_error.is_some() {
             false
         } else {
             match &redis_bytes_value {
@@ -745,6 +816,16 @@ impl ZedisBytesEditor {
         let name: SharedString = mode.as_str().into();
         self.server_state.update(cx, |state, cx| {
             state.update_bytes_value_view_mode(name, cx);
+        });
+    }
+
+    /// Apply a manual `"View as"` format for the active string key.
+    pub(super) fn set_view_as(&mut self, format: DecodeFormat, cx: &mut Context<Self>) {
+        if self.view_as == format {
+            return;
+        }
+        self.server_state.update(cx, |state, cx| {
+            state.update_bytes_value_view_as(format, cx);
         });
     }
 
@@ -958,6 +1039,16 @@ impl ZedisBytesEditor {
         let editor_len = self.editor.read(cx).text().len();
         (has_doc, rows_len, editor_len)
     }
+
+    #[cfg(test)]
+    pub(super) fn is_hex_data(&self) -> bool {
+        matches!(self.data, ByteEditorData::Hex(_))
+    }
+
+    #[cfg(test)]
+    pub(super) fn data_text(&self) -> Option<SharedString> {
+        self.data.to_string()
+    }
 }
 
 /// Whether a value of `len` bytes is more than this build can write back in
@@ -995,6 +1086,10 @@ impl Render for ZedisBytesEditor {
     /// - Customizable font size
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.placeholders.follow(window, cx);
+        if self.view_as_select_dirty {
+            sync_view_as_select(&self.view_as_select, self.view_as, window, cx);
+            self.view_as_select_dirty = false;
+        }
         if self.soft_wrap_changed {
             let wrap = self.soft_wrap && self.wrap_fits;
             self.editor.update(cx, |this, cx| {
@@ -1006,6 +1101,17 @@ impl Render for ZedisBytesEditor {
         v_flex()
             .size_full()
             .child(self.render_value_bar(cx))
+            .when_some(self.view_as_error.clone(), |this, reason| {
+                this.child(render_view_as_error_banner(
+                    "bytes-view-as-error",
+                    self.view_as,
+                    &reason,
+                    cx,
+                ))
+            })
+            .when_some(self.vector_stats, |this, stats| {
+                this.child(render_vector_stats_bar("bytes-vector-stats", &stats, cx))
+            })
             .when(self.is_json_value && !self.hex_mode && self.jsonpath_open, |this| {
                 this.child(self.render_jsonpath_bar(cx))
                     .when_some(self.jsonpath_result.clone(), |this, outcome| {

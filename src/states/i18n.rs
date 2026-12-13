@@ -47,20 +47,6 @@ pub fn i18n_hints<'a>(cx: &'a App, key: &'a str) -> SharedString {
     t!(format!("hints.{key}"), locale = locale).into()
 }
 
-/// Toast body for the one-time first-connection hint, with the two global
-/// shortcuts as they are bound (`keybindings.toml` included) and drawn for
-/// this keyboard (⌘ on macOS, Ctrl elsewhere).
-pub fn first_connect_hint(cx: &App) -> SharedString {
-    let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
-    t!(
-        "hints.first_connect",
-        palette = hot_key_label("command_palette").unwrap_or_default(),
-        search = hot_key_label("multi_search").unwrap_or_default(),
-        locale = locale
-    )
-    .into()
-}
-
 /// Body of the key tree's no-SCAN banner, with the recent-keys shortcut as
 /// it is bound.
 pub fn key_tree_no_scan_body(cx: &App) -> SharedString {

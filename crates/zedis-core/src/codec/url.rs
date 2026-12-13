@@ -34,6 +34,26 @@ pub fn decode(text: &str) -> Option<Value> {
     percent_decode(text, false).map(Value::String)
 }
 
+/// Manual URL / form decode accepting `k=v&...` pairs or `%XX` escapes.
+pub fn decode_manual(text: &str) -> Result<Value, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("empty input".to_string());
+    }
+    if !text.bytes().all(is_url_byte) {
+        return Err("contains characters outside URL alphabet".to_string());
+    }
+    if let Some(pairs) = form_pairs(text) {
+        return Ok(Value::Object(pairs));
+    }
+    if !has_escape(text) && !text.contains('+') {
+        return Err("no URL escapes or key=value pairs".to_string());
+    }
+    percent_decode(text, false)
+        .map(Value::String)
+        .ok_or_else(|| "invalid percent-encoding or UTF-8 sequence".to_string())
+}
+
 fn is_form_key_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"-_.[]%+".contains(&b)
 }

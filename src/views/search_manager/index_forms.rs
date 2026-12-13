@@ -92,6 +92,7 @@ impl ZedisSearchManager {
             .danger()
             .ok_text(i18n_search(cx, "drop_confirm"))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, _window, cx| {
                 let Some(this) = entity.upgrade() else { return true };
                 // `on_ok` is `Fn` (callable multiple times), so we

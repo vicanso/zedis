@@ -23,7 +23,7 @@
 
 use crate::connection::{Capability, CommandStat, ServerDb, command_stats, config_resetstat};
 use crate::error::Error;
-use crate::helpers::{get_mono_font_family, pacing};
+use crate::helpers::{get_mono_font_family, humanize_keystroke, pacing};
 use crate::states::{
     ServerEvent, ZedisGlobalStore, ZedisServerState, escalate_dangerous_body, i18n_common, i18n_server_load,
 };
@@ -348,6 +348,7 @@ impl ZedisServerLoad {
             .danger()
             .ok_text(i18n_server_load(cx, "reset_confirm"))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, window, cx| {
                 if let Some(this) = entity.upgrade() {
                     this.update(cx, |this, cx| {

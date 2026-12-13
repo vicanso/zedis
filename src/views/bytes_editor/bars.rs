@@ -19,6 +19,7 @@
 use super::*;
 use gpui::relative;
 use gpui_kit::{TestSupportExt, component::Icon};
+use view_as::render_view_as_picker;
 
 const VIEWER_MODES: [ViewMode; 3] = [ViewMode::Auto, ViewMode::Plain, ViewMode::Hex];
 
@@ -26,10 +27,10 @@ impl ZedisBytesEditor {
     /// Unified single-row value controls shown above every bytes/string value.
     pub(super) fn render_value_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let show_wrap = !matches!(self.data, ByteEditorData::Image(_)) && !self.shows_hex_dump();
+        let show_wrap = !matches!(self.data, ByteEditorData::Image(_) | ByteEditorData::Hex(_));
         let format_tooltip = i18n_status_bar(cx, "data_format_tooltip");
 
-        let mut left = h_flex().items_center().gap_2().flex_none();
+        let mut left = h_flex().items_center().flex_wrap().gap_2().flex_none();
         if let Some(format) = self.data_format.clone() {
             left = left.child(
                 h_flex()
@@ -50,14 +51,14 @@ impl ZedisBytesEditor {
             .fold(
                 ButtonGroup::new("bytes-viewer-switch").compact().small().outline(),
                 |group, mode| {
-                    let id = match mode {
-                        ViewMode::Auto => "bytes-viewer-auto",
-                        ViewMode::Plain => "bytes-viewer-plain",
-                        ViewMode::Hex => "bytes-viewer-hex",
+                    let (id, label) = match mode {
+                        ViewMode::Auto => ("bytes-viewer-auto", i18n_editor(cx, "view_mode_auto")),
+                        ViewMode::Plain => ("bytes-viewer-plain", i18n_editor(cx, "view_mode_plain")),
+                        ViewMode::Hex => ("bytes-viewer-hex", i18n_editor(cx, "view_mode_hex")),
                     };
                     group.child(
                         Button::new(id)
-                            .label(mode.as_str())
+                            .label(label)
                             .selected(self.view_mode == mode)
                             .tooltip(viewer_tooltip.clone()),
                     )
@@ -70,7 +71,12 @@ impl ZedisBytesEditor {
                     this.set_view_mode(mode.clone(), cx);
                 }
             }));
-        left = left.child(viewer_switch);
+        left = left.child(viewer_switch).child(render_view_as_picker(
+            "bytes-view-as-select",
+            &self.view_as_select,
+            false,
+            cx,
+        ));
 
         if show_wrap {
             let wrap_tip = if self.wrap_fits {

@@ -22,10 +22,15 @@
 //! Images are named, not rendered — a cell is one line — and bytes that
 //! are neither text nor a known format are shown as hex.
 
-use super::string::{classify_utf8_element, detect_and_decode};
-use super::value::{DataFormat, detect_format};
+use super::string::{
+    classify_utf8_element, detect_and_decode, detect_and_decode_detail, map_decoded_payload,
+    run_script_viewer_for_element,
+};
+use super::value::{DataFormat, ElementDetail, detect_format};
 use bytes::Bytes;
 use gpui::SharedString;
+use zedis_core::codec::compression::MAX_DECOMPRESSED_BYTES;
+use zedis_core::codec::{DecodeFormat, decode_as_capped};
 use zedis_core::hex::{bytes_to_hex_text, bytes_to_readable_preview, has_readable_text, parse_hex_text};
 
 /// Characters a decoded rendering keeps for the table; the entry panel
@@ -104,6 +109,19 @@ impl KvElement {
             Ok(Bytes::copy_from_slice(edited.as_bytes()))
         }
     }
+
+    /// Decodes this element for the collection element detail panel using either
+    /// `view_as` (when manual) or desktop `ScriptManager` + native auto-decode
+    /// (when `DecodeFormat::Auto`). Never called per table cell.
+    pub(crate) fn decode_detail(
+        &self,
+        server_id: &str,
+        key: &str,
+        view_as: DecodeFormat,
+        max_truncate_length: usize,
+    ) -> ElementDetail {
+        decode_element_detail(server_id, key, self, view_as, max_truncate_length)
+    }
 }
 
 fn is_binary(raw: &[u8]) -> bool {
@@ -131,13 +149,16 @@ pub(super) fn decode_element(raw: &[u8]) -> (DataFormat, SharedString) {
         && !matches!(
             sniffed,
             DataFormat::Gzip
+                | DataFormat::Zlib
                 | DataFormat::Zstd
                 | DataFormat::Snappy
+                | DataFormat::Lz4
                 | DataFormat::MessagePack
                 | DataFormat::JavaSerialized
                 | DataFormat::Pickle
                 | DataFormat::Bson
                 | DataFormat::Cbor
+                | DataFormat::ProtobufRaw
         )
         && let Some((format, decoded)) = classify_utf8_element(text, sniffed, ELEMENT_TEXT_CAP)
     {
@@ -186,7 +207,12 @@ pub(super) fn decode_element(raw: &[u8]) -> (DataFormat, SharedString) {
         DataFormat::Preview => {
             let label = if matches!(
                 sniffed,
-                DataFormat::MessagePack | DataFormat::Gzip | DataFormat::Zstd | DataFormat::Snappy
+                DataFormat::MessagePack
+                    | DataFormat::Gzip
+                    | DataFormat::Zlib
+                    | DataFormat::Zstd
+                    | DataFormat::Snappy
+                    | DataFormat::Lz4
             ) {
                 sniffed
             } else {
@@ -196,6 +222,103 @@ pub(super) fn decode_element(raw: &[u8]) -> (DataFormat, SharedString) {
         }
         other => (other, one_line(&decoded)),
     }
+}
+
+/// Decodes `element` for the collection element detail panel using either
+/// `view_as` (when manual) or desktop `ScriptManager` + native auto-decode
+/// (when `DecodeFormat::Auto`). Never called per table cell.
+fn decode_element_detail(
+    server_id: &str,
+    key: &str,
+    element: &KvElement,
+    view_as: DecodeFormat,
+    max_truncate_length: usize,
+) -> ElementDetail {
+    let raw = element.raw();
+    if view_as != DecodeFormat::Auto {
+        if raw.is_empty() {
+            return ElementDetail {
+                format: DataFormat::Bytes,
+                mime: None,
+                text: None,
+                decoded_bytes: None,
+                vector_stats: None,
+                view_as_error: Some("empty input".into()),
+                viewer_failure: None,
+                is_image: false,
+                is_json: false,
+            };
+        }
+        return match decode_as_capped(view_as, raw, MAX_DECOMPRESSED_BYTES) {
+            Ok(payload) => {
+                let mapped = map_decoded_payload(payload, max_truncate_length);
+                let is_image = is_image(mapped.format);
+                let is_json = mapped.text.as_ref().is_some_and(|t| is_json_shaped(t.as_ref()));
+                ElementDetail {
+                    format: mapped.format,
+                    mime: mapped.mime,
+                    text: mapped.text,
+                    decoded_bytes: mapped.decoded_bytes,
+                    vector_stats: mapped.vector_stats,
+                    view_as_error: None,
+                    viewer_failure: None,
+                    is_image,
+                    is_json,
+                }
+            }
+            Err(err) => ElementDetail {
+                format: DataFormat::Bytes,
+                mime: None,
+                text: None,
+                decoded_bytes: None,
+                vector_stats: None,
+                view_as_error: Some(err.reason.into()),
+                viewer_failure: None,
+                is_image: false,
+                is_json: false,
+            },
+        };
+    }
+
+    let (script_text, viewer_failure) = if !server_id.is_empty() && !key.is_empty() {
+        run_script_viewer_for_element(server_id, key, raw)
+    } else {
+        (None, None)
+    };
+    if let Some(text) = script_text {
+        let is_json = is_json_shaped(text.as_ref());
+        return ElementDetail {
+            format: DataFormat::Script,
+            mime: None,
+            text: Some(text),
+            decoded_bytes: None,
+            vector_stats: None,
+            view_as_error: None,
+            viewer_failure: None,
+            is_image: false,
+            is_json,
+        };
+    }
+
+    let mapped = detect_and_decode_detail(raw, max_truncate_length);
+    let is_image = is_image(mapped.format);
+    let is_json = mapped.text.as_ref().is_some_and(|t| is_json_shaped(t.as_ref()));
+    ElementDetail {
+        format: mapped.format,
+        mime: mapped.mime,
+        text: mapped.text,
+        decoded_bytes: mapped.decoded_bytes,
+        vector_stats: mapped.vector_stats,
+        view_as_error: None,
+        viewer_failure,
+        is_image,
+        is_json,
+    }
+}
+
+fn is_json_shaped(text: &str) -> bool {
+    let trimmed = text.trim();
+    (trimmed.starts_with('{') && trimmed.ends_with('}')) || (trimmed.starts_with('[') && trimmed.ends_with(']'))
 }
 
 /// `text` on one line, whitespace runs collapsed, cut at the cap.
@@ -400,5 +523,36 @@ mod tests {
         let not_json = KvElement::from_raw(Bytes::from_static(b"{not valid json}"));
         assert_eq!(not_json.format(), DataFormat::Text);
         assert_eq!(not_json.text().as_ref(), "{not valid json}");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn detail_panel_runs_desktop_script_viewer_while_table_cell_stays_native() {
+        use super::super::value::init_test_db;
+        use crate::db::{MatchMode, ScriptConfig, ScriptManager};
+
+        init_test_db();
+        let script_id = "test-elem-script";
+        let config = ScriptConfig {
+            server_id: "srv-elem-script".to_string(),
+            name: "echo-prefix".to_string(),
+            shell_command: "echo script:{VALUE}".to_string(),
+            encode_command: String::new(),
+            match_pattern: "hash:custom:".to_string(),
+            mode: MatchMode::Prefix,
+        };
+        ScriptManager::upsert(script_id, config).expect("upsert script");
+
+        // Table cell decoding stays native and does not invoke external scripts.
+        let el = KvElement::from_text("hello");
+        assert_eq!(el.format(), DataFormat::Text);
+        assert_eq!(el.text().as_ref(), "hello");
+
+        // Detail panel runs the script viewer on desktop.
+        let detail = el.decode_detail("srv-elem-script", "hash:custom:1", DecodeFormat::Auto, 1000);
+        assert_eq!(detail.format, DataFormat::Script);
+        assert_eq!(detail.text.as_deref().map(str::trim), Some("script:hello"));
+
+        let _ = ScriptManager::delete(script_id);
     }
 }

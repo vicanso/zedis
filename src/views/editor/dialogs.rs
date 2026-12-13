@@ -107,6 +107,7 @@ impl ZedisEditor {
             .danger()
             .ok_text(i18n_editor(cx, "save_conflict_overwrite"))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, window, cx| {
                 let (old, new) = (old.clone(), new.clone());
                 server_state.update(cx, move |state, cx| {
@@ -137,6 +138,7 @@ impl ZedisEditor {
             .danger()
             .ok_text(i18n_editor(cx, "save_conflict_overwrite"))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, window, cx| {
                 let (key, draft) = (key.clone(), draft.clone());
                 server_state.update(cx, move |state, cx| {

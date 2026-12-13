@@ -40,6 +40,9 @@ pub(super) struct ServerFacts {
     /// Total number of databases
     databases: usize,
 
+    /// Whether `databases` came from explicit config or `CONFIG GET`
+    databases_known: bool,
+
     /// Whether the server supports ReJSON module
     supports_rejson: bool,
 
@@ -85,9 +88,16 @@ impl ServerFacts {
     }
 
     /// What else a connect learned.
-    pub(super) fn note_connect(&mut self, version: SharedString, databases: usize, modules: ModuleFlags) {
+    pub(super) fn note_connect(
+        &mut self,
+        version: SharedString,
+        databases: usize,
+        databases_known: bool,
+        modules: ModuleFlags,
+    ) {
         self.version = version;
         self.databases = databases;
+        self.databases_known = databases_known;
         self.supports_rejson = modules.rejson;
         self.supports_search = modules.search;
         self.supports_timeseries = modules.timeseries;
@@ -146,6 +156,10 @@ impl ServerFacts {
 
     pub(super) fn databases(&self) -> usize {
         self.databases
+    }
+
+    pub(super) fn databases_known(&self) -> bool {
+        self.databases_known
     }
 
     pub(super) fn supports_rejson(&self) -> bool {

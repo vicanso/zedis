@@ -25,9 +25,17 @@ use std::io::Cursor;
 /// Validate and pretty-print an XML string with 2-space indentation.
 /// Returns `None` if `text` is not well-formed XML with at least one element.
 pub fn decode(text: &str) -> Option<String> {
+    decode_result(text).ok()
+}
+
+/// Validates and pretty-prints XML with explicit error context.
+pub fn decode_result(text: &str) -> Result<String, String> {
     let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input".to_string());
+    }
     if !trimmed.starts_with('<') || !trimmed.ends_with('>') {
-        return None;
+        return Err("expected root XML tag".to_string());
     }
 
     let mut reader = Reader::from_str(trimmed);
@@ -41,29 +49,34 @@ pub fn decode(text: &str) -> Option<String> {
             Ok(Event::Start(e)) => {
                 saw_element = true;
                 depth += 1;
-                writer.write_event(Event::Start(e)).ok()?;
+                writer.write_event(Event::Start(e)).map_err(|err| err.to_string())?;
             }
             Ok(Event::End(e)) => {
-                depth = depth.checked_sub(1)?;
-                writer.write_event(Event::End(e)).ok()?;
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| "unexpected closing XML tag".to_string())?;
+                writer.write_event(Event::End(e)).map_err(|err| err.to_string())?;
             }
             Ok(Event::Empty(e)) => {
                 saw_element = true;
-                writer.write_event(Event::Empty(e)).ok()?;
+                writer.write_event(Event::Empty(e)).map_err(|err| err.to_string())?;
             }
             Ok(Event::Eof) => break,
             Ok(event) => {
-                writer.write_event(event).ok()?;
+                writer.write_event(event).map_err(|err| err.to_string())?;
             }
-            Err(_) => return None,
+            Err(err) => return Err(err.to_string()),
         }
     }
 
-    if !saw_element || depth != 0 {
-        return None;
+    if !saw_element {
+        return Err("no XML elements found".to_string());
+    }
+    if depth != 0 {
+        return Err("unclosed XML element".to_string());
     }
 
-    String::from_utf8(writer.into_inner().into_inner()).ok()
+    String::from_utf8(writer.into_inner().into_inner()).map_err(|err| err.to_string())
 }
 
 #[cfg(test)]

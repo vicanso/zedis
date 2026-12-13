@@ -46,11 +46,19 @@ pub fn looks_like(bytes: &[u8]) -> bool {
     bytes.len() >= 3 && bytes[0] == 0x80 && (2..=5).contains(&bytes[1])
 }
 
-/// The unpickled value as JSON, if the stream runs to `STOP` with one
-/// value left.
+/// The unpickled value as JSON when `looks_like` matches (protocol 2–5) and
+/// the stream runs to `STOP` consuming every byte.
 pub fn decode(bytes: &[u8]) -> Option<Value> {
     if !looks_like(bytes) {
         return None;
+    }
+    decode_result(bytes).ok()
+}
+
+/// Decodes any Python pickle stream (protocols 0–5), requiring exact EOF at `STOP`.
+pub fn decode_result(bytes: &[u8]) -> Result<Value, String> {
+    if bytes.is_empty() {
+        return Err("empty input".to_string());
     }
     let mut vm = Vm {
         bytes,
@@ -60,8 +68,10 @@ pub fn decode(bytes: &[u8]) -> Option<Value> {
         expanded: 0,
         too_deep: false,
     };
-    let value = vm.run().ok()?;
-    Some(to_json(value))
+    let value = vm
+        .run()
+        .map_err(|()| format!("invalid pickle stream near byte {}", vm.pos))?;
+    Ok(to_json(value))
 }
 
 #[derive(Clone, Debug)]
@@ -261,7 +271,11 @@ impl Vm<'_> {
                 }
                 b'.' => {
                     let node = self.pop()?;
-                    return if self.stack.is_empty() { Ok(node.val) } else { Err(()) };
+                    return if self.stack.is_empty() && self.pos == self.bytes.len() {
+                        Ok(node.val)
+                    } else {
+                        Err(())
+                    };
                 }
                 b'(' => self.push_leaf(PVal::Mark),
                 b'0' => {

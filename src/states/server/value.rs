@@ -12,22 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod format;
+
+pub use format::{
+    DataFormat, ElementDetail, RedisBytesValue, ViewMode, ViewerFailure, ViewerKind, detect_format,
+    session_element_view_as, session_view_as, set_session_element_view_as, set_session_view_as,
+};
+
 use super::element::KvElement;
 use super::string::encode_with_script_viewer;
 use super::{Result, ServerEvent, ServerTask, ZedisServerState};
 use crate::connection::{HeatMetric, StringWrite, json_merge, json_set, string_set};
+use crate::states::ZedisGlobalStore;
 use bytes::Bytes;
 use gpui::{Hsla, SharedString, prelude::*, rgb};
 use jiff::{SignedDuration, Timestamp};
-use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::RwLock;
 pub use zedis_core::MAX_INLINE_VALUE_SIZE;
-use zedis_core::codec::{bson, cbor, java, pickle};
+use zedis_core::codec::DecodeFormat;
 use zedis_core::json::keep_stored_layout;
 
 pub(crate) const SUCCESS_NOTIFY_THRESHOLD: usize = 10;
@@ -57,207 +63,6 @@ pub fn soft_wrap_fits(len: usize) -> bool {
 /// it — above this the value is described, never fetched, and the
 /// "load anyway" bypass is not offered.
 pub const MAX_MODULE_DUMP_BYTES: u64 = 32 * 1024 * 1024;
-
-#[derive(Debug, PartialEq, Clone, Copy, Default)]
-pub enum DataFormat {
-    #[default]
-    Bytes,
-    Json,
-    Preview,
-    Text,
-    Svg,
-    Jpeg,
-    Png,
-    Webp,
-    Gif,
-    Gzip,
-    Zstd,
-    Snappy,
-    Protobuf,
-    MessagePack,
-    Script,
-    Timestamp,
-    /// Base64 text whose decoded bytes are readable (text, JSON, or a
-    /// format the pipeline knows).
-    Base64,
-    /// Percent-encoded text: a URL, or form pairs shown as an object.
-    UrlEncoded,
-    /// A JSON Web Token: header and payload shown, signature unverified.
-    Jwt,
-    /// PHP `serialize()` output.
-    PhpSerialized,
-    /// A Python pickle, protocol 2 and up.
-    Pickle,
-    /// A BSON document.
-    Bson,
-    /// A CBOR document.
-    Cbor,
-    /// A Java Object Serialization stream.
-    JavaSerialized,
-    /// An XML document or fragment.
-    Xml,
-    /// A YAML document.
-    Yaml,
-}
-
-impl DataFormat {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            DataFormat::Bytes => "bytes",
-            DataFormat::Json => "json",
-            DataFormat::Preview => "preview",
-            DataFormat::Text => "text",
-            DataFormat::Svg => "svg",
-            DataFormat::Jpeg => "jpeg",
-            DataFormat::Png => "png",
-            DataFormat::Webp => "webp",
-            DataFormat::Gif => "gif",
-            DataFormat::Gzip => "gzip",
-            DataFormat::Snappy => "snappy",
-            DataFormat::Zstd => "zstd",
-            DataFormat::Protobuf => "protobuf",
-            DataFormat::MessagePack => "messagepack",
-            DataFormat::Script => "script",
-            DataFormat::Timestamp => "timestamp",
-            DataFormat::Base64 => "base64",
-            DataFormat::UrlEncoded => "url",
-            DataFormat::Jwt => "jwt",
-            DataFormat::PhpSerialized => "php",
-            DataFormat::Pickle => "pickle",
-            DataFormat::Bson => "bson",
-            DataFormat::Cbor => "cbor",
-            DataFormat::JavaSerialized => "java",
-            DataFormat::Xml => "xml",
-            DataFormat::Yaml => "yaml",
-        }
-    }
-}
-
-fn is_valid_messagepack(bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
-        return false;
-    }
-
-    let first_byte = bytes[0];
-
-    let is_container =
-        // FixMap (0x80 - 0x8F)
-        (0x80..=0x8f).contains(&first_byte)||
-        // FixArray (0x90 - 0x9F)
-        (0x90..=0x9f).contains(&first_byte) ||
-        // Array16 (0xdc), Array32 (0xdd)
-        first_byte == 0xdc || first_byte == 0xdd ||
-        // Map16 (0xde), Map32 (0xdf)
-        first_byte == 0xde || first_byte == 0xdf;
-
-    if !is_container {
-        return false;
-    }
-
-    let mut deserializer = rmp_serde::decode::Deserializer::new(Cursor::new(bytes));
-    match serde::de::IgnoredAny::deserialize(&mut deserializer) {
-        Ok(_) => deserializer.get_ref().position() == bytes.len() as u64,
-        Err(_) => false,
-    }
-}
-
-fn is_svg(bytes: &[u8]) -> bool {
-    // only check 4kb
-    let check_len = std::cmp::min(bytes.len(), 4096);
-    let Ok(header_str) = std::str::from_utf8(&bytes[0..check_len]) else {
-        return false;
-    };
-
-    let trimmed = header_str.trim();
-
-    // starts with <svg
-    // starts with <?xml
-    // starts with <!DOCTYPE
-
-    let has_xml_header = trimmed.starts_with("<?xml");
-    let has_doctype = trimmed.starts_with("<!DOCTYPE");
-    let starts_with_svg_tag = trimmed.starts_with("<svg");
-
-    if starts_with_svg_tag {
-        return true;
-    }
-
-    if (has_xml_header || has_doctype) && trimmed.contains("<svg") {
-        return true;
-    }
-
-    false
-}
-
-/// Heuristic: a bare ASCII-digit string of exactly 10 (seconds) or 13
-/// (milliseconds) digits — the two common Unix-timestamp shapes. Kept
-/// deliberately strict (fixed lengths, all digits, no leading zero) to
-/// limit false positives against plain numeric IDs/counters; the raw
-/// value is preserved and the parsed date is only shown as a read-only
-/// preview.
-fn is_unix_timestamp(bytes: &[u8]) -> bool {
-    if bytes.len() != 10 && bytes.len() != 13 {
-        return false;
-    }
-    if bytes[0] == b'0' {
-        return false;
-    }
-    bytes.iter().all(u8::is_ascii_digit)
-}
-
-fn is_snappy_framed(bytes: &[u8]) -> bool {
-    if bytes.len() < 10 {
-        return false;
-    }
-    bytes.starts_with(&[0xFF, 0x06, 0x00, 0x00, 0x73, 0x4E, 0x61, 0x50, 0x70, 0x59])
-}
-
-pub fn detect_format(bytes: &[u8]) -> (DataFormat, Option<SharedString>) {
-    if bytes.is_empty() {
-        return (DataFormat::Bytes, None);
-    }
-    let Some(kind) = infer::get(bytes) else {
-        // The signed binary serializations go before MessagePack: a pickle's
-        // `PROTO` byte (0x80) and a BSON length byte both fall inside the
-        // fixmap range, and MessagePack is only ruled out by the parse.
-        return if is_snappy_framed(bytes) {
-            (DataFormat::Snappy, Some("application/snappy".to_string().into()))
-        } else if is_svg(bytes) {
-            (DataFormat::Svg, Some("image/svg+xml".to_string().into()))
-        } else if java::looks_like(bytes) {
-            (
-                DataFormat::JavaSerialized,
-                Some("application/x-java-serialized-object".to_string().into()),
-            )
-        } else if pickle::looks_like(bytes) {
-            (
-                DataFormat::Pickle,
-                Some("application/x-python-pickle".to_string().into()),
-            )
-        } else if bson::looks_like(bytes) {
-            (DataFormat::Bson, Some("application/bson".to_string().into()))
-        } else if is_valid_messagepack(bytes) {
-            (DataFormat::MessagePack, None)
-        } else if cbor::looks_like(bytes) && cbor::decode(bytes).is_some() {
-            (DataFormat::Cbor, Some("application/cbor".to_string().into()))
-        } else if is_unix_timestamp(bytes) {
-            (DataFormat::Timestamp, None)
-        } else {
-            (DataFormat::Bytes, None)
-        };
-    };
-    let mime = kind.mime_type();
-    let format = match mime {
-        "application/gzip" => DataFormat::Gzip,
-        "application/zstd" => DataFormat::Zstd,
-        "image/jpeg" => DataFormat::Jpeg,
-        "image/png" => DataFormat::Png,
-        "image/webp" => DataFormat::Webp,
-        "image/gif" => DataFormat::Gif,
-        _ => DataFormat::Bytes,
-    };
-    (format, Some(mime.to_string().into()))
-}
 
 /// Redis value data variants for different data types
 #[derive(Debug, Clone, PartialEq)]
@@ -488,91 +293,6 @@ impl RedisStreamValue {
         }
 
         Some(values.join("; ").into())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub enum ViewMode {
-    #[default]
-    Auto,
-    Plain,
-    Hex,
-}
-
-impl ViewMode {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            ViewMode::Auto => "Auto",
-            ViewMode::Plain => "Plain",
-            ViewMode::Hex => "Hex",
-        }
-    }
-    /// Named `from_name`, not `from_str`: clippy's `should_implement_trait`
-    /// flags the latter in a library crate, and this crate became one.
-    pub fn from_name(s: &str) -> Self {
-        match s {
-            "Plain" => ViewMode::Plain,
-            "Hex" => ViewMode::Hex,
-            _ => ViewMode::Auto,
-        }
-    }
-}
-
-/// A viewer the user configured for a key that could not show its value:
-/// which rule, and what it said. The value is then shown the way it would be
-/// with no rule at all, and without this that is all the screen says — the
-/// rule looks ignored, and the reason is a line in the log (#187).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ViewerFailure {
-    pub kind: ViewerKind,
-    pub rule: SharedString,
-    pub error: SharedString,
-}
-
-/// Which of the two configured viewers a [`ViewerFailure`] is about: the
-/// notice names a proto binding and a script differently.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ViewerKind {
-    Proto,
-    Script,
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct RedisBytesValue {
-    pub format: DataFormat,
-    pub bytes: Bytes,
-    pub mime: Option<SharedString>,
-    pub text: Option<SharedString>,
-    pub view_mode: ViewMode,
-    /// True when `format == DataFormat::Script` and the matched script viewer
-    /// defines a non-empty `encode_command` for write-back.
-    pub script_editable: bool,
-    /// Set by [`Self::detect_and_update`] when a script viewer matched the
-    /// key and failed.
-    pub viewer_failure: Option<ViewerFailure>,
-}
-
-impl RedisBytesValue {
-    /// Whether the value is short enough to soft-wrap: its decoded text
-    /// where it has one, else its bytes.
-    pub fn soft_wrap_fits(&self) -> bool {
-        soft_wrap_fits(self.text.as_ref().map_or(self.bytes.len(), |text| text.len()))
-    }
-    pub fn is_image(&self) -> bool {
-        matches!(
-            self.format,
-            DataFormat::Jpeg | DataFormat::Png | DataFormat::Webp | DataFormat::Gif | DataFormat::Svg
-        )
-    }
-    pub fn is_utf8_text(&self) -> bool {
-        matches!(
-            self.format,
-            DataFormat::Text | DataFormat::Json | DataFormat::Xml | DataFormat::Yaml
-        )
-    }
-    /// Whether the text view can be edited and saved back to Redis.
-    pub fn is_text_editable(&self) -> bool {
-        self.is_utf8_text() || (self.format == DataFormat::Script && self.script_editable)
     }
 }
 
@@ -1440,6 +1160,54 @@ impl ZedisServerState {
             cx.notify();
         }
     }
+
+    /// Updates the manual `"View as"` decoder for the active string key and
+    /// persists it in the session cache for this tab/server.
+    pub fn update_bytes_value_view_as(&mut self, format: DecodeFormat, cx: &mut Context<Self>) {
+        let server_id = self.server_id().to_string();
+        let db = self.db();
+        let Some(key) = self.key() else {
+            return;
+        };
+        let state_id = cx.entity_id();
+        set_session_view_as(cx, state_id, &server_id, db, key.as_str(), format);
+        if self.apply_view_as_in_place(&server_id, key.as_str(), format, cx) {
+            cx.emit(ServerEvent::ValueModeViewUpdated);
+            cx.notify();
+        }
+    }
+
+    /// Reapplies a session-remembered `"View as"` format onto a freshly loaded value.
+    pub(crate) fn restore_bytes_value_view_as(&mut self, format: DecodeFormat, cx: &mut Context<Self>) {
+        let server_id = self.server_id().to_string();
+        let Some(key) = self.key() else {
+            return;
+        };
+        if self.apply_view_as_in_place(&server_id, key.as_str(), format, cx) {
+            cx.notify();
+        }
+    }
+
+    fn apply_view_as_in_place(
+        &mut self,
+        server_id: &str,
+        key: &str,
+        format: DecodeFormat,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let max_truncate_length = cx
+            .try_global::<ZedisGlobalStore>()
+            .map_or(1000, |store| store.read(cx).max_truncate_length());
+        let Some(value) = self.open.value.as_mut() else {
+            return false;
+        };
+        let Some(RedisValueData::Bytes(bytes_value)) = &mut value.data else {
+            return false;
+        };
+        let bytes_value = Arc::make_mut(bytes_value);
+        bytes_value.apply_view_as(server_id, key, format, max_truncate_length);
+        true
+    }
 }
 
 /// Whether applying `patch` as an RFC 7396 merge patch produces `new`.
@@ -1582,4 +1350,18 @@ mod tests {
         assert_ne!(fmt("170000000a"), DataFormat::Timestamp);
         assert_ne!(fmt("hello world"), DataFormat::Timestamp);
     }
+}
+
+#[cfg(test)]
+pub(super) fn init_test_db() {
+    use std::sync::Once;
+
+    use crate::db::init_database;
+    use crate::test_support::isolate_config;
+
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        isolate_config();
+        let _ = init_database();
+    });
 }

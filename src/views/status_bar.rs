@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::key_tree::db_select::{
+    DbLabelStyle, DbOptionValue, DbSelectItem, build_db_select_items, commit_selected_db, db_menu_width,
+    keyspace_key_counts, open_switch_db_dialog, should_show_db_switcher,
+};
 use crate::states::{command_status_label, i18n_features, i18n_trash, i18n_troubleshoot};
 use crate::{
     connection::{
@@ -20,26 +24,25 @@ use crate::{
     },
     constants::STATUS_BAR_HEIGHT,
     helpers::{
-        client_counts, format_lag_bytes, get_mono_font_family, group_thousands, healthy_color, kills_runaway_scripts,
-        pacing, resolve_tag_chip, saves_files, with_hot_key,
+        DEFAULT_UI_FONT_SIZE, client_counts, format_lag_bytes, get_mono_font_family, group_thousands, healthy_color,
+        kills_runaway_scripts, pacing, resolve_tag_chip, saves_files, with_hot_key,
     },
     states::{
-        ConnectionErrorKind, ConnectionHealth, ErrorMessage, RedisKeySpaceStats, ReplicaInfo, ServerEvent,
-        ServerToolsAction, ServerView, ZedisGlobalStore, ZedisServerState, content_area_width, i18n_acl,
-        i18n_clients_manager, i18n_common, i18n_config_editor, i18n_functions, i18n_hotkeys, i18n_key_tree,
-        i18n_keyspace_notifications, i18n_lua_scripts, i18n_memory_analysis, i18n_metrics, i18n_monitor,
-        i18n_persistence, i18n_search, i18n_sidebar, i18n_slowlog_editor, i18n_status_bar, i18n_timeseries,
-        i18n_topology, i18n_value_search,
+        ConnectionErrorKind, ConnectionHealth, ErrorMessage, ReplicaInfo, ServerEvent, ServerToolsAction, ServerView,
+        ZedisGlobalStore, ZedisServerState, content_area_width, i18n_acl, i18n_clients_manager, i18n_common,
+        i18n_config_editor, i18n_functions, i18n_hotkeys, i18n_key_tree, i18n_keyspace_notifications, i18n_lua_scripts,
+        i18n_memory_analysis, i18n_metrics, i18n_monitor, i18n_persistence, i18n_search, i18n_sidebar,
+        i18n_slowlog_editor, i18n_status_bar, i18n_timeseries, i18n_topology, i18n_value_search,
     },
     views::{confirm_dangerous_command, open_connection_diagnostics},
 };
 use gpui::{
-    Anchor, App, ClipboardItem, Entity, Hsla, MouseButton, Pixels, SharedString, Subscription, Task, Window, div,
+    Anchor, App, ClipboardItem, DismissEvent, Entity, Hsla, MouseButton, SharedString, Subscription, Task, Window, div,
     prelude::*, rems,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
-use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IndexPath, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
@@ -54,7 +57,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use rust_i18n::t;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tracing::{debug, info};
 use zedis_ui::ZedisDivider;
 
@@ -81,35 +84,16 @@ fn format_size(dbsize: Option<u64>, listed: usize) -> SharedString {
 
 // --- Local State ---
 
-/// Make `db` the database select's committed choice, unless it already is.
-///
-/// `set_items` swaps the rows and nothing else. A choice made while there
-/// were none — the first build, the moment after a server switch — stays
-/// empty, and the trigger still reads "DB: n" off the list's cursor; Esc then
-/// puts that cursor back on the (empty) committed choice and the trigger goes
-/// blank. Not re-applied when it already matches: the rows are rebuilt
-/// whenever a key count changes, and that would pull the cursor back under a
-/// user moving it through the open menu.
-fn commit_selected_db(
-    state: &mut SelectState<Vec<DbInfo>>,
-    db: usize,
-    window: &mut Window,
-    cx: &mut Context<SelectState<Vec<DbInfo>>>,
-) {
-    if state.selected_value() != Some(&db) {
-        state.set_selected_index(Some(IndexPath::new(db)), window, cx);
-    }
-}
-
-/// The content width from which the bar names its counts ("0 / 2 clients"
-/// rather than "0 / 2" beside an icon).
-const UNITS_MIN_WIDTH: f32 = 1020.;
-/// The content width from which the link chip says "Connected" beside its icon.
-const LINK_LABEL_MIN_WIDTH: f32 = 810.;
-/// Below this effective content width (e.g. minimum 960px window with expanded
-/// sidebar or large UI font), drop secondary telemetry chips (clients / slowlog)
+/// The content width (at `DEFAULT_UI_FONT_SIZE`) from which the bar names its
+/// counts ("0 / 2 clients" rather than "0 / 2" beside an icon).
+const UNITS_MIN_WIDTH: f32 = 900.;
+/// The content width (at `DEFAULT_UI_FONT_SIZE`) from which the link chip says
+/// "Connected" beside its icon.
+const LINK_LABEL_MIN_WIDTH: f32 = 820.;
+/// Below this effective content width (e.g. minimum 960px window with large UI
+/// font or expanded sidebar), drop secondary telemetry chips (clients / slowlog)
 /// so nothing is clipped at the window edge.
-const ALL_METRICS_MIN_WIDTH: f32 = 770.;
+const ALL_METRICS_MIN_WIDTH: f32 = 760.;
 
 /// What the bar has room for, from the most to the least. A bar that has to
 /// stay one line gives things up in this order, and whole: first the words
@@ -126,7 +110,7 @@ enum BarFit {
 
 impl BarFit {
     fn for_width(width: f32, rem_px: f32) -> Self {
-        let effective_width = width * (16.0 / rem_px.max(12.0));
+        let effective_width = width * (DEFAULT_UI_FONT_SIZE / rem_px.max(12.0));
         if effective_width >= UNITS_MIN_WIDTH {
             BarFit::Full
         } else if effective_width >= LINK_LABEL_MIN_WIDTH {
@@ -188,62 +172,6 @@ struct StatusBarServerState {
     active_alert_count: usize,
 }
 
-/// DB-dropdown row geometry in `rems`, shared by the row renderer and the
-/// menu-width calculation so they scale together with UI font size.
-const DB_MENU_CHAR_REMS: f32 = 0.56;
-/// Fixed label column ("DB: 15" = 6 mono chars) so the counts line up.
-const DB_LABEL_COL_REMS: f32 = 3.5;
-
-#[derive(Debug, Clone)]
-struct DbInfo {
-    label: SharedString,
-    db: usize,
-    /// Key count from the heartbeat's `INFO keyspace` (0 = empty or not
-    /// yet sampled) — rendered as a muted figure beside the label so the
-    /// dropdown answers "which db has the keys?" without switching.
-    keys: u64,
-}
-
-impl SelectItem for DbInfo {
-    type Value = usize;
-    fn title(&self) -> SharedString {
-        self.label.clone()
-    }
-    fn value(&self) -> &Self::Value {
-        &self.db
-    }
-    // Dropdown row only — the trigger falls back to `title()` and stays
-    // a compact "DB: n".
-    fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        h_flex()
-            .gap_3()
-            // Fixed label column so the counts line up (mono font cascades
-            // from the status bar).
-            .child(div().min_w(rems(DB_LABEL_COL_REMS)).child(self.label.clone()))
-            .when(self.keys > 0, |this| {
-                this.child(
-                    div()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(SharedString::from(group_thousands(self.keys))),
-                )
-            })
-    }
-}
-
-/// Map the `INFO keyspace` section (`"db0"` → stats) onto a dense per-db
-/// key-count vec of length `databases` (missing dbs are empty ⇒ 0).
-fn keyspace_key_counts(keyspace: &HashMap<String, RedisKeySpaceStats>, databases: usize) -> Vec<u64> {
-    let mut counts = vec![0u64; databases];
-    for (name, stats) in keyspace {
-        if let Some(db) = name.strip_prefix("db").and_then(|s| s.parse::<usize>().ok())
-            && db < counts.len()
-        {
-            counts[db] = stats.keys;
-        }
-    }
-    counts
-}
-
 /// Local state for the status bar to cache formatted strings and colors.
 /// This prevents re-calculating strings on every render frame.
 #[derive(Default)]
@@ -255,7 +183,7 @@ struct StatusBarState {
 pub struct ZedisStatusBar {
     state: StatusBarState,
 
-    db_state: Entity<SelectState<Vec<DbInfo>>>,
+    db_state: Entity<SelectState<Vec<DbSelectItem>>>,
     /// The database list is open — from the press on its trigger until the
     /// select reports a choice or a dismissal. The trigger's tooltip is
     /// held back meanwhile: it opened over the bottom rows of the list.
@@ -265,6 +193,8 @@ pub struct ZedisStatusBar {
     server_state: Entity<ZedisServerState>,
     heartbeat_task: Option<Task<()>>,
     databases: usize,
+    databases_known: bool,
+    is_cluster: bool,
     /// Latest per-db key counts (index = db) from `INFO keyspace`; a change
     /// triggers a db-item rebuild so the dropdown shows fresh counts.
     db_key_counts: Vec<u64>,
@@ -295,10 +225,18 @@ impl ZedisStatusBar {
                     this.state.server_state.active_alert_count = s.active_alerts().len();
                 }
                 ServerEvent::ServerInfoUpdated => {
-                    this.readonly = server_state.read(cx).readonly();
-                    let databases = server_state.read(cx).databases();
-                    if this.databases != databases {
+                    let s = server_state.read(cx);
+                    this.readonly = s.readonly();
+                    let databases = s.databases();
+                    let databases_known = s.databases_known();
+                    let is_cluster = s.is_cluster();
+                    if this.databases != databases
+                        || this.databases_known != databases_known
+                        || this.is_cluster != is_cluster
+                    {
                         this.databases = databases;
+                        this.databases_known = databases_known;
+                        this.is_cluster = is_cluster;
                         this.should_rebuild_db_items = Some(databases);
                     }
                     server_state.update(cx, |state, cx| {
@@ -343,29 +281,46 @@ impl ZedisStatusBar {
         subscriptions.push(cx.subscribe_in(
             &db_state,
             window,
-            |view, _state, event: &SelectEvent<Vec<DbInfo>>, _window, cx| match event {
+            |view, state, event: &SelectEvent<Vec<DbSelectItem>>, window, cx| match event {
                 SelectEvent::Confirm(value) => {
                     // A choice or a dismissal: either way the list is closed.
                     view.db_menu_open = false;
                     cx.notify();
-                    let Some(db) = *value else {
-                        return;
-                    };
-                    let server_id = view.server_state.read(cx).server_id().to_string();
-                    cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                        store.update(cx, |state, cx| {
-                            state.set_selected_server((server_id, db), cx);
-                        });
-                    });
+                    match value {
+                        Some(DbOptionValue::Db(db)) => {
+                            let server_id = view.server_state.read(cx).server_id().to_string();
+                            cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
+                                store.update(cx, |state, cx| {
+                                    state.set_selected_server((server_id, *db), cx);
+                                });
+                            });
+                        }
+                        Some(DbOptionValue::Other) => {
+                            let current_db = view.server_state.read(cx).db();
+                            state.update(cx, |select, cx| commit_selected_db(select, current_db, window, cx));
+                            open_switch_db_dialog(view.server_state.clone(), window, cx);
+                        }
+                        None => {}
+                    }
                 }
             },
         ));
+        subscriptions.push(cx.subscribe(&db_state, |view, _, _: &DismissEvent, cx| {
+            if view.db_menu_open {
+                view.db_menu_open = false;
+                cx.notify();
+            }
+        }));
 
-        let readonly = server_state.read(cx).readonly();
-        let databases = server_state.read(cx).databases();
+        let (readonly, databases, databases_known, is_cluster) = {
+            let s = server_state.read(cx);
+            (s.readonly(), s.databases(), s.databases_known(), s.is_cluster())
+        };
 
         let mut this = Self {
             databases,
+            databases_known,
+            is_cluster,
             db_key_counts: Vec::new(),
             should_rebuild_db_items: Some(databases),
             heartbeat_task: None,
@@ -678,23 +633,25 @@ impl Render for ZedisStatusBar {
                 .map(|(_, db)| *db)
                 .unwrap_or_default();
             self.db_state.update(cx, |state, cx| {
-                state.set_selected_index(Some(IndexPath::new(db)), window, cx);
+                commit_selected_db(state, db, window, cx);
             });
         }
         if let Some(databases) = self.should_rebuild_db_items.take() {
-            let db_items = (0..databases)
-                .map(|db| DbInfo {
-                    label: format!("DB: {}", db).into(),
-                    db,
-                    keys: self.db_key_counts.get(db).copied().unwrap_or(0),
-                })
-                .collect::<Vec<_>>();
             let db = cx
                 .global::<ZedisGlobalStore>()
                 .read(cx)
                 .selected_server()
                 .map(|(_, db)| *db)
                 .unwrap_or_default();
+            let db_items = build_db_select_items(
+                DbLabelStyle::StatusBar,
+                databases,
+                self.databases_known,
+                db,
+                self.server_state.read(cx).redis_info().map(|info| &info.keyspace),
+                true,
+                cx,
+            );
             self.db_state.update(cx, |state, cx| {
                 state.set_items(db_items, window, cx);
                 commit_selected_db(state, db, window, cx);
@@ -743,10 +700,12 @@ impl Render for ZedisStatusBar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::states::RedisKeySpaceStats;
     use crate::test_support::init_ui;
     use gpui::{AnyWindowHandle, ElementId, Role, TestAppContext, px, size};
     use gpui_kit::component::Root;
     use gpui_kit::test::{TestQueryExt, TestWindowExt};
+    use std::collections::HashMap;
 
     fn open_bar(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ZedisStatusBar>, Entity<ZedisServerState>) {
         let server_state = cx.new(|_| ZedisServerState::default());
@@ -921,12 +880,12 @@ mod tests {
         );
     }
 
-    fn db_rows(count: usize) -> Vec<DbInfo> {
+    fn db_rows(count: usize) -> Vec<DbSelectItem> {
         (0..count)
-            .map(|db| DbInfo {
+            .map(|db| DbSelectItem {
                 label: format!("DB: {db}").into(),
-                db,
-                keys: 0,
+                value: DbOptionValue::Db(db),
+                keys: Some(0),
             })
             .collect()
     }
@@ -940,20 +899,20 @@ mod tests {
         cx.update(gpui_kit::component::init);
         let window = cx.add_empty_window();
         window.update(|window, cx| {
-            let select = cx.new(|cx| SelectState::new(Vec::<DbInfo>::new(), Some(IndexPath::new(0)), window, cx));
+            let select = cx.new(|cx| SelectState::new(Vec::<DbSelectItem>::new(), Some(IndexPath::new(0)), window, cx));
             select.update(cx, |state, cx| {
                 state.set_selected_index(Some(IndexPath::new(2)), window, cx);
                 state.set_items(db_rows(4), window, cx);
                 assert_eq!(state.selected_value(), None, "set_items commits nothing by itself");
 
                 commit_selected_db(state, 2, window, cx);
-                assert_eq!(state.selected_value(), Some(&2));
+                assert_eq!(state.selected_value(), Some(&DbOptionValue::Db(2)));
                 assert_eq!(state.selected_index(cx), Some(IndexPath::new(2)));
 
                 // New key counts rebuild the rows; the choice stands.
                 state.set_items(db_rows(4), window, cx);
                 commit_selected_db(state, 2, window, cx);
-                assert_eq!(state.selected_value(), Some(&2));
+                assert_eq!(state.selected_value(), Some(&DbOptionValue::Db(2)));
             });
         });
     }
@@ -1008,15 +967,19 @@ mod tests {
     /// edge; there the editor's controls are folded into one button.
     #[test]
     fn the_bar_gives_things_up_in_order_as_it_narrows() {
-        let fit = |width: f32| BarFit::for_width(width, 16.0);
+        let fit = |width: f32| BarFit::for_width(width, DEFAULT_UI_FONT_SIZE);
         assert_eq!(fit(1020.), BarFit::Full);
-        assert_eq!(fit(900.), BarFit::NoUnits);
+        assert_eq!(fit(850.), BarFit::NoUnits);
+        // Minimum 960px window (780px content after 180px sidebar) drops "Connected"
+        // so all four telemetry pills fit without clipping.
         assert_eq!(fit(780.), BarFit::LinkIconOnly);
         assert_eq!(fit(720.), BarFit::CompactTelemetry);
-        // Larger UI font scales down effective width so controls fold sooner.
-        assert_eq!(BarFit::for_width(1020., 20.0), BarFit::NoUnits);
-        assert_eq!(BarFit::for_width(1000., 20.0), BarFit::LinkIconOnly);
-        assert_eq!(BarFit::for_width(900., 20.0), BarFit::CompactTelemetry);
+        // Enlarged 18px UI font scales effective width down so 1200px (969px
+        // content) and 960px (729px content) fold secondary telemetry cleanly.
+        assert_eq!(BarFit::for_width(1020., 18.0), BarFit::LinkIconOnly);
+        assert_eq!(BarFit::for_width(969., 18.0), BarFit::CompactTelemetry);
+        assert_eq!(BarFit::for_width(729., 18.0), BarFit::CompactTelemetry);
+        assert_eq!(BarFit::for_width(1200., 20.0), BarFit::NoUnits);
         // Narrower never shows more.
         let mut last = BarFit::Full;
         for width in (600..1500).rev().step_by(10) {

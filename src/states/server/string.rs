@@ -32,7 +32,10 @@ use serde_json::Value;
 use snap::read::FrameDecoder;
 use std::io::Read;
 use tracing::warn;
-use zedis_core::codec::{base64_text, bson, cbor, java, jwt, php, pickle, url, xml, yaml};
+use zedis_core::codec::{
+    DecodeFormat, DecodedKind, DecodedPayload, TimestampInfo, base64_text, bson, cbor, compression,
+    compression::CompressionKind, decode_as_capped, java, jwt, msgpack, php, pickle, protobuf_raw, url, xml, yaml,
+};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -136,7 +139,7 @@ fn format_text(data: &[u8], max_truncate_length: usize) -> Option<(DataFormat, S
 
 /// A decoded document as the pretty JSON the editor shows, its long
 /// strings clipped like any other JSON preview.
-fn pretty_value(mut value: Value, max_truncate_length: usize) -> Option<SharedString> {
+pub(super) fn pretty_value(mut value: Value, max_truncate_length: usize) -> Option<SharedString> {
     let mut truncated = false;
     truncate_long_strings(max_truncate_length, &mut value, &mut truncated);
     serde_json::to_string_pretty(&value).ok().map(SharedString::from)
@@ -158,6 +161,7 @@ fn decode_binary(format: DataFormat, data: &[u8], max_truncate_length: usize) ->
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WrapperKind {
     Gzip,
+    Zlib,
     Zstd,
     Snappy,
     Lz4,
@@ -168,6 +172,7 @@ impl WrapperKind {
     fn label(self) -> &'static str {
         match self {
             Self::Gzip => "gzip",
+            Self::Zlib => "zlib",
             Self::Zstd => "zstd",
             Self::Snappy => "snappy",
             Self::Lz4 => "lz4",
@@ -238,16 +243,31 @@ fn peel_one_wrapper(data: &[u8]) -> Option<(WrapperKind, Vec<u8>)> {
     let (fmt, _) = detect_format(data);
     match fmt {
         DataFormat::Gzip => inflate_capped(GzDecoder::new(data)).map(|b| (WrapperKind::Gzip, b)),
+        DataFormat::Zlib => compression::decompress(CompressionKind::Zlib, data, MAX_INFLATED_PREVIEW)
+            .ok()
+            .map(|b| (WrapperKind::Zlib, b)),
         DataFormat::Zstd => StreamingDecoder::new(data)
             .ok()
             .and_then(inflate_capped)
             .map(|b| (WrapperKind::Zstd, b)),
-        DataFormat::Snappy => inflate_capped(FrameDecoder::new(data)).map(|b| (WrapperKind::Snappy, b)),
+        DataFormat::Snappy => {
+            if compression::looks_like_xerial_snappy(data) {
+                compression::decompress(CompressionKind::SnappyXerial, data, MAX_INFLATED_PREVIEW)
+                    .ok()
+                    .map(|b| (WrapperKind::Snappy, b))
+            } else {
+                inflate_capped(FrameDecoder::new(data)).map(|b| (WrapperKind::Snappy, b))
+            }
+        }
+        DataFormat::Lz4 => compression::decompress(CompressionKind::Lz4Frame, data, MAX_INFLATED_PREVIEW)
+            .ok()
+            .map(|b| (WrapperKind::Lz4, b)),
         DataFormat::JavaSerialized
         | DataFormat::Pickle
         | DataFormat::Bson
         | DataFormat::MessagePack
         | DataFormat::Cbor
+        | DataFormat::ProtobufRaw
         | DataFormat::Timestamp
         | DataFormat::Svg
         | DataFormat::Jpeg
@@ -314,10 +334,11 @@ fn decode_unwrapped_payload(
     max_truncate_length: usize,
     allow_timestamp: bool,
     require_printable_utf8: bool,
+    allow_raw_proto: bool,
 ) -> Option<(DataFormat, &'static str, SharedString)> {
     let (fmt, _) = detect_format(data);
     match fmt {
-        DataFormat::MessagePack => rmp_serde::from_slice::<Value>(data)
+        DataFormat::MessagePack => msgpack::decode_result(data)
             .ok()
             .and_then(|v| pretty_value(v, max_truncate_length))
             .map(|text| (DataFormat::MessagePack, "messagepack", text)),
@@ -329,7 +350,15 @@ fn decode_unwrapped_payload(
         }
         DataFormat::Svg | DataFormat::Jpeg | DataFormat::Png | DataFormat::Webp | DataFormat::Gif => None,
         _ => {
-            if data.contains(&0) {
+            let is_utf8 = !data.contains(&0) && simdutf8::basic::from_utf8(data).is_ok();
+            if !is_utf8 {
+                if allow_raw_proto
+                    && protobuf_raw::looks_like_auto(data)
+                    && let Ok(val) = protobuf_raw::decode_result(data)
+                    && let Some(text) = pretty_value(val, max_truncate_length)
+                {
+                    return Some((DataFormat::ProtobufRaw, "protobuf (raw)", text));
+                }
                 return None;
             }
             if require_printable_utf8 {
@@ -349,13 +378,18 @@ fn decode_native_with_peeling(
     initial_format: DataFormat,
     max_truncate_length: usize,
     allow_timestamp: bool,
+    allow_raw_proto: bool,
 ) -> Option<DecodedOutcome> {
     for layer in layers {
         let require_printable_utf8 = layer.wrappers.contains(&WrapperKind::Base64);
         let allow_ts = allow_timestamp && layer.wrappers.iter().all(|w| w.is_compression());
-        if let Some((inner_fmt, inner_label, text)) =
-            decode_unwrapped_payload(&layer.bytes, max_truncate_length, allow_ts, require_printable_utf8)
-        {
+        if let Some((inner_fmt, inner_label, text)) = decode_unwrapped_payload(
+            &layer.bytes,
+            max_truncate_length,
+            allow_ts,
+            require_printable_utf8,
+            allow_raw_proto,
+        ) {
             let format = if layer.wrappers[0] == WrapperKind::Base64 {
                 DataFormat::Base64
             } else {
@@ -376,7 +410,7 @@ fn decode_native_with_peeling(
     }
 
     match initial_format {
-        DataFormat::MessagePack => rmp_serde::from_slice::<Value>(data)
+        DataFormat::MessagePack => msgpack::decode_result(data)
             .ok()
             .and_then(|v| pretty_value(v, max_truncate_length))
             .map(|text| DecodedOutcome {
@@ -398,7 +432,19 @@ fn decode_native_with_peeling(
         }),
         DataFormat::Svg | DataFormat::Jpeg | DataFormat::Png | DataFormat::Webp | DataFormat::Gif => None,
         _ => {
-            if data.contains(&0) {
+            let is_utf8 = !data.contains(&0) && simdutf8::basic::from_utf8(data).is_ok();
+            if !is_utf8 {
+                if allow_raw_proto
+                    && protobuf_raw::looks_like_auto(data)
+                    && let Ok(val) = protobuf_raw::decode_result(data)
+                    && let Some(text) = pretty_value(val, max_truncate_length)
+                {
+                    return Some(DecodedOutcome {
+                        format: DataFormat::ProtobufRaw,
+                        text,
+                        chain_mime: None,
+                    });
+                }
                 None
             } else {
                 decode_text(data, max_truncate_length).map(|(format, text)| DecodedOutcome {
@@ -473,15 +519,44 @@ pub(super) fn classify_utf8_element(
 pub fn detect_and_decode(data: &[u8], max_truncate_length: usize) -> (DataFormat, SharedString) {
     let (initial_format, _) = detect_format(data);
     let layers = peel_wrappers(data);
-    if let Some(outcome) = decode_native_with_peeling(data, &layers, initial_format, max_truncate_length, false) {
+    if let Some(outcome) = decode_native_with_peeling(data, &layers, initial_format, max_truncate_length, false, true) {
         (outcome.format, outcome.text)
     } else {
         (initial_format, SharedString::new(String::from_utf8_lossy(data)))
     }
 }
 
+/// Full auto-decoding for inspecting a single collection element in the detail
+/// panel, preserving wrapper chains, images, timestamps, and full JSON without
+/// the 4 KB cell cap.
+pub(super) fn detect_and_decode_detail(data: &[u8], max_truncate_length: usize) -> MappedPayload {
+    let (initial_format, mime) = detect_format(data);
+    let layers = peel_wrappers(data);
+    if let Some(outcome) = decode_native_with_peeling(data, &layers, initial_format, max_truncate_length, true, true) {
+        return MappedPayload {
+            format: outcome.format,
+            mime: outcome.chain_mime.or(mime),
+            text: Some(outcome.text),
+            vector_stats: None,
+            decoded_bytes: None,
+        };
+    }
+    MappedPayload {
+        format: initial_format,
+        mime,
+        text: None,
+        vector_stats: None,
+        decoded_bytes: None,
+    }
+}
+
 impl RedisBytesValue {
     pub fn detect_and_update(&mut self, server_id: &str, key: &str, max_truncate_length: usize) {
+        self.view_as = DecodeFormat::Auto;
+        self.view_as_error = None;
+        self.vector_stats = None;
+        self.decoded_bytes = None;
+
         let data = self.bytes.as_ref();
         if data.is_empty() {
             return;
@@ -495,6 +570,7 @@ impl RedisBytesValue {
         // native format handling. Protobuf rules run first on raw bytes (or on
         // peeled inner bytes when wrapped in compression/Base64), then script
         // viewers on raw bytes, then native decoding.
+        let has_proto_binding = ProtoManager::match_key_to_name(server_id, key).is_some();
         let (viewer, viewer_failure) = configured_viewer(server_id, key, data, initial_format, &layers);
         self.viewer_failure = viewer_failure;
         let result = if let Some(outcome) = viewer {
@@ -503,7 +579,15 @@ impl RedisBytesValue {
             }
             Some((outcome.format, outcome.text))
         } else {
-            decode_native_with_peeling(data, &layers, initial_format, max_truncate_length, true).map(|outcome| {
+            decode_native_with_peeling(
+                data,
+                &layers,
+                initial_format,
+                max_truncate_length,
+                true,
+                !has_proto_binding,
+            )
+            .map(|outcome| {
                 if let Some(chain_mime) = outcome.chain_mime {
                     self.mime = Some(chain_mime);
                 }
@@ -520,6 +604,201 @@ impl RedisBytesValue {
             self.script_editable = false;
         }
     }
+
+    /// Re-decodes [`Self::bytes`] using an explicit `"View as"` format (`Auto`
+    /// runs the full auto-detection pipeline; any other format forces a strict
+    /// read-only decode and records `view_as_error` on failure).
+    pub fn apply_view_as(&mut self, server_id: &str, key: &str, format: DecodeFormat, max_truncate_length: usize) {
+        self.view_as = format;
+        if format == DecodeFormat::Auto {
+            self.text = None;
+            self.detect_and_update(server_id, key, max_truncate_length);
+            return;
+        }
+        if self.view_mode == ViewMode::Hex {
+            self.view_mode = ViewMode::Auto;
+        }
+        self.viewer_failure = None;
+        self.script_editable = false;
+        self.vector_stats = None;
+        self.decoded_bytes = None;
+        self.view_as_error = None;
+
+        if self.bytes.is_empty() {
+            self.format = DataFormat::Bytes;
+            self.mime = None;
+            self.text = None;
+            self.view_as_error = Some("empty input".into());
+            return;
+        }
+
+        match decode_as_capped(format, self.bytes.as_ref(), MAX_INFLATED_PREVIEW) {
+            Ok(payload) => self.apply_manual_payload(payload, max_truncate_length),
+            Err(err) => {
+                self.format = DataFormat::Bytes;
+                self.mime = None;
+                self.text = None;
+                self.view_as_error = Some(err.reason.into());
+            }
+        }
+    }
+
+    fn apply_manual_payload(&mut self, payload: DecodedPayload, max_truncate_length: usize) {
+        let mapped = map_decoded_payload(payload, max_truncate_length);
+        self.format = mapped.format;
+        self.mime = mapped.mime;
+        self.text = mapped.text;
+        self.vector_stats = mapped.vector_stats;
+        self.decoded_bytes = mapped.decoded_bytes;
+    }
+}
+
+pub(super) struct MappedPayload {
+    pub(super) format: DataFormat,
+    pub(super) mime: Option<SharedString>,
+    pub(super) text: Option<SharedString>,
+    pub(super) vector_stats: Option<zedis_core::codec::VectorStats>,
+    pub(super) decoded_bytes: Option<Bytes>,
+}
+
+pub(super) fn map_decoded_payload(payload: DecodedPayload, max_truncate_length: usize) -> MappedPayload {
+    let wrapped = !payload.wrapper_chain.is_empty();
+    let is_base64_wrapped = payload.wrapper_chain.first().is_some_and(|w| *w == "base64");
+    let leaf_format = data_format_from_tag(payload.leaf_tag);
+
+    let (text, decoded_bytes, format) = match payload.kind {
+        DecodedKind::Json(val) => {
+            let text = pretty_value(val, max_truncate_length);
+            let fmt = if is_base64_wrapped {
+                DataFormat::Base64
+            } else if wrapped {
+                DataFormat::Preview
+            } else {
+                leaf_format
+            };
+            (text, None, fmt)
+        }
+        DecodedKind::Xml(s) => (
+            Some(SharedString::from(s)),
+            None,
+            if is_base64_wrapped {
+                DataFormat::Base64
+            } else if wrapped {
+                DataFormat::Preview
+            } else {
+                DataFormat::Xml
+            },
+        ),
+        DecodedKind::Yaml(s) => (
+            Some(SharedString::from(s)),
+            None,
+            if is_base64_wrapped {
+                DataFormat::Base64
+            } else if wrapped {
+                DataFormat::Preview
+            } else {
+                DataFormat::Yaml
+            },
+        ),
+        DecodedKind::Text(s) => (
+            Some(SharedString::from(s)),
+            None,
+            if is_base64_wrapped {
+                DataFormat::Base64
+            } else if wrapped {
+                DataFormat::Preview
+            } else {
+                DataFormat::Text
+            },
+        ),
+        DecodedKind::Image { bytes, .. } => (None, wrapped.then(|| Bytes::from(bytes)), leaf_format),
+        DecodedKind::Binary { bytes } => (None, Some(Bytes::from(bytes)), leaf_format),
+        DecodedKind::Vector(vec) => {
+            return MappedPayload {
+                format: leaf_format,
+                mime: None,
+                text: Some(SharedString::from(vec.text)),
+                vector_stats: Some(vec.stats),
+                decoded_bytes: None,
+            };
+        }
+        DecodedKind::Timestamp(info) => {
+            let text = format_timestamp_info(&info).unwrap_or_else(|| SharedString::from(info.utc_iso));
+            let fmt = if is_base64_wrapped {
+                DataFormat::Base64
+            } else if wrapped {
+                DataFormat::Preview
+            } else {
+                DataFormat::Timestamp
+            };
+            (Some(text), None, fmt)
+        }
+    };
+
+    let mime = if wrapped || payload.format_label != format.as_str() {
+        Some(SharedString::from(payload.format_label))
+    } else {
+        None
+    };
+
+    MappedPayload {
+        format,
+        mime,
+        text,
+        vector_stats: None,
+        decoded_bytes,
+    }
+}
+
+pub(super) fn data_format_from_tag(tag: &str) -> DataFormat {
+    match tag {
+        "json" => DataFormat::Json,
+        "xml" => DataFormat::Xml,
+        "yaml" => DataFormat::Yaml,
+        "messagepack" => DataFormat::MessagePack,
+        "cbor" => DataFormat::Cbor,
+        "bson" => DataFormat::Bson,
+        "java" => DataFormat::JavaSerialized,
+        "pickle" => DataFormat::Pickle,
+        "php" => DataFormat::PhpSerialized,
+        "protobuf-raw" => DataFormat::ProtobufRaw,
+        "jwt" => DataFormat::Jwt,
+        "url" => DataFormat::UrlEncoded,
+        "base64" => DataFormat::Base64,
+        "gzip" => DataFormat::Gzip,
+        "zlib" => DataFormat::Zlib,
+        "deflate" => DataFormat::Deflate,
+        "brotli" => DataFormat::Brotli,
+        "zstd" => DataFormat::Zstd,
+        "snappy" => DataFormat::Snappy,
+        "lz4" => DataFormat::Lz4,
+        "svg" => DataFormat::Svg,
+        "png" => DataFormat::Png,
+        "jpeg" => DataFormat::Jpeg,
+        "webp" => DataFormat::Webp,
+        "gif" => DataFormat::Gif,
+        "float32-le" => DataFormat::VectorF32,
+        "float64-le" => DataFormat::VectorF64,
+        "float16-le" => DataFormat::VectorF16,
+        "bfloat16-le" => DataFormat::VectorBf16,
+        "timestamp" => DataFormat::Timestamp,
+        "text" => DataFormat::Text,
+        _ => DataFormat::Bytes,
+    }
+}
+
+/// Formats a parsed Unix timestamp using the configured local/UTC display zone.
+pub(super) fn format_timestamp_info(info: &TimestampInfo) -> Option<SharedString> {
+    let ts = Timestamp::new(info.seconds, info.subsec_nanos as i32).ok()?;
+    let primary = configured_time_zone();
+    let (other_label, other) = format_datetime_other_zone(ts);
+    Some(SharedString::from(format!(
+        "{} ({})\n{}: {}\n{other_label}: {other}",
+        info.raw,
+        info.unit.label(),
+        primary.label(),
+        format_datetime_in(ts, primary),
+    )))
 }
 
 /// Render a Unix-timestamp digit string (10 = seconds, 13 = milliseconds,
@@ -631,7 +910,10 @@ fn run_proto_viewer(
     let Some(id) = ProtoManager::match_key_to_name(server_id, key) else {
         return (None, None);
     };
-    let raw_is_compression = matches!(initial_format, DataFormat::Gzip | DataFormat::Zstd | DataFormat::Snappy);
+    let raw_is_compression = matches!(
+        initial_format,
+        DataFormat::Gzip | DataFormat::Zlib | DataFormat::Zstd | DataFormat::Snappy | DataFormat::Lz4
+    );
     let mut first_error = None;
     if !raw_is_compression {
         match ProtoManager::decode_data(&id, data) {
@@ -679,6 +961,25 @@ fn run_proto_viewer(
         let rule = ProtoManager::get_proto(&id).map_or(id, |config| config.name);
         return (None, Some(viewer_failure(ViewerKind::Proto, rule, &e.to_string())));
     }
+    (None, None)
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn run_script_viewer_for_element(
+    server_id: &str,
+    key: &str,
+    data: &[u8],
+) -> (Option<SharedString>, Option<ViewerFailure>) {
+    let (outcome, failure) = run_script_viewer(server_id, key, data);
+    (outcome.map(|item| item.text), failure)
+}
+
+#[cfg(target_family = "wasm")]
+pub(super) fn run_script_viewer_for_element(
+    _server_id: &str,
+    _key: &str,
+    _data: &[u8],
+) -> (Option<SharedString>, Option<ViewerFailure>) {
     (None, None)
 }
 
@@ -1094,10 +1395,10 @@ mod tests {
 
     #[test]
     fn gzip_wrapped_protobuf_decodes_cleanly() {
-        use crate::db::{MatchMode, ProtoConfig, init_database};
+        use super::super::value::init_test_db;
+        use crate::db::{MatchMode, ProtoConfig};
 
-        crate::test_support::isolate_config();
-        let _ = init_database();
+        init_test_db();
         let config = ProtoConfig {
             server_id: "srv-gz-pb".to_string(),
             name: "ping-proto".to_string(),
@@ -1124,5 +1425,87 @@ mod tests {
         assert!(val.viewer_failure.is_none());
         assert_eq!(val.mime.as_deref(), Some("gzip → protobuf"));
         assert!(val.text.as_deref().unwrap_or("").contains("\"msg\": \"ok\""));
+    }
+
+    #[test]
+    fn zlib_lz4_frame_xerial_snappy_and_raw_protobuf_auto_decode() {
+        use flate2::write::ZlibEncoder;
+        use lz4_flex::frame::FrameEncoder as Lz4FrameEncoder;
+        use snap::raw::Encoder as SnapRawEncoder;
+        use zedis_core::codec::compression::XERIAL_SNAPPY_MAGIC;
+
+        // 1) zlib -> JSON
+        let mut zl = ZlibEncoder::new(Vec::new(), Compression::fast());
+        zl.write_all(br#"{"zlib":1}"#).expect("write zlib");
+        let mut val = RedisBytesValue {
+            bytes: Bytes::from(zl.finish().expect("finish zlib")),
+            ..Default::default()
+        };
+        val.detect_and_update("srv", "item:zl", 1000);
+        assert_eq!(val.format, DataFormat::Preview);
+        assert_eq!(val.mime.as_deref(), Some("zlib → json"));
+
+        // Invalid inflate after matching CMF/FLG checksum (`0x78 0x9C`) falls through silently.
+        let mut fake_zl = RedisBytesValue {
+            bytes: Bytes::from_static(b"\x78\x9cnot really zlib stream"),
+            ..Default::default()
+        };
+        fake_zl.detect_and_update("srv", "item:fakezl", 1000);
+        assert_eq!(fake_zl.format, DataFormat::Bytes);
+        assert!(fake_zl.viewer_failure.is_none());
+
+        // 2) LZ4 frame -> JSON
+        let mut lz4_f = Vec::new();
+        {
+            let mut enc = Lz4FrameEncoder::new(&mut lz4_f);
+            enc.write_all(br#"{"lz4f":2}"#).expect("write lz4 frame");
+            enc.finish().expect("finish lz4 frame");
+        }
+        let mut val = RedisBytesValue {
+            bytes: Bytes::from(lz4_f),
+            ..Default::default()
+        };
+        val.detect_and_update("srv", "item:lz4f", 1000);
+        assert_eq!(val.format, DataFormat::Preview);
+        assert_eq!(val.mime.as_deref(), Some("lz4 → json"));
+
+        // 3) xerial snappy-java -> JSON
+        let chunk = SnapRawEncoder::new()
+            .compress_vec(br#"{"xerial":3}"#)
+            .expect("xerial chunk");
+        let mut xerial = Vec::new();
+        xerial.extend_from_slice(&XERIAL_SNAPPY_MAGIC);
+        xerial.extend_from_slice(&1u32.to_be_bytes());
+        xerial.extend_from_slice(&1u32.to_be_bytes());
+        xerial.extend_from_slice(&(chunk.len() as u32).to_be_bytes());
+        xerial.extend_from_slice(&chunk);
+        let mut val = RedisBytesValue {
+            bytes: Bytes::from(xerial),
+            ..Default::default()
+        };
+        val.detect_and_update("srv", "item:xerial", 1000);
+        assert_eq!(val.format, DataFormat::Preview);
+        assert_eq!(val.mime.as_deref(), Some("snappy → json"));
+
+        // 4) Protobuf (raw) auto-detect on non-UTF-8 wire bytes > 10 without .proto binding
+        let mut non_utf8_pb = vec![0x08, 0x96, 0x01, 0x12, 0x07, 0x0a, 0x03, b'a', b'b', b'c', 0x10, 0x05];
+        assert!(non_utf8_pb.len() > 10);
+        assert!(std::str::from_utf8(&non_utf8_pb).is_err());
+        let mut val = RedisBytesValue {
+            bytes: Bytes::from(std::mem::take(&mut non_utf8_pb)),
+            ..Default::default()
+        };
+        val.detect_and_update("srv-no-proto", "item:rawpb", 1000);
+        assert_eq!(val.format, DataFormat::ProtobufRaw);
+        assert!(!val.is_text_editable());
+        assert!(val.text.as_deref().unwrap_or("").contains("\"1\": 150"));
+
+        // 5) Manual View as read-only & decode error
+        val.apply_view_as("srv-no-proto", "item:rawpb", DecodeFormat::Json, 1000);
+        assert!(val.view_as_error.is_some());
+        assert!(!val.is_text_editable());
+        val.apply_view_as("srv-no-proto", "item:rawpb", DecodeFormat::Auto, 1000);
+        assert!(val.view_as_error.is_none());
+        assert_eq!(val.format, DataFormat::ProtobufRaw);
     }
 }

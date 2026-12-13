@@ -379,6 +379,7 @@ impl ZedisTopology {
             .danger()
             .ok_text(i18n_topology(cx, "sentinel_reset_button"))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, window, cx| {
                 let pattern = master_name.clone();
                 server_state.update(cx, |state, cx| state.sentinel_reset(pattern, cx));
@@ -408,6 +409,7 @@ impl ZedisTopology {
             .danger()
             .ok_text(i18n_topology(cx, "sentinel_remove_button"))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, window, cx| {
                 let name = master_name.clone();
                 server_state.update(cx, |state, cx| state.sentinel_remove(name, cx));

@@ -7,10 +7,11 @@ on:
     # new commits since the last nightly — see the gate in prepare_vars.
     - cron: "0 18 * * *"
   # Manual nightly (always builds, even without new commits). The
-  # `signpath_policy` input runs the Windows code-signing steps against
-  # SignPath's self-signed test certificate — no approval needed — to exercise
-  # the pipeline end to end; tag pushes always sign with release-signing (see
-  # the windows job). Runbook: .signpath/README.md.
+  # `signpath_policy` input runs the Windows code-signing job (`sign-windows`)
+  # against SignPath's self-signed test certificate — no approval needed — to
+  # exercise the pipeline end to end; tag pushes sign with release-signing
+  # once SIGNPATH_RELEASE_SIGNING is 'true' (see `prepare_vars` and
+  # `sign-windows`). Runbook: .signpath/README.md.
   workflow_dispatch:
     inputs:
       signpath_policy:
@@ -57,6 +58,7 @@ jobs:
     outputs:
       build_date: ${{ steps.date.outputs.date }}
       should_build: ${{ steps.gate.outputs.should_build }}
+      signpath_policy: ${{ steps.signpath.outputs.policy }}
     steps:
       - name: Get current date
         id: date
@@ -87,6 +89,56 @@ jobs:
             fi
           fi
           echo "should_build=$should_build" >> $GITHUB_OUTPUT
+      - name: resolve SignPath policy
+        # Which SignPath signing policy this run uses for Windows, if any:
+        #   tag push          → release-signing: the SignPath Foundation
+        #                       certificate, approved by hand on app.signpath.io
+        #                       (handled by the separate `sign-windows` job so
+        #                       approval waits do not eat compile time)
+        #   workflow_dispatch → the `signpath_policy` input (test-signing =
+        #                       self-signed test certificate, no approval —
+        #                       exercises the whole pipeline)
+        #   nightly           → unsigned
+        # The repository variable SIGNPATH_ORGANIZATION_ID is the on-switch.
+        # Unset (SignPath onboarding not finished) ships an unsigned build with
+        # a warning, so releases keep working before the application is
+        # approved; set without the API-token secret is a misconfiguration.
+        #
+        # A tag signs only once SIGNPATH_RELEASE_SIGNING is `true` as well.
+        # SignPath hands a new organization a self-signed test certificate and
+        # imports the real one after it has reviewed a working setup, so for a
+        # while the organization id is set — the dry run needs it — and
+        # `release-signing` has no certificate behind it. Until the switch is
+        # thrown a tag ships unsigned with a warning and skips `sign-windows`.
+        id: signpath
+        if: steps.gate.outputs.should_build == 'true' && github.event.inputs.targets != 'docker'
+        shell: bash
+        env:
+          ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          RELEASE_SIGNING: ${{ vars.SIGNPATH_RELEASE_SIGNING }}
+          HAS_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+          DISPATCH_POLICY: ${{ github.event.inputs.signpath_policy }}
+        run: |
+          policy=""
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            policy="release-signing"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${DISPATCH_POLICY:-none}" != "none" ]; then
+            policy="$DISPATCH_POLICY"
+          fi
+          if [ -n "$policy" ] && [ -z "$ORGANIZATION_ID" ]; then
+            echo "::warning::SIGNPATH_ORGANIZATION_ID is not set — shipping an unsigned Windows build"
+            policy=""
+          fi
+          if [ "$policy" = "release-signing" ] && [ "$RELEASE_SIGNING" != "true" ]; then
+            echo "::warning::SIGNPATH_RELEASE_SIGNING is not 'true' (the production certificate is not in place yet) — shipping an unsigned Windows build"
+            policy=""
+          fi
+          if [ -n "$policy" ] && [ "$HAS_TOKEN" != "true" ]; then
+            echo "::error::SIGNPATH_ORGANIZATION_ID is set but the SIGNPATH_API_TOKEN secret is missing"
+            exit 1
+          fi
+          echo "policy=$policy" >> "$GITHUB_OUTPUT"
+          echo "SignPath policy: ${policy:-<none, unsigned build>}"
       - name: Delete old nightly releases and tag
         # Sweep by id via the API, not `gh release delete nightly`: that
         # removes only the published release, while GitHub allows any
@@ -454,65 +506,36 @@ jobs:
           cargo wix --nocapture --no-build -p zedis-gui --target ${{ matrix.target }}
           ls target/wix/*
           mv target/wix/zedis-*.msi ./zedis.msi
-      - name: resolve SignPath policy
-        # Which SignPath signing policy this build uses, if any:
-        #   tag push          → release-signing: the SignPath Foundation
-        #                       certificate, approved by hand on app.signpath.io
-        #                       (the submit step below waits for that click)
-        #   workflow_dispatch → the `signpath_policy` input (test-signing =
-        #                       self-signed test certificate, no approval —
-        #                       exercises the whole pipeline)
-        #   nightly           → unsigned
-        # The repository variable SIGNPATH_ORGANIZATION_ID is the on-switch.
-        # Unset (SignPath onboarding not finished) ships an unsigned build with
-        # a warning, so releases keep working before the application is
-        # approved; set without the API-token secret is a misconfiguration.
-        #
-        # A tag signs only once SIGNPATH_RELEASE_SIGNING is `true` as well.
-        # SignPath hands a new organization a self-signed test certificate and
-        # imports the real one after it has reviewed a working setup, so for a
-        # while the organization id is set — the dry run needs it — and
-        # `release-signing` has no certificate behind it. A tag pushed in that
-        # window would fail this job, and with it the checksums, the update
-        # manifest and the mirror, which all wait for it. Until the switch is
-        # thrown a tag ships unsigned with a warning, as it did before.
-        id: signpath
-        shell: bash
+      - name: smoke test (first frame must paint)
+        # x86_64 only (the standard build and the Fast one): the aarch64
+        # build is cross-compiled and cannot run on this runner.
+        # GUI-subsystem exes detach from the shell, so Start-Process -Wait
+        # is required to observe the exit code. This is the platform where
+        # 0.4.5/0.4.6 shipped an invisible main window — a hidden window
+        # gets no WM_PAINT, no frame ever paints, and the binary exits 2 via
+        # its watchdog. Running before upload/signing fails a broken build
+        # immediately rather than waiting for manual approval.
+        if: matrix.arch == 'x86_64'
+        timeout-minutes: 3
+        shell: pwsh
         env:
-          ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          RELEASE_SIGNING: ${{ vars.SIGNPATH_RELEASE_SIGNING }}
-          HAS_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
-          DISPATCH_POLICY: ${{ github.event.inputs.signpath_policy }}
+          ZEDIS_SMOKE_TEST: "1"
+          ZEDIS_CONFIG_DIR: ${{ runner.temp }}/zedis-smoke-config
         run: |
-          policy=""
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            policy="release-signing"
-          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${DISPATCH_POLICY:-none}" != "none" ]; then
-            policy="$DISPATCH_POLICY"
-          fi
-          if [ -n "$policy" ] && [ -z "$ORGANIZATION_ID" ]; then
-            echo "::warning::SIGNPATH_ORGANIZATION_ID is not set — shipping an unsigned Windows build"
-            policy=""
-          fi
-          if [ "$policy" = "release-signing" ] && [ "$RELEASE_SIGNING" != "true" ]; then
-            echo "::warning::SIGNPATH_RELEASE_SIGNING is not 'true' (the production certificate is not in place yet) — shipping an unsigned Windows build"
-            policy=""
-          fi
-          if [ -n "$policy" ] && [ "$HAS_TOKEN" != "true" ]; then
-            echo "::error::SIGNPATH_ORGANIZATION_ID is set but the SIGNPATH_API_TOKEN secret is missing"
+          $p = Start-Process -FilePath .\zedis.exe -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            Write-Error "smoke test failed: exit code $($p.ExitCode)"
             exit 1
-          fi
-          echo "policy=$policy" >> "$GITHUB_OUTPUT"
-          echo "SignPath policy: ${policy:-<none, unsigned build>}"
+          }
+          Write-Host "smoke test passed"
       - name: upload unsigned build for signing
         # SignPath signs a GitHub Actions artifact, never a file handed to it
         # directly: the artifact is what its GitHub App verifies as built by
         # this run of this repository. upload-artifact zips both files at the
         # archive root — the <zip-file> layout .signpath/artifact-configuration.xml
-        # describes. The run attempt in the name lets a re-run of a timed-out
-        # job upload afresh (artifact names are unique per run).
-        if: steps.signpath.outputs.policy != ''
-        id: unsigned
+        # describes. The separate `sign-windows` job consumes this artifact so
+        # manual approval waits never consume build-job timeout.
+        if: needs.prepare_vars.outputs.signpath_policy != ''
         uses: actions/upload-artifact@v7
         with:
           name: windows-unsigned-${{ matrix.suffix }}-${{ github.run_attempt }}
@@ -521,30 +544,167 @@ jobs:
             zedis.msi
           if-no-files-found: error
           retention-days: 3
+      - name: package
+        if: needs.prepare_vars.outputs.signpath_policy == ''
+        shell: powershell
+        run: |
+          ls .
+          $zipName = "zedis-windows-${{ matrix.suffix }}.zip"
+          Compress-Archive -Path zedis.exe -Destination $zipName
+          echo "ZIP_NAME=$zipName" >> $env:GITHUB_ENV
+
+          # Bare .msi: consumed by winget (InstallerUrl) and by the in-app
+          # updater, which hands the download to `start` — a zip there would
+          # open Explorer instead of running the installer.
+          $msiName = "zedis-windows-${{ matrix.suffix }}.msi"
+          Copy-Item zedis.msi $msiName
+          echo "MSI_NAME=$msiName" >> $env:GITHUB_ENV
+
+          if ("${{ matrix.variant }}" -eq "standard") {
+            $msiZipName = "zedis-windows-${{ matrix.suffix }}.msi.zip"
+            Compress-Archive -Path zedis.msi -Destination $msiZipName
+            echo "MSI_ZIP_NAME=$msiZipName" >> $env:GITHUB_ENV
+          }
+      - name: checksum (windows)
+        if: needs.prepare_vars.outputs.signpath_policy == '' && startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path meta | Out-Null
+          # kind "msi" must stay on the bare installer: the in-app updater
+          # picks kind == "msi" on Windows and runs the file directly — and
+          # the Fast build `msi-fast`, which no release before it asks for.
+          $tail = if ("${{ matrix.variant }}" -eq "fast") { "-fast" } else { "" }
+          $rows = @(
+            @{ name = "$env:ZIP_NAME"; kind = "zip$tail" },
+            @{ name = "$env:MSI_NAME"; kind = "msi$tail" }
+          )
+          if ($env:MSI_ZIP_NAME) {
+            $rows += @{ name = "$env:MSI_ZIP_NAME"; kind = "msizip" }
+          }
+          $lines = foreach ($r in $rows) {
+            $sha  = (Get-FileHash $r.name -Algorithm SHA256).Hash.ToLower()
+            $size = (Get-Item $r.name).Length
+            "windows ${{ matrix.arch }} $($r.kind) $($r.name) $sha $size"
+          }
+          Set-Content -Encoding ascii -Path "meta/windows-${{ matrix.suffix }}.txt" -Value $lines
+      - name: upload asset
+        if: needs.prepare_vars.outputs.signpath_policy == '' && startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+        run: |
+          ./.github/workflows/upload_asset.sh "./${{ env.ZIP_NAME }}" "$GITHUB_TOKEN"
+          ./.github/workflows/upload_asset.sh "./${{ env.MSI_NAME }}" "$GITHUB_TOKEN"
+          if [ -n "${{ env.MSI_ZIP_NAME }}" ]; then
+            ./.github/workflows/upload_asset.sh "./${{ env.MSI_ZIP_NAME }}" "$GITHUB_TOKEN"
+          fi
+      - name: upload checksum meta (windows)
+        # After the files, not before — see the macos job: a Fast leg may
+        # fail without failing the release, and must not leave rows for
+        # files the release does not carry.
+        if: needs.prepare_vars.outputs.signpath_policy == '' && startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@v7
+        with:
+          name: meta-windows-${{ matrix.suffix }}
+          path: meta/windows-${{ matrix.suffix }}.txt
+      - name: Release Nightly Assets
+        # main pushes only — a tag push must not overwrite the nightly
+        # release with stable-build artifacts.
+        if: needs.prepare_vars.outputs.signpath_policy == '' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: nightly
+          name: "Development Build (Nightly)"
+          body: "This is a rolling build from the latest main branch. Build date: ${{ needs.prepare_vars.outputs.build_date }}"
+          prerelease: true
+          files: |
+            ${{ env.ZIP_NAME }}
+            ${{ env.MSI_NAME }}
+            ${{ env.MSI_ZIP_NAME }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+
+  sign-windows:
+    # Dedicated signing job so manual SignPath approval (up to 6 hours) does
+    # not share timeout budget with Rust compilation. Skipped cleanly whenever
+    # signing is inactive (e.g. SIGNPATH_RELEASE_SIGNING unset/false or nightly
+    # without signpath_policy), keeping the unsigned path in `windows` intact.
+    needs: [prepare_vars, windows]
+    if: >-
+      needs.prepare_vars.outputs.should_build == 'true'
+      && github.event.inputs.targets != 'docker'
+      && needs.prepare_vars.outputs.signpath_policy != ''
+    name: sign-windows-${{ matrix.suffix }}
+    runs-on: windows-latest
+    continue-on-error: ${{ matrix.variant == 'fast' }}
+    permissions:
+      actions: read
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            variant: standard
+            suffix: x86_64
+          - arch: aarch64
+            variant: standard
+            suffix: aarch64
+          - arch: x86_64
+            variant: fast
+            suffix: x86_64-fast
+          - arch: aarch64
+            variant: fast
+            suffix: aarch64-fast
+    steps:
+      - uses: actions/checkout@v7
+      - name: resolve unsigned artifact
+        id: unsigned
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          prefix="windows-unsigned-${{ matrix.suffix }}-"
+          artifact_id="$(
+            gh api --paginate "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
+              | jq -r --arg p "$prefix" '[.artifacts[] | select(.expired == false and (.name | test("^" + $p + "[0-9]+$")))] | sort_by(.id) | last | .id // empty'
+          )"
+          if [ -z "$artifact_id" ]; then
+            if [ "${{ matrix.variant }}" = "fast" ]; then
+              echo "::warning::No unsigned artifact found for ${{ matrix.suffix }} — skipping Fast signing leg"
+              echo "found=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::Unsigned artifact matching ${prefix}* not found in run ${{ github.run_id }}"
+            exit 1
+          fi
+          echo "found=true" >> "$GITHUB_OUTPUT"
+          echo "artifact_id=$artifact_id" >> "$GITHUB_OUTPUT"
+          echo "Resolved unsigned artifact id: $artifact_id"
       - name: submit SignPath signing request
         # release-signing parks here until an approver clicks Approve on
         # app.signpath.io — one request per leg (two architectures, standard
-        # and Fast: four a release), 30 minutes each before the step times
-        # out (re-run the job to resubmit). A Fast request left unapproved
-        # fails only its own leg.
+        # and Fast: four a release), up to 6 hours (21600s) before timing out.
+        # Re-running `sign-windows` resubmits without recompiling `windows`.
         # test-signing needs no approval and returns within a minute.
-        if: steps.signpath.outputs.policy != ''
+        if: steps.unsigned.outputs.found == 'true'
         id: signpath_request
         uses: signpath/github-action-submit-signing-request@v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
           project-slug: zedis
-          signing-policy-slug: ${{ steps.signpath.outputs.policy }}
-          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          signing-policy-slug: ${{ needs.prepare_vars.outputs.signpath_policy }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact_id }}
           wait-for-completion: true
-          wait-for-completion-timeout-in-seconds: 1800
+          wait-for-completion-timeout-in-seconds: 21600
           output-artifact-directory: signed
       - name: install signed binaries
         # The signed zip is extracted into ./signed. From here on zedis.exe and
         # zedis.msi are the signed ones, so the smoke test, the zips, the
         # checksums and latest.json all describe what ships.
-        if: steps.signpath.outputs.policy != ''
+        if: steps.unsigned.outputs.found == 'true'
         shell: pwsh
         run: |
           foreach ($f in @("zedis.exe", "zedis.msi")) {
@@ -564,10 +724,10 @@ jobs:
         # configuration, and the printed path is the one that file must use.
         # The test certificate chains to no trusted root, so under test-signing
         # the failures are reported but do not fail the job.
-        if: steps.signpath.outputs.policy != ''
+        if: steps.unsigned.outputs.found == 'true'
         shell: pwsh
         env:
-          STRICT: ${{ steps.signpath.outputs.policy == 'release-signing' }}
+          STRICT: ${{ needs.prepare_vars.outputs.signpath_policy == 'release-signing' }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
@@ -595,14 +755,7 @@ jobs:
           Write-Host "test-signing: $failed verification failure(s) expected (test certificate is not trusted)"
           exit 0
       - name: smoke test (first frame must paint)
-        # x86_64 only (the standard build and the Fast one): the aarch64
-        # build is cross-compiled and cannot run on this runner.
-        # GUI-subsystem exes detach from the shell, so Start-Process -Wait
-        # is required to observe the exit code. This is the platform where
-        # 0.4.5/0.4.6 shipped an invisible main window — a hidden window
-        # gets no WM_PAINT, no frame ever paints, and the binary exits 2 via
-        # its watchdog.
-        if: matrix.arch == 'x86_64'
+        if: steps.unsigned.outputs.found == 'true' && matrix.arch == 'x86_64'
         timeout-minutes: 3
         shell: pwsh
         env:
@@ -616,6 +769,7 @@ jobs:
           }
           Write-Host "smoke test passed"
       - name: package
+        if: steps.unsigned.outputs.found == 'true'
         shell: powershell
         run: |
           ls .
@@ -623,9 +777,6 @@ jobs:
           Compress-Archive -Path zedis.exe -Destination $zipName
           echo "ZIP_NAME=$zipName" >> $env:GITHUB_ENV
 
-          # Bare .msi: consumed by winget (InstallerUrl) and by the in-app
-          # updater, which hands the download to `start` — a zip there would
-          # open Explorer instead of running the installer.
           $msiName = "zedis-windows-${{ matrix.suffix }}.msi"
           Copy-Item zedis.msi $msiName
           echo "MSI_NAME=$msiName" >> $env:GITHUB_ENV
@@ -636,13 +787,10 @@ jobs:
             echo "MSI_ZIP_NAME=$msiZipName" >> $env:GITHUB_ENV
           }
       - name: checksum (windows)
-        if: startsWith(github.ref, 'refs/tags/')
+        if: steps.unsigned.outputs.found == 'true' && startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path meta | Out-Null
-          # kind "msi" must stay on the bare installer: the in-app updater
-          # picks kind == "msi" on Windows and runs the file directly — and
-          # the Fast build `msi-fast`, which no release before it asks for.
           $tail = if ("${{ matrix.variant }}" -eq "fast") { "-fast" } else { "" }
           $rows = @(
             @{ name = "$env:ZIP_NAME"; kind = "zip$tail" },
@@ -658,7 +806,7 @@ jobs:
           }
           Set-Content -Encoding ascii -Path "meta/windows-${{ matrix.suffix }}.txt" -Value $lines
       - name: upload asset
-        if: startsWith(github.ref, 'refs/tags/')
+        if: steps.unsigned.outputs.found == 'true' && startsWith(github.ref, 'refs/tags/')
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
@@ -669,18 +817,13 @@ jobs:
             ./.github/workflows/upload_asset.sh "./${{ env.MSI_ZIP_NAME }}" "$GITHUB_TOKEN"
           fi
       - name: upload checksum meta (windows)
-        # After the files, not before — see the macos job: a Fast leg may
-        # fail without failing the release, and must not leave rows for
-        # files the release does not carry.
-        if: startsWith(github.ref, 'refs/tags/')
+        if: steps.unsigned.outputs.found == 'true' && startsWith(github.ref, 'refs/tags/')
         uses: actions/upload-artifact@v7
         with:
           name: meta-windows-${{ matrix.suffix }}
           path: meta/windows-${{ matrix.suffix }}.txt
       - name: Release Nightly Assets
-        # main pushes only — a tag push must not overwrite the nightly
-        # release with stable-build artifacts.
-        if: github.ref == 'refs/heads/main'
+        if: steps.unsigned.outputs.found == 'true' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: nightly
@@ -883,8 +1026,14 @@ jobs:
   # https://github.com/vicanso/zedis/releases/latest/download/latest.json),
   # picks the asset for its os/arch, and verifies the download against SHA256SUMS.
   checksums:
-    needs: [macos, windows, linux]
-    if: startsWith(github.ref, 'refs/tags/')
+    needs: [macos, windows, sign-windows, linux]
+    if: >-
+      !cancelled()
+      && startsWith(github.ref, 'refs/tags/')
+      && needs.macos.result == 'success'
+      && needs.windows.result == 'success'
+      && needs.linux.result == 'success'
+      && (needs.sign-windows.result == 'success' || needs.sign-windows.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

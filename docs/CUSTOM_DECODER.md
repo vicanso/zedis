@@ -2,7 +2,7 @@
 
 # Custom Decoders
 
-Zedis includes built-in decoders for MessagePack, Protobuf, Java Serialization (`0xAC ED 00 05`), Python Pickle, BSON, PHP `serialize()`, JWT, Base64, URL encoding, XML, YAML, timestamps, images, and GZIP/ZSTD/Snappy/LZ4 compression. When your application uses an internal binary format, custom wrapper header, or another serialization protocol (such as Java FST, Kryo, Hessian, CBOR, Ruby Marshal, or Brotli), you can configure a **Custom decoder** in the desktop app to pipe values through an external CLI tool or script.
+Zedis includes built-in decoders for MessagePack, Protobuf (with schema or schema-less `protobuf (raw)`), Java Serialization (`0xAC ED 00 05`), Python Pickle (protocols 0–5), BSON, CBOR, PHP `serialize()`, JWT, Base64, URL encoding, XML, YAML, timestamps, floating-point vectors, images, and GZIP/Zlib/Deflate/Brotli/ZSTD/Snappy (framed, raw, xerial)/LZ4 compression. When your application uses an internal binary format, custom wrapper header, or another schema-bound serialization protocol (such as Java FST, Kryo, Redisson envelopes, Hessian, or Ruby Marshal), you can configure a **Custom decoder** in the desktop app to pipe values through an external CLI tool or script.
 
 > **Desktop app only.** Custom decoders execute local shell commands on your machine and are therefore unavailable in the browser/Web version.
 
@@ -22,12 +22,14 @@ Zedis includes built-in decoders for MessagePack, Protobuf, Java Serialization (
 - **Applies to String keys**: When opening a String key, Zedis runs its decode pipeline in a deterministic order:
   1. **Protobuf viewer** — a registered `.proto` schema matching the key
   2. **Custom decoder** — a configured shell command matching the key
-  3. **Native format detection** — MessagePack, GZIP, ZSTD, Snappy, Unix timestamps, images, Java Serialization, Python Pickle, BSON
-  4. **LZ4** (size-prepended) — for non-UTF-8 payloads
+  3. **Native format detection & 2-layer wrapper peeling** — peels up to two outer layers (`Base64` ⇄ `gzip` / `zlib` / `zstd` / `LZ4` frame & size-prepended block / `Snappy` framed & `xerial` Snappy) and detects MessagePack, CBOR, Unix timestamps, images, Java Serialization, Python Pickle (protocols 2–5), and BSON
+  4. **Protobuf raw wire** (`protobuf (raw)`) — strict wire walk when non-UTF-8, > 10 bytes, 100% consumed, and no `.proto` binding matched
   5. **Text encodings** — JWT, PHP `serialize()`, URL/form encoding, Base64, XML, YAML
   6. **Text / pretty-printed JSON** fallback
-- **Collection elements**: Hash, List, Set, and Sorted Set elements currently use Zedis's built-in decoders (step 3 onward) and do **not** run external custom decoder scripts.
-- **Read-only by default**: Without an **Encode command**, the decoded result is a read-only preview (the badge displays `script`; edit raw bytes in **Hex** mode if needed). Adding an **Encode command** unlocks editing and write-back directly from the value editor.
+- **Collection elements (`Hash`, `List`, `Set`, `Sorted Set`)**:
+  - **Table cells** stay fast and run only Zedis's built-in decoders (never spawning external scripts per row/cell).
+  - **Element detail panel** (when inspecting a single row/member on desktop): if a custom decoder rule's `Match pattern` matches the collection key name, Zedis runs **Shell command** on that element's raw bytes and displays the read-only `script` preview (with JSON highlighting / Tree view when output is JSON, falling back to native decoding on error or timeout). Selecting a manual **View as** format overrides the custom script for that element during the session.
+- **Read-only by default**: Without an **Encode command**, the decoded result is a read-only preview (the badge displays `script`; edit raw bytes in **Hex** mode if needed). Adding an **Encode command** unlocks editing and write-back directly from the String value editor.
 
 ---
 
@@ -145,13 +147,61 @@ print(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
   /usr/bin/python3 /path/to/decode_cbor.py {RAW_FILE}
   ```
 
-### 4. Calling a Java CLI Tool (e.g. FST / Kryo / Hessian)
+### 4. Inspecting Java / Redisson / Kryo Blobs with Python or a Java CLI
 
-If you have a small helper JAR or compiled binary that deserializes domain classes (like Java FST with project-specific POJO JARs on the classpath) and prints JSON to stdout:
+Redisson's `SerializationCodec` (`0xAC ED 00 05`) and `SnappyCodecV2` (`0x82 SNAPPY 00`) are handled by Zedis's built-in decoders. Other JVM codecs — such as **Kryo** (`Kryo5Codec`), **Java FST**, or **Redisson `LZ4Codec`** (4-byte big-endian uncompressed length header instead of little-endian) — require custom decoding:
 
-- **Shell command**:
+- **Zero-dependency Python 3 inspector** (verified with Python 3.14; skips custom headers, optionally decompresses Redisson big-endian LZ4 blocks if `pip install lz4` is installed, and extracts embedded class names and readable strings for Kryo/Java payloads):
+
+```python
+#!/usr/bin/env python3
+import json
+import re
+import struct
+import sys
+
+with open(sys.argv[1], "rb") as f:
+    raw = f.read()
+
+result = {"byte_len": len(raw)}
+if len(raw) >= 4:
+    prefix = struct.unpack(">I", raw[:4])[0]
+    result["be_u32_prefix"] = prefix
+    # Redisson LZ4Codec stores a 4-byte big-endian uncompressed size prefix
+    if 0 < prefix <= 32 * 1024 * 1024:
+        try:
+            import lz4.block
+            body = lz4.block.decompress(raw[4:], uncompressed_size=prefix)
+            result["lz4_text"] = body.decode("utf-8", errors="replace")
+        except ImportError:
+            pass
+        except Exception as exc:
+            result["lz4_note"] = str(exc)
+
+strings = [
+    m.group(0).decode("utf-8", errors="replace")
+    for m in re.finditer(rb"[\x20-\x7e]{4,}", raw)
+]
+if strings:
+    result["readable_strings"] = strings
+
+if len(raw) > 4 and raw[4:].lstrip().startswith((b"{", b"[")):
+    try:
+        result["payload"] = json.loads(raw[4:].decode("utf-8"))
+    except Exception:
+        pass
+
+print(json.dumps(result, indent=2, ensure_ascii=False))
+```
+
+- **Shell command** (applies cleanly to both String keys and inspected Hash/List/Set/ZSet elements):
   ```sh
-  /path/to/java -jar /path/to/fst-cli.jar {RAW_FILE}
+  /usr/bin/python3 /path/to/inspect_jvm_blob.py {RAW_FILE}
+  ```
+
+- **Full POJO deserialization via Java CLI**: Kryo and FST streams often reference numeric class registration IDs defined in application code, so full field-level decoding requires a small helper JAR or compiled binary carrying your project POJO classes and Kryo registrations:
+  ```sh
+  /path/to/java -jar /path/to/kryo-fst-cli.jar {RAW_FILE}
   ```
 
 > **Watch the 5-second timeout.** A heavy JVM cold start can approach or exceed 5 seconds on the first invocation. To keep decoding snappy, prefer a lightweight CLI with minimal classpath, a GraalVM `native-image` binary, or a tiny local HTTP/Unix-socket helper script invoked with `curl` (`curl -sf --data-binary @{RAW_FILE} http://127.0.0.1:18080/decode`).

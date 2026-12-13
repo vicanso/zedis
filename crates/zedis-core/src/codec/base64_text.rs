@@ -33,10 +33,19 @@ pub fn decode(text: &str) -> Option<Vec<u8>> {
     if text.len() < MIN_LEN {
         return None;
     }
+    decode_manual(text).ok()
+}
+
+/// Decodes Base64 (standard or URL-safe, with or without `=`) of any non-empty length.
+pub fn decode_manual(text: &str) -> Result<Vec<u8>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("empty input".to_string());
+    }
     let body = text.trim_end_matches('=');
     let padding = text.len() - body.len();
     if padding > 2 || body.is_empty() {
-        return None;
+        return Err("invalid Base64 padding".to_string());
     }
     let standard = body
         .bytes()
@@ -48,10 +57,12 @@ pub fn decode(text: &str) -> Option<Vec<u8>> {
     // either way; `+` / `/` versus `-` / `_` decides the rest.
     if standard {
         decode_with(text, body, padding, &STANDARD, &STANDARD_NO_PAD)
+            .ok_or_else(|| "invalid standard Base64 payload".to_string())
     } else if url_safe {
         decode_with(text, body, padding, &URL_SAFE, &URL_SAFE_NO_PAD)
+            .ok_or_else(|| "invalid URL-safe Base64 payload".to_string())
     } else {
-        None
+        Err("contains non-Base64 characters".to_string())
     }
 }
 

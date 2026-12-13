@@ -405,3 +405,85 @@ fn acl_editor_text_is_authoritative_for_keys_and_channels() {
         acl_del_user(&at, &username).await.expect("deluser");
     });
 }
+
+#[test]
+#[ignore]
+fn nocfg_user_reports_databases_known_accurately() {
+    smol::block_on(async {
+        let addr = standalone();
+        let admin_id = register(server("it-nocfg-admin", addr.clone())).await;
+        let at_admin = ServerDb::new(&admin_id, 0);
+
+        let admin_summary = server_summary(&at_admin).await.expect("admin summary");
+        assert!(admin_summary.databases_known);
+        assert!(admin_summary.databases >= 16);
+
+        let username = unique("nocfg");
+        let password = "zedis-nocfg-pw-1";
+        let rules = format!("on >{password} ~* +@all -config");
+        acl_set_user(&at_admin, &username, &split_acl_rules(&rules))
+            .await
+            .expect("setuser nocfg");
+
+        let nocfg_cfg = |suffix: &str, databases: Option<usize>| {
+            let tag = unique(suffix);
+            RedisServer {
+                id: tag.clone(),
+                name: tag,
+                username: Some(username.clone()),
+                password: Some(password.to_string()),
+                databases,
+                ..server("nocfg", addr.clone())
+            }
+        };
+
+        // Empty server + CONFIG blocked -> fallback count 1, known: false.
+        let was_empty = dbsize(&at_admin).await.unwrap_or(1) == 0;
+        let empty_id = register(nocfg_cfg("it-nocfg-empty", None)).await;
+        let empty_client = get_connection_manager()
+            .get_client(&empty_id, 0)
+            .await
+            .expect("nocfg empty client");
+        let empty_summary = server_summary(&ServerDb::new(&empty_id, 0))
+            .await
+            .expect("nocfg empty summary");
+        assert!(!empty_client.databases_known());
+        assert!(!empty_summary.databases_known);
+        if was_empty {
+            assert_eq!(empty_client.databases(), 1);
+            assert_eq!(empty_summary.databases, 1);
+        }
+
+        // Write a key on db0 so INFO keyspace reports db0 -> known stays false.
+        let key = unique("nocfg-key");
+        let mut c = conn(&admin_id, 0).await;
+        cmd("SET")
+            .arg(&key)
+            .arg("1")
+            .exec_async(&mut c)
+            .await
+            .expect("seed key");
+
+        let keyed_id = register(nocfg_cfg("it-nocfg-keyed", None)).await;
+        let keyed_summary = server_summary(&ServerDb::new(&keyed_id, 0))
+            .await
+            .expect("nocfg keyed summary");
+        assert!(!keyed_summary.databases_known);
+        assert!(keyed_summary.databases >= 16);
+
+        // Out-of-range SELECT returns an error surfaced for "Other database…".
+        assert!(dbsize(&ServerDb::new(&keyed_id, 999)).await.is_err());
+
+        // Explicit config.databases overrides the probe -> known: true.
+        let explicit_id = register(nocfg_cfg("it-nocfg-explicit", Some(8))).await;
+        let explicit_client = get_connection_manager()
+            .get_client(&explicit_id, 0)
+            .await
+            .expect("nocfg explicit client");
+        assert!(explicit_client.databases_known());
+        assert_eq!(explicit_client.databases(), 8);
+
+        let _ = cmd("DEL").arg(&key).exec_async(&mut c).await;
+        acl_del_user(&at_admin, &username).await.expect("deluser nocfg");
+    });
+}

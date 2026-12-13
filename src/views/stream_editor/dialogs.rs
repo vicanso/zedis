@@ -16,6 +16,7 @@
 //! for [`ZedisStreamEditor`].
 
 use super::ZedisStreamEditor;
+use crate::helpers::humanize_keystroke;
 use crate::states::{
     StreamRefPolicy, StreamTrim, ZedisGlobalStore, dialog_button_props, escalate_dangerous_body, i18n_common,
     i18n_stream_editor,
@@ -191,6 +192,7 @@ impl ZedisStreamEditor {
             .w(px(480.))
             .ok_text(i18n_common(cx, "delete"))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .child(move || body.clone())
             .on_ok(move |_, _window, cx| {
                 let Some(consumer) = picker.read(cx).selected.clone() else {
@@ -290,6 +292,7 @@ impl ZedisStreamEditor {
         .danger()
         .ok_text(i18n_common(cx, "delete"))
         .cancel_text(i18n_common(cx, "cancel"))
+        .ok_shortcut(humanize_keystroke("secondary-enter"))
         .on_ok(move |_, window, cx| {
             let group = group_for_ok.clone();
             server_state.update(cx, |state, cx| {
@@ -456,6 +459,7 @@ impl ZedisStreamEditor {
                 .danger()
                 .ok_text(i18n_stream_editor(cx, "trim"))
                 .cancel_text(i18n_common(cx, "cancel"))
+                .ok_shortcut(humanize_keystroke("secondary-enter"))
                 .on_ok(move |_, window, cx| {
                     let trim = trim.clone();
                     server_state.update(cx, |state, cx| state.trim_stream(trim, policy, cx));

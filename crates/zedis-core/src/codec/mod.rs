@@ -29,13 +29,24 @@
 pub mod base64_text;
 pub mod bson;
 pub mod cbor;
+pub mod compression;
+pub mod dispatch;
 pub mod java;
 pub mod jwt;
+pub mod msgpack;
 pub mod php;
 pub mod pickle;
+pub mod protobuf_raw;
 pub mod url;
+pub mod vector;
 pub mod xml;
 pub mod yaml;
+
+pub use dispatch::{
+    DecodeError, DecodeFormat, DecodedKind, DecodedPayload, DetectedImage, TimestampInfo, TimestampUnit,
+    auto_decode_capped, decode_as, decode_as_capped, detect_image, is_svg, parse_unix_timestamp,
+};
+pub use vector::{DecodedVector, VectorElementKind, VectorStats, format_summary_number};
 
 use serde_json::{Map, Number, Value};
 use std::time::Duration;

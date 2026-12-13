@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::bytes_editor::view_as::{
+    ViewAsOption, new_view_as_select, render_view_as_picker, sync_view_as_select, vector_stats_text, view_as_error_text,
+};
 use crate::connection::Capability;
 use crate::helpers::saves_files;
 use crate::helpers::{bytes_to_hex_dump, bytes_to_readable_preview, clearing_an_applied_filter, get_mono_font_family};
@@ -20,10 +23,11 @@ use crate::{
         KvRowAction, KvRowMenu, KvTableColumn, KvTableColumnType, KvTableMode, ZedisKvDelegate, ZedisKvFetcher,
         with_leading_columns,
     },
-    helpers::{EditorAction, KeyOpAction, build_csv, hot_key_label},
+    helpers::{EditorAction, KeyOpAction, build_csv, hot_key_label, humanize_keystroke},
     states::{
-        DataFormat, JsonView, KeyType, KvElement, ServerEvent, ZedisGlobalStore, ZedisServerState, detect_and_decode,
-        i18n_common, i18n_editor, i18n_key_ops, i18n_kv_table, i18n_list_editor, i18n_zset_editor, soft_wrap_fits,
+        DataFormat, ElementDetail, JsonView, KeyType, KvElement, ServerEvent, ZedisGlobalStore, ZedisServerState,
+        detect_and_decode, i18n_common, i18n_editor, i18n_key_ops, i18n_kv_table, i18n_list_editor, i18n_zset_editor,
+        session_element_view_as, set_session_element_view_as, soft_wrap_fits,
         update_app_state_and_save_quiet_debounced,
     },
     views::{
@@ -32,11 +36,13 @@ use crate::{
     },
 };
 use gpui::{
-    AnyElement, App, Bounds, Entity, FocusHandle, Pixels, SharedString, Subscription, WeakEntity, Window, canvas, div,
-    prelude::*, px,
+    AnyElement, App, Bounds, Entity, FocusHandle, Image, ObjectFit, Pixels, SharedString, Subscription, WeakEntity,
+    Window, canvas, div, img, prelude::*, px,
 };
 use gpui_kit::assets::IconName;
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::menu::DropdownMenu;
+use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable, WindowExt,
     button::{Button, ButtonGroup, ButtonVariants},
@@ -54,6 +60,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use tracing::info;
+use zedis_core::codec::DecodeFormat;
 use zedis_core::json::numbers_survive_round_trip;
 use zedis_ui::{
     ZedisDialog, ZedisForm, ZedisFormField, ZedisFormFieldType, ZedisFormOptions, decode_extra_pair_key,
@@ -134,6 +141,16 @@ pub struct ZedisKvTable<T: ZedisKvFetcher> {
     /// Whether `edit_element` parses as JSON (stored or decoded), so the
     /// preview can offer a tree. Decided once when the row opens.
     edit_element_json: bool,
+    /// Detail-panel decoding outcome (includes desktop custom script viewer and manual `"View as"`).
+    edit_element_detail: Option<ElementDetail>,
+    /// Session key identifying the selected element for `"View as"` persistence.
+    edit_element_id: Option<SharedString>,
+    /// Active `"View as"` override for the selected element.
+    edit_element_view_as: DecodeFormat,
+    /// Searchable `"View as"` selector for the detail panel.
+    element_view_as_select: Entity<SelectState<Vec<ViewAsOption>>>,
+    /// Pending sync flag when selecting another row updates `edit_element_view_as`.
+    element_view_as_dirty: bool,
     /// Which rendering the preview shows.
     preview: PreviewMode,
     /// The tree rendering of `edit_element`; `Local` target, so operations
@@ -408,6 +425,19 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
             .collect::<Vec<_>>();
         info!("Creating new key value table view with mode: {:?}", mode);
 
+        let element_view_as_select = new_view_as_select(DecodeFormat::Auto, window, cx);
+        subscriptions.push(cx.subscribe_in(
+            &element_view_as_select,
+            window,
+            |this, _state, event: &SelectEvent<Vec<ViewAsOption>>, _window, cx| {
+                if let SelectEvent::Confirm(Some(format)) = event
+                    && *format != this.edit_element_view_as
+                {
+                    this.set_element_view_as(*format, cx);
+                }
+            },
+        ));
+
         Self {
             table_state,
             keyword_state,
@@ -427,6 +457,11 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
             edit_element: None,
             edit_element_column: None,
             edit_element_json: false,
+            edit_element_detail: None,
+            edit_element_id: None,
+            edit_element_view_as: DecodeFormat::Auto,
+            element_view_as_select,
+            element_view_as_dirty: false,
             preview: PreviewMode::Decoded,
             json_tree,
             json_tree_stale: true,
@@ -516,6 +551,10 @@ impl<T: ZedisKvFetcher> Render for ZedisKvTable<T> {
             self.focus_handle.focus(window, cx);
         }
         self.panel_was_open = panel_open;
+        if self.element_view_as_dirty {
+            sync_view_as_select(&self.element_view_as_select, self.edit_element_view_as, window, cx);
+            self.element_view_as_dirty = false;
+        }
 
         // The cells draw their hover button on the row's colour, and only
         // the table's state knows which row it paints as selected.
@@ -717,9 +756,9 @@ pub(crate) use define_kv_editor;
 #[cfg(test)]
 mod tests {
     use super::{
-        DATA_COLUMN_MIN_WIDTH, ENTRY_PANEL_MIN_WIDTH, JsonView, KeyType, PanelSplit, PreviewMode, TABLE_MIN_WIDTH,
-        ZedisKvFetcher, ZedisKvTable, build_kv_add_batches, element_json_document, entry_panel_split, fit_columns,
-        opening_preview, preview_modes, row_holds, tree_editable,
+        DATA_COLUMN_MIN_WIDTH, DecodeFormat, ENTRY_PANEL_MIN_WIDTH, JsonView, KeyType, PanelSplit, PreviewMode,
+        TABLE_MIN_WIDTH, ZedisKvFetcher, ZedisKvTable, build_kv_add_batches, element_json_document, entry_panel_split,
+        fit_columns, opening_preview, preview_modes, row_holds, tree_editable,
     };
 
     /// The table and the entry panel share the pane the table is in, not the
@@ -1195,6 +1234,123 @@ mod tests {
             let actual = table.filter_loaded_only_label(cx);
             assert_eq!(actual.as_ref(), expected.as_str());
             assert_ne!(actual.as_ref(), wrong.as_str());
+        });
+    }
+
+    struct VectorElementFetcher {
+        rows: Vec<(KvElement, KvElement)>,
+    }
+
+    impl ZedisKvFetcher for VectorElementFetcher {
+        fn key_type(&self) -> KeyType {
+            KeyType::Hash
+        }
+        fn get(&self, row_ix: usize, col_ix: usize) -> Option<SharedString> {
+            self.element(row_ix, col_ix).map(|el| el.text().clone())
+        }
+        fn get_edit(&self, row_ix: usize, col_ix: usize) -> Option<SharedString> {
+            self.element(row_ix, col_ix).map(|el| el.edit_text())
+        }
+        fn element(&self, row_ix: usize, col_ix: usize) -> Option<KvElement> {
+            let (field, value) = self.rows.get(row_ix)?;
+            match col_ix {
+                1 => Some(field.clone()),
+                2 => Some(value.clone()),
+                _ => None,
+            }
+        }
+        fn count(&self) -> usize {
+            self.rows.len()
+        }
+        fn rows_count(&self) -> usize {
+            self.rows.len()
+        }
+        fn is_done(&self) -> bool {
+            true
+        }
+        fn load_more(&self, _window: &mut gpui::Window, _cx: &mut gpui::App) {}
+        fn remove(&self, _index: usize, _cx: &mut gpui::App) {}
+        fn filter(&self, _keyword: SharedString, _cx: &mut gpui::App) {}
+        fn handle_add_value(&self, _values: Vec<SharedString>, _window: &mut gpui::Window, _cx: &mut gpui::App) {}
+        fn new(
+            _server_state: gpui::Entity<crate::states::ZedisServerState>,
+            _value: crate::states::RedisValue,
+        ) -> Self {
+            let mut vec_bytes = Vec::new();
+            vec_bytes.extend_from_slice(&3.0_f32.to_le_bytes());
+            vec_bytes.extend_from_slice(&4.0_f32.to_le_bytes());
+            Self {
+                rows: vec![
+                    (KvElement::from_text("emb"), KvElement::from_raw(vec_bytes)),
+                    (KvElement::from_text("plain"), KvElement::from_text("hello")),
+                ],
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn kv_element_detail_panel_supports_view_as_and_errors(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext, px, size};
+        use gpui_kit::component::Root;
+        use gpui_kit::test::TestWindowExt;
+
+        crate::test_support::init_ui(cx);
+        let server_state = cx.new(|_| crate::states::ZedisServerState::default());
+        server_state.update(cx, |state, cx| state.select_key("hash:vec".into(), cx));
+        cx.run_until_parked();
+
+        let mut table_view = None;
+        let handle = cx.open_window(size(px(1200.), px(700.)), |window, cx| {
+            let columns = vec![
+                KvTableColumn::new("Field", Some(160.)),
+                KvTableColumn::new_flex("Value"),
+            ];
+            let table =
+                cx.new(|cx| ZedisKvTable::<VectorElementFetcher>::new(columns, server_state.clone(), window, cx));
+            table_view = Some(table.clone());
+            Root::new(table, window, cx)
+        });
+        let table = table_view.expect("table opens");
+
+        // Open row 0 ("emb") and test decode failure -> keeps Hex dump + shows error.
+        table.update(cx, |table, cx| table.handle_select_row(0, cx));
+        table.update(cx, |table, cx| table.set_element_view_as(DecodeFormat::Json, cx));
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .expect("render error");
+        table.read_with(cx, |table, _| {
+            assert_eq!(table.preview, PreviewMode::Hex);
+            assert!(
+                table
+                    .edit_element_detail
+                    .as_ref()
+                    .and_then(|d| d.view_as_error.as_ref())
+                    .is_some()
+            );
+        });
+
+        // Switch to Float32Le -> clears error, shows vector stats + formatted numeric output.
+        table.update(cx, |table, cx| table.set_element_view_as(DecodeFormat::Float32Le, cx));
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .expect("render vector");
+        table.read_with(cx, |table, _| {
+            assert_eq!(table.preview, PreviewMode::Decoded);
+            assert_eq!(table.preview_editor_text.as_ref(), "[3, 4]");
+            let detail = table.edit_element_detail.as_ref().expect("detail");
+            assert!(detail.view_as_error.is_none());
+            assert_eq!(detail.vector_stats.expect("stats").dimensions, 2);
+        });
+
+        // Switch to row 1 ("plain") then back to row 0 ("emb") -> Float32Le persists in session!
+        table.update(cx, |table, cx| table.handle_select_row(1, cx));
+        table.read_with(cx, |table, _| {
+            assert_eq!(table.edit_element_view_as, DecodeFormat::Auto);
+        });
+        table.update(cx, |table, cx| table.handle_select_row(0, cx));
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .expect("render restored element");
+        table.read_with(cx, |table, _| {
+            assert_eq!(table.edit_element_view_as, DecodeFormat::Float32Le);
+            assert_eq!(table.preview_editor_text.as_ref(), "[3, 4]");
         });
     }
 }

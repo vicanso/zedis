@@ -26,7 +26,6 @@ pub use crate::error::ConnectionErrorKind;
 pub use app::*;
 pub use command_history::{command_history, record_command};
 pub use i18n::back_to_editor_tooltip;
-pub use i18n::first_connect_hint;
 pub use i18n::i18n_account;
 pub use i18n::i18n_acl;
 pub use i18n::i18n_bitmap;

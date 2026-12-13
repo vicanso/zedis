@@ -28,7 +28,7 @@
 //! a multi-million-sample series never ships every point to the UI.
 
 use crate::connection::{Capability, ServerCommand};
-use crate::helpers::{format_unix_millis_with, get_mono_font_family};
+use crate::helpers::{format_unix_millis_with, get_mono_font_family, humanize_keystroke};
 use crate::{
     connection::{
         ServerDb, TS_AGGREGATORS, TsAlter, TsInfo, TsWindow, ts_add, ts_alter, ts_create_rule, ts_delete_rule,
@@ -549,6 +549,7 @@ impl ZedisTimeSeriesEditor {
             .danger()
             .ok_text(i18n_common(cx, "delete"))
             .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, window, cx| {
                 let destination = destination.clone();
                 if let Some(editor) = editor.upgrade() {

@@ -62,6 +62,12 @@ impl RedisClient {
         self.databases
     }
 
+    /// Whether the database count came from config or `CONFIG GET`, rather than
+    /// an `INFO keyspace` estimate or fallback.
+    pub fn databases_known(&self) -> bool {
+        self.databases_known
+    }
+
     pub fn access_mode(&self) -> AccessMode {
         self.access_mode
     }

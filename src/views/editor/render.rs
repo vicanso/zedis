@@ -21,6 +21,7 @@ use crate::connection::Capability;
 use crate::helpers::{has_file_dialogs, value_write_limit};
 use crate::views::{open_zmpop_dialog, past_write_limit};
 use gpui::{TextAlign, rems};
+use rust_i18n::t;
 
 /// The no-key screen's shortcut list, by hot key id — only actions that work
 /// with nothing selected (key-bound ones like save / TTL / rename / delete
@@ -864,7 +865,7 @@ impl ZedisEditor {
         // start on one vertical line inside each column.
         let kbd_chip = |shortcut: String| Kbd::label(shortcut).outline().min_w(px(52.)).font_family(mono.clone());
         let hint_column = |cx: &mut Context<Self>, hints: &[&str]| {
-            let mut column = v_flex().flex_1().min_w(px(168.)).gap_1p5();
+            let mut column = v_flex().flex_1().min_w_0().gap_1p5();
             for id in hints {
                 let Some(shortcut) = hot_key_label(id) else {
                     continue;
@@ -872,10 +873,19 @@ impl ZedisEditor {
                 column = column.child(
                     h_flex()
                         .id(SharedString::from(format!("empty-guide-hint-{id}")))
+                        .w_full()
+                        .min_w_0()
                         .items_center()
                         .gap_2()
                         .child(kbd_chip(shortcut))
-                        .child(Label::new(i18n_shortcuts(cx, id)).text_sm().text_color(muted)),
+                        .child(
+                            Label::new(i18n_shortcuts(cx, id))
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .text_color(muted)
+                                .whitespace_normal(),
+                        ),
                 );
             }
             column
@@ -884,17 +894,28 @@ impl ZedisEditor {
         let tip_row = |id: &'static str, icon: Icon, text: SharedString| {
             h_flex()
                 .id(SharedString::from(format!("empty-guide-tip-{id}")))
+                .test_support()
+                .w_full()
+                .min_w_0()
                 .items_start()
                 .gap_2()
                 .child(
                     div()
                         .w(px(16.))
+                        .flex_none()
                         .pt_0p5()
                         .flex()
                         .justify_center()
                         .child(icon.with_size(px(13.)).text_color(muted.alpha(0.85))),
                 )
-                .child(Label::new(text).text_xs().text_color(muted).whitespace_normal())
+                .child(
+                    Label::new(text)
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(muted)
+                        .whitespace_normal(),
+                )
         };
 
         // The one action that is not already on the tree or a shortcut
@@ -919,11 +940,24 @@ impl ZedisEditor {
             )
         });
 
+        let shortcut = hot_key_label("command_palette")
+            .unwrap_or_default()
+            .replace(' ', "\u{00A0}");
+        let panels_tip: SharedString = t!(
+            "editor.guide_panels",
+            shortcut = shortcut,
+            locale = cx.global::<ZedisGlobalStore>().read(cx).locale()
+        )
+        .to_string()
+        .into();
+
         // One card for discoverability blocks — shared width, border, and
         // hairline dividers keep hierarchy without floating sections.
         let guide = v_flex()
             .mt_4()
-            .w(px(480.))
+            .w_full()
+            .min_w_0()
+            .max_w(rems(30.))
             .rounded(theme.radius_lg)
             .border_1()
             .border_color(border)
@@ -1022,36 +1056,41 @@ impl ZedisEditor {
                                 "tree_tip_multi_web"
                             },
                         ),
-                    )),
+                    ))
+                    .child(tip_row("panels", Icon::new(IconName::LayoutDashboard), panels_tip)),
             );
 
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            // Optical centering: with the taller card the geometric
-            // center reads a little low — bias the whole block upward.
-            .pb_8()
-            .px_6()
-            .gap_2()
-            .child(
-                Icon::new(IconName::Inbox)
-                    .with_size(px(40.))
-                    .text_color(muted.alpha(0.5)),
-            )
-            .child(
-                Label::new(i18n_editor(cx, "no_key_selected_title"))
-                    .font_medium()
-                    .text_color(fg),
-            )
-            .child(
-                Label::new(i18n_editor(cx, "no_key_selected_hint"))
-                    .text_sm()
-                    .text_color(muted)
-                    .text_center(),
-            )
-            .child(quick_actions)
-            .when(show_guide, |this| this.child(guide))
+        div().id("editor-no-key-scroll").test_support().size_full().child(
+            v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                // Optical centering: with the taller card the geometric
+                // center reads a little low — bias the whole block upward.
+                .pt_4()
+                .pb_8()
+                .px_6()
+                .gap_2()
+                .child(
+                    Icon::new(IconName::Inbox)
+                        .with_size(px(40.))
+                        .text_color(muted.alpha(0.5)),
+                )
+                .child(
+                    Label::new(i18n_editor(cx, "no_key_selected_title"))
+                        .font_medium()
+                        .text_color(fg),
+                )
+                .child(
+                    Label::new(i18n_editor(cx, "no_key_selected_hint"))
+                        .text_sm()
+                        .text_color(muted)
+                        .text_center(),
+                )
+                .child(quick_actions)
+                .when(show_guide, |this| this.child(guide))
+                .overflow_y_scrollbar(),
+        )
     }
 }
 

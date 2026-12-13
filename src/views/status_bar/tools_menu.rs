@@ -21,6 +21,7 @@ use super::*;
 /// Everything that decides which Tools-menu entries are enabled: the
 /// module / version / server-type gates, the access mode (Import Keys and
 /// FLUSH need writes), and the probed command matrix.
+#[derive(Default)]
 pub(super) struct ToolsMenuGates {
     pub(super) supports_search: bool,
     pub(super) supports_acl: bool,
@@ -28,6 +29,25 @@ pub(super) struct ToolsMenuGates {
     pub(super) supports_topology: bool,
     pub(super) readonly: bool,
     pub(super) features: Arc<ServerFeatures>,
+}
+
+impl ToolsMenuGates {
+    fn from_server_state(state: &ZedisServerState) -> Self {
+        Self {
+            supports_search: state.supports_search(),
+            supports_acl: state.supports_acl(),
+            supports_functions: state.supports_functions(),
+            supports_topology: state.supports_topology(),
+            readonly: state.readonly(),
+            features: state.features(),
+        }
+    }
+}
+
+enum ToolAvailability {
+    Hidden,
+    Enabled,
+    Disabled(SharedString),
 }
 
 /// One Tools-menu entry, built when the menu opens and moved into the
@@ -41,6 +61,115 @@ struct ToolEntry {
 }
 
 impl ZedisStatusBar {
+    fn resolve_tool_availability(
+        required: &[ServerCommand],
+        writes: bool,
+        readonly: bool,
+        features: &ServerFeatures,
+        locale: &str,
+        cx: &App,
+    ) -> ToolAvailability {
+        let statuses: Vec<(ServerCommand, CommandStatus)> = required
+            .iter()
+            .map(|command| (*command, features.status(*command)))
+            .filter(|(_, status)| !status.is_usable())
+            .collect();
+        if statuses.iter().any(|(_, status)| *status == CommandStatus::Missing) {
+            return ToolAvailability::Hidden;
+        }
+        // Read-only wins the wording: it is the reason the user can undo.
+        if writes && readonly {
+            return ToolAvailability::Disabled(i18n_common(cx, "disable_in_readonly"));
+        }
+        if let Some((command, _)) = statuses.first() {
+            return ToolAvailability::Disabled(
+                t!("features.menu_suffix", command = command.label(), locale = locale)
+                    .to_string()
+                    .into(),
+            );
+        }
+        ToolAvailability::Enabled
+    }
+
+    fn resolve_server_view_gate(
+        view: ServerView,
+        gates: &ToolsMenuGates,
+        has_server_state: bool,
+        cx: &App,
+    ) -> Option<Result<(), SharedString>> {
+        if !view.in_this_build() {
+            return None;
+        }
+        let capability_ok = match view {
+            ServerView::Search => gates.supports_search,
+            ServerView::Acl => gates.supports_acl,
+            ServerView::Functions => gates.supports_functions,
+            ServerView::Topology => gates.supports_topology,
+            _ => true,
+        };
+        if has_server_state && !capability_ok {
+            return None;
+        }
+        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+        match Self::resolve_tool_availability(
+            view.required_commands(),
+            false,
+            gates.readonly,
+            &gates.features,
+            &locale,
+            cx,
+        ) {
+            ToolAvailability::Hidden => None,
+            ToolAvailability::Enabled => Some(Ok(())),
+            ToolAvailability::Disabled(reason) => Some(Err(reason)),
+        }
+    }
+
+    /// Resolves whether `view` should be visible and enabled for `server_state`,
+    /// sharing the exact capability, `in_this_build`, and `required_commands`
+    /// rules used by [`Self::render_tools_menu`]. Returns `None` when hidden,
+    /// `Some(Ok(()))` when usable, or `Some(Err(reason))` when disabled.
+    pub(crate) fn server_view_gate(
+        view: ServerView,
+        server_state: Option<&ZedisServerState>,
+        cx: &App,
+    ) -> Option<Result<(), SharedString>> {
+        let gates = server_state.map(ToolsMenuGates::from_server_state).unwrap_or_default();
+        Self::resolve_server_view_gate(view, &gates, server_state.is_some(), cx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn server_view_gate_for_features(
+        view: ServerView,
+        features: Arc<ServerFeatures>,
+        readonly: bool,
+        cx: &App,
+    ) -> Option<Result<(), SharedString>> {
+        let gates = ToolsMenuGates {
+            supports_search: true,
+            supports_acl: true,
+            supports_functions: true,
+            supports_topology: true,
+            readonly,
+            features,
+        };
+        Self::resolve_server_view_gate(view, &gates, true, cx)
+    }
+
+    /// Renders the server Tools popup menu for `server_state`, reusing
+    /// [`Self::render_tools_menu`] as the single source of truth.
+    pub(crate) fn render_server_tools_menu(
+        this: PopupMenu,
+        server_state: Option<&Entity<ZedisServerState>>,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let gates = server_state
+            .map(|entity| ToolsMenuGates::from_server_state(entity.read(cx)))
+            .unwrap_or_default();
+        Self::render_tools_menu(this, &gates, window, cx)
+    }
+
     /// Build the "Tools" dropdown: four submenus by purpose — observability,
     /// query & scripting, keys & data, administration — then Topology and the
     /// capability matrix, so the top level stays eight rows however many
@@ -78,23 +207,10 @@ impl ZedisStatusBar {
                     required: &[ServerCommand],
                     writes: bool|
          -> Option<ToolEntry> {
-            let statuses: Vec<(ServerCommand, CommandStatus)> = required
-                .iter()
-                .map(|command| (*command, features.status(*command)))
-                .filter(|(_, status)| !status.is_usable())
-                .collect();
-            if statuses.iter().any(|(_, status)| *status == CommandStatus::Missing) {
-                return None;
-            }
-            // Read-only wins the wording: it is the reason the user can undo.
-            let reason = if writes && *readonly {
-                Some(i18n_common(cx, "disable_in_readonly"))
-            } else {
-                statuses.first().map(|(command, _)| {
-                    t!("features.menu_suffix", command = command.label(), locale = &locale)
-                        .to_string()
-                        .into()
-                })
+            let reason = match Self::resolve_tool_availability(required, writes, *readonly, features, &locale, cx) {
+                ToolAvailability::Hidden => return None,
+                ToolAvailability::Enabled => None,
+                ToolAvailability::Disabled(reason) => Some(reason),
             };
             let danger = matches!(action, ServerToolsAction::FlushDb | ServerToolsAction::FlushAll);
             Some(ToolEntry {

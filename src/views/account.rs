@@ -37,7 +37,7 @@ use crate::connection::{
     BridgeAccount, BridgeAccountError, BridgeAccountErrorKind, BridgeAccounts, BridgeOwnAccount, BridgeRole,
     BridgeToken, bridge_accounts,
 };
-use crate::helpers::{format_unix_secs, get_mono_font_family};
+use crate::helpers::{format_unix_secs, get_mono_font_family, humanize_keystroke};
 use crate::states::{ZedisGlobalStore, i18n_account, i18n_common};
 use admin::AdminForm;
 use audit::AuditForm;

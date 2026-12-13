@@ -36,13 +36,35 @@ pub fn decode(bytes: &[u8]) -> Option<Value> {
     if !looks_like(bytes) {
         return None;
     }
+    decode_result(bytes).ok()
+}
+
+/// Decodes a single complete BSON document with explicit error context.
+pub fn decode_result(bytes: &[u8]) -> Result<Value, String> {
+    if bytes.len() < 5 {
+        return Err("truncated BSON document header".to_string());
+    }
+    let Some(declared) = document_len(bytes) else {
+        return Err("invalid BSON document length".to_string());
+    };
+    if declared != bytes.len() {
+        return Err(format!("declared length {declared} != byte length {}", bytes.len()));
+    }
+    if bytes[bytes.len() - 1] != 0 {
+        return Err("missing BSON document terminator byte".to_string());
+    }
     let mut reader = Reader {
         bytes,
         pos: 0,
         depth: 0,
     };
-    let document = reader.document().ok()?;
-    (reader.pos == bytes.len()).then_some(Value::Object(document))
+    let document = reader
+        .document()
+        .map_err(|()| format!("invalid BSON field near byte {}", reader.pos))?;
+    if reader.pos != bytes.len() {
+        return Err(format!("trailing bytes at offset {}", reader.pos));
+    }
+    Ok(Value::Object(document))
 }
 
 fn document_len(bytes: &[u8]) -> Option<usize> {
