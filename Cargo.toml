@@ -46,10 +46,10 @@ default-members = ["."]
 exclude = ["patches/accesskit_macos"]
 
 # accesskit_macos 0.26.3 with AccessKit's fix (#835, released in 0.27.2):
-# `gpui-pre-macos 0.3.15` already moved to `accesskit_macos 0.27.2`, while
-# `gpui-fast-macos 0.1.20` still pins `accesskit 0.24` / `accesskit_macos 0.26`:
+# `gpui-fast-macos 0.1.23` has moved to `accesskit 0.25.2` / `accesskit_macos 0.27.3`,
+# while official `gpui_platform_macos 0.3.0` still pins `accesskit 0.24` / `accesskit_macos 0.26.3`:
 # closing a secondary window crashes on Macs with a Touch Bar without PR #835.
-# Remove this patch once `gpui-fast-macos` also uses 0.27.2 or later; see
+# Remove this patch once `gpui_platform_macos` also uses 0.27.2 or later; see
 # patches/README.md.
 [patch.crates-io]
 accesskit_macos = { path = "patches/accesskit_macos" }
@@ -69,7 +69,7 @@ repository = "https://github.com/vicanso/zedis"
 documentation = "https://github.com/vicanso/zedis"
 # The published MSRV — what `cargo install zedis-gui` users are promised.
 # Compile-checked by the `msrv` job in lint.yml; the floor currently comes
-# from gpui-pre-macros 0.3.15 (`str::trim_prefix`, stabilized in 1.100.0).
+# from gpui-macros 0.3.0 / gpui-pre-macros 0.3.16 (`str::trim_prefix`, stabilized in 1.100.0).
 rust-version = "1.100.0"
 
 [dependencies]
@@ -154,7 +154,7 @@ gpui-kit = { workspace = true, features = ["tree-sitter"] }
 # (which pulls 30+ parsers) and instead register Lua at startup via the
 # public `LanguageRegistry::register` API. Total cost ≈ one ~500KB
 # parser instead of the bundle's 8-15MB.
-tree-sitter = "0.26"
+tree-sitter = "0.27"
 tree-sitter-lua = "0.5.0"
 # The async runtime pieces that are not just a channel or a lock: `unblock`
 # for the migration job's file work, `fs`, `Timer`. smol reaches `async-io` →
@@ -228,8 +228,8 @@ rust-embed = { version = "8.12.0", default-features = false, features = [
 # `TestAppContext` (headless fake platform) and `gpui_kit::test` — find a
 # control by its id in a headless window, click, type, and read back focus,
 # value and bounds (the gpui-kit skill's `references/gpui/test.md`). `gpui-kit`
-# 0.12.0 forwards `test-support` to whichever engine feature (`gpui-pre` or
-# `gpui-fast`) is active, so Fast tests never drag upstream `gpui-pre` in.
+# 1.0.0 forwards `test-support` to whichever engine feature (`gpui-pre` or
+# `gpui-fast`) is active, so Fast tests never drag official `gpui` in.
 gpui-kit = { workspace = true, features = ["test-support"] }
 rmp-serde = { workspace = true }
 
@@ -245,19 +245,20 @@ gpui-pre = [
 # The `-fast` builds of a release (`Zedis-<arch>-fast.dmg`,
 # `zedis-windows-<arch>-fast.msi`, `zedis-<arch>-fast.AppImage.tar.gz`…):
 # the same app on GPUI Fast, gpui-kit's optional engine (0.7.2+), in place
-# of the default `gpui-pre`. Built with `--no-default-features --features
-# gpui-fast` so `gpui-kit 0.12+` skips compiling upstream `gpui-pre`.
+# of the default `gpui-pre` (which selects official `gpui =0.3.0` in
+# `gpui-kit 1.0.0`). Built with `--no-default-features --features
+# gpui-fast` so `gpui-kit` skips compiling official `gpui`.
 # Desktop only: `zedis-web` names the default engine's web platform.
 # publish.yml's macos / windows / linux jobs build it, `make lint-fast` and
 # lint.yml's linux and windows jobs check it; nothing else turns it on.
 gpui-fast = ["gpui-kit/gpui-fast", "zedis-ui/gpui-fast"]
 
 [workspace.dependencies]
-# Match `zed-xim` (`std` + `compile-time-rng`, no `runtime-rng`): `ahash` 0.8.16
+# Match `zed-xim` (`std` + `compile-time-rng`, no `runtime-rng`): `ahash` 0.8.17
 # pairs optional `getrandom >=0.3.1, <0.5` with an unconditional `wasm32`
 # `getrandom = "0.4"`, which triggers `E0464` on `wasm32` whenever `0.3` is also
 # in `Cargo.lock`.
-ahash = { version = "0.8.16", default-features = false, features = ["std", "compile-time-rng"] }
+ahash = { version = "0.8.17", default-features = false, features = ["std", "compile-time-rng"] }
 # The in-tree crates. `version` is what a published manifest keeps once
 # cargo strips `path` — it must equal [workspace.package].version, and
 # scripts/bump-version.sh moves the two together.
@@ -271,7 +272,7 @@ dashmap = "6.2.1"
 # The loaded key set (`ZedisServerState::keys`): a persistent B-tree, so the
 # key tree's snapshot of it is a pointer copy and arrives sorted.
 imbl = "7.0.2"
-indexmap = "2.14.2"
+indexmap = "2.15.0"
 serde = "1.0.230"
 # `preserve_order` keeps `json!` maps in insertion order, which the
 # readable export relies on to mirror its CSV column order (key, type,
@@ -301,7 +302,7 @@ percent-encoding = "2.3.2"
 pkcs8 = { version = "0.11.0", features = ["encryption", "pem"] }
 prost-reflect = { version = "0.16.5", features = ["serde"] }
 protox = "0.10.0"
-rand = "0.10.4"
+rand = "0.10.5"
 redb = "5.0.1"
 # Both runtime adapters are on. redis picks per connection: it takes tokio
 # when `Handle::try_current()` finds an ambient runtime and smol otherwise
@@ -353,7 +354,7 @@ shlex = "2.0.1"
 smol = "2.0.2"
 snafu = "0.9.2"
 tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "macros", "time", "io-util"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "macros", "time", "io-util"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = [
     "ring",
     "tls12",
@@ -394,29 +395,27 @@ rmp-serde = "1.3.1"
 ruzstd = "0.9.1"
 simdutf8 = "0.1.5"
 snap = "1.1.2"
-# GPUI comes from crates.io as the `gpui-pre-*` family: zed publishes `gpui`
-# too slowly for gpui-kit, so gpui-kit ships a matching snapshot under those
-# names (0.3.15) and depends on it itself. The `package =`
-# renames keep the crate names the source uses (`gpui::`, `gpui_platform::`)
-# and must stay on the exact family gpui-kit's own manifest pins, or two
-# GPUIs end up in the tree — `cargo tree -i gpui-pre` must show one.
+# GPUI comes from crates.io as the official standalone `gpui` 0.3.0 family
+# that `gpui-kit 1.0.0` selects under its `gpui-pre` feature. Keep these exact
+# pins matching `gpui-kit`'s manifest so only one GPUI ends up in the tree —
+# `cargo tree -i gpui` must show one, and `cargo tree -i gpui-pre` none.
 # `default-features = false` on `gpui_platform` and `gpui_web` disables
 # `multithreaded` (no Web Worker threads / `wasm_thread`), letting `zedis-web`
 # build on stable Rust.
-gpui = { package = "gpui-pre", version = "0.3.15" }
-gpui_platform = { package = "gpui-pre-platform", version = "0.3.15", default-features = false, features = [
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", default-features = false, features = [
     "font-kit",
     "x11",
     "wayland",
     "runtime_shaders",
 ] }
-gpui_macros = { package = "gpui-pre-macros", version = "0.3.15" }
+gpui_macros = { package = "gpui-macros", version = "=0.3.0" }
 # The browser backend by name, for `zedis-web` alone: `gpui_platform`'s
 # `single_threaded_web()` builds a `WebPlatform` with the default font
-# fallback, and enabling the CJK one (`CanvasFontFallback::EmojiAndCjk`,
-# new in 0.3.4) means constructing the platform directly. Same family, same
-# version, or two GPUIs end up in the tree.
-gpui_web = { package = "gpui-pre-web", version = "0.3.15", default-features = false }
+# fallback, and enabling the CJK one (`CanvasFontFallback::EmojiAndCjk`)
+# means constructing the platform directly. Same family, same version, or two
+# GPUIs end up in the tree.
+gpui_web = { package = "gpui_platform_web", version = "=0.3.0", default-features = false }
 # gpui-kit bundles gpui-base + gpui-component (`gpui_kit::component::*`) and
 # the component icon assets (`gpui_kit::assets::Assets`). `tree-sitter` turns
 # on the component crate's native highlighter — LanguageConfig /
@@ -428,7 +427,7 @@ gpui_web = { package = "gpui-pre-web", version = "0.3.15", default-features = fa
 # Turning off defaults drops `gpui-pre` (chosen explicitly by `default = ["gpui-pre"]`
 # in the app and `zedis-ui`, skipped by `--no-default-features --features gpui-fast`)
 # and `web-threads` (so `zedis-web` builds on stable Rust).
-gpui-kit = { version = "0.12.0", default-features = false, features = [
+gpui-kit = { version = "1.0.0", default-features = false, features = [
     "component",
     "assets",
     "x11",

@@ -1407,8 +1407,9 @@ mod tests {
         cx.run_until_parked();
         cx.update_window(rail_handle, |_, window, cx| {
             window.render_frame(cx);
-            assert!(
-                window.find(SIDEBAR_RAIL_TOGGLE_ID).description().is_some(),
+            assert_eq!(
+                window.find(SIDEBAR_RAIL_TOGGLE_ID).label(),
+                Some(i18n_sidebar(cx, "expand").as_ref()),
                 "collapsed rail expand button must expose an expand tooltip"
             );
             let container = window.find(SIDEBAR_CONTAINER_ID).bounds();

@@ -205,7 +205,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     window_min_size: Some(size(px(440.), px(240.))),
                     ..Default::default()
                 }),
-                |window, cx| {
+                move |window, cx| {
                     window.on_window_should_close(cx, |_window, cx| {
                         cx.quit();
                         true
@@ -214,9 +214,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     cx.new(|cx| apply_font_fallbacks(Root::new(view, window, cx)))
                 },
             );
-            if opened.is_err() {
-                cx.quit();
-            }
+            cx.spawn(async move |cx| {
+                if let Err(err) = opened.await {
+                    error!(error = %err, "failed to open database recovery window");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
         });
         return Ok(());
     }
@@ -509,258 +513,254 @@ pub fn launch(cx: &mut App, app_state: ZedisAppState) {
         cx.on_app_quit(|_cx| async { release_instance() }).detach();
     }
 
-    cx.spawn(async move |cx| {
-        cx.open_window(
-            with_app_identity(WindowOptions {
-                window_bounds: Some(if maximized {
-                    WindowBounds::Maximized(window_bounds)
-                } else {
-                    WindowBounds::Windowed(window_bounds)
-                }),
-                // macOS / Windows: custom-drawn title bar (transparent OS chrome).
-                // Linux: server-side decorations show the title from
-                // `with_app_identity` ("Zedis") — see issue #106.
-                #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-                titlebar: Some(TitlebarOptions {
-                    title: None,
-                    appears_transparent: true,
-                    traffic_light_position: Some(gpui::point(px(9.0), px(9.0))),
-                }),
-                // macOS only: create the window hidden and reveal it after
-                // the first themed frame (see on_next_frame below) so
-                // there's no white flash before the theme paints. Windows
-                // must be shown immediately — its frames are driven by
-                // WM_PAINT, which hidden windows never receive, so the
-                // "reveal on first frame" deadlocks and the window never
-                // appears (the 0.4.5/0.4.6 auto-hide bug). Its backing is
-                // a black brush, so there's no white flash to hide anyway.
-                // Linux too — Wayland can't reliably reveal a window that
-                // was never mapped.
-                show: cfg!(not(target_os = "macos")),
-                window_min_size: Some(main_window_min_size()),
-                // The custom title bar zooms on a double-click (`TitleBar` →
-                // `titlebar_double_click`) and drags via `start_window_move`.
-                // AppKit has to be told the app owns that region, which is
-                // what `TitleBar::window_options` sets. Left to AppKit, the
-                // same double-click sends a second `zoom:`, and `zoom:`
-                // toggles, so the window grows and then returns to the frame
-                // it had. Only this window: a secondary window still drags
-                // with the system title bar (`own_title_strip`), and the flag
-                // would take that drag away.
-                app_owns_titlebar_drag: true,
-                ..Default::default()
+    cx.open_window(
+        with_app_identity(WindowOptions {
+            window_bounds: Some(if maximized {
+                WindowBounds::Maximized(window_bounds)
+            } else {
+                WindowBounds::Windowed(window_bounds)
             }),
-            |window, cx| {
-                #[cfg(target_os = "macos")]
-                window.on_window_should_close(cx, move |_window, cx| {
-                    cx.hide();
-                    false
-                });
-                // Reveal the (hidden) window only after the first frame has
-                // painted, so the user never sees the default white backing
-                // before the themed background. Pairs with `show: false`.
-                // macOS only: it paints hidden windows; Windows/Linux never
-                // deliver a frame to an unmapped window, so this callback
-                // would never fire there (see the `show:` comment above).
-                #[cfg(target_os = "macos")]
-                window.on_next_frame(|window, _cx| window.activate_window());
-                // CI smoke mode: a painted first frame is exactly the
-                // signal the 0.4.5/0.4.6 Windows regression killed
-                // (hidden windows never get WM_PAINT, so no frame ever
-                // comes). Success → exit 0; the watchdog in `main`
-                // turns "no frame" into exit 2.
-                if is_smoke_test() {
-                    // Stage 1: the window exists. Printed on every platform
-                    // (useful in the log either way); with the `window` gate
-                    // it is also the success signal, after a grace period
-                    // long enough for a startup panic to surface.
-                    println!("ZEDIS_SMOKE_WINDOW");
-                    if smoke_gate_is_window() {
-                        std::thread::spawn(|| {
-                            std::thread::sleep(std::time::Duration::from_secs(5));
-                            println!("ZEDIS_SMOKE_OK (window gate)");
-                            std::process::exit(0);
-                        });
-                    }
-                    // Stage 2: a painted frame — the real signal wherever a
-                    // display exists.
-                    window.on_next_frame(|_window, _cx| {
-                        println!("ZEDIS_SMOKE_OK");
+            // macOS / Windows: custom-drawn title bar (transparent OS chrome).
+            // Linux: server-side decorations show the title from
+            // `with_app_identity` ("Zedis") — see issue #106.
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            titlebar: Some(TitlebarOptions {
+                title: None,
+                appears_transparent: true,
+                traffic_light_position: Some(gpui::point(px(9.0), px(9.0))),
+            }),
+            // macOS only: create the window hidden and reveal it after
+            // the first themed frame (see on_next_frame below) so
+            // there's no white flash before the theme paints. Windows
+            // must be shown immediately — its frames are driven by
+            // WM_PAINT, which hidden windows never receive, so the
+            // "reveal on first frame" deadlocks and the window never
+            // appears (the 0.4.5/0.4.6 auto-hide bug). Its backing is
+            // a black brush, so there's no white flash to hide anyway.
+            // Linux too — Wayland can't reliably reveal a window that
+            // was never mapped.
+            show: cfg!(not(target_os = "macos")),
+            window_min_size: Some(main_window_min_size()),
+            // The custom title bar zooms on a double-click (`TitleBar` →
+            // `titlebar_double_click`) and drags via `start_window_move`.
+            // AppKit has to be told the app owns that region, which is
+            // what `TitleBar::window_options` sets. Left to AppKit, the
+            // same double-click sends a second `zoom:`, and `zoom:`
+            // toggles, so the window grows and then returns to the frame
+            // it had. Only this window: a secondary window still drags
+            // with the system title bar (`own_title_strip`), and the flag
+            // would take that drag away.
+            app_owns_titlebar_drag: true,
+            ..Default::default()
+        }),
+        |window, cx| {
+            #[cfg(target_os = "macos")]
+            window.on_window_should_close(cx, move |_window, cx| {
+                cx.hide();
+                false
+            });
+            // Reveal the (hidden) window only after the first frame has
+            // painted, so the user never sees the default white backing
+            // before the themed background. Pairs with `show: false`.
+            // macOS only: it paints hidden windows; Windows/Linux never
+            // deliver a frame to an unmapped window, so this callback
+            // would never fire there (see the `show:` comment above).
+            #[cfg(target_os = "macos")]
+            window.on_next_frame(|window, _cx| window.activate_window());
+            // CI smoke mode: a painted first frame is exactly the
+            // signal the 0.4.5/0.4.6 Windows regression killed
+            // (hidden windows never get WM_PAINT, so no frame ever
+            // comes). Success → exit 0; the watchdog in `main`
+            // turns "no frame" into exit 2.
+            if is_smoke_test() {
+                // Stage 1: the window exists. Printed on every platform
+                // (useful in the log either way); with the `window` gate
+                // it is also the success signal, after a grace period
+                // long enough for a startup panic to surface.
+                println!("ZEDIS_SMOKE_WINDOW");
+                if smoke_gate_is_window() {
+                    std::thread::spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        println!("ZEDIS_SMOKE_OK (window gate)");
                         std::process::exit(0);
                     });
-                    // Note for CI: under Xvfb + llvmpipe this hook has
-                    // never fired — the frame-present signal doesn't
-                    // arrive in that environment even with redraws
-                    // forced every second (verified 2026-07-17), so the
-                    // Linux smoke step runs best-effort until that's
-                    // understood upstream. Real displays (macOS /
-                    // Windows runners, actual Linux desktops) fire it
-                    // normally.
                 }
-                let zedis_view = cx.new(|cx| Zedis::new(window, cx));
-                // Activate the target connection + view now that the views
-                // are subscribed. Deep-link launch args (`--server
-                // <id|name>`, `--db <n>`, `--route <view>`) override the
-                // remembered state piecewise; with no args this restores
-                // the last session. The re-select makes the emitted
-                // ServerSelected load the connection (content) and
-                // highlight its sidebar row.
-                {
-                    let store = cx.global::<ZedisGlobalStore>().clone();
-                    store.update(cx, |state, cx| {
-                        let cli_server = cli_server_override();
-                        let cli_db = cli_db_override();
-                        // Target connection: the CLI server wins; else the
-                        // remembered one, validated (it may have been
-                        // deleted since the last run).
-                        let target: Option<(String, usize)> = match &cli_server {
-                            Some(id) => Some((id.clone(), cli_db.unwrap_or_else(|| state.open_db_for(id)))),
-                            None => state
-                                .selected_server()
-                                .cloned()
-                                .filter(|(id, _)| get_server(id).is_ok())
-                                // A pinned DB wins over the remembered one
-                                // here too, so a restart lands where a
-                                // sidebar click would; `--db` still wins
-                                // over both.
-                                .map(|(id, db)| {
-                                    let db = cli_db.unwrap_or_else(|| state.open_db_from(&id, db));
-                                    (id, db)
-                                }),
-                        };
-                        // Target view: explicit --route wins; a bare
-                        // --server implies the editor (a deep link should
-                        // land on that server, not whatever page was
-                        // persisted); otherwise the restored route's view.
-                        let (view, cli_metrics_tab) = match (cli_route_override(), cli_server.is_some()) {
-                            (Some(CliRoute::App(route)), _) => {
-                                state.activate(route, cx);
-                                return;
-                            }
-                            (Some(CliRoute::View(view, tab)), _) => (Some(view), tab),
-                            (None, true) => (Some(ServerView::Editor), None),
-                            (None, false) => (state.route().server_view(), None),
-                        };
-                        if let Some(tab) = cli_metrics_tab {
-                            state.set_pending_metrics_tab(Some(tab));
-                        }
-                        let route = match (view, target) {
-                            (Some(view), Some((id, db))) => Route::Server {
-                                id: id.into(),
-                                db,
-                                view,
-                            },
-                            (Some(_), None) => {
-                                warn!("server view requested but no valid server available; opening Home");
-                                Route::Home
-                            }
-                            // Restored app-level route (or Home).
-                            (None, _) => state.route(),
-                        };
-                        state.activate(route, cx);
-                    });
-                }
-                // A redis:// link on the command line lands on that server,
-                // over the restored / deep-linked route above.
-                open_redis_urls(cli_redis_urls(), cx);
-                // Global (focus-independent) ⌘K handler — element
-                // `.on_action` is focus-routed and dies when the
-                // palette closes and orphans its focus handle.
-                let weak_zedis = zedis_view.downgrade();
-                cx.on_action(move |_: &PaletteAction, cx: &mut App| {
-                    if let Some(view) = weak_zedis.upgrade() {
-                        view.update(cx, |zedis, cx| zedis.toggle_command_palette(cx));
-                    }
+                // Stage 2: a painted frame — the real signal wherever a
+                // display exists.
+                window.on_next_frame(|_window, _cx| {
+                    println!("ZEDIS_SMOKE_OK");
+                    std::process::exit(0);
                 });
-                // Global (focus-independent) ⌘P — recent keys Quick Open.
-                let weak_zedis_recent = zedis_view.downgrade();
-                cx.on_action(move |_: &RecentKeysAction, cx: &mut App| {
-                    if let Some(view) = weak_zedis_recent.upgrade() {
-                        view.update(cx, |zedis, cx| zedis.toggle_recent_keys_palette(cx));
-                    }
-                });
-                // Global (focus-independent) ⌘⇧F — multi-database search.
-                let weak_zedis_multi_search = zedis_view.downgrade();
-                cx.on_action(move |_: &MultiSearchAction, cx: &mut App| {
-                    if let Some(view) = weak_zedis_multi_search.upgrade() {
-                        view.update(cx, |zedis, cx| zedis.toggle_multi_search(cx));
-                    }
-                });
-                // Global (focus-independent) ⌘/ handler — same
-                // rationale as the ⌘K handler above; also the target
-                // of the command palette's "Keyboard Shortcuts" row.
-                let weak_zedis_shortcuts = zedis_view.downgrade();
-                cx.on_action(move |_: &ShortcutsAction, cx: &mut App| {
-                    if let Some(view) = weak_zedis_shortcuts.upgrade() {
-                        view.update(cx, |zedis, cx| zedis.toggle_shortcuts(cx));
-                    }
-                });
-                #[cfg(not(target_family = "wasm"))]
-                {
-                    // Manual "Check for Updates" (app menu) — focus-independent
-                    // like the handlers above so it works regardless of focus.
-                    let weak_zedis_update = zedis_view.downgrade();
-                    cx.on_action(move |e: &UpdateAction, cx: &mut App| {
-                        let Some(view) = weak_zedis_update.upgrade() else {
-                            return;
-                        };
-                        match e {
-                            UpdateAction::Check => {
-                                view.update(cx, |zedis, cx| zedis.check_for_updates(true, false, cx));
-                            }
-                            UpdateAction::OpenPrompt => view.update(cx, |zedis, cx| zedis.open_update_prompt(cx)),
-                            UpdateAction::Install => view.update(cx, |zedis, cx| zedis.install_available_update(cx)),
-                            UpdateAction::Skip => view.update(cx, |zedis, cx| zedis.skip_available_update(cx)),
-                        }
-                    });
-                    // Silent startup check: at most one per `UPDATE_CHECK_INTERVAL`,
-                    // skippable per-version, only if enabled. The update chip lives
-                    // in the always-visible title bar, so this can run on any route.
-                    let auto_due = {
-                        let store = cx.global::<ZedisGlobalStore>().read(cx);
-                        store.auto_update_check() && store.update_check_due()
+                // Note for CI: under Xvfb + llvmpipe this hook has
+                // never fired — the frame-present signal doesn't
+                // arrive in that environment even with redraws
+                // forced every second (verified 2026-07-17), so the
+                // Linux smoke step runs best-effort until that's
+                // understood upstream. Real displays (macOS /
+                // Windows runners, actual Linux desktops) fire it
+                // normally.
+            }
+            let zedis_view = cx.new(|cx| Zedis::new(window, cx));
+            // Activate the target connection + view now that the views
+            // are subscribed. Deep-link launch args (`--server
+            // <id|name>`, `--db <n>`, `--route <view>`) override the
+            // remembered state piecewise; with no args this restores
+            // the last session. The re-select makes the emitted
+            // ServerSelected load the connection (content) and
+            // highlight its sidebar row.
+            {
+                let store = cx.global::<ZedisGlobalStore>().clone();
+                store.update(cx, |state, cx| {
+                    let cli_server = cli_server_override();
+                    let cli_db = cli_db_override();
+                    // Target connection: the CLI server wins; else the
+                    // remembered one, validated (it may have been
+                    // deleted since the last run).
+                    let target: Option<(String, usize)> = match &cli_server {
+                        Some(id) => Some((id.clone(), cli_db.unwrap_or_else(|| state.open_db_for(id)))),
+                        None => state
+                            .selected_server()
+                            .cloned()
+                            .filter(|(id, _)| get_server(id).is_ok())
+                            // A pinned DB wins over the remembered one
+                            // here too, so a restart lands where a
+                            // sidebar click would; `--db` still wins
+                            // over both.
+                            .map(|(id, db)| {
+                                let db = cli_db.unwrap_or_else(|| state.open_db_from(&id, db));
+                                (id, db)
+                            }),
                     };
-                    if auto_due {
-                        zedis_view.update(cx, |zedis, cx| zedis.check_for_updates(false, false, cx));
+                    // Target view: explicit --route wins; a bare
+                    // --server implies the editor (a deep link should
+                    // land on that server, not whatever page was
+                    // persisted); otherwise the restored route's view.
+                    let (view, cli_metrics_tab) = match (cli_route_override(), cli_server.is_some()) {
+                        (Some(CliRoute::App(route)), _) => {
+                            state.activate(route, cx);
+                            return;
+                        }
+                        (Some(CliRoute::View(view, tab)), _) => (Some(view), tab),
+                        (None, true) => (Some(ServerView::Editor), None),
+                        (None, false) => (state.route().server_view(), None),
+                    };
+                    if let Some(tab) = cli_metrics_tab {
+                        state.set_pending_metrics_tab(Some(tab));
                     }
+                    let route = match (view, target) {
+                        (Some(view), Some((id, db))) => Route::Server {
+                            id: id.into(),
+                            db,
+                            view,
+                        },
+                        (Some(_), None) => {
+                            warn!("server view requested but no valid server available; opening Home");
+                            Route::Home
+                        }
+                        // Restored app-level route (or Home).
+                        (None, _) => state.route(),
+                    };
+                    state.activate(route, cx);
+                });
+            }
+            // A redis:// link on the command line lands on that server,
+            // over the restored / deep-linked route above.
+            open_redis_urls(cli_redis_urls(), cx);
+            // Global (focus-independent) ⌘K handler — element
+            // `.on_action` is focus-routed and dies when the
+            // palette closes and orphans its focus handle.
+            let weak_zedis = zedis_view.downgrade();
+            cx.on_action(move |_: &PaletteAction, cx: &mut App| {
+                if let Some(view) = weak_zedis.upgrade() {
+                    view.update(cx, |zedis, cx| zedis.toggle_command_palette(cx));
                 }
-                // Config files damaged at startup (`zedis.toml` /
-                // `redis-servers.toml`) were quarantined before the window
-                // existed; surface the outcome now that there is one.
-                zedis_view.update(cx, |zedis, _| {
-                    zedis.pending_config_recoveries = take_config_recoveries();
-                    #[cfg(not(target_family = "wasm"))]
-                    {
-                        zedis.desktop.pending_crash = take_pending_crash();
+            });
+            // Global (focus-independent) ⌘P — recent keys Quick Open.
+            let weak_zedis_recent = zedis_view.downgrade();
+            cx.on_action(move |_: &RecentKeysAction, cx: &mut App| {
+                if let Some(view) = weak_zedis_recent.upgrade() {
+                    view.update(cx, |zedis, cx| zedis.toggle_recent_keys_palette(cx));
+                }
+            });
+            // Global (focus-independent) ⌘⇧F — multi-database search.
+            let weak_zedis_multi_search = zedis_view.downgrade();
+            cx.on_action(move |_: &MultiSearchAction, cx: &mut App| {
+                if let Some(view) = weak_zedis_multi_search.upgrade() {
+                    view.update(cx, |zedis, cx| zedis.toggle_multi_search(cx));
+                }
+            });
+            // Global (focus-independent) ⌘/ handler — same
+            // rationale as the ⌘K handler above; also the target
+            // of the command palette's "Keyboard Shortcuts" row.
+            let weak_zedis_shortcuts = zedis_view.downgrade();
+            cx.on_action(move |_: &ShortcutsAction, cx: &mut App| {
+                if let Some(view) = weak_zedis_shortcuts.upgrade() {
+                    view.update(cx, |zedis, cx| zedis.toggle_shortcuts(cx));
+                }
+            });
+            #[cfg(not(target_family = "wasm"))]
+            {
+                // Manual "Check for Updates" (app menu) — focus-independent
+                // like the handlers above so it works regardless of focus.
+                let weak_zedis_update = zedis_view.downgrade();
+                cx.on_action(move |e: &UpdateAction, cx: &mut App| {
+                    let Some(view) = weak_zedis_update.upgrade() else {
+                        return;
+                    };
+                    match e {
+                        UpdateAction::Check => {
+                            view.update(cx, |zedis, cx| zedis.check_for_updates(true, false, cx));
+                        }
+                        UpdateAction::OpenPrompt => view.update(cx, |zedis, cx| zedis.open_update_prompt(cx)),
+                        UpdateAction::Install => view.update(cx, |zedis, cx| zedis.install_available_update(cx)),
+                        UpdateAction::Skip => view.update(cx, |zedis, cx| zedis.skip_available_update(cx)),
                     }
                 });
-                // Desktop "What's new" after an update: always silently record the
-                // current version, and queue a non-modal toast only when a prior
-                // launch recorded an older version and servers are configured.
+                // Silent startup check: at most one per `UPDATE_CHECK_INTERVAL`,
+                // skippable per-version, only if enabled. The update chip lives
+                // in the always-visible title bar, so this can run on any route.
+                let auto_due = {
+                    let store = cx.global::<ZedisGlobalStore>().read(cx);
+                    store.auto_update_check() && store.update_check_due()
+                };
+                if auto_due {
+                    zedis_view.update(cx, |zedis, cx| zedis.check_for_updates(false, false, cx));
+                }
+            }
+            // Config files damaged at startup (`zedis.toml` /
+            // `redis-servers.toml`) were quarantined before the window
+            // existed; surface the outcome now that there is one.
+            zedis_view.update(cx, |zedis, _| {
+                zedis.pending_config_recoveries = take_config_recoveries();
                 #[cfg(not(target_family = "wasm"))]
                 {
-                    let last_seen = cx
-                        .global::<ZedisGlobalStore>()
-                        .read(cx)
-                        .last_seen_version()
-                        .map(str::to_string);
-                    let has_servers = get_servers().is_ok_and(|servers| !servers.is_empty());
-                    if let Some(version) = evaluate_whats_new_on_launch(last_seen.as_deref(), VERSION, has_servers) {
-                        zedis_view.update(cx, |zedis, _| zedis.desktop.pending_whats_new = Some(version));
-                    }
-                    if last_seen.as_deref() != Some(VERSION) {
-                        update_app_state_and_save_quiet(cx, "record_last_seen_version", |state, _| {
-                            state.set_last_seen_version(VERSION.to_string())
-                        });
-                    }
+                    zedis.desktop.pending_crash = take_pending_crash();
                 }
-                cx.new(|cx| apply_font_fallbacks(Root::new(zedis_view, window, cx)))
-            },
-        )?;
-
-        Ok::<_, anyhow::Error>(())
-    })
-    .detach();
+            });
+            // Desktop "What's new" after an update: always silently record the
+            // current version, and queue a non-modal toast only when a prior
+            // launch recorded an older version and servers are configured.
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let last_seen = cx
+                    .global::<ZedisGlobalStore>()
+                    .read(cx)
+                    .last_seen_version()
+                    .map(str::to_string);
+                let has_servers = get_servers().is_ok_and(|servers| !servers.is_empty());
+                if let Some(version) = evaluate_whats_new_on_launch(last_seen.as_deref(), VERSION, has_servers) {
+                    zedis_view.update(cx, |zedis, _| zedis.desktop.pending_whats_new = Some(version));
+                }
+                if last_seen.as_deref() != Some(VERSION) {
+                    update_app_state_and_save_quiet(cx, "record_last_seen_version", |state, _| {
+                        state.set_last_seen_version(VERSION.to_string())
+                    });
+                }
+            }
+            cx.new(|cx| apply_font_fallbacks(Root::new(zedis_view, window, cx)))
+        },
+    )
+    .detach_and_log_err(cx);
 }
 
 /// Show the logs folder in the system's file manager.

@@ -926,10 +926,11 @@ fn open_migration_window(mode: MigrationWindowMode, title: SharedString, cx: &mu
         focus: true,
         ..Default::default()
     });
-    let _ = cx.open_window(options, move |window, cx| {
+    cx.open_window(options, move |window, cx| {
         let view = cx.new(|cx| ZedisMigrationWindow::new(mode.clone(), window, cx));
         cx.new(|cx| Root::new(view, window, cx))
-    });
+    })
+    .detach_and_log_err(cx);
 }
 
 /// Opens an export window for the given selection. Each call creates a fresh window
@@ -1016,6 +1017,14 @@ mod tests {
         }
     }
 
+    struct CleanupCheckpoint(String);
+
+    impl Drop for CleanupCheckpoint {
+        fn drop(&mut self) {
+            delete_migration_checkpoint(&self.0);
+        }
+    }
+
     fn own_servers() -> Restore {
         let restore = Restore(get_servers().unwrap_or_default());
         let server = |id: &str| RedisServer {
@@ -1094,11 +1103,17 @@ mod tests {
             assert_eq!(radios(window, "migration-copy-conflict"), 0);
             assert_eq!(radios(window, "migration-conflict-mode"), 0);
             assert_eq!(
-                window.within("migration-destination").find(0usize).checked(),
+                window
+                    .within("migration-destination")
+                    .find(i18n_migration(cx, "destination_file"))
+                    .checked(),
                 Some(true)
             );
             assert_eq!(
-                window.within("migration-export-format").find(0usize).checked(),
+                window
+                    .within("migration-export-format")
+                    .find(i18n_migration(cx, "format_binary"))
+                    .checked(),
                 Some(true)
             );
             for absent in [
@@ -1116,7 +1131,7 @@ mod tests {
                 label(window, "migration-start").as_deref(),
                 Some(i18n_migration(cx, "save_and_export").as_ref())
             );
-            window.within("migration-export-format").click(2usize, cx);
+            window.within("migration-export-format").click("CSV", cx);
         });
         assert_eq!(view.read_with(cx, |view, _| view.export_format.index()), 2);
 
@@ -1128,7 +1143,9 @@ mod tests {
         type_into(cx, handle, &prefix, "order");
         frame(cx, handle, |window, cx| {
             assert_eq!(window.find("migration-start").disabled(), None, "one key passes");
-            window.within("migration-destination").click(1usize, cx);
+            window
+                .within("migration-destination")
+                .click(i18n_migration(cx, "destination_server"), cx);
         });
 
         view.read_with(cx, |view, cx| {
@@ -1140,7 +1157,10 @@ mod tests {
             assert_eq!(radios(window, "migration-export-format"), 0, "a copy has no format");
             assert_eq!(radios(window, "migration-copy-conflict"), 3);
             assert_eq!(
-                window.within("migration-copy-conflict").find(0usize).checked(),
+                window
+                    .within("migration-copy-conflict")
+                    .find(i18n_migration(cx, "conflict_skip"))
+                    .checked(),
                 Some(true)
             );
             assert!(window.try_find("migration-target-migtest-a").is_some());
@@ -1162,7 +1182,9 @@ mod tests {
         frame(cx, handle, |window, cx| {
             assert_eq!(window.find("migration-preview").disabled(), None, "another database");
             assert_eq!(window.find("migration-start").disabled(), None, "another database");
-            window.within("migration-copy-conflict").click(2usize, cx);
+            window
+                .within("migration-copy-conflict")
+                .click(i18n_migration(cx, "conflict_abort"), cx);
         });
         assert_eq!(view.read_with(cx, |view, _| view.conflict_mode.index()), 2);
 
@@ -1184,11 +1206,13 @@ mod tests {
             cx.notify();
         });
         frame(cx, handle, |window, cx| {
-            window.within("migration-destination").click(0usize, cx)
+            window
+                .within("migration-destination")
+                .click(i18n_migration(cx, "destination_file"), cx)
         });
         frame(cx, handle, |window, _| {
             assert_eq!(
-                window.within("migration-export-format").find(2usize).checked(),
+                window.within("migration-export-format").find("CSV").checked(),
                 Some(true)
             );
             assert_eq!(radios(window, "migration-copy-conflict"), 0);
@@ -1209,13 +1233,19 @@ mod tests {
             conflict: ConflictMode::from_index(1),
         };
         let (handle, view) = open(cx, export_mode(Some(preset)));
-        frame(cx, handle, |window, _| {
+        frame(cx, handle, |window, cx| {
             assert_eq!(
-                window.within("migration-destination").find(1usize).checked(),
+                window
+                    .within("migration-destination")
+                    .find(i18n_migration(cx, "destination_server"))
+                    .checked(),
                 Some(true)
             );
             assert_eq!(
-                window.within("migration-copy-conflict").find(1usize).checked(),
+                window
+                    .within("migration-copy-conflict")
+                    .find(i18n_migration(cx, "conflict_overwrite"))
+                    .checked(),
                 Some(true)
             );
             assert_eq!(radios(window, "migration-export-format"), 0);
@@ -1244,7 +1274,10 @@ mod tests {
                 assert!(window.try_find(absent).is_none(), "{absent}");
             }
             assert_eq!(
-                window.within("migration-conflict-mode").find(0usize).checked(),
+                window
+                    .within("migration-conflict-mode")
+                    .find(i18n_migration(cx, "conflict_skip"))
+                    .checked(),
                 Some(true)
             );
             assert_eq!(window.find("migration-pick").disabled(), None);
@@ -1254,7 +1287,9 @@ mod tests {
             );
             assert_eq!(window.find("migration-preview").disabled(), Some(true));
             assert_eq!(window.find("migration-start").disabled(), Some(true));
-            window.within("migration-conflict-mode").click(1usize, cx);
+            window
+                .within("migration-conflict-mode")
+                .click(i18n_migration(cx, "conflict_overwrite"), cx);
         });
         assert_eq!(view.read_with(cx, |view, _| view.conflict_mode.index()), 1);
 
@@ -1290,7 +1325,7 @@ mod tests {
             assert_eq!(radios(window, "migration-throttle"), 4);
             assert!(window.try_find("migration-pause").is_none());
             assert!(window.try_find("migration-verify").is_some());
-            window.within("migration-throttle").click(2usize, cx);
+            window.within("migration-throttle").click("200 keys/s", cx);
         });
         assert_eq!(view.read_with(cx, |view, _| view.throttle), MigrationThrottle::Rate200);
 
@@ -1368,6 +1403,7 @@ mod tests {
             },
         };
         save_migration_checkpoint(&cp);
+        let _cleanup_cp = CleanupCheckpoint(cp.id.clone());
         let (handle, view) = open(cx, export_mode(None));
         // Don't park after this: resume also starts the job, and a missing
         // server would sit on the connect timeout. The form is written
@@ -1388,7 +1424,10 @@ mod tests {
             assert_eq!(throttle, MigrationThrottle::Rate50);
             assert_eq!(mode, KeySourceMode::ScanPatterns);
             assert_eq!(types, vec![SharedString::from("string")]);
-            assert_eq!(window.within("migration-throttle").find(3usize).checked(), Some(true));
+            assert_eq!(
+                window.within("migration-throttle").find("50 keys/s").checked(),
+                Some(true)
+            );
         })
         .expect("resume form");
     }
@@ -1446,6 +1485,7 @@ mod tests {
             },
         };
         save_migration_checkpoint(&cp);
+        let _cleanup_cp = CleanupCheckpoint(cp.id.clone());
 
         let preset = CopyPreset {
             target_id: "migtest-b".into(),
@@ -1457,7 +1497,9 @@ mod tests {
         frame(cx, handle, |window, cx| {
             assert_eq!(radios(window, "migration-source-mode"), 2);
             assert!(window.try_find("migration-discard-job-mig-ui-test-cp").is_some());
-            window.within("migration-source-mode").click(1usize, cx);
+            window
+                .within("migration-source-mode")
+                .click(i18n_migration(cx, "source_mode_patterns"), cx);
         });
         assert_eq!(
             view.read_with(cx, |view, _| view.source_mode),

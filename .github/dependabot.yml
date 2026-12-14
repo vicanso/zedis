@@ -9,13 +9,16 @@ updates:
       day: monday
     open-pull-requests-limit: 5
     groups:
-      # GPUI is published as the gpui-pre-* snapshot family that gpui-kit
-      # pins; every name the workspace uses from it (gpui-pre, -platform,
-      # -macros, and -web for zedis-web) has to move together or two GPUIs
-      # end up in the tree (see the intro of CLAUDE.md). One PR for the set.
+      # GPUI is published as the official `gpui` / `gpui_*` / `gpui-macros`
+      # family that gpui-kit pins (with `gpui-pre*` as transitive/macro
+      # companions); every name the workspace uses from it has to move together
+      # or two GPUIs end up in the tree (see the intro of CLAUDE.md). One PR for the set.
       gpui:
         patterns:
           - "gpui-kit"
+          - "gpui"
+          - "gpui_*"
+          - "gpui-macros"
           - "gpui-pre*"
       # Everything else that is not a breaking change, batched.
       minor-and-patch:
@@ -24,6 +27,9 @@ updates:
           - patch
         exclude-patterns:
           - "gpui-kit"
+          - "gpui"
+          - "gpui_*"
+          - "gpui-macros"
           - "gpui-pre*"
     ignore:
       # Pinned to gpui-component's transitive versions so the shared types

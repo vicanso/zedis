@@ -870,10 +870,11 @@ fn open_compare_window(server_id: SharedString, server_name: SharedString, db: u
         focus: true,
         ..Default::default()
     });
-    let _ = cx.open_window(options, move |window, cx| {
+    cx.open_window(options, move |window, cx| {
         let view = cx.new(|cx| ZedisCompareWindow::new(server_id.clone(), server_name.clone(), db, window, cx));
         cx.new(|cx| Root::new(view, window, cx))
-    });
+    })
+    .detach_and_log_err(cx);
 }
 
 /// Opens the compare view pre-populated with a specific source, target, and
@@ -900,14 +901,15 @@ pub fn open_compare_for_key(
         focus: true,
         ..Default::default()
     });
-    let _ = cx.open_window(options, move |window, cx| {
+    cx.open_window(options, move |window, cx| {
         let view = cx.new(|cx| {
             let mut compare = ZedisCompareWindow::new(source_id.clone(), source_name.clone(), source_db, window, cx);
             compare.preset_and_run(target_id.clone(), target_db, key_prefix.clone(), window, cx);
             compare
         });
         cx.new(|cx| Root::new(view, window, cx))
-    });
+    })
+    .detach_and_log_err(cx);
 }
 
 /// The keys of `report` a copy to the target would fix: the ones only the

@@ -674,7 +674,11 @@ mod tests {
                 );
             }
             let all_element = window.find(SIDEBAR_TOOL_ALL_ID);
-            assert!(all_element.description().is_some(), "All tools needs rail tooltip");
+            assert_eq!(
+                all_element.label(),
+                Some(i18n_sidebar(cx, "all_tools").as_ref()),
+                "All tools needs rail tooltip"
+            );
             let all_bounds = all_element.bounds();
             assert!(all_bounds.left() - container.left() >= px(3.));
             assert!(container.right() - all_bounds.right() >= px(3.));

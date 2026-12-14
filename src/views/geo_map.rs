@@ -36,8 +36,8 @@ use crate::{
 };
 use gpui::{
     BorderStyle, Bounds, Context, Entity, EventEmitter, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Subscription, Task, Window,
-    bounds, canvas, div, fill, point, prelude::*, px, quad, size, transparent_black, uniform_list,
+    MouseUpEvent, Pixels, Point, ScrollEvent, ScrollHandle, SharedString, Subscription, Task, Window, bounds, canvas,
+    div, fill, point, prelude::*, px, quad, size, transparent_black, uniform_list,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -337,10 +337,7 @@ impl ZedisGeoMap {
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
-        let dy = match event.delta {
-            ScrollDelta::Pixels(p) => p.y.as_f32(),
-            ScrollDelta::Lines(l) => l.y * 20.0,
-        };
+        let dy = event.delta.pixel_delta(px(20.0)).y.as_f32();
         if dy == 0.0 {
             return;
         }

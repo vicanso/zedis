@@ -21,6 +21,7 @@ use gpui::{
 };
 use gpui_kit::component::{ActiveTheme, Root, StyledExt, h_flex, label::Label, v_flex};
 use std::{any::TypeId, collections::HashMap, rc::Rc};
+use tracing::error;
 
 /// The `DisplayId` of the monitor the main (active) window is currently on, or
 /// `None` if there's no active window. Pass it to `Bounds::centered` so a
@@ -70,10 +71,16 @@ fn own_title_strip(options: WindowOptions) -> (WindowOptions, bool) {
 /// from, not a string.
 type WindowTitle = Rc<dyn Fn(&App) -> SharedString>;
 
+#[derive(Clone, Copy)]
+enum WindowSlot {
+    Opening,
+    Open(AnyWindowHandle),
+}
+
 /// Global registry that tracks open secondary windows by their content type.
 /// Allows [`open_secondary_window`] to reuse an existing window instead of
 /// opening a duplicate.
-struct SecondaryWindowRegistry(HashMap<TypeId, AnyWindowHandle>);
+struct SecondaryWindowRegistry(HashMap<TypeId, WindowSlot>);
 
 impl Global for SecondaryWindowRegistry {}
 
@@ -194,14 +201,18 @@ pub fn open_secondary_window<V, F>(
 {
     let type_id = TypeId::of::<V>();
 
-    // Check whether a window for this type already exists and is still open.
-    if let Some(handle) = SecondaryWindowRegistry::get(cx).0.get(&type_id).copied() {
-        let still_open = handle.update(cx, |_, window, _| window.activate_window()).is_ok();
-        if still_open {
-            return;
+    // Check whether a window for this type already exists (or is opening) and is still open.
+    match SecondaryWindowRegistry::get(cx).0.get(&type_id).copied() {
+        Some(WindowSlot::Opening) => return,
+        Some(WindowSlot::Open(handle)) => {
+            let still_open = handle.update(cx, |_, window, _| window.activate_window()).is_ok();
+            if still_open {
+                return;
+            }
+            // Window was closed — fall through to create a new one.
+            SecondaryWindowRegistry::get(cx).0.remove(&type_id);
         }
-        // Window was closed — fall through to create a new one.
-        SecondaryWindowRegistry::get(cx).0.remove(&type_id);
+        None => {}
     }
 
     // Stamp Wayland app_id + default title/icon so secondary windows (About,
@@ -214,13 +225,30 @@ pub fn open_secondary_window<V, F>(
     let options = with_app_identity(options);
     let (options, draws_title_strip) = own_title_strip(options);
 
-    if let Ok(handle) = cx.open_window(options, move |window, cx| {
+    SecondaryWindowRegistry::get(cx).0.insert(type_id, WindowSlot::Opening);
+    let opened = cx.open_window(options, move |window, cx| {
         let content = build(window, cx);
         let wrapper = cx.new(|cx| SecondaryWindow::new(content, title, draws_title_strip, window, cx));
         cx.new(|cx| Root::new(wrapper, window, cx))
-    }) {
-        SecondaryWindowRegistry::get(cx).0.insert(type_id, handle.into());
-    }
+    });
+    cx.spawn(async move |cx| {
+        let result = opened.await;
+        cx.update(|cx| {
+            let registry = &mut SecondaryWindowRegistry::get(cx).0;
+            match result {
+                Ok(handle) => {
+                    registry.insert(type_id, WindowSlot::Open(handle.into()));
+                }
+                Err(err) => {
+                    if matches!(registry.get(&type_id), Some(WindowSlot::Opening)) {
+                        registry.remove(&type_id);
+                    }
+                    error!(error = %err, "failed to open secondary window");
+                }
+            }
+        });
+    })
+    .detach();
 }
 
 #[cfg(test)]

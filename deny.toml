@@ -61,8 +61,8 @@ wildcards = "allow"
 highlight = "all"
 
 [sources]
-# Everything comes from crates.io — the gpui family through the published
-# gpui-pre snapshots. A git dependency has to be a deliberate decision.
+# Everything comes from crates.io — the official gpui crates and gpui-kit.
+# A git dependency has to be a deliberate decision.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
