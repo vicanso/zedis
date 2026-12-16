@@ -267,11 +267,7 @@ impl ZedisLuaScriptLibrary {
             .py_2()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(
-                div()
-                    .w(px(280.))
-                    .child(Input::new(&self.filter).appearance(true).small()),
-            )
+            .child(div().w(px(280.)).child(Input::new(&self.filter).appearance(true)))
             .into_any_element()
     }
 

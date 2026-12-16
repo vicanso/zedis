@@ -663,31 +663,25 @@ impl Render for ZedisCompareWindow {
                             .gap_2()
                             .items_center()
                             .child(Label::new(i18n_copy(cx, "target_db")).text_sm())
-                            .child(
-                                Input::new(&self.target_db_input)
-                                    .small()
-                                    .w(px(80.))
-                                    .disabled(is_running),
-                            ),
+                            .child(Input::new(&self.target_db_input).w(px(80.)).disabled(is_running)),
                     )
                     .child(
                         h_flex()
                             .gap_2()
                             .items_center()
                             .child(Label::new(i18n_compare(cx, "prefix_label")).text_sm())
-                            .child(Input::new(&self.prefix_input).small().w(px(260.)).disabled(is_running)),
+                            .child(Input::new(&self.prefix_input).w(px(260.)).disabled(is_running)),
                     )
                     .child(
                         h_flex()
                             .gap_2()
                             .items_center()
                             .child(Label::new(i18n_compare(cx, "limit_label")).text_sm())
-                            .child(Input::new(&self.limit_input).small().w(px(100.)).disabled(is_running)),
+                            .child(Input::new(&self.limit_input).w(px(100.)).disabled(is_running)),
                     )
                     .child(
                         Button::new("compare-run")
                             .when_else(is_run_primary, |b| b.primary(), |b| b.outline())
-                            .small()
                             .disabled(!can_run)
                             .label(i18n_compare(cx, "run"))
                             .on_click(cx.listener(|this, _, _window, cx| this.run(cx))),
@@ -723,7 +717,6 @@ impl Render for ZedisCompareWindow {
             .child(
                 ButtonGroup::new("compare-tabs")
                     .compact()
-                    .small()
                     .outline()
                     .children(ResultTab::ALL.into_iter().map(|tab| {
                         let count = counts.map(|counts| counts[tab.index()]);
@@ -742,7 +735,7 @@ impl Render for ZedisCompareWindow {
                         }
                     })),
             )
-            .child(Input::new(&self.keyword_input).small().w(px(220.)));
+            .child(Input::new(&self.keyword_input).w(px(220.)));
 
         let table = self.tables[self.tab.index()].clone();
         let list = v_flex()
@@ -929,8 +922,10 @@ fn keys_to_copy(report: &CompareReport) -> impl Iterator<Item = &str> + '_ {
 mod tests {
     use super::*;
     use crate::connection::{DifferingKey, RedisServer, set_servers_cache};
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
     use crate::test_support::{hold_the_server_list, init_ui};
     use gpui::{AnyWindowHandle, TestAppContext};
+    use gpui_kit::component::Theme;
     use gpui_kit::test::TestWindowExt;
 
     #[test]
@@ -962,6 +957,7 @@ mod tests {
     #[gpui::test]
     fn a_finished_report_offers_copy_to_target_for_missing_and_differing_keys(cx: &mut TestAppContext) {
         init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
         let _list = hold_the_server_list();
         let prev = get_servers().unwrap_or_default();
         let server = |id: &str| RedisServer {
@@ -1002,6 +998,29 @@ mod tests {
 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
+            let (db_id, prefix_id, limit_id, kw_id) = {
+                let state = view.read(cx);
+                (
+                    ("input", state.target_db_input.entity_id()),
+                    ("input", state.prefix_input.entity_id()),
+                    ("input", state.limit_input.entity_id()),
+                    ("input", state.keyword_input.entity_id()),
+                )
+            };
+            let run_bounds = window.find("compare-run").bounds();
+            assert_eq!(run_bounds.size.height, px(28.));
+            for id in [db_id, prefix_id, limit_id] {
+                let b = window.find(id).bounds();
+                assert_eq!(b.size.height, px(28.));
+                assert!((b.center().y - run_bounds.center().y).abs() < px(1.0));
+            }
+            let kw_bounds = window.find(kw_id).bounds();
+            assert_eq!(kw_bounds.size.height, px(28.));
+            for ix in 0..3usize {
+                let tab_bounds = window.find(("compare-tab", ix)).bounds();
+                assert_eq!(tab_bounds.size.height, px(28.));
+                assert!((tab_bounds.center().y - kw_bounds.center().y).abs() < px(1.0));
+            }
             assert_eq!(window.find("compare-copy-to-target").disabled(), None);
             assert_eq!(
                 window.find("compare-copy-to-target").label(),

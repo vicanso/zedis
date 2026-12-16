@@ -32,7 +32,9 @@ use crate::{
         TimeZonePref, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, apply_editor_font_size, apply_fonts, date_format_sample,
         set_datetime_prefs,
     },
-    states::{JsonView, ZedisGlobalStore, i18n_editor, i18n_settings, save_ui_locale, update_app_state_and_save},
+    states::{
+        JsonView, RowDensity, ZedisGlobalStore, i18n_editor, i18n_settings, save_ui_locale, update_app_state_and_save,
+    },
 };
 #[cfg(not(target_family = "wasm"))]
 use gpui::PathPromptOptions;
@@ -342,6 +344,7 @@ pub struct ZedisSettingEditor {
     update_prerelease: bool,
     font_size_state: Entity<InputState>,
     editor_font_size_state: Entity<InputState>,
+    row_density_select: Entity<ZedisSelect>,
     locale_select: Entity<ZedisSelect>,
     time_zone_select: Entity<ZedisSelect>,
     date_format_select: Entity<ZedisSelect>,
@@ -401,6 +404,7 @@ impl ZedisSettingEditor {
         let AppearanceFields {
             font_size_state,
             editor_font_size_state,
+            row_density_select,
             locale_select,
             ui_font_select,
             mono_font_select,
@@ -483,6 +487,7 @@ impl ZedisSettingEditor {
             update_prerelease,
             font_size_state,
             editor_font_size_state,
+            row_density_select,
             locale_select,
             time_zone_select,
             date_format_select,
@@ -629,6 +634,11 @@ impl Render for ZedisSettingEditor {
                 cx,
                 "editor_font_size",
                 NumberInput::new(&self.editor_font_size_state),
+            ))
+            .child(Self::render_setting_row(
+                cx,
+                "row_density",
+                self.row_density_select.clone(),
             ))
             .child(Self::render_setting_row(cx, "ui_font", self.ui_font_select.clone()))
             .child(Self::render_setting_row(cx, "mono_font", self.mono_font_select.clone()))
@@ -1071,11 +1081,13 @@ pub fn open_settings_window(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::states::ZedisAppState;
+    use crate::states::{GlobalEvent, ZedisAppState};
     use crate::test_support::init_ui;
-    use gpui::TestAppContext;
-    use gpui_kit::component::{Root, Theme};
-    use gpui_kit::test::TestWindowExt;
+    use gpui::{ElementId, TestAppContext};
+    use gpui_kit::component::{Root, Theme, ThemeMode};
+    use gpui_kit::test::{TestQueryExt, TestWindowExt};
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     /// The desktop saves any proxy its own HTTP can use, and clearing the
     /// field; what it cannot act on is refused rather than kept.
@@ -1397,5 +1409,60 @@ mod tests {
         assert_eq!(clamp_editor_font_size_px("15.6", 13.0), 16.0);
         assert_eq!(clamp_editor_font_size_px("", 13.0), 13.0);
         assert_eq!(clamp_editor_font_size_px("abc", 13.0), 13.0);
+    }
+
+    #[gpui::test]
+    fn row_density_selector_updates_store_and_emits_event(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, view) = open_settings(cx);
+        let events: Rc<RefCell<Vec<RowDensity>>> = Rc::default();
+        let recorder = events.clone();
+        let _sub = cx.update(|cx| {
+            let store = cx.global::<ZedisGlobalStore>().state();
+            cx.subscribe(&store, move |_, event: &GlobalEvent, _| {
+                if let GlobalEvent::RowDensityChanged(density) = event {
+                    recorder.borrow_mut().push(*density);
+                }
+            })
+        });
+
+        assert_eq!(stored(cx, |s| s.row_density()), RowDensity::Comfortable);
+        let compact = RowDensity::ALL
+            .iter()
+            .position(|d| *d == RowDensity::Compact)
+            .expect("Compact option");
+        cx.update(|cx| {
+            view.read(cx)
+                .row_density_select
+                .clone()
+                .update(cx, |_, cx| cx.emit(ZedisSelectEvent::Change(compact)));
+        });
+        cx.run_until_parked();
+        assert_eq!(stored(cx, |s| s.row_density()), RowDensity::Compact);
+        assert_eq!(events.borrow().as_slice(), &[RowDensity::Compact]);
+
+        let persisted = ZedisAppState::try_new().expect("reload zedis.toml");
+        assert_eq!(persisted.row_density(), RowDensity::Compact);
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            cx.update(|cx| Theme::change(mode, None, cx));
+            cx.update_window(handle, |_, window, cx| {
+                window.set_rem_size(px(18.));
+                window.render_frame(cx);
+                let target_id = ElementId::from("setting-row-row_density");
+                let row_parts: Vec<_> = window
+                    .elements()
+                    .into_iter()
+                    .filter(|element| element.path().contains(&target_id))
+                    .collect();
+                assert!(!row_parts.is_empty());
+                for part in row_parts {
+                    assert!(part.visible());
+                    assert!(part.bounds().right() <= px(700.));
+                }
+                window.set_rem_size(px(14.));
+            })
+            .expect("settings window open");
+        }
     }
 }

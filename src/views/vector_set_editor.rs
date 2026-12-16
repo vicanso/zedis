@@ -457,17 +457,11 @@ impl ZedisVectorSetEditor {
             .w_full()
             .gap_2()
             .items_center()
-            // `.small()` matches the button beside it — the sizing pair
-            // every other search bar uses (value-search, the probe row).
-            .child(
-                div()
-                    .flex_1()
-                    .child(Input::new(&self.query_input).appearance(true).small()),
-            )
+            // Default `Medium` size matches the button beside it.
+            .child(div().flex_1().child(Input::new(&self.query_input).appearance(true)))
             .child(
                 Button::new("vector-set-search")
                     .label(i18n_vector_set(cx, "search"))
-                    .small()
                     .outline()
                     // `.loading()` renders its spinner in place of the icon, so a
                     // label-only button would just grey out (see CLAUDE.md).
@@ -485,15 +479,11 @@ impl ZedisVectorSetEditor {
             .w_full()
             .gap_2()
             .items_center()
-            .child(
-                div()
-                    .flex_1()
-                    .child(Input::new(&self.filter_input).appearance(true).small()),
-            )
+            .child(div().flex_1().child(Input::new(&self.filter_input).appearance(true)))
             .child(
                 div()
                     .w(px(104.))
-                    .child(Input::new(&self.filter_ef_input).appearance(true).small()),
+                    .child(Input::new(&self.filter_ef_input).appearance(true)),
             );
         v_flex().w_full().gap_1().child(element_row).child(filter_row).child(
             Label::new(i18n_vector_set(cx, "filter_hint"))

@@ -66,7 +66,8 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
         h_flex()
             .flex_none()
             .w_full()
-            .p_3()
+            .px_3()
+            .py_1p5()
             // Left side: Add button and search input. It wraps:
             // beside an open entry panel the table is a third of its
             // usual width, and a second line of controls is better
@@ -80,7 +81,6 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                         this.child(
                             Button::new("add-value-btn")
                                 .outline()
-                                .small()
                                 .icon(IconName::FilePlusCorner)
                                 .label(i18n_common(cx, "add"))
                                 .tooltip(i18n_kv_table(cx, "add_value_tooltip"))
@@ -93,12 +93,10 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                         // Its own box, so that the line wraps around
                         // it rather than squeezing it.
                         this.child(
-                            div().flex_none().w(rems(KEYWORD_INPUT_WIDTH_REMS)).child(
-                                Input::new(&self.keyword_state)
-                                    .small()
-                                    .suffix(search_btn)
-                                    .cleanable(true),
-                            ),
+                            div()
+                                .flex_none()
+                                .w(rems(KEYWORD_INPUT_WIDTH_REMS))
+                                .child(Input::new(&self.keyword_state).suffix(search_btn).cleanable(true)),
                         )
                     })
                     // List and Stream have no server-side scan, so
@@ -126,7 +124,6 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                             this.child(
                                 Button::new("kv-table-export-btn")
                                     .ghost()
-                                    .small()
                                     .icon(IconName::Download)
                                     .tooltip(i18n_common(cx, "export_csv"))
                                     .on_click(cx.listener(|this, _, _window, cx| {
@@ -143,7 +140,6 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                         this.child(
                             Button::new("kv-table-score-filter")
                                 .outline()
-                                .small()
                                 .selected(active)
                                 .icon(IconName::Equal)
                                 .tooltip(i18n_zset_editor(cx, "score_filter"))
@@ -166,7 +162,6 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                                 .child(
                                     Button::new("kv-table-score-filter-clear")
                                         .ghost()
-                                        .small()
                                         .icon(IconName::X)
                                         .tooltip(i18n_zset_editor(cx, "score_filter_clear"))
                                         .on_click(cx.listener(|this, _, _window, cx| {
@@ -183,7 +178,6 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                         this.child(
                             Button::new("kv-table-key-ops")
                                 .ghost()
-                                .small()
                                 .icon(IconName::Zap)
                                 .tooltip(i18n_key_ops(cx, "menu_tooltip"))
                                 .dropdown_menu(move |menu, _window, _cx| {
@@ -196,6 +190,26 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                                     }
                                     menu
                                 }),
+                        )
+                    })
+                    .when(self.can_batch_select(), |this| {
+                        let active = self.multi_select_mode || selected_count > 0;
+                        this.child(
+                            Button::new("kv-table-multi-select-toggle")
+                                .ghost()
+                                .selected(active)
+                                .toggled(active)
+                                .icon(IconName::SquareCheck)
+                                .tooltip(i18n_key_tree(cx, "toggle_multi_select_mode"))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.multi_select_mode = !this.multi_select_mode;
+                                    if !this.multi_select_mode {
+                                        this.table_state
+                                            .update(cx, |state, _| state.delegate_mut().clear_selection());
+                                    }
+                                    this.columns_dirty = true;
+                                    cx.notify();
+                                })),
                         )
                     })
                     // The selection chip only exists while something
@@ -218,7 +232,6 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                                 .child(
                                     Button::new("kv-table-remove-selected")
                                         .danger()
-                                        .small()
                                         .icon(IconName::FileXCorner)
                                         .tooltip(i18n_kv_table(cx, "remove_selected_tooltip"))
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -228,12 +241,14 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                                 .child(
                                     Button::new("kv-table-clear-selection")
                                         .ghost()
-                                        .small()
                                         .icon(IconName::X)
                                         .tooltip(i18n_kv_table(cx, "clear_selection_tooltip"))
                                         .on_click(cx.listener(|this, _, _window, cx| {
                                             this.table_state
                                                 .update(cx, |state, _| state.delegate_mut().clear_selection());
+                                            if !this.multi_select_mode {
+                                                this.columns_dirty = true;
+                                            }
                                             cx.notify();
                                         })),
                                 ),

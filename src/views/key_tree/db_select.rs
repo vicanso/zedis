@@ -12,15 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Compact database switcher in the key-tree header, shared DB row-building
-//! helpers for the status bar, and the "Other database…" dialog for servers
-//! where `CONFIG GET databases` is unavailable.
+//! Compact database switcher in the key-tree header, shared DB label helpers
+//! for the status bar, and the "Other database…" dialog for servers where
+//! `CONFIG GET databases` is unavailable.
 
 use crate::connection::{ServerDb, dbsize};
 use crate::helpers::{get_mono_font_family, group_thousands};
 use crate::states::{
     RedisKeySpaceStats, ServerEvent, ZedisGlobalStore, ZedisServerState, dialog_button_props, i18n_common,
-    i18n_key_tree, i18n_status_bar,
+    i18n_key_tree,
 };
 use gpui::{
     App, AppContext, Context, DismissEvent, Entity, MouseButton, Pixels, SharedString, Subscription, Task, Window, div,
@@ -47,20 +47,11 @@ const DB_LABEL_COL_REMS: f32 = 3.5;
 const DB_MENU_CHAR_REMS: f32 = 0.56;
 const DB_OTHER_MIN_REMS: f32 = 13.5;
 
-/// Selected value in the database dropdowns (`key_tree` header & `status_bar`).
+/// Selected value in the key-tree database dropdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::views) enum DbOptionValue {
     Db(usize),
     Other,
-}
-
-/// How the selected database trigger label is formatted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::views) enum DbLabelStyle {
-    /// Compact key-tree pill (`db0`, `db1`, …).
-    Short,
-    /// Status-bar label (`DB: 0`, localized via `status_bar.db_label`).
-    StatusBar,
 }
 
 /// A row rendered inside the database switcher `Select`.
@@ -127,22 +118,6 @@ pub(in crate::views) fn keyspace_counts_map(keyspace: &HashMap<String, RedisKeyS
     counts
 }
 
-/// Map `INFO keyspace` entries onto a dense per-db vector `0..databases`.
-pub(in crate::views) fn keyspace_key_counts(
-    keyspace: &HashMap<String, RedisKeySpaceStats>,
-    databases: usize,
-) -> Vec<u64> {
-    let mut counts = vec![0; databases];
-    for (name, stats) in keyspace {
-        if let Some(db) = parse_keyspace_db_index(name)
-            && let Some(slot) = counts.get_mut(db)
-        {
-            *slot = stats.keys;
-        }
-    }
-    counts
-}
-
 /// Whether the database switcher should appear for this connection.
 ///
 /// Hidden when disconnected (`databases == 0`), on single-DB servers whose
@@ -186,24 +161,13 @@ pub(in crate::views) fn selectable_db_indices(
     indices.into_iter().collect()
 }
 
-/// Format a database trigger/row label according to `style`.
-pub(in crate::views) fn format_db_label(style: DbLabelStyle, db: usize, cx: &App) -> SharedString {
-    match style {
-        DbLabelStyle::Short => format!("db{db}").into(),
-        DbLabelStyle::StatusBar => {
-            let prefix = i18n_status_bar(cx, "db_label");
-            if prefix.ends_with('：') {
-                format!("{prefix}{db}").into()
-            } else {
-                format!("{prefix} {db}").into()
-            }
-        }
-    }
+/// Format a compact key-tree database trigger/row label (`db0`, `db1`, …).
+pub(in crate::views) fn format_db_label(db: usize) -> SharedString {
+    format!("db{db}").into()
 }
 
-/// Build the `SelectItem` list shared by the key-tree header and status bar.
+/// Build the `SelectItem` list for the key-tree database switcher.
 pub(in crate::views) fn build_db_select_items(
-    style: DbLabelStyle,
     databases: usize,
     databases_known: bool,
     current_db: usize,
@@ -215,7 +179,7 @@ pub(in crate::views) fn build_db_select_items(
     let mut items: Vec<DbSelectItem> = selectable_db_indices(databases, databases_known, current_db, keyspace)
         .into_iter()
         .map(|db| DbSelectItem {
-            label: format_db_label(style, db, cx),
+            label: format_db_label(db),
             value: DbOptionValue::Db(db),
             keys: Some(counts.get(&db).copied().unwrap_or(0)),
         })
@@ -378,7 +342,7 @@ impl Render for SwitchDbForm {
             .gap_2()
             .w_full()
             .child(Label::new(i18n_key_tree(cx, "switch_db_label")).text_sm())
-            .child(Input::new(&self.db_input).small().disabled(self.submitting));
+            .child(Input::new(&self.db_input).disabled(self.submitting));
 
         if self.submitting {
             content = content.child(h_flex().gap_2().items_center().child(Spinner::new().small()));
@@ -591,7 +555,7 @@ impl KeyTreeDbSelect {
         if !should_show_db_switcher(databases, databases_known, is_cluster) {
             return;
         }
-        let items = build_db_select_items(DbLabelStyle::Short, databases, databases_known, db, keyspace, true, cx);
+        let items = build_db_select_items(databases, databases_known, db, keyspace, true, cx);
         self.select_state.update(cx, |state, cx| {
             state.set_items(items, window, cx);
             commit_selected_db(state, db, window, cx);
@@ -632,7 +596,6 @@ impl Render for KeyTreeDbSelect {
             })
             .child(
                 Select::new(&self.select_state)
-                    .small()
                     .px_1p5()
                     .accessibility_label(i18n_key_tree(cx, "db_select_tooltip"))
                     .menu_width(db_menu_width(window, max_keys, has_other)),
@@ -681,6 +644,12 @@ mod tests {
     #[gpui::test]
     fn header_db_select_renders_for_multi_db_and_hides_for_single_db_cluster(cx: &mut TestAppContext) {
         let (handle, tree) = open_tree_with_db(cx);
+        cx.update(|cx| {
+            gpui_kit::component::Theme::update(cx, |theme| {
+                theme.font_size = px(crate::helpers::DEFAULT_UI_FONT_SIZE);
+            });
+        });
+        cx.run_until_parked();
 
         // Standalone 16-DB server: header DB select renders left of keyword filter.
         cx.update_window(handle, |_, window, cx| {
@@ -707,6 +676,11 @@ mod tests {
             });
             window.render_frame(cx);
             let db_snap = window.find(KEY_TREE_DB_SELECT_ID);
+            assert!(
+                (db_snap.bounds().size.height.as_f32() - 28.0).abs() < 1.0,
+                "db select should render at Medium (28px at 14px rem), got {:?}",
+                db_snap.bounds().size
+            );
             assert!(
                 db_snap.bounds().origin.x < px(100.),
                 "db select should sit at the leading edge of the header bar: {:?}",
@@ -809,7 +783,7 @@ mod tests {
             });
             window.render_frame(cx);
             let _ = window.find(KEY_TREE_DB_SELECT_ID);
-            let items = build_db_select_items(DbLabelStyle::Short, 1, false, 0, None, true, cx);
+            let items = build_db_select_items(1, false, 0, None, true, cx);
             assert_eq!(items.len(), 2);
             assert_eq!(items[0].value, DbOptionValue::Db(0));
             assert_eq!(items[1].value, DbOptionValue::Other);
@@ -835,7 +809,7 @@ mod tests {
                     },
                 ),
             ]);
-            let items = build_db_select_items(DbLabelStyle::Short, 16, false, 0, Some(&ks), true, cx);
+            let items = build_db_select_items(16, false, 0, Some(&ks), true, cx);
             assert_eq!(items.len(), 3);
             assert_eq!(items[0].value, DbOptionValue::Db(0));
             assert_eq!(items[0].keys, Some(12));
@@ -908,8 +882,45 @@ mod tests {
                 },
             ),
         ]);
-        assert_eq!(keyspace_key_counts(&ks, 4), vec![10, 0, 0, 5]);
-        assert!(keyspace_key_counts(&ks, 0).is_empty());
+        assert_eq!(keyspace_counts_map(&ks), HashMap::from([(0, 10), (3, 5)]));
+        assert!(keyspace_counts_map(&HashMap::new()).is_empty());
         assert_eq!(selectable_db_indices(1, false, 4, Some(&ks)), vec![0, 3, 4]);
+    }
+
+    fn db_rows(count: usize) -> Vec<DbSelectItem> {
+        (0..count)
+            .map(|db| DbSelectItem {
+                label: format!("db{db}").into(),
+                value: DbOptionValue::Db(db),
+                keys: Some(0),
+            })
+            .collect()
+    }
+
+    /// The order the key-tree header builds its database select in: created
+    /// empty, told which database is open before the rows arrive, then given
+    /// them. Esc puts the list's cursor back on the committed choice, so an
+    /// empty one blanked the trigger.
+    #[gpui::test]
+    fn the_open_database_is_committed_once_the_rows_arrive(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::component::init);
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            let select = cx.new(|cx| SelectState::new(Vec::<DbSelectItem>::new(), Some(IndexPath::new(0)), window, cx));
+            select.update(cx, |state, cx| {
+                state.set_selected_index(Some(IndexPath::new(2)), window, cx);
+                state.set_items(db_rows(4), window, cx);
+                assert_eq!(state.selected_value(), None, "set_items commits nothing by itself");
+
+                commit_selected_db(state, 2, window, cx);
+                assert_eq!(state.selected_value(), Some(&DbOptionValue::Db(2)));
+                assert_eq!(state.selected_index(cx), Some(IndexPath::new(2)));
+
+                // New key counts rebuild the rows; the choice stands.
+                state.set_items(db_rows(4), window, cx);
+                commit_selected_db(state, 2, window, cx);
+                assert_eq!(state.selected_value(), Some(&DbOptionValue::Db(2)));
+            });
+        });
     }
 }

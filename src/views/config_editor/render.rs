@@ -132,7 +132,6 @@ impl Render for ZedisConfigEditor {
                     .child(
                         Button::new("config-back")
                             .ghost()
-                            .small()
                             .icon(IconName::ArrowLeft)
                             .tooltip(back_to_editor_tooltip(cx))
                             .on_click(|_, _w, cx| {
@@ -197,7 +196,6 @@ impl Render for ZedisConfigEditor {
                             .to_string();
                             this.child(
                                 Button::new("config-rewrite")
-                                    .small()
                                     .outline()
                                     .icon(Icon::new(IconName::Save))
                                     .label(i18n_config_editor(cx, "rewrite"))
@@ -208,7 +206,6 @@ impl Render for ZedisConfigEditor {
                     )
                     .child(
                         Button::new("config-reload")
-                            .small()
                             .ghost()
                             .icon(Icon::new(IconName::RotateCw))
                             .tooltip(i18n_common(cx, "reload"))
@@ -220,7 +217,6 @@ impl Render for ZedisConfigEditor {
                     )
                     .child(
                         Button::new("config-compare")
-                            .small()
                             .ghost()
                             .icon(Icon::new(IconName::GitCompareArrows))
                             .tooltip(i18n_config_editor(cx, "compare_tooltip"))
@@ -229,13 +225,12 @@ impl Render for ZedisConfigEditor {
                     .when(self.diff.is_some(), |this| {
                         this.child(
                             Button::new("config-exit-diff")
-                                .small()
                                 .ghost()
                                 .label(i18n_config_editor(cx, "exit_diff"))
                                 .on_click(cx.listener(|this, _, _, cx| this.close_diff(cx))),
                         )
                     })
-                    .child(div().w(rems(12.5)).child(Input::new(&self.filter_state).small())),
+                    .child(div().w(rems(12.5)).child(Input::new(&self.filter_state))),
             )
             .child(if let Some(diff) = &self.diff {
                 let theme = cx.theme();

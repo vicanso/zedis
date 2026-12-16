@@ -15,6 +15,7 @@
 //! Index creation, alteration, and drop handlers for [`ZedisSearchManager`].
 
 use super::*;
+use gpui::rems;
 
 impl ZedisSearchManager {
     pub(super) fn open_create_dialog(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
@@ -384,5 +385,358 @@ impl ZedisSearchManager {
                 cx.notify();
             });
         }));
+    }
+
+    /// Full-panel create-index form. Replaces the schema/query/results
+    /// stack while open. Mutations route through view methods so all
+    /// changes hit the standard `cx.notify` redraw path — no shared
+    /// `Rc<RefCell<…>>` plumbing needed.
+    pub(super) fn render_create_panel(&self, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let Some(form) = self.create_form.as_ref() else {
+            return div().into_any_element();
+        };
+        let name_input = form.name.clone();
+        let prefixes_input = form.prefixes.clone();
+        let on_json = form.on_json;
+        let creating = self.creating_index;
+
+        let mut field_rows: Vec<gpui::AnyElement> = Vec::with_capacity(form.fields.len());
+        let row_count = form.fields.len();
+        for f in &form.fields {
+            field_rows.push(self.render_create_field_row(f, row_count, cx).into_any_element());
+        }
+
+        let error_banner: Option<gpui::AnyElement> = self.error.as_ref().map(|e| {
+            div()
+                .px_3()
+                .py_2()
+                .bg(cx.theme().red.opacity(0.15))
+                .child(Label::new(e.clone()).text_color(cx.theme().red).text_xs())
+                .into_any_element()
+        });
+
+        v_flex()
+            .gap_3()
+            .p_4()
+            .w_full()
+            .when_some(error_banner, |this, banner| this.child(banner))
+            // Index name
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        Label::new(i18n_search(cx, "create_name_label"))
+                            .text_xs()
+                            .text_color(muted),
+                    )
+                    .child(Input::new(&name_input).appearance(true)),
+            )
+            // ON HASH | ON JSON toggle
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        Label::new(i18n_search(cx, "create_on_label"))
+                            .text_xs()
+                            .text_color(muted),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("create-on-hash")
+                                    .small()
+                                    .outline()
+                                    .selected(!on_json)
+                                    .label("ON HASH")
+                                    .on_click(cx.listener(|this, _, _w, cx| this.set_create_key_type(false, cx))),
+                            )
+                            .child(
+                                Button::new("create-on-json")
+                                    .small()
+                                    .outline()
+                                    .selected(on_json)
+                                    .label("ON JSON")
+                                    .on_click(cx.listener(|this, _, _w, cx| this.set_create_key_type(true, cx))),
+                            ),
+                    ),
+            )
+            // Prefixes
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        Label::new(i18n_search(cx, "create_prefixes_label"))
+                            .text_xs()
+                            .text_color(muted),
+                    )
+                    .child(Input::new(&prefixes_input).appearance(true)),
+            )
+            // Schema fields
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .justify_between()
+                            .child(
+                                Label::new(i18n_search(cx, "create_fields_label"))
+                                    .text_xs()
+                                    .text_color(muted),
+                            )
+                            .child(
+                                Button::new("create-add-field")
+                                    .small()
+                                    .outline()
+                                    .icon(IconName::Plus)
+                                    .label(i18n_search(cx, "create_add_field"))
+                                    .on_click(cx.listener(|this, _, w, cx| this.add_create_field(w, cx))),
+                            ),
+                    )
+                    .child(v_flex().gap_2().children(field_rows)),
+            )
+            // Footer buttons
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(
+                        Button::new("create-cancel")
+                            .small()
+                            .outline()
+                            .disabled(creating)
+                            .label(i18n_common(cx, "cancel"))
+                            .on_click(cx.listener(|this, _, _w, cx| this.close_create_dialog(cx))),
+                    )
+                    .child(
+                        Button::new("create-submit")
+                            .small()
+                            .primary()
+                            .disabled(creating)
+                            .label(i18n_search(cx, "create"))
+                            .on_click(cx.listener(|this, _, _w, cx| this.submit_create_index(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Minimal one-field form used by `FT.ALTER … SCHEMA ADD`. Mirrors
+    /// the layout of a single row from `render_create_field_row` but
+    /// in panel form with its own submit/cancel buttons.
+    pub(super) fn render_add_field_panel(&self, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let Some(form) = self.add_field_form.as_ref() else {
+            return div().into_any_element();
+        };
+        let index = self.selected_index.clone().unwrap_or_default();
+        let altering = self.altering_index;
+        let name_input = form.name.clone();
+        let current_type = form.field_type.clone();
+        let is_text = current_type.as_ref() == "TEXT";
+        let sortable = form.sortable;
+        let no_stem = form.no_stem;
+        let no_index = form.no_index;
+
+        let type_chips = h_flex().gap_1().children(CREATE_FIELD_TYPES.iter().map(|t| {
+            let t = *t;
+            let selected = current_type.as_ref() == t;
+            let prefix: &'static str = match t {
+                "TEXT" => "alter-type-text",
+                "NUMERIC" => "alter-type-numeric",
+                "TAG" => "alter-type-tag",
+                "GEO" => "alter-type-geo",
+                _ => "alter-type-other",
+            };
+            Button::new(prefix)
+                .small()
+                .outline()
+                .selected(selected)
+                .label(t)
+                .on_click(cx.listener(move |this, _, _w, cx| this.set_add_field_type(t, cx)))
+                .into_any_element()
+        }));
+
+        let error_banner: Option<gpui::AnyElement> = self.error.as_ref().map(|e| {
+            div()
+                .px_3()
+                .py_2()
+                .bg(cx.theme().red.opacity(0.15))
+                .child(Label::new(e.clone()).text_color(cx.theme().red).text_xs())
+                .into_any_element()
+        });
+
+        v_flex()
+            .gap_3()
+            .p_4()
+            .w_full()
+            .when_some(error_banner, |this, banner| this.child(banner))
+            .child(
+                Label::new(format!("{}: {}", i18n_search(cx, "alter_target_label"), index))
+                    .text_sm()
+                    .text_color(muted),
+            )
+            .child(Label::new(i18n_search(cx, "alter_hint")).text_xs().text_color(muted))
+            .child(Input::new(&name_input).appearance(true))
+            .child(type_chips)
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("alter-sortable")
+                            .small()
+                            .outline()
+                            .selected(sortable)
+                            .label("SORTABLE")
+                            .on_click(
+                                cx.listener(|this, _, _w, cx| {
+                                    this.toggle_add_field_flag(CreateFieldFlag::Sortable, cx)
+                                }),
+                            ),
+                    )
+                    .when(is_text, |this| {
+                        this.child(
+                            Button::new("alter-nostem")
+                                .small()
+                                .outline()
+                                .selected(no_stem)
+                                .label("NOSTEM")
+                                .on_click(cx.listener(|this, _, _w, cx| {
+                                    this.toggle_add_field_flag(CreateFieldFlag::NoStem, cx)
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("alter-noindex")
+                            .small()
+                            .outline()
+                            .selected(no_index)
+                            .label("NOINDEX")
+                            .on_click(
+                                cx.listener(|this, _, _w, cx| this.toggle_add_field_flag(CreateFieldFlag::NoIndex, cx)),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(
+                        Button::new("alter-cancel")
+                            .small()
+                            .outline()
+                            .disabled(altering)
+                            .label(i18n_common(cx, "cancel"))
+                            .on_click(cx.listener(|this, _, _w, cx| this.close_add_field_form(cx))),
+                    )
+                    .child(
+                        Button::new("alter-submit")
+                            .small()
+                            .primary()
+                            .disabled(altering)
+                            .label(i18n_search(cx, "alter_add"))
+                            .on_click(cx.listener(|this, _, _w, cx| this.submit_add_field(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// One row of the schema field list inside the create dialog.
+    fn render_create_field_row(
+        &self,
+        row: &CreateFieldRow,
+        total_rows: usize,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl IntoElement {
+        let id = row.id;
+        let current_type = row.field_type.clone();
+        let is_text = current_type.as_ref() == "TEXT";
+        let name_input = row.name.clone();
+        let sortable = row.sortable;
+        let no_stem = row.no_stem;
+        let no_index = row.no_index;
+        let muted = cx.theme().muted_foreground;
+        let can_remove = total_rows > 1;
+
+        // Type-chip row. Inline buttons feel lighter than a popup menu
+        // for a 4-option choice.
+        let type_chips = h_flex().gap_1().children(CREATE_FIELD_TYPES.iter().map(|t| {
+            let t = *t;
+            let selected = current_type.as_ref() == t;
+            // ElementId requires the tuple's second element to be a
+            // primitive (u32/u64/usize), so we can't compose
+            // `(static_prefix, "row_id-TYPE_NAME")`. Use one static
+            // prefix per type and key by row id only.
+            let prefix: &'static str = match t {
+                "TEXT" => "create-type-text",
+                "NUMERIC" => "create-type-numeric",
+                "TAG" => "create-type-tag",
+                "GEO" => "create-type-geo",
+                _ => "create-type-other",
+            };
+            Button::new((prefix, id as u32))
+                .outline()
+                .selected(selected)
+                .label(t)
+                .on_click(cx.listener(move |this, _, _w, cx| this.set_create_field_type(id, t, cx)))
+                .into_any_element()
+        }));
+
+        h_flex()
+            .gap_2()
+            .items_center()
+            .flex_wrap()
+            .p_2()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded_sm()
+            .child(Input::new(&name_input).appearance(true).flex_1().min_w(rems(8.0)))
+            .child(type_chips)
+            .child(
+                // Toggle chips for the boolean flags. NOSTEM is gated to
+                // TEXT (it's a no-op on other types and Redis rejects it).
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new(("create-sortable", id as u32))
+                            .outline()
+                            .selected(sortable)
+                            .label("SORTABLE")
+                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                this.toggle_create_field_flag(id, CreateFieldFlag::Sortable, cx)
+                            })),
+                    )
+                    .when(is_text, |this| {
+                        this.child(
+                            Button::new(("create-nostem", id as u32))
+                                .outline()
+                                .selected(no_stem)
+                                .label("NOSTEM")
+                                .on_click(cx.listener(move |this, _, _w, cx| {
+                                    this.toggle_create_field_flag(id, CreateFieldFlag::NoStem, cx)
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new(("create-noindex", id as u32))
+                            .outline()
+                            .selected(no_index)
+                            .label("NOINDEX")
+                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                this.toggle_create_field_flag(id, CreateFieldFlag::NoIndex, cx)
+                            })),
+                    ),
+            )
+            .child(
+                Button::new(("create-remove", id as u32))
+                    .ghost()
+                    .icon(IconName::CircleX)
+                    .disabled(!can_remove)
+                    .tooltip(i18n_search(cx, "create_remove_field"))
+                    .on_click(cx.listener(move |this, _, _w, cx| this.remove_create_field(id, cx))),
+            )
+            .child(div().w(px(0.0)).child(Label::new("").text_color(muted))) // spacer
     }
 }

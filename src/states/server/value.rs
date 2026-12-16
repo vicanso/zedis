@@ -1354,14 +1354,7 @@ mod tests {
 
 #[cfg(test)]
 pub(super) fn init_test_db() {
-    use std::sync::Once;
-
-    use crate::db::init_database;
     use crate::test_support::isolate_config;
 
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        isolate_config();
-        let _ = init_database();
-    });
+    isolate_config();
 }

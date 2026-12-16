@@ -13,36 +13,40 @@
 // limitations under the License.
 
 use crate::helpers::{
-    JsonPathAction, JsonPathOutcome, bytes_to_hex_text, bytes_to_readable_text, get_mono_font_family,
+    EditorAction, JsonPathAction, JsonPathOutcome, ValueEditorAction, bytes_to_hex_text, bytes_to_readable_text,
     is_json_container, parse_hex_text, run_jsonpath, value_write_limit,
 };
 #[cfg(not(target_family = "wasm"))]
 use crate::states::MAX_INLINE_VALUE_SIZE;
 use crate::states::{
     DataFormat, JsonView, RedisBytesValue, SOFT_WRAP_MAX_BYTES, ServerEvent, ViewMode, ZedisGlobalStore,
-    ZedisServerState, get_session_option, i18n_common, i18n_editor, i18n_status_bar, save_session_option,
-    session_view_as, soft_wrap_fits,
+    ZedisServerState, dialog_button_props, get_session_option, i18n_common, i18n_editor, i18n_status_bar,
+    save_session_option, session_view_as, soft_wrap_fits,
 };
 use crate::views::placeholders::Placeholders;
 use bytes::Bytes;
-use gpui::{AnyElement, App, Entity, Image, ObjectFit, SharedString, Subscription, Window, img, px, rems};
+use gpui::{
+    AnyElement, App, Entity, FocusHandle, Focusable, Image, ObjectFit, SharedString, Subscription, Window, img, px,
+    rems,
+};
 use gpui::{div, prelude::*};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
 use gpui_kit::component::input::{
-    CompletionProvider, Editor, EditorMode, EditorState, Enter, InputEvent, InputModeKind, RopeExt, TabSize,
+    CompletionProvider, Editor, EditorMode, EditorState, Enter, Escape, InputEvent, InputModeKind, RopeExt, TabSize,
 };
 use gpui_kit::component::label::Label;
 use gpui_kit::component::list::ListState;
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme, Disableable, Selectable, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Selectable, Sizable, WindowExt, h_flex, v_flex};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use super::jsonpath_completion::{JsonDoc, JsonPathCompletionProvider};
 use super::{JsonTreeEvent, JsonTreeTarget, ZedisJsonTree};
+use crate::helpers::get_mono_font_family;
 mod bars;
 mod hex_dump;
 pub(crate) mod view_as;
@@ -59,7 +63,8 @@ use rust_i18n::t;
 use serde_json::Value;
 use tracing::info;
 use zedis_core::codec::{DecodeFormat, VectorStats};
-use zedis_core::json::{JsonSyntaxError, format_json, minify_json, numbers_survive_round_trip};
+use zedis_core::json::{JsonSyntaxError, check_json, format_json, minify_json, numbers_survive_round_trip};
+use zedis_ui::ZedisDialog;
 
 // Constants for editor configuration
 const DEFAULT_TAB_SIZE: usize = 2;
@@ -202,6 +207,9 @@ pub struct ZedisBytesEditor {
     /// Guards programmatic clears of the hidden `EditorState` against
     /// triggering the `InputEvent::Change` snap-back / modified tracker.
     suppress_editor_change: bool,
+
+    /// Focus handle for the `ValueEditor` scope container.
+    focus_handle: FocusHandle,
 
     /// Event subscriptions for reactive updates
     _subscriptions: Vec<Subscription>,
@@ -530,6 +538,7 @@ impl ZedisBytesEditor {
             json_tree_mode: opens_as_tree(cx),
             json_tree_stale: true,
             suppress_editor_change: false,
+            focus_handle: cx.focus_handle(),
             is_hex_text: false,
             data_format: None,
             view_mode: ViewMode::Auto,
@@ -894,6 +903,155 @@ impl ZedisBytesEditor {
         });
     }
 
+    /// Saves the active value when writable and dirty, returning `true` if a
+    /// save command was issued.
+    ///
+    /// When `warn_if_readonly` is true, surfaces a warning toast if the
+    /// connection or decoded preview is read-only.
+    pub fn save(&mut self, warn_if_readonly: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.readonly {
+            if warn_if_readonly {
+                self.server_state.update(cx, |state, cx| {
+                    state.emit_warning_notification(i18n_common(cx, "disable_in_readonly"), cx);
+                });
+            }
+            return false;
+        }
+        let (is_busy, key_opt, is_redis_json, is_json_string) = {
+            let server_state = self.server_state.read(cx);
+            let is_busy = server_state.value().map(|v| v.is_busy()).unwrap_or(false);
+            let (is_redis_json, is_json_string) = server_state
+                .value()
+                .map(|value| {
+                    let json_string = value
+                        .bytes_value()
+                        .is_some_and(|bytes| bytes.format == DataFormat::Json);
+                    (value.is_redis_json(), json_string)
+                })
+                .unwrap_or((false, false));
+            (is_busy, server_state.key(), is_redis_json, is_json_string)
+        };
+        if is_busy {
+            return false;
+        }
+        let Some(key) = key_opt else {
+            return false;
+        };
+        if self.shows_hex_dump() {
+            return false;
+        }
+        if self.is_readonly() {
+            if warn_if_readonly {
+                self.server_state.update(cx, |state, cx| {
+                    state.emit_warning_notification(i18n_editor(cx, "value_readonly"), cx);
+                });
+            }
+            return false;
+        }
+        if !self.value_modified {
+            return false;
+        }
+        match self.value_bytes_for_save(cx) {
+            Some(Ok(bytes)) => {
+                self.server_state.update(cx, move |state, cx| {
+                    state.update_value_bytes(key, bytes, false, cx);
+                });
+                true
+            }
+            Some(Err(msg)) => {
+                self.server_state.update(cx, |state, cx| {
+                    state.emit_error_notification(format!("Hex parse error: {msg}").into(), cx);
+                });
+                false
+            }
+            None => {
+                let value = self.value(cx);
+                if (is_redis_json || is_json_string)
+                    && let Err(error) = check_json(value.as_ref())
+                {
+                    let message = json_invalid_message(&error, cx);
+                    if is_redis_json {
+                        self.server_state
+                            .update(cx, |state, cx| state.emit_error_notification(message, cx));
+                        return false;
+                    }
+                    let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
+                    let body = t!("editor.json_invalid_save_body", error = message, locale = locale).to_string();
+                    let server_state = self.server_state.clone();
+                    ZedisDialog::new_alert(i18n_editor(cx, "json_invalid_save_title"), body)
+                        .button_props(dialog_button_props(cx).ok_text(i18n_editor(cx, "json_invalid_save_anyway")))
+                        .on_ok(move |_, window, cx| {
+                            let (key, value) = (key.clone(), value.clone());
+                            server_state.update(cx, |state, cx| state.update_value(key, value, cx));
+                            window.close_dialog(cx);
+                            true
+                        })
+                        .open(window, cx);
+                    return false;
+                }
+                self.server_state.update(cx, move |state, cx| {
+                    state.update_value(key, value, cx);
+                });
+                true
+            }
+        }
+    }
+
+    /// Exits active search / JSONPath / hex-edit bars or leaves editor focus cleanly.
+    fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            cx.propagate();
+            return;
+        }
+        if self.editor.read(cx).search_session().open {
+            self.editor.update(cx, |state, cx| {
+                state.close_search(cx);
+                state.focus(window, cx);
+            });
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if self.jsonpath_result_editor.read(cx).search_session().open {
+            self.jsonpath_result_editor.update(cx, |state, cx| {
+                state.close_search(cx);
+                state.focus(window, cx);
+            });
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if self.jsonpath_open {
+            self.jsonpath_open = false;
+            if self.json_tree_mode {
+                self.focus_handle.focus(window, cx);
+            } else {
+                self.editor.update(cx, |state, cx| state.focus(window, cx));
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if self.hex_editing {
+            if !self.value_modified {
+                self.set_hex_editing(false, cx);
+            }
+            if let Some(hex_list) = &self.hex_viewer_state {
+                hex_list.focus_handle(cx).focus(window, cx);
+            } else {
+                self.focus_handle.focus(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.editor.focus_handle(cx).is_focused(window) {
+            self.focus_handle.focus(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        cx.propagate();
+    }
+
     pub fn is_json_value(&self) -> bool {
         self.is_json_value
     }
@@ -1077,6 +1235,12 @@ pub fn json_invalid_message(error: &JsonSyntaxError, cx: &App) -> SharedString {
     .into()
 }
 
+impl Focusable for ZedisBytesEditor {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
 impl Render for ZedisBytesEditor {
     /// Main render method - displays code editor with monospace font
     ///
@@ -1099,6 +1263,9 @@ impl Render for ZedisBytesEditor {
         }
         let value = self.render_value(window, cx);
         v_flex()
+            .id("value-editor")
+            .key_context("ValueEditor")
+            .track_focus(&self.focus_handle)
             .size_full()
             .child(self.render_value_bar(cx))
             .when_some(self.view_as_error.clone(), |this, reason| {
@@ -1119,6 +1286,27 @@ impl Render for ZedisBytesEditor {
                     })
             })
             .child(v_flex().flex_1().min_h_0().w_full().child(value))
+            .on_action(cx.listener(|this, event: &EditorAction, window, cx| match event {
+                EditorAction::Save => {
+                    let _ = this.save(true, window, cx);
+                    cx.stop_propagation();
+                }
+                _ => {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, event: &ValueEditorAction, window, cx| match event {
+                ValueEditorAction::Save => {
+                    let _ = this.save(false, window, cx);
+                    cx.stop_propagation();
+                }
+                ValueEditorAction::Escape => {
+                    this.handle_escape(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                this.handle_escape(window, cx);
+            }))
             .into_any_element()
     }
 }
@@ -1218,10 +1406,10 @@ impl ZedisBytesEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::helpers::apply_editor_font_size;
+    use crate::helpers::{apply_default_ui_font_size, apply_editor_font_size, new_hot_keys};
     use crate::states::{KeyType, RedisValue, RedisValueData};
     use crate::test_support::init_ui;
-    use gpui::{TestAppContext, size};
+    use gpui::{AnyWindowHandle, Keystroke, TestAppContext, size};
     use gpui_kit::component::Root;
     use gpui_kit::test::TestWindowExt;
 
@@ -1258,6 +1446,7 @@ mod tests {
     #[gpui::test]
     fn hex_opens_on_its_dump_and_edits_on_request(cx: &mut TestAppContext) {
         init_ui(cx);
+        cx.update(|cx| cx.bind_keys(new_hot_keys(cx)));
         let server_state = cx.new(|_| ZedisServerState::default());
         server_state.update(cx, |state, cx| state.select_key("blob".into(), cx));
         // The load that selecting starts finds no server and gives up; the
@@ -1320,6 +1509,7 @@ mod tests {
     #[gpui::test]
     fn a_key_opens_in_the_json_view_settings_name(cx: &mut TestAppContext) {
         init_ui(cx);
+        cx.update(|cx| cx.bind_keys(new_hot_keys(cx)));
         let server_state = cx.new(|_| ZedisServerState::default());
         let mut view = None;
         cx.open_window(size(px(900.), px(600.)), |window, cx| {
@@ -1363,6 +1553,7 @@ mod tests {
     #[gpui::test]
     fn editor_font_size_scales_rendered_editor(cx: &mut TestAppContext) {
         init_ui(cx);
+        cx.update(|cx| cx.bind_keys(new_hot_keys(cx)));
         let server_state = cx.new(|_| ZedisServerState::default());
         server_state.update(cx, |state, cx| state.select_key("doc:1".into(), cx));
         cx.run_until_parked();
@@ -1480,6 +1671,8 @@ mod tests {
     #[gpui::test]
     fn hex_dump_reflows_and_scales_row_height_with_editor_font_size(cx: &mut TestAppContext) {
         init_ui(cx);
+        cx.update(apply_default_ui_font_size);
+        cx.update(|cx| cx.bind_keys(new_hot_keys(cx)));
         let server_state = cx.new(|_| ZedisServerState::default());
         server_state.update(cx, |state, cx| state.select_key("hex:clip".into(), cx));
         cx.run_until_parked();
@@ -1593,6 +1786,7 @@ mod tests {
     #[gpui::test]
     fn unified_value_bar_offers_viewer_wrap_json_and_hex_controls(cx: &mut TestAppContext) {
         init_ui(cx);
+        cx.update(|cx| cx.bind_keys(new_hot_keys(cx)));
         let server_state = cx.new(|_| ZedisServerState::default());
         server_state.update(cx, |state, cx| state.select_key("doc:json".into(), cx));
         cx.run_until_parked();
@@ -1649,6 +1843,7 @@ mod tests {
     #[gpui::test]
     fn json_code_folding_controls_fold_and_unfold_document(cx: &mut TestAppContext) {
         init_ui(cx);
+        cx.update(|cx| cx.bind_keys(new_hot_keys(cx)));
         let server_state = cx.new(|_| ZedisServerState::default());
         server_state.update(cx, |state, cx| state.select_key("doc:fold".into(), cx));
         cx.run_until_parked();
@@ -1710,6 +1905,7 @@ mod tests {
     #[gpui::test]
     fn value_bar_wraps_without_clipping_on_narrow_pane(cx: &mut TestAppContext) {
         init_ui(cx);
+        cx.update(|cx| cx.bind_keys(new_hot_keys(cx)));
         let server_state = cx.new(|_| ZedisServerState::default());
         server_state.update(cx, |state, cx| state.select_key("doc:narrow".into(), cx));
         cx.run_until_parked();
@@ -1745,5 +1941,144 @@ mod tests {
             );
         })
         .expect("the window is open");
+    }
+
+    #[gpui::test]
+    fn value_editor_key_context_handles_save_and_escape_without_hijacking_typing(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| cx.bind_keys(new_hot_keys(cx)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| state.select_key("doc:save".into(), cx));
+        cx.run_until_parked();
+        server_state.update(cx, |state, cx| {
+            state.show_value_for_test(json_value(r#"{"a":1}"#));
+            cx.emit(ServerEvent::ValueLoaded);
+        });
+
+        let mut view = None;
+        let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+            let editor = cx.new(|cx| ZedisBytesEditor::new(server_state.clone(), window, cx));
+            view = Some(editor.clone());
+            Root::new(editor, window, cx)
+        });
+        let editor = view.expect("the window built the editor");
+        let handle: AnyWindowHandle = handle.into();
+        let save_chord =
+            Keystroke::parse(if cfg!(target_os = "macos") { "cmd-s" } else { "ctrl-s" }).expect("valid save keystroke");
+        let escape_key = Keystroke::parse("escape").expect("valid escape keystroke");
+
+        // Clean editor: cmd-s does nothing (value is not dirty).
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let ed = editor.read(cx).editor.clone();
+            ed.update(cx, |state, cx| state.focus(window, cx));
+            window.render_frame(cx);
+            window.dispatch_keystroke(save_chord.clone(), cx);
+        })
+        .expect("clean cmd-s");
+        cx.run_until_parked();
+        assert!(
+            !server_state.read_with(cx, |s, _| s.value().is_some_and(|v| v.is_busy())),
+            "clean ValueEditor must not write on cmd-s"
+        );
+        assert!(
+            server_state.read_with(cx, |s, _| s.value_history_for(&"doc:save".into()).is_none()),
+            "clean cmd-s must not push save history"
+        );
+
+        // Read-only editor: cmd-s cannot write.
+        editor.update(cx, |state, _| state.readonly = true);
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_keystroke(save_chord.clone(), cx);
+        })
+        .expect("readonly cmd-s");
+        cx.run_until_parked();
+        assert!(
+            !server_state.read_with(cx, |s, _| s.value().is_some_and(|v| v.is_busy())),
+            "readonly ValueEditor must not write on cmd-s"
+        );
+        assert!(
+            server_state.read_with(cx, |s, _| s.value_history_for(&"doc:save".into()).is_none()),
+            "readonly cmd-s must not push save history"
+        );
+
+        // Writable & dirty: editor receives typing (Space/Backspace/text) cleanly and cmd-s saves.
+        editor.update(cx, |state, _| state.readonly = false);
+        cx.update_window(handle, |_, window, cx| {
+            let ed = editor.read(cx).editor.clone();
+            ed.update(cx, |state, cx| {
+                state.set_value(r#"{"a":2}"#, window, cx);
+                state.focus(window, cx);
+            });
+            window.render_frame(cx);
+            window.input(" ", cx);
+            window.press("backspace", cx);
+        })
+        .expect("typing space/backspace works in ValueEditor");
+        cx.run_until_parked();
+        assert!(editor.read_with(cx, |e, _| e.is_value_modified()));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_keystroke(save_chord, cx);
+        })
+        .expect("dirty cmd-s saves");
+        let (is_updating, optimistic_bytes) = server_state.read_with(cx, |s, _| {
+            let busy = s.value().is_some_and(|v| v.is_busy());
+            let bytes = s.value().and_then(|v| v.bytes_value()).map(|b| b.bytes.clone());
+            (busy, bytes)
+        });
+        assert!(is_updating, "dirty ValueEditor cmd-s must issue update_value");
+        assert_eq!(optimistic_bytes.as_deref(), Some(&br#"{"a":2}"#[..]));
+        cx.run_until_parked();
+        assert!(
+            server_state.read_with(cx, |s, _| s.value_history_for(&"doc:save".into()).is_some()),
+            "dirty cmd-s recorded value history before network attempt"
+        );
+
+        // Escape closes open search bar and restores focus to editor, and closes JSONPath bar.
+        cx.update_window(handle, |_, window, cx| {
+            editor.update(cx, |state, cx| {
+                state.editor.update(cx, |ed, cx| {
+                    ed.focus(window, cx);
+                    ed.open_search(false, cx);
+                });
+            });
+            window.render_frame(cx);
+            assert!(editor.read(cx).editor.read(cx).search_session().open);
+            window.dispatch_keystroke(escape_key.clone(), cx);
+            window.render_frame(cx);
+            assert!(!editor.read(cx).editor.read(cx).search_session().open);
+            assert!(editor.read(cx).editor.focus_handle(cx).is_focused(window));
+
+            editor.update(cx, |state, cx| {
+                state.jsonpath_open = true;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let jp = editor.read(cx).jsonpath_input.clone();
+            jp.update(cx, |jp, cx| jp.focus(window, cx));
+            window.render_frame(cx);
+            window.input("$.a", cx);
+            window.press("space", cx);
+            window.press("backspace", cx);
+            assert_eq!(editor.read(cx).jsonpath_input.read(cx).value(), "$.a");
+            // First Escape clears/dismisses autocomplete and query text via `clean_on_escape`;
+            // once empty, Escape propagates to `ValueEditor` to close the JSONPath bar and restore focus.
+            for _ in 0..3 {
+                if !editor.read(cx).jsonpath_open {
+                    break;
+                }
+                window.dispatch_keystroke(escape_key.clone(), cx);
+                window.render_frame(cx);
+            }
+            assert!(!editor.read(cx).jsonpath_open);
+            assert!(editor.read(cx).editor.focus_handle(cx).is_focused(window));
+
+            // Pressing Escape inside the focused code editor exits editor focus back to ValueEditor.
+            window.dispatch_keystroke(escape_key, cx);
+            window.render_frame(cx);
+            assert!(editor.read(cx).focus_handle.is_focused(window));
+        })
+        .expect("escape closes search and jsonpath bars cleanly");
     }
 }

@@ -20,11 +20,12 @@
 use super::crash::CRASH_REPORT_PREFIX;
 use super::logs_dir;
 use super::zip::ZipWriter;
-use jiff::ZonedDateTime;
+use jiff::{Timestamp, ZonedDateTime};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use zedis_core::fs::{get_download_dir, get_or_create_config_dir, write_file_atomic};
+use zedis_db::PanelUsageEntry;
 
 /// Rolling log files included, newest first.
 const LOG_FILES: usize = 3;
@@ -40,6 +41,36 @@ pub struct DiagnosticsInput {
     pub app_config: String,
     /// `redis-servers.toml` with secrets redacted.
     pub servers_config: String,
+}
+
+fn format_panel_usage_line(entries: &[PanelUsageEntry]) -> String {
+    if entries.is_empty() {
+        return "Panel usage (local): none".to_string();
+    }
+    let parts: Vec<String> = entries
+        .iter()
+        .map(|entry| {
+            if entry.last_opened_unix_secs > 0
+                && let Ok(ts) = Timestamp::from_second(entry.last_opened_unix_secs)
+            {
+                format!("{}={} ({})", entry.panel, entry.open_count, ts.strftime("%Y-%m-%d"))
+            } else {
+                format!("{}={}", entry.panel, entry.open_count)
+            }
+        })
+        .collect();
+    format!("Panel usage (local): {}", parts.join(", "))
+}
+
+impl DiagnosticsInput {
+    /// Appends a compact `"Panel usage (local): ..."` line to [`Self::summary`].
+    pub fn append_panel_usage(&mut self, entries: &[PanelUsageEntry]) {
+        if !self.summary.is_empty() && !self.summary.ends_with('\n') {
+            self.summary.push('\n');
+        }
+        self.summary.push_str(&format_panel_usage_line(entries));
+        self.summary.push('\n');
+    }
 }
 
 /// Writes `zedis-diagnostics-<stamp>.zip` to the Downloads folder (the config
@@ -177,5 +208,39 @@ mod tests {
         );
         assert_eq!(read_tail(&dir.join("small.log")).expect("small"), b"small".to_vec());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panel_usage_summary_formats_empty_and_populated_entries() {
+        let mut input = DiagnosticsInput {
+            summary: "Zedis diagnostics".into(),
+            app_config: String::new(),
+            servers_config: String::new(),
+        };
+        input.append_panel_usage(&[]);
+        assert!(input.summary.contains("Panel usage (local): none"));
+
+        let mut populated = DiagnosticsInput {
+            summary: "Zedis diagnostics\n".into(),
+            app_config: String::new(),
+            servers_config: String::new(),
+        };
+        populated.append_panel_usage(&[
+            PanelUsageEntry {
+                panel: "editor".to_string(),
+                open_count: 12,
+                last_opened_unix_secs: 1_700_000_000,
+            },
+            PanelUsageEntry {
+                panel: "metrics".to_string(),
+                open_count: 3,
+                last_opened_unix_secs: 0,
+            },
+        ]);
+        assert!(
+            populated
+                .summary
+                .contains("Panel usage (local): editor=12 (2023-11-14), metrics=3")
+        );
     }
 }

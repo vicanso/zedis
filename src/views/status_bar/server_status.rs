@@ -17,6 +17,7 @@
 //! count.
 
 use super::*;
+use gpui_kit::TestSupportExt;
 
 /// The server-status tooltip's first line: which product this is, in its own
 /// version.
@@ -140,13 +141,35 @@ pub(super) fn format_nodes_description(
 }
 
 impl ZedisStatusBar {
-    /// DB-dropdown menu width, hugging the current content: the default
-    /// (`Length::Auto`) follows the narrow "DB N ▾" trigger and clips the
+    pub(super) fn db_prefix_label(prefix: SharedString, color: Hsla) -> Label {
+        Label::new(prefix).text_xs().text_color(color).whitespace_nowrap()
+    }
+
+    pub(super) fn db_index_label(index: SharedString, color: Hsla) -> Label {
+        Label::new(index)
+            .font_family(get_mono_font_family())
+            .text_color(color)
+            .whitespace_nowrap()
+    }
+
+    pub(super) fn key_count_label(size: SharedString, color: Hsla) -> Label {
+        Label::new(size).font_family(get_mono_font_family()).text_color(color)
+    }
+
+    pub(super) fn nodes_count_label(nodes: SharedString, color: Hsla) -> Label {
+        Label::new(nodes).font_family(get_mono_font_family()).text_color(color)
+    }
+
+    pub(super) fn nodes_unit_label(unit: SharedString, color: Hsla) -> Label {
+        Label::new(unit).text_xs().text_color(color).ml_1()
+    }
+
     /// Render the server status.
     pub(super) fn render_server_status(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let nodes_unit = self
             .shows_units(window, cx)
             .then(|| (i18n_status_bar(cx, "unit_nodes"), cx.theme().muted_foreground));
+        let current_db = self.server_state.read(cx).db();
         let server_state = &self.state.server_state;
         let is_completed = server_state.scan_finished;
         // Read live, not from the snapshot: a scan round starts on this
@@ -233,36 +256,20 @@ impl ZedisStatusBar {
                     .when(
                         should_show_db_switcher(self.databases, self.databases_known, self.is_cluster),
                         |this| {
-                            // `appearance(false)`: drop the bordered input chrome so it
-                            // reads as plain "DB N ▾" text that inherits the muted
-                            // status-bar color (matches the design), not a bright box.
-                            // The tooltip names what the per-row numbers are — the
-                            // dropdown shows bare counts with no unit, and on a
-                            // multi-master setup they are sums across nodes.
                             let db_tooltip = i18n_status_bar(cx, "db_tooltip");
-                            let menu_open = self.db_menu_open;
+                            let db_prefix = i18n_status_bar(cx, "db_label");
+                            let db_index: SharedString = current_db.to_string().into();
+                            let needs_gap = !db_prefix.ends_with('：');
                             this.child(
-                                div()
+                                h_flex()
                                     .id("zedis-status-bar-db-select")
-                                    .when(!menu_open, |this| {
-                                        this.tooltip(move |window, cx| {
-                                            Tooltip::new(db_tooltip.clone()).build(window, cx)
-                                        })
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _window, cx| {
-                                            this.db_menu_open = true;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(Select::new(&self.db_state).small().appearance(false).menu_width(
-                                        db_menu_width(
-                                            window,
-                                            self.db_key_counts.iter().copied().max().unwrap_or(0),
-                                            !self.databases_known && self.databases > 0,
-                                        ),
-                                    )),
+                                    .test_support()
+                                    .items_center()
+                                    .px_1()
+                                    .when(needs_gap, |this| this.gap_1())
+                                    .tooltip(move |window, cx| Tooltip::new(db_tooltip.clone()).build(window, cx))
+                                    .child(Self::db_prefix_label(db_prefix, status_text))
+                                    .child(Self::db_index_label(db_index, status_text)),
                             )
                         },
                     )
@@ -409,7 +416,7 @@ impl ZedisStatusBar {
                             .id("zedis-status-bar-key-count")
                             .mr_2()
                             .tooltip(move |window, cx| Tooltip::new(key_count_tooltip.clone()).build(window, cx))
-                            .child(Label::new(server_state.size.clone()).text_color(status_text))
+                            .child(Self::key_count_label(server_state.size.clone(), status_text))
                     })
                     .child(
                         div()
@@ -417,9 +424,9 @@ impl ZedisStatusBar {
                                 h_flex()
                                     .items_center()
                                     .child(Icon::new(IconName::Network).text_color(status_text).mr_1())
-                                    .child(Label::new(server_state.nodes.clone()).text_color(status_text))
+                                    .child(Self::nodes_count_label(server_state.nodes.clone(), status_text))
                                     .when_some(nodes_unit, |this, (unit, color)| {
-                                        this.child(Label::new(unit).text_xs().text_color(color).ml_1())
+                                        this.child(Self::nodes_unit_label(unit, color))
                                     }),
                             )
                             .id("zedis-servers")

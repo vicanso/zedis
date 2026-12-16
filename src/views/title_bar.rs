@@ -50,6 +50,7 @@ use gpui_kit::component::{
 };
 #[cfg(target_family = "wasm")]
 use std::sync::Arc;
+use zedis_core::string::format_host_port;
 
 /// Centered title-bar server identity trigger (tooltip + UI test target).
 pub(crate) const TITLE_SERVER_IDENTITY_ID: &str = "zedis-titlebar-identity";
@@ -60,11 +61,48 @@ const TITLE_SERVER_NAME_MAX_WIDTH: Rems = rems(16.0);
 /// Rem cap so long endpoint + DB labels truncate with ellipsis on narrow windows.
 const TITLE_SERVER_HOST_MAX_WIDTH: Rems = rems(13.5);
 
+/// Resolved display parts for the centered title-bar server identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TitleParts {
+    primary: SharedString,
+    secondary: SharedString,
+    tooltip: SharedString,
+}
+
+/// Format the visible title-bar identity (`primary`, `secondary`) and full hover `tooltip`.
+///
+/// Omits `host:port` from `secondary` when `name.trim()` (ASCII case-insensitive)
+/// matches `host.trim()` or `"{host}:{port}"` so host-named servers do not repeat
+/// the address beside the title, while preserving `name · host:port · db N [· PROD]`
+/// in `tooltip`.
+fn title_parts(name: &str, host: &str, port: u16, db: usize, prod_label: Option<&str>) -> TitleParts {
+    let trimmed_name = name.trim();
+    let trimmed_host = host.trim();
+    let host_port = format!("{trimmed_host}:{port}");
+    let bracketed = format_host_port(trimmed_host, port);
+    let matches_host = !trimmed_host.is_empty()
+        && (trimmed_name.eq_ignore_ascii_case(trimmed_host)
+            || trimmed_name.eq_ignore_ascii_case(&host_port)
+            || trimmed_name.eq_ignore_ascii_case(&bracketed));
+    let secondary: SharedString = if matches_host {
+        format!("db {db}").into()
+    } else {
+        format!("{host_port} · db {db}").into()
+    };
+    let tooltip: SharedString = match prod_label {
+        Some(label) => format!("{trimmed_name} · {host_port} · db {db} · {label}").into(),
+        None => format!("{trimmed_name} · {host_port} · db {db}").into(),
+    };
+    TitleParts {
+        primary: SharedString::from(trimmed_name.to_string()),
+        secondary,
+        tooltip,
+    }
+}
+
 /// Centered title-bar identity for the active connection (hidden on Home).
 struct TitleBarServerInfo {
-    name: SharedString,
-    host: SharedString,
-    db: usize,
+    parts: TitleParts,
     /// High-risk (PROD) chip — only set when `is_high_risk_tag()`.
     prod_label: Option<SharedString>,
 }
@@ -109,9 +147,6 @@ impl ZedisTitleBar {
         }
         let (server_id, db) = state.selected_server()?.clone();
         let server = get_server(&server_id).ok()?;
-        // `host:port` — the name is user-chosen and may not say which real
-        // instance it is; the address confirms the actual target.
-        let host = SharedString::from(format!("{}:{}", server.host, server.port));
         // PROD / high-risk only — Dev/UAT stay in the status bar so the
         // title bar doesn't grow a chip on every low-risk connection.
         let prod_label = if server.is_high_risk_tag() {
@@ -124,12 +159,8 @@ impl ZedisTitleBar {
         } else {
             None
         };
-        Some(TitleBarServerInfo {
-            name: SharedString::from(server.name),
-            host,
-            db,
-            prod_label,
-        })
+        let parts = title_parts(&server.name, &server.host, server.port, db, prod_label.as_deref());
+        Some(TitleBarServerInfo { parts, prod_label })
     }
 
     fn render_settings_menu(this: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
@@ -465,12 +496,8 @@ impl Render for ZedisTitleBar {
             .items_center()
             .justify_center()
             .when_some(server_info, |this, info| {
-                let host_db: SharedString = format!("{} · db {}", info.host, info.db).into();
-                let full_tip: SharedString = match &info.prod_label {
-                    Some(label) => format!("{} · {} · {}", info.name, host_db, label).into(),
-                    None => format!("{} · {}", info.name, host_db).into(),
-                };
-                // Name + host · db first; PROD trails as a solid risk pill matching
+                let full_tip = info.parts.tooltip;
+                // Name + [host ·] db first; PROD trails as a solid risk pill matching
                 // sidebar and status bar. Truncated fields stay legible at 960px
                 // with full details preserved in the hover tooltip.
                 let mut row = h_flex()
@@ -483,7 +510,7 @@ impl Render for ZedisTitleBar {
                     .tooltip(move |window, cx| Tooltip::new(full_tip.clone()).build(window, cx))
                     .child(Icon::new(IconName::Database).small().text_color(icon_color))
                     .child(
-                        Label::new(info.name)
+                        Label::new(info.parts.primary)
                             .max_w(TITLE_SERVER_NAME_MAX_WIDTH)
                             .min_w_0()
                             .font_semibold()
@@ -491,7 +518,7 @@ impl Render for ZedisTitleBar {
                             .text_ellipsis(),
                     )
                     .child(
-                        Label::new(host_db)
+                        Label::new(info.parts.secondary)
                             .max_w(TITLE_SERVER_HOST_MAX_WIDTH)
                             .min_w_0()
                             .text_xs()
@@ -625,5 +652,139 @@ impl Render for ZedisTitleBar {
                 .child(right_actions)
                 .into_any_element()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TITLE_SERVER_IDENTITY_ID, ZedisTitleBar, title_parts};
+    use crate::connection::{RedisServer, get_servers, set_servers_cache};
+    use crate::states::ZedisGlobalStore;
+    use crate::test_support::{hold_the_server_list, init_ui};
+    use gpui::{AppContext, Role, TestAppContext, px, size};
+    use gpui_kit::component::Root;
+    use gpui_kit::test::TestWindowExt;
+
+    #[test]
+    fn title_parts_omits_duplicate_host_and_keeps_full_tooltip() {
+        let exact_host = title_parts("127.0.0.1", "127.0.0.1", 6379, 0, None);
+        assert_eq!(exact_host.primary.as_ref(), "127.0.0.1");
+        assert_eq!(exact_host.secondary.as_ref(), "db 0");
+        assert_eq!(exact_host.tooltip.as_ref(), "127.0.0.1 · 127.0.0.1:6379 · db 0");
+
+        let trimmed_case_host = title_parts("  REDIS.EXAMPLE.COM  ", "redis.example.com", 6379, 2, None);
+        assert_eq!(trimmed_case_host.primary.as_ref(), "REDIS.EXAMPLE.COM");
+        assert_eq!(trimmed_case_host.secondary.as_ref(), "db 2");
+        assert_eq!(
+            trimmed_case_host.tooltip.as_ref(),
+            "REDIS.EXAMPLE.COM · redis.example.com:6379 · db 2"
+        );
+
+        let trimmed_host_port = title_parts(" 10.0.0.5:6379 ", " 10.0.0.5 ", 6379, 1, None);
+        assert_eq!(trimmed_host_port.primary.as_ref(), "10.0.0.5:6379");
+        assert_eq!(trimmed_host_port.secondary.as_ref(), "db 1");
+        assert_eq!(
+            trimmed_host_port.tooltip.as_ref(),
+            "10.0.0.5:6379 · 10.0.0.5:6379 · db 1"
+        );
+
+        let case_host_port = title_parts("CACHE.LOCAL:6379", "cache.local", 6379, 4, None);
+        assert_eq!(case_host_port.secondary.as_ref(), "db 4");
+
+        let bracketed_ipv6 = title_parts("[::1]:6379", "::1", 6379, 0, None);
+        assert_eq!(bracketed_ipv6.secondary.as_ref(), "db 0");
+    }
+
+    #[test]
+    fn title_parts_keeps_address_for_custom_names_different_ports_and_prod() {
+        let different_port = title_parts("127.0.0.1:6380", "127.0.0.1", 6379, 0, None);
+        assert_eq!(different_port.primary.as_ref(), "127.0.0.1:6380");
+        assert_eq!(different_port.secondary.as_ref(), "127.0.0.1:6379 · db 0");
+        assert_eq!(
+            different_port.tooltip.as_ref(),
+            "127.0.0.1:6380 · 127.0.0.1:6379 · db 0"
+        );
+
+        let custom_prod = title_parts("prod-cache", "10.0.0.1", 6379, 3, Some("PROD"));
+        assert_eq!(custom_prod.primary.as_ref(), "prod-cache");
+        assert_eq!(custom_prod.secondary.as_ref(), "10.0.0.1:6379 · db 3");
+        assert_eq!(custom_prod.tooltip.as_ref(), "prod-cache · 10.0.0.1:6379 · db 3 · PROD");
+
+        let host_named_prod = title_parts("10.0.0.1", "10.0.0.1", 6379, 0, Some("PROD"));
+        assert_eq!(host_named_prod.primary.as_ref(), "10.0.0.1");
+        assert_eq!(host_named_prod.secondary.as_ref(), "db 0");
+        assert_eq!(
+            host_named_prod.tooltip.as_ref(),
+            "10.0.0.1 · 10.0.0.1:6379 · db 0 · PROD"
+        );
+    }
+
+    #[gpui::test]
+    fn title_bar_deduplicates_matching_host_and_preserves_prod_tag(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let _list = hold_the_server_list();
+        let before = get_servers().unwrap_or_default();
+        set_servers_cache(vec![
+            RedisServer {
+                id: "local-host".to_string(),
+                name: "127.0.0.1".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 6379,
+                ..Default::default()
+            },
+            RedisServer {
+                id: "prod-custom".to_string(),
+                name: "prod-cache".to_string(),
+                host: "10.0.0.1".to_string(),
+                port: 6379,
+                tag: Some("PROD".to_string()),
+                tag_color: Some("magenta".to_string()),
+                ..Default::default()
+            },
+        ]);
+
+        let handle = cx.open_window(size(px(1100.), px(600.)), |window, cx| {
+            let view = cx.new(|cx| ZedisTitleBar::new(window, cx));
+            Root::new(view, window, cx)
+        });
+        let window_handle: gpui::AnyWindowHandle = handle.into();
+
+        cx.update(|cx| {
+            cx.global::<ZedisGlobalStore>()
+                .clone()
+                .update(cx, |state, cx| state.connect_server("local-host".into(), 0, cx));
+        });
+        cx.run_until_parked();
+        cx.update_window(window_handle, |_, window, cx| {
+            window.render_frame(cx);
+            let labels: Vec<String> = window
+                .within(TITLE_SERVER_IDENTITY_ID)
+                .find_all_by_role(Role::Label)
+                .into_iter()
+                .filter_map(|node| node.value().map(str::to_string))
+                .collect();
+            assert_eq!(labels, vec!["127.0.0.1", "db 0"]);
+        })
+        .expect("the window is open");
+
+        cx.update(|cx| {
+            cx.global::<ZedisGlobalStore>()
+                .clone()
+                .update(cx, |state, cx| state.connect_server("prod-custom".into(), 2, cx));
+        });
+        cx.run_until_parked();
+        cx.update_window(window_handle, |_, window, cx| {
+            window.render_frame(cx);
+            let labels: Vec<String> = window
+                .within(TITLE_SERVER_IDENTITY_ID)
+                .find_all_by_role(Role::Label)
+                .into_iter()
+                .filter_map(|node| node.value().map(str::to_string))
+                .collect();
+            assert_eq!(labels, vec!["prod-cache", "10.0.0.1:6379 · db 2", "PROD"]);
+        })
+        .expect("the window is open");
+
+        set_servers_cache(before);
     }
 }

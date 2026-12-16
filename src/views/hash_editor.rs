@@ -33,7 +33,7 @@ use crate::{
 use gpui::{App, Entity, SharedString, Window, prelude::*};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Selectable, Sizable,
+    Selectable,
     button::{Button, ButtonVariants},
 };
 use std::time::Duration;
@@ -195,6 +195,18 @@ impl ZedisKvFetcher for ZedisHashValues {
     /// the TTL column.
     fn supports_row_ttl(&self, cx: &App) -> bool {
         self.server_state.read(cx).supports_hash_field_ttl()
+    }
+
+    /// Hide the `TTL` column when no loaded field has an expiry and the
+    /// expiring-only filter is inactive so `Value` gets the full 90px width.
+    fn is_table_column_visible(&self, fetcher_col_ix: usize) -> bool {
+        if fetcher_col_ix == TTL_COL_IX {
+            return self
+                .value
+                .hash_value()
+                .is_some_and(|hash| !hash.field_ttls.is_empty() || hash.expiring_only);
+        }
+        true
     }
 
     fn row_expires(&self, row_ix: usize) -> bool {
@@ -382,27 +394,40 @@ impl ZedisKvFetcher for ZedisHashValues {
 }
 define_kv_editor!(ZedisHashEditor, ZedisHashValues);
 
+fn hash_columns(supports_field_ttl: bool, cx: &App) -> Vec<KvTableColumn> {
+    let mut columns = vec![
+        KvTableColumn::new(i18n_kv_table(cx, "field").as_ref(), Some(FIELD_WIDTH)).verbatim(),
+        KvTableColumn::new_flex(i18n_kv_table(cx, "value").as_ref())
+            .field_type(ZedisFormFieldType::Editor)
+            .verbatim(),
+    ];
+    if supports_field_ttl {
+        // TTL column: the time left as a duration (empty = no expiry).
+        // Optional so the add/edit form never forces a TTL; the field
+        // takes `90` as well as `1h30m`, which the placeholder shows
+        // because a header that said "TTL(s)" read as seconds only (#214).
+        columns.push(
+            KvTableColumn::new(i18n_kv_table(cx, "field_ttl").as_ref(), Some(TTL_WIDTH))
+                .optional()
+                .placeholder(i18n_kv_table(cx, "field_ttl_placeholder")),
+        );
+    }
+    columns
+}
+
 impl ZedisHashEditor {
     pub fn new(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let supports_field_ttl = server_state.read(cx).supports_hash_field_ttl();
+        Self::new_inner(server_state, supports_field_ttl, window, cx)
+    }
 
-        let mut columns = vec![
-            KvTableColumn::new(i18n_kv_table(cx, "field").as_ref(), Some(FIELD_WIDTH)).verbatim(),
-            KvTableColumn::new_flex(i18n_kv_table(cx, "value").as_ref())
-                .field_type(ZedisFormFieldType::Editor)
-                .verbatim(),
-        ];
-        if supports_field_ttl {
-            // TTL column: the time left as a duration (empty = no expiry).
-            // Optional so the add/edit form never forces a TTL; the field
-            // takes `90` as well as `1h30m`, which the placeholder shows
-            // because a header that said "TTL(s)" read as seconds only (#214).
-            columns.push(
-                KvTableColumn::new(i18n_kv_table(cx, "field_ttl").as_ref(), Some(TTL_WIDTH))
-                    .optional()
-                    .placeholder(i18n_kv_table(cx, "field_ttl_placeholder")),
-            );
-        }
+    fn new_inner(
+        server_state: Entity<ZedisServerState>,
+        supports_field_ttl: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let columns = hash_columns(supports_field_ttl, cx);
 
         let filter_server_state = server_state.clone();
         let table_state = cx.new(|cx| {
@@ -412,7 +437,6 @@ impl ZedisHashEditor {
                 let mut buttons = vec![
                     Button::new("hash-sample-btn")
                         .ghost()
-                        .small()
                         .icon(IconName::SwatchBook)
                         .tooltip(i18n_hash_editor(cx, "sample_fields_tooltip"))
                         .on_click(move |_, window, cx| {
@@ -425,7 +449,6 @@ impl ZedisHashEditor {
                     buttons.push(
                         Button::new("hash-expiring-filter-btn")
                             .ghost()
-                            .small()
                             .selected(active)
                             .icon(IconName::Clock3)
                             .tooltip(i18n_hash_editor(cx, "expiring_filter_tooltip"))
@@ -447,7 +470,37 @@ impl ZedisHashEditor {
 
 #[cfg(test)]
 mod tests {
-    use super::field_ttl_input;
+    use super::{TTL_COL_IX, ZedisHashEditor, ZedisHashValues, field_ttl_input};
+    use crate::components::ZedisKvFetcher;
+    use crate::states::{
+        KeyType, KvElement, RedisHashValue, RedisValue, RedisValueData, ServerEvent, ZedisServerState,
+    };
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, ElementId, SharedString, TestAppContext, px, size};
+    use gpui_kit::component::Root;
+    use gpui_kit::component::table::TableDelegate;
+    use gpui_kit::test::TestWindowExt;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    fn hash_value_with_ttls(ttls: &[(&str, i64)], expiring_only: bool) -> RedisValue {
+        let field_ttls: HashMap<gpui::SharedString, i64> = ttls.iter().map(|(k, v)| ((*k).into(), *v)).collect();
+        RedisValue {
+            key_type: KeyType::Hash,
+            data: Some(RedisValueData::Hash(Arc::new(RedisHashValue {
+                size: 2,
+                done: true,
+                values: vec![
+                    (KvElement::from_text("f1"), KvElement::from_text("v1")),
+                    (KvElement::from_text("f2"), KvElement::from_text("v2")),
+                ],
+                field_ttls,
+                expiring_only,
+                ..Default::default()
+            }))),
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn a_field_ttl_is_empty_a_real_ttl_or_refused() {
@@ -457,5 +510,167 @@ mod tests {
         for text in ["1,5h", "30mm", "500ms", "0"] {
             assert_eq!(field_ttl_input(text), Err(()), "{text}");
         }
+    }
+
+    #[gpui::test]
+    fn hash_values_hide_ttl_column_only_when_no_ttls_and_filter_off(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+
+        let plain = cx.update(|_| ZedisHashValues::new(server_state.clone(), hash_value_with_ttls(&[], false)));
+        assert!(plain.is_table_column_visible(1));
+        assert!(plain.is_table_column_visible(2));
+        assert!(!plain.is_table_column_visible(TTL_COL_IX));
+
+        let with_ttl =
+            cx.update(|_| ZedisHashValues::new(server_state.clone(), hash_value_with_ttls(&[("f1", 60)], false)));
+        assert!(with_ttl.is_table_column_visible(TTL_COL_IX));
+
+        let filter_only = cx.update(|_| ZedisHashValues::new(server_state, hash_value_with_ttls(&[], true)));
+        assert!(filter_only.is_table_column_visible(TTL_COL_IX));
+    }
+
+    #[gpui::test]
+    fn hash_editor_auto_hides_empty_ttl_column_while_keeping_entry_panel_ttl(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| {
+            gpui_kit::component::Theme::update(cx, |theme| {
+                theme.font_size = px(crate::helpers::DEFAULT_UI_FONT_SIZE);
+            });
+        });
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, _| {
+            state.show_value_for_test(hash_value_with_ttls(&[], false));
+        });
+
+        let mut editor_slot = None;
+        let handle = cx.open_window(size(px(1000.), px(600.)), |window, cx| {
+            let editor = cx.new(|cx| ZedisHashEditor::new_inner(server_state.clone(), true, window, cx));
+            editor_slot = Some(editor.clone());
+            Root::new(editor, window, cx)
+        });
+        let editor = editor_slot.expect("hash editor should open");
+
+        // Initially no field TTLs -> TTL column hidden in DataTable (3 cols: #, Field, Value),
+        // while entry panel form still keeps the optional TTL field.
+        let value_width_without_ttl = cx
+            .update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                for id in [
+                    "add-value-btn",
+                    "hash-sample-btn",
+                    "hash-expiring-filter-btn",
+                    "kv-table-export-btn",
+                    "kv-table-multi-select-toggle",
+                ] {
+                    let h = window.find(id).bounds().size.height.as_f32();
+                    assert!((h - 28.0).abs() < 1.0, "{id} should render at Medium (~28px), got {h}");
+                }
+                assert!(window.try_find(("col-header", 3usize)).is_none());
+                let table = editor.read(cx).table_state.clone();
+                let table_ref = table.read(cx);
+                assert_eq!(table_ref.columns_len_for_test(), 3);
+                let delegate = table_ref.delegate_for_test(cx);
+                assert_eq!(delegate.columns_count(cx), 3);
+                assert_eq!(delegate.visible_fetcher_cols(), vec![1, 2]);
+                let width = delegate.column(2, cx).width;
+
+                // Open Add entry panel and verify optional TTL field is still present.
+                window.click("add-value-btn", cx);
+                width
+            })
+            .expect("initial render and add click");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let ttl_label = super::i18n_kv_table(cx, "field_ttl");
+            let ttl_placeholder = super::i18n_kv_table(cx, "field_ttl_placeholder");
+            let ttl_input_id = (
+                ElementId::from("kv-table-edit-form"),
+                SharedString::from(format!("field-{ttl_label}")),
+            );
+            let ttl_input = window.within("kv-table-on-edit-overlay").find(ttl_input_id);
+            assert!(ttl_input.visible());
+            assert_eq!(ttl_input.placeholder(), Some(ttl_placeholder.as_ref()));
+            window.press("escape", cx);
+        })
+        .expect("entry panel renders");
+
+        // Selecting an existing row while TTL table column is hidden also keeps the TTL input in Edit form.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("kv-table-on-edit-overlay").is_none());
+            window.click(("row", 0usize), cx);
+        })
+        .expect("row click opens edit panel");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let ttl_label = super::i18n_kv_table(cx, "field_ttl");
+            let ttl_input_id = (
+                ElementId::from("kv-table-edit-form"),
+                SharedString::from(format!("field-{ttl_label}")),
+            );
+            assert!(window.within("kv-table-on-edit-overlay").find(ttl_input_id).visible());
+            window.press("escape", cx);
+        })
+        .expect("edit panel shows TTL input");
+
+        // HEXPIRE sets a field TTL -> TTL column appears immediately, narrowing Value by 90px.
+        server_state.update(cx, |state, cx| {
+            state.show_value_for_test(hash_value_with_ttls(&[("f1", 120)], false));
+            cx.emit(ServerEvent::ValueUpdated);
+        });
+        cx.run_until_parked();
+
+        let value_width_with_ttl = cx
+            .update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.find(("col-header", 3usize)).visible());
+                let table = editor.read(cx).table_state.clone();
+                let delegate = table.read(cx).delegate_for_test(cx);
+                assert_eq!(delegate.columns_count(cx), 4);
+                assert_eq!(delegate.visible_fetcher_cols(), vec![1, 2, 3]);
+                delegate.column(2, cx).width
+            })
+            .expect("render with TTL");
+        assert!(
+            value_width_without_ttl > value_width_with_ttl,
+            "hidden TTL column should return width to Value ({value_width_without_ttl} > {value_width_with_ttl})"
+        );
+
+        // Removing all TTLs hides the TTL column again.
+        server_state.update(cx, |state, cx| {
+            state.show_value_for_test(hash_value_with_ttls(&[], false));
+            cx.emit(ServerEvent::ValueUpdated);
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(("col-header", 3usize)).is_none());
+            let table = editor.read(cx).table_state.clone();
+            let delegate = table.read(cx).delegate_for_test(cx);
+            assert_eq!(delegate.columns_count(cx), 3);
+            assert_eq!(delegate.visible_fetcher_cols(), vec![1, 2]);
+        })
+        .expect("render after TTL removed");
+
+        // Expiring-only filter active keeps TTL column visible even with empty field_ttls.
+        server_state.update(cx, |state, cx| {
+            state.show_value_for_test(hash_value_with_ttls(&[], true));
+            cx.emit(ServerEvent::ValueUpdated);
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find(("col-header", 3usize)).visible());
+            let table = editor.read(cx).table_state.clone();
+            let delegate = table.read(cx).delegate_for_test(cx);
+            assert_eq!(delegate.columns_count(cx), 4);
+            assert_eq!(delegate.visible_fetcher_cols(), vec![1, 2, 3]);
+        })
+        .expect("render with expiring_only active");
     }
 }

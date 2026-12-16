@@ -928,17 +928,17 @@ impl ZedisGeoMap {
             .w_full()
             .gap_2()
             .items_center()
-            .child(Input::new(&self.lon_input).small().w(px(90.)))
-            .child(Input::new(&self.lat_input).small().w(px(90.)))
-            .child(Input::new(&self.radius_input).small().w(px(80.)))
+            .flex_wrap()
+            .child(Input::new(&self.lon_input).w(px(90.)))
+            .child(Input::new(&self.lat_input).w(px(90.)))
+            .child(Input::new(&self.radius_input).w(px(80.)))
             // Height only exists in box mode; in radius mode a second
             // extent would be a field with nothing to mean.
             .when(self.box_search, |this| {
-                this.child(Input::new(&self.height_input).small().w(px(80.)))
+                this.child(Input::new(&self.height_input).w(px(80.)))
             })
             .child(
                 Button::new("geo-shape-toggle")
-                    .small()
                     .ghost()
                     .label(if self.box_search {
                         i18n_geo_map(cx, "shape_box")
@@ -956,7 +956,6 @@ impl ZedisGeoMap {
             )
             .child(
                 Button::new("geo-radius-search")
-                    .small()
                     .primary()
                     .label(i18n_geo_map(cx, "search"))
                     .on_click(cx.listener(|this, _, _window, cx| this.run_search(cx))),
@@ -964,7 +963,6 @@ impl ZedisGeoMap {
             .when(can_write, |this| {
                 this.child(
                     Button::new("geo-add")
-                        .small()
                         .ghost()
                         .icon(IconName::Plus)
                         .tooltip(i18n_geo_map(cx, "add_title"))
@@ -974,7 +972,6 @@ impl ZedisGeoMap {
             .when(can_measure, |this| {
                 this.child(
                     Button::new("geo-dist")
-                        .small()
                         .ghost()
                         .icon(IconName::Equal)
                         .tooltip(i18n_geo_map(cx, "dist_title"))
@@ -984,7 +981,6 @@ impl ZedisGeoMap {
         if self.search.is_some() {
             bar = bar.child(
                 Button::new("geo-radius-clear")
-                    .small()
                     .ghost()
                     .label(i18n_geo_map(cx, "clear"))
                     .on_click(cx.listener(|this, _, _window, cx| this.clear_search(cx))),

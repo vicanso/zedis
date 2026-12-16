@@ -23,12 +23,12 @@ use crate::{
         KvRowAction, KvRowMenu, KvTableColumn, KvTableColumnType, KvTableMode, ZedisKvDelegate, ZedisKvFetcher,
         with_leading_columns,
     },
-    helpers::{EditorAction, KeyOpAction, build_csv, hot_key_label, humanize_keystroke},
+    helpers::{EditorAction, KeyOpAction, KvTableAction, build_csv, hot_key_label, humanize_keystroke},
     states::{
-        DataFormat, ElementDetail, JsonView, KeyType, KvElement, ServerEvent, ZedisGlobalStore, ZedisServerState,
-        detect_and_decode, i18n_common, i18n_editor, i18n_key_ops, i18n_kv_table, i18n_list_editor, i18n_zset_editor,
-        session_element_view_as, set_session_element_view_as, soft_wrap_fits,
-        update_app_state_and_save_quiet_debounced,
+        DataFormat, ElementDetail, GlobalEvent, JsonView, KeyType, KvElement, RowDensity, ServerEvent,
+        ZedisGlobalStore, ZedisServerState, detect_and_decode, i18n_common, i18n_editor, i18n_key_ops, i18n_key_tree,
+        i18n_kv_table, i18n_list_editor, i18n_zset_editor, session_element_view_as, set_session_element_view_as,
+        soft_wrap_fits, update_app_state_and_save_quiet_debounced,
     },
     views::{
         JsonTreeEvent, JsonTreeTarget, ZedisJsonTree, export_to_file, key_op_title_key, open_key_op_dialog,
@@ -36,9 +36,10 @@ use crate::{
     },
 };
 use gpui::{
-    AnyElement, App, Bounds, Entity, FocusHandle, Image, ObjectFit, Pixels, SharedString, Subscription, WeakEntity,
-    Window, canvas, div, img, prelude::*, px,
+    AnyElement, App, Bounds, Entity, FocusHandle, Focusable, Image, ObjectFit, Pixels, SharedString, Subscription,
+    WeakEntity, Window, canvas, div, img, prelude::*, px,
 };
+use gpui_kit::TestSupportExt;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::menu::DropdownMenu;
@@ -50,7 +51,7 @@ use gpui_kit::component::{
     input::{Editor, EditorState, Escape, Input, InputEvent, InputState, TabSize},
     label::Label,
     resizable::{ResizableState, h_resizable, resizable_panel},
-    table::{DataTable, TableEvent, TableState},
+    table::{DataTable, TableDelegate, TableEvent, TableState},
     v_flex,
 };
 use indexmap::IndexMap;
@@ -81,7 +82,7 @@ use entry_panel::{
 use layout::{DATA_COLUMN_MIN_WIDTH, ENTRY_PANEL_MIN_WIDTH, PanelSplit, fit_columns};
 use layout::{TABLE_MIN_WIDTH, entry_panel_split, width_probe};
 
-pub const FOOTER_HEIGHT: f32 = 50.0;
+pub const FOOTER_HEIGHT: f32 = 40.0;
 
 type ZedisKvTableActionButtonFactory = Box<dyn Fn(&mut Window, &mut App) -> Vec<Button>>;
 
@@ -112,6 +113,10 @@ pub struct ZedisKvTable<T: ZedisKvFetcher> {
     loading: bool,
     /// Flag indicating the selected key has changed (triggers input reset)
     key_changed: Option<bool>,
+    /// Key this table was last bound to, so switching keys resets `multi_select_mode`.
+    current_key: Option<SharedString>,
+    /// Whether the on-demand multi-select checkbox column is toggled open.
+    multi_select_mode: bool,
     /// Flag indicating columns have changed and delegate needs rebuild
     columns_dirty: bool,
     /// Whether the table is readonly
@@ -192,6 +197,9 @@ pub struct ZedisKvTable<T: ZedisKvFetcher> {
     table_width: Rc<Cell<Option<Pixels>>>,
     /// The `table_width` the columns were last fitted to.
     fitted_width: Option<Pixels>,
+    /// Most recent known table width (measured or estimated), used to refit
+    /// columns immediately when a server event alters visible columns.
+    last_fit_width: Pixels,
     /// The user dragged a column border: the widths stay as they left them
     /// until the table has other columns.
     columns_sized_by_hand: bool,
@@ -272,45 +280,26 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                 | ServerEvent::ValueLoaded
                 | ServerEvent::ValueAdded
                 | ServerEvent::ValueUpdated => {
-                    let fetcher = Arc::new(Self::new_values(server_state.clone(), cx));
-                    this.fetcher = fetcher.clone();
-                    this.loading = false;
-                    this.done = fetcher.is_done();
-                    this.items_count = fetcher.rows_count();
-                    this.total_count = fetcher.count();
-
-                    // Check if columns changed (e.g., Stream with new fields)
-                    if let Some(new_columns) = fetcher.columns(cx) {
-                        let columns_changed = new_columns.len() != this.columns.len()
-                            || new_columns
-                                .iter()
-                                .zip(this.columns.iter())
-                                .any(|(a, b)| a.name != b.name);
-                        if columns_changed {
-                            this.columns = new_columns.clone();
-                            this.columns_dirty = true;
-                            this.edit_row = None;
-                            this.editor_form = None;
-                        }
-                    }
-
+                    this.apply_new_fetcher(&server_state, cx);
                     // A selection is a set of row *indices*, so anything that
                     // can renumber rows invalidates it. Paging only appends,
                     // which is why it is the one event that keeps it.
                     let renumbered = !matches!(event, ServerEvent::ValuePaginationFinished);
-                    this.table_state.update(cx, |state, _| {
-                        let delegate = state.delegate_mut();
-                        delegate.set_fetcher(fetcher);
-                        if renumbered {
-                            delegate.clear_selection();
-                        }
-                    });
+                    if renumbered {
+                        this.table_state
+                            .update(cx, |state, _| state.delegate_mut().clear_selection());
+                    }
+                    if this.sync_columns_dirty(cx) || this.columns_dirty {
+                        let fit_width = this.table_width.get().unwrap_or(this.last_fit_width);
+                        this.rebuild_delegate_columns(fit_width, cx);
+                    }
                     // The open editor is addressed by row index too: a reload,
                     // a pop or a filter can put another element behind it, and
                     // Update would then write to that one.
                     if renumbered {
                         this.close_editor_if_row_moved();
                     }
+                    cx.notify();
                 }
                 // Read-only was toggled from the status bar — recompute the
                 // effective mode from the configured base mode so the edit /
@@ -321,6 +310,15 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                     if readonly != this.readonly {
                         this.readonly = readonly;
                         this.mode = Self::effective_mode(this.base_mode, readonly);
+                        if !this.can_batch_select() {
+                            this.multi_select_mode = false;
+                            this.table_state
+                                .update(cx, |state, _| state.delegate_mut().clear_selection());
+                        }
+                        if this.sync_columns_dirty(cx) {
+                            let fit_width = this.table_width.get().unwrap_or(this.last_fit_width);
+                            this.rebuild_delegate_columns(fit_width, cx);
+                        }
                         // Locking mid-edit: close any in-progress row editor.
                         this.edit_row = None;
                         this.editor_form = None;
@@ -328,13 +326,29 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                     }
                 }
                 // Clear search when key selection changes
-                ServerEvent::KeySelected(_) => {
+                ServerEvent::KeySelected(key) => {
+                    if this.current_key.as_ref() != Some(key) {
+                        this.current_key = Some(key.clone());
+                        this.multi_select_mode = false;
+                    }
                     this.edit_row = None;
                     this.key_changed = Some(true);
                     // Another key's rows are fetched unfiltered.
                     this.applied_keyword = SharedString::default();
+                    let has_payload = server_state
+                        .read(cx)
+                        .value()
+                        .is_some_and(|value| !value.is_pending_first_load());
+                    if has_payload {
+                        this.apply_new_fetcher(&server_state, cx);
+                    }
                     this.table_state
                         .update(cx, |state, _| state.delegate_mut().clear_selection());
+                    if this.sync_columns_dirty(cx) || this.columns_dirty {
+                        let fit_width = this.table_width.get().unwrap_or(this.last_fit_width);
+                        this.rebuild_delegate_columns(fit_width, cx);
+                    }
+                    cx.notify();
                 }
                 ServerEvent::ErrorOccurred(_) => {
                     this.loading = false;
@@ -342,6 +356,18 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                         .update(cx, |state, _| state.delegate_mut().clear_processing());
                 }
                 _ => {}
+            }
+        }));
+
+        let global_state = cx.global::<ZedisGlobalStore>().state();
+        subscriptions.push(cx.subscribe(&global_state, |this, _, event, cx| {
+            if let GlobalEvent::RowDensityChanged(density) = event {
+                let density = *density;
+                this.table_state.update(cx, |state, cx| {
+                    state.delegate_mut().set_row_density(density);
+                    cx.notify();
+                });
+                cx.notify();
             }
         }));
 
@@ -369,13 +395,16 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
         let mode = Self::effective_mode(KvTableMode::ALL, readonly);
 
         // Initialize table data and state
+        let current_key = server_state.read(cx).key();
         let fetcher = Arc::new(Self::new_values(server_state.clone(), cx));
         let done = fetcher.is_done();
         let items_count = fetcher.rows_count();
         let total_count = fetcher.count();
-        let selectable = fetcher.supports_batch_remove() && mode.contains(KvTableMode::REMOVE);
-        let delegate = ZedisKvDelegate::new(
-            Self::new_columns(columns.clone(), selectable, Self::estimated_width(window, cx)),
+        let last_fit_width = Self::estimated_width(window, cx);
+        let delegate_columns = Self::new_columns(&columns, fetcher.as_ref(), false, last_fit_width);
+        let delegate = ZedisKvDelegate::new_with_fetcher_cols(
+            delegate_columns.columns,
+            delegate_columns.fetcher_cols,
             fetcher.clone(),
             window,
             cx,
@@ -448,6 +477,8 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
             done,
             loading: false,
             key_changed: None,
+            current_key,
+            multi_select_mode: false,
             columns_dirty: false,
             edit_row: None,
             focus_handle: cx.focus_handle(),
@@ -479,6 +510,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
             pane_width: Rc::new(Cell::new(None)),
             table_width: Rc::new(Cell::new(None)),
             fitted_width: None,
+            last_fit_width,
             columns_sized_by_hand: false,
             fetcher,
             server_state,
@@ -528,13 +560,219 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
         // Remember the intended mode so a later read-only toggle can restore it.
         self.base_mode = mode;
         self.mode = Self::effective_mode(mode, self.readonly);
+        if !self.can_batch_select() && self.multi_select_mode {
+            self.multi_select_mode = false;
+            self.columns_dirty = true;
+        }
         self
     }
 
-    /// Whether the multi-select column belongs in this table: the type must
-    /// have a batch delete, and the connection must allow deleting at all.
-    fn selectable(&self) -> bool {
+    /// Whether this table supports batch selection and removal: the type must
+    /// support batch delete, and the connection/mode must allow deleting.
+    pub(super) fn can_batch_select(&self) -> bool {
         self.fetcher.supports_batch_remove() && self.mode.contains(KvTableMode::REMOVE)
+    }
+
+    /// Whether the multi-select checkbox column should be visible in the table.
+    fn shows_select_column(&self, cx: &App) -> bool {
+        self.can_batch_select() && (self.multi_select_mode || self.table_state.read(cx).delegate().selected_count() > 0)
+    }
+
+    /// Desired 1-based fetcher column indices of the visible data columns.
+    fn visible_fetcher_cols(&self) -> Vec<usize> {
+        (1..=self.columns.len())
+            .filter(|&col_ix| self.fetcher.is_table_column_visible(col_ix))
+            .collect()
+    }
+
+    /// Marks `columns_dirty` if the delegate's visible columns or select
+    /// column no longer match the current fetcher/mode/multi-select state.
+    fn sync_columns_dirty(&mut self, cx: &App) -> bool {
+        let want_select = self.shows_select_column(cx);
+        let want_visible = self.visible_fetcher_cols();
+        let delegate = self.table_state.read(cx).delegate();
+        let mismatch = delegate.has_select_column() != want_select || delegate.visible_fetcher_cols() != want_visible;
+        if mismatch {
+            self.columns_dirty = true;
+        }
+        mismatch
+    }
+
+    /// Rebuilds and refits delegate columns immediately using `fit_width`.
+    fn rebuild_delegate_columns(&mut self, fit_width: Pixels, cx: &mut Context<Self>) {
+        let show_select = self.shows_select_column(cx);
+        let delegate_columns = Self::new_columns(&self.columns, self.fetcher.as_ref(), show_select, fit_width);
+        self.table_state.update(cx, |state, cx| {
+            state
+                .delegate_mut()
+                .set_columns_with_fetcher_cols(delegate_columns.columns, delegate_columns.fetcher_cols);
+            state.refresh(cx);
+        });
+    }
+
+    /// Whether the multi-select checkbox column is currently open.
+    #[cfg(test)]
+    pub(crate) fn multi_select_mode_for_test(&self) -> bool {
+        self.multi_select_mode
+    }
+
+    /// Number of logical columns retained for add/edit forms and CSV export.
+    #[cfg(test)]
+    pub(crate) fn columns_len_for_test(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// Read-only access to the table delegate for tests in sibling modules.
+    #[cfg(test)]
+    pub(crate) fn delegate_for_test<'a>(&'a self, cx: &'a App) -> &'a ZedisKvDelegate<T> {
+        self.table_state.read(cx).delegate()
+    }
+
+    /// Whether the table viewport or its container holds keyboard focus.
+    fn table_has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.table_state.focus_handle(cx).is_focused(window) || self.focus_handle.is_focused(window)
+    }
+
+    /// Closes the entry panel (when open) and restores focus to the table
+    /// without altering the vertical scroll offset.
+    fn close_entry_panel_and_restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            cx.propagate();
+            return;
+        }
+        let table_focus = self.table_state.focus_handle(cx);
+        if self.edit_row.is_some() {
+            self.edit_row = None;
+            table_focus.focus(window, cx);
+            cx.notify();
+            cx.stop_propagation();
+        } else if !table_focus.is_focused(window)
+            && (self.focus_handle.is_focused(window) || self.keyword_state.focus_handle(cx).is_focused(window))
+        {
+            table_focus.focus(window, cx);
+            cx.stop_propagation();
+        } else {
+            cx.propagate();
+        }
+    }
+
+    /// Handles `KvTable`-scoped navigation, row open, batch checkbox toggle, and escape.
+    fn on_kv_table_action(&mut self, action: &KvTableAction, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            cx.propagate();
+            return;
+        }
+        match action {
+            KvTableAction::Escape => {
+                self.close_entry_panel_and_restore_focus(window, cx);
+            }
+            KvTableAction::Up | KvTableAction::Down => {
+                if !self.table_has_focus(window, cx) {
+                    cx.propagate();
+                    return;
+                }
+                let rows_count = self.table_state.read(cx).delegate().rows_count(cx);
+                if rows_count == 0 {
+                    cx.stop_propagation();
+                    return;
+                }
+                let current = self.table_state.read(cx).selected_row();
+                let next_row = match (action, current) {
+                    (KvTableAction::Down, None) => 0,
+                    (KvTableAction::Up, None) => rows_count - 1,
+                    (KvTableAction::Down, Some(row)) => (row + 1) % rows_count,
+                    (KvTableAction::Up, Some(row)) => {
+                        if row == 0 {
+                            rows_count - 1
+                        } else {
+                            row - 1
+                        }
+                    }
+                    _ => return,
+                };
+                self.table_state.update(cx, |state, cx| {
+                    state.set_selected_row(next_row, cx);
+                    cx.notify();
+                });
+                self.table_state.focus_handle(cx).focus(window, cx);
+                cx.stop_propagation();
+            }
+            KvTableAction::OpenRow => {
+                if !self.table_has_focus(window, cx) {
+                    cx.propagate();
+                    return;
+                }
+                let rows_count = self.table_state.read(cx).delegate().rows_count(cx);
+                if rows_count == 0 {
+                    cx.stop_propagation();
+                    return;
+                }
+                let row_ix = self
+                    .table_state
+                    .read(cx)
+                    .selected_row()
+                    .unwrap_or(0)
+                    .min(rows_count - 1);
+                self.table_state.update(cx, |state, cx| {
+                    state.set_selected_row(row_ix, cx);
+                });
+                self.handle_select_row(row_ix, cx);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            KvTableAction::ToggleSelectRow => {
+                if !self.table_has_focus(window, cx) || !self.can_batch_select() {
+                    cx.propagate();
+                    return;
+                }
+                let Some(row_ix) = self.table_state.read(cx).selected_row() else {
+                    cx.stop_propagation();
+                    return;
+                };
+                let changed = self.table_state.update(cx, |state, cx| {
+                    let toggled = state.delegate_mut().toggle_row_selection(row_ix);
+                    if toggled {
+                        cx.notify();
+                    }
+                    toggled
+                });
+                if changed {
+                    self.columns_dirty = true;
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    /// Replaces the fetcher from `server_state`, refreshing column schema if dynamic.
+    fn apply_new_fetcher(&mut self, server_state: &Entity<ZedisServerState>, cx: &mut Context<Self>) {
+        let fetcher = Arc::new(Self::new_values(server_state.clone(), cx));
+        self.fetcher = fetcher.clone();
+        self.loading = false;
+        self.done = fetcher.is_done();
+        self.items_count = fetcher.rows_count();
+        self.total_count = fetcher.count();
+
+        // Check if columns changed (e.g., Stream with new fields)
+        if let Some(new_columns) = fetcher.columns(cx) {
+            let columns_changed = new_columns.len() != self.columns.len()
+                || new_columns
+                    .iter()
+                    .zip(self.columns.iter())
+                    .any(|(a, b)| a.name != b.name);
+            if columns_changed {
+                self.columns = new_columns;
+                self.columns_dirty = true;
+                self.edit_row = None;
+                self.editor_form = None;
+            }
+        }
+
+        self.table_state.update(cx, |state, cx| {
+            state.delegate_mut().set_fetcher(fetcher);
+            cx.notify();
+        });
     }
 }
 
@@ -547,8 +785,12 @@ impl<T: ZedisKvFetcher> Render for ZedisKvTable<T> {
         // then: a panel that closes because another key was opened must not
         // pull the caret out of the key filter the user is typing in.
         let panel_open = self.edit_row.is_some();
-        if self.panel_was_open && !panel_open && self.focus_handle.contains_focused(window, cx) {
-            self.focus_handle.focus(window, cx);
+        if self.panel_was_open
+            && !panel_open
+            && self.focus_handle.contains_focused(window, cx)
+            && !self.keyword_state.focus_handle(cx).is_focused(window)
+        {
+            self.table_state.focus_handle(cx).focus(window, cx);
         }
         self.panel_was_open = panel_open;
         if self.element_view_as_dirty {
@@ -572,9 +814,11 @@ impl<T: ZedisKvFetcher> Render for ZedisKvTable<T> {
         // the next frame. Widths the user dragged are left alone.
         let table_width = self.table_width.get();
         let fit_width = table_width.unwrap_or_else(|| Self::estimated_width(window, cx));
-        // Rebuild delegate columns when they changed (e.g., Stream with new fields)
-        let columns_changed = std::mem::take(&mut self.columns_dirty);
+        self.last_fit_width = fit_width;
+        // Rebuild delegate columns when definitions, visibility, or multi-select changed
+        let columns_changed = std::mem::take(&mut self.columns_dirty) || self.sync_columns_dirty(cx);
         if columns_changed {
+            self.columns_dirty = false;
             self.columns_sized_by_hand = false;
             // Rebuild value_states for the new columns
             self.value_states = self
@@ -587,11 +831,7 @@ impl<T: ZedisKvFetcher> Render for ZedisKvTable<T> {
         }
         let width_changed = table_width.is_some() && table_width != self.fitted_width;
         if columns_changed || (width_changed && !self.columns_sized_by_hand) {
-            let new_delegate_columns = Self::new_columns(self.columns.clone(), self.selectable(), fit_width);
-            self.table_state.update(cx, |state, cx| {
-                state.delegate_mut().set_columns(new_delegate_columns);
-                state.refresh(cx);
-            });
+            self.rebuild_delegate_columns(fit_width, cx);
             self.fitted_width = table_width;
         }
 
@@ -601,6 +841,8 @@ impl<T: ZedisKvFetcher> Render for ZedisKvTable<T> {
                 input.set_value(SharedString::default(), window, cx);
             });
         }
+
+        let row_density = cx.global::<ZedisGlobalStore>().read(cx).row_density();
 
         // Left side: table + footer
         let left = v_flex()
@@ -614,11 +856,13 @@ impl<T: ZedisKvFetcher> Render for ZedisKvTable<T> {
                     .w_full()
                     .child(
                         DataTable::new(&self.table_state)
-                            // One step under the default: 30px rows. This is a
-                            // data grid, and at 32 a 1280×800 window showed 19
-                            // rows of a hash that has 100,000 — but the densest
-                            // size (26px rows, 12px text) read as cramped.
-                            .small()
+                            // Default Comfortable uses `.small()` (30px rows);
+                            // Compact drops to `.xsmall()` (26px rows, 12px floor).
+                            .when_else(
+                                row_density == RowDensity::Compact,
+                                |this| this.xsmall(),
+                                |this| this.small(),
+                            )
                             .stripe(true) // Alternating row colors for better readability
                             .bordered(false) // Table borders
                             .scrollbar_visible(true, true), // Show both scrollbars
@@ -636,6 +880,7 @@ impl<T: ZedisKvFetcher> Render for ZedisKvTable<T> {
         let body = if self.edit_row.is_some() {
             let panel = div()
                 .id("kv-table-on-edit-overlay")
+                .test_support()
                 .size_full()
                 .border_l_1()
                 .border_color(cx.theme().border)
@@ -693,12 +938,14 @@ impl<T: ZedisKvFetcher> Render for ZedisKvTable<T> {
         let measure = width_probe(self.pane_width.clone(), cx.entity().downgrade(), panel_open);
 
         h_flex()
+            .key_context("KvTable")
             .track_focus(&self.focus_handle)
             .relative()
             .h_full()
             .w_full()
             .child(body)
             .child(measure)
+            .on_action(cx.listener(Self::on_kv_table_action))
             .on_action(cx.listener(move |this, event: &KeyOpAction, window, cx| {
                 this.open_key_op_dialog(*event, window, cx);
             }))
@@ -717,11 +964,9 @@ impl<T: ZedisKvFetcher> Render for ZedisKvTable<T> {
                     cx.propagate();
                 }
             }))
-            .on_action(cx.listener(move |this, event: &Escape, _window, cx| match event {
+            .on_action(cx.listener(move |this, event: &Escape, window, cx| match event {
                 Escape => {
-                    this.edit_row = None;
-                    cx.stop_propagation();
-                    cx.notify();
+                    this.close_entry_panel_and_restore_focus(window, cx);
                 }
             }))
             .into_any_element()
@@ -760,6 +1005,7 @@ mod tests {
         TABLE_MIN_WIDTH, ZedisKvFetcher, ZedisKvTable, build_kv_add_batches, element_json_document, entry_panel_split,
         fit_columns, opening_preview, preview_modes, row_holds, tree_editable,
     };
+    use crate::helpers::new_hot_keys;
 
     /// The table and the entry panel share the pane the table is in, not the
     /// window: the table keeps its naming column and its value wherever it
@@ -883,8 +1129,11 @@ mod tests {
         assert_eq!(widths(fixed, 100.), vec![32., 72., 120., 80.]);
     }
     use crate::components::{KvTableColumn, with_leading_columns};
-    use crate::states::{DataFormat, KvElement};
-    use gpui::SharedString;
+    use crate::states::{
+        DataFormat, KvElement, RedisHashValue, RedisValue, RedisValueData, ServerEvent, ZedisServerState,
+    };
+    use crate::test_support::init_ui;
+    use gpui::{App, Entity, SharedString, Window};
     use indexmap::IndexMap;
 
     fn opened(pairs: &[(&str, &str)]) -> IndexMap<SharedString, SharedString> {
@@ -1352,5 +1601,754 @@ mod tests {
             assert_eq!(table.edit_element_view_as, DecodeFormat::Float32Le);
             assert_eq!(table.preview_editor_text.as_ref(), "[3, 4]");
         });
+    }
+
+    struct DynamicHashSampleFetcher {
+        rows: Vec<(KvElement, KvElement)>,
+    }
+
+    impl ZedisKvFetcher for DynamicHashSampleFetcher {
+        fn key_type(&self) -> KeyType {
+            KeyType::Hash
+        }
+        fn get(&self, row_ix: usize, col_ix: usize) -> Option<SharedString> {
+            self.element(row_ix, col_ix).map(|el| el.text().clone())
+        }
+        fn element(&self, row_ix: usize, col_ix: usize) -> Option<KvElement> {
+            let (field, value) = self.rows.get(row_ix)?;
+            match col_ix {
+                1 => Some(field.clone()),
+                2 => Some(value.clone()),
+                _ => None,
+            }
+        }
+        fn count(&self) -> usize {
+            self.rows.len()
+        }
+        fn rows_count(&self) -> usize {
+            self.rows.len()
+        }
+        fn is_done(&self) -> bool {
+            true
+        }
+        fn load_more(&self, _window: &mut Window, _cx: &mut App) {}
+        fn remove(&self, _index: usize, _cx: &mut App) {}
+        fn filter(&self, _keyword: SharedString, _cx: &mut App) {}
+        fn handle_add_value(&self, _values: Vec<SharedString>, _window: &mut Window, _cx: &mut App) {}
+        fn new(_server_state: Entity<ZedisServerState>, value: RedisValue) -> Self {
+            let rows = value.hash_value().map(|hash| hash.values.clone()).unwrap_or_default();
+            Self { rows }
+        }
+    }
+
+    #[gpui::test]
+    fn kv_table_updates_hoisted_format_on_load_and_pagination(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext, Role, px, size};
+        use gpui_kit::component::Root;
+        use gpui_kit::test::TestWindowExt;
+        use std::sync::Arc;
+
+        init_ui(cx);
+        let msgpack = |val: serde_json::Value| KvElement::from_raw(rmp_serde::to_vec(&val).expect("serialize msgpack"));
+        let hash_value = |rows: Vec<(KvElement, KvElement)>| RedisValue {
+            key_type: KeyType::Hash,
+            data: Some(RedisValueData::Hash(Arc::new(RedisHashValue {
+                size: rows.len(),
+                done: true,
+                values: rows,
+                ..Default::default()
+            }))),
+            ..Default::default()
+        };
+
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, _| {
+            state.show_value_for_test(hash_value(vec![
+                (KvElement::from_text("f1"), msgpack(serde_json::json!({"a": 1}))),
+                (KvElement::from_text("f2"), msgpack(serde_json::json!({"b": 2}))),
+            ]));
+        });
+
+        let mut table_view = None;
+        let handle = cx.open_window(size(px(900.), px(500.)), |window, cx| {
+            let columns = vec![
+                KvTableColumn::new("Field", Some(160.)),
+                KvTableColumn::new_flex("Value"),
+                KvTableColumn::new("TTL", Some(90.)),
+            ];
+            let table =
+                cx.new(|cx| ZedisKvTable::<DynamicHashSampleFetcher>::new(columns, server_state.clone(), window, cx));
+            table_view = Some(table.clone());
+            Root::new(table, window, cx)
+        });
+        let table = table_view.expect("table view should open");
+
+        // Page 1: homogeneous MessagePack hoists to Value header (col 2: #, Field, Value, TTL -> col 2).
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let value_header_labels: Vec<Option<String>> = window
+                .within(("col-header", 2usize))
+                .find_all_by_role(Role::Label)
+                .into_iter()
+                .map(|snap| snap.value().map(str::to_string))
+                .collect();
+            assert_eq!(
+                value_header_labels,
+                vec![Some("Value".to_string()), Some("messagepack".to_string())]
+            );
+            let ttl_header_labels: Vec<Option<String>> = window
+                .within(("col-header", 3usize))
+                .find_all_by_role(Role::Label)
+                .into_iter()
+                .map(|snap| snap.value().map(str::to_string))
+                .collect();
+            assert_eq!(ttl_header_labels, vec![Some("TTL".to_string())]);
+            let row0_labels: Vec<Option<String>> = window
+                .within(("row", 0usize))
+                .find_all_by_role(Role::Label)
+                .into_iter()
+                .filter_map(|snap| snap.value().map(str::to_string).map(Some))
+                .collect();
+            assert!(!row0_labels.contains(&Some("messagepack".to_string())));
+        })
+        .expect("window renders");
+
+        table.read_with(cx, |table, cx| {
+            let delegate = table.table_state.read(cx).delegate();
+            assert_eq!(delegate.uniform_format(1), None);
+            assert_eq!(delegate.uniform_format(2), Some(DataFormat::MessagePack));
+            assert_eq!(delegate.uniform_format(3), None);
+        });
+
+        // Page 2 appends a plain Text row -> uniform format drops from header and moves back to cell.
+        server_state.update(cx, |state, cx| {
+            state.show_value_for_test(hash_value(vec![
+                (KvElement::from_text("f1"), msgpack(serde_json::json!({"a": 1}))),
+                (KvElement::from_text("f2"), msgpack(serde_json::json!({"b": 2}))),
+                (KvElement::from_text("f3"), KvElement::from_text("plain")),
+            ]));
+            cx.emit(ServerEvent::ValuePaginationFinished);
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let value_header_labels: Vec<Option<String>> = window
+                .within(("col-header", 2usize))
+                .find_all_by_role(Role::Label)
+                .into_iter()
+                .map(|snap| snap.value().map(str::to_string))
+                .collect();
+            assert_eq!(value_header_labels, vec![Some("Value".to_string())]);
+            let row0_labels: Vec<String> = window
+                .within(("row", 0usize))
+                .find_all_by_role(Role::Label)
+                .into_iter()
+                .filter_map(|snap| snap.value().map(str::to_string))
+                .collect();
+            assert!(row0_labels.contains(&"messagepack".to_string()));
+            let row2_labels: Vec<String> = window
+                .within(("row", 2usize))
+                .find_all_by_role(Role::Label)
+                .into_iter()
+                .filter_map(|snap| snap.value().map(str::to_string))
+                .collect();
+            assert!(!row2_labels.contains(&"messagepack".to_string()));
+        })
+        .expect("window renders after pagination");
+    }
+
+    struct BatchSampleFetcher {
+        rows: Vec<(KvElement, KvElement)>,
+    }
+
+    impl ZedisKvFetcher for BatchSampleFetcher {
+        fn key_type(&self) -> KeyType {
+            KeyType::Hash
+        }
+        fn get(&self, row_ix: usize, col_ix: usize) -> Option<SharedString> {
+            self.element(row_ix, col_ix).map(|el| el.text().clone())
+        }
+        fn element(&self, row_ix: usize, col_ix: usize) -> Option<KvElement> {
+            let (field, value) = self.rows.get(row_ix)?;
+            match col_ix {
+                1 => Some(field.clone()),
+                2 => Some(value.clone()),
+                _ => None,
+            }
+        }
+        fn count(&self) -> usize {
+            self.rows.len()
+        }
+        fn rows_count(&self) -> usize {
+            self.rows.len()
+        }
+        fn is_done(&self) -> bool {
+            true
+        }
+        fn supports_batch_remove(&self) -> bool {
+            true
+        }
+        fn load_more(&self, _window: &mut Window, _cx: &mut App) {}
+        fn remove(&self, _index: usize, _cx: &mut App) {}
+        fn filter(&self, _keyword: SharedString, _cx: &mut App) {}
+        fn handle_add_value(&self, _values: Vec<SharedString>, _window: &mut Window, _cx: &mut App) {}
+        fn new(_server_state: Entity<ZedisServerState>, value: RedisValue) -> Self {
+            let rows = value.hash_value().map(|hash| hash.values.clone()).unwrap_or_default();
+            Self { rows }
+        }
+    }
+
+    #[gpui::test]
+    fn kv_table_multi_select_toggle_controls_checkbox_column_and_resets_on_key_switch(cx: &mut gpui::TestAppContext) {
+        use super::KvTableMode;
+        use gpui::{AppContext, px, size};
+        use gpui_kit::component::Root;
+        use gpui_kit::component::table::TableDelegate;
+        use gpui_kit::test::TestWindowExt;
+        use std::sync::Arc;
+
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| state.select_key("hash:a".into(), cx));
+        cx.run_until_parked();
+        server_state.update(cx, |state, _| {
+            state.show_value_for_test(RedisValue {
+                key_type: KeyType::Hash,
+                data: Some(RedisValueData::Hash(Arc::new(RedisHashValue {
+                    size: 2,
+                    done: true,
+                    values: vec![
+                        (KvElement::from_text("f1"), KvElement::from_text("v1")),
+                        (KvElement::from_text("f2"), KvElement::from_text("v2")),
+                    ],
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            });
+        });
+
+        let mut table_view = None;
+        let handle = cx.open_window(size(px(900.), px(500.)), |window, cx| {
+            let columns = vec![
+                KvTableColumn::new("Field", Some(160.)),
+                KvTableColumn::new_flex("Value"),
+            ];
+            let table = cx.new(|cx| ZedisKvTable::<BatchSampleFetcher>::new(columns, server_state.clone(), window, cx));
+            table_view = Some(table.clone());
+            Root::new(table, window, cx)
+        });
+        let table = table_view.expect("table view should open");
+
+        // Initially checkbox column is hidden; toggle button is visible and unselected.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("kv-select-all").is_none());
+            assert!(window.try_find(("kv-select", 0usize)).is_none());
+            let toggle = window.find("kv-table-multi-select-toggle");
+            assert!(toggle.visible());
+            assert_eq!(toggle.checked(), Some(false));
+            window.click("kv-table-multi-select-toggle", cx);
+        })
+        .expect("initial render and toggle on");
+
+        // Toggling multi-select ON reveals the checkbox column.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("kv-table-multi-select-toggle").checked(), Some(true));
+            assert!(window.find("kv-select-all").visible());
+            assert!(window.find(("kv-select", 0usize)).visible());
+            window.click(("kv-select", 0usize), cx);
+        })
+        .expect("checkbox column visible and row ticked");
+
+        table.read_with(cx, |table, cx| {
+            assert!(table.multi_select_mode_for_test());
+            let delegate = table.table_state.read(cx).delegate();
+            assert!(delegate.has_select_column());
+            assert_eq!(delegate.columns_count(cx), 4);
+            assert_eq!(delegate.selected_count(), 1);
+        });
+
+        // Clear selection while multi_select_mode is ON keeps checkbox column open.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("kv-table-remove-selected").visible());
+            assert!(window.find("kv-table-clear-selection").visible());
+            window.click("kv-table-clear-selection", cx);
+        })
+        .expect("clear selection while multi-select active");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("kv-table-clear-selection").is_none());
+            assert!(window.find("kv-select-all").visible());
+            window.click(("kv-select", 0usize), cx);
+        })
+        .expect("re-tick row 0");
+
+        // Toggling multi-select OFF clears ticks and collapses the checkbox column.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("kv-table-multi-select-toggle", cx);
+        })
+        .expect("toggle multi-select off");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("kv-select-all").is_none());
+            assert!(window.try_find(("kv-select", 0usize)).is_none());
+            assert_eq!(window.find("kv-table-multi-select-toggle").checked(), Some(false));
+        })
+        .expect("checkbox column collapsed after toggle off");
+
+        table.read_with(cx, |table, cx| {
+            assert!(!table.multi_select_mode_for_test());
+            let delegate = table.table_state.read(cx).delegate();
+            assert!(!delegate.has_select_column());
+            assert_eq!(delegate.columns_count(cx), 3);
+            assert_eq!(delegate.selected_count(), 0);
+        });
+
+        // Clearing ticks via kv-table-clear-selection when !multi_select_mode also collapses checkbox column.
+        table.update(cx, |table, cx| {
+            table.multi_select_mode = true;
+            table.columns_dirty = true;
+            cx.notify();
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("kv-select", 0usize), cx);
+        })
+        .expect("tick row 0");
+        table.update(cx, |table, cx| {
+            table.multi_select_mode = false;
+            cx.notify();
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("kv-select-all").visible());
+            window.click("kv-table-clear-selection", cx);
+        })
+        .expect("clear selection when !multi_select_mode");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("kv-select-all").is_none());
+        })
+        .expect("checkbox column collapsed after clear");
+
+        // Re-selecting the same key keeps multi_select_mode; switching to a different key resets it.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("kv-table-multi-select-toggle", cx);
+        })
+        .expect("toggle multi-select back on");
+        server_state.update(cx, |_, cx| cx.emit(ServerEvent::KeySelected("hash:a".into())));
+        cx.run_until_parked();
+        table.read_with(cx, |table, _| {
+            assert!(table.multi_select_mode_for_test());
+        });
+
+        server_state.update(cx, |_, cx| cx.emit(ServerEvent::KeySelected("hash:b".into())));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("kv-select-all").is_none());
+            assert_eq!(window.find("kv-table-multi-select-toggle").checked(), Some(false));
+        })
+        .expect("reset on key switch");
+        table.read_with(cx, |table, cx| {
+            assert!(!table.multi_select_mode_for_test());
+            assert!(!table.table_state.read(cx).delegate().has_select_column());
+        });
+
+        // A table without REMOVE mode omits the multi-select toggle entirely.
+        let readonly_handle = cx.open_window(size(px(900.), px(500.)), |window, cx| {
+            let columns = vec![
+                KvTableColumn::new("Field", Some(160.)),
+                KvTableColumn::new_flex("Value"),
+            ];
+            let table = cx.new(|cx| {
+                ZedisKvTable::<BatchSampleFetcher>::new(columns, server_state.clone(), window, cx)
+                    .mode(KvTableMode::FILTER)
+            });
+            Root::new(table, window, cx)
+        });
+        cx.update_window(readonly_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("kv-table-multi-select-toggle").is_none());
+            assert!(window.try_find("kv-select-all").is_none());
+        })
+        .expect("no toggle when REMOVE mode absent");
+    }
+
+    #[gpui::test]
+    fn row_density_change_updates_kv_table_row_height_and_layout(cx: &mut gpui::TestAppContext) {
+        use super::{RowDensity, ZedisGlobalStore};
+        use gpui::{AppContext, px, size};
+        use gpui_kit::base::test_support::texts;
+        use gpui_kit::component::Root;
+        use gpui_kit::component::table::TableDelegate;
+        use gpui_kit::test::TestWindowExt;
+        use std::sync::Arc;
+
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| state.select_key("hash:density".into(), cx));
+        cx.run_until_parked();
+        let values: Vec<(KvElement, KvElement)> = (0..30)
+            .map(|i| {
+                let field = format!("f{i}");
+                let val = format!("v{i}");
+                (KvElement::from_text(field.as_str()), KvElement::from_text(val.as_str()))
+            })
+            .collect();
+        server_state.update(cx, |state, _| {
+            state.show_value_for_test(RedisValue {
+                key_type: KeyType::Hash,
+                data: Some(RedisValueData::Hash(Arc::new(RedisHashValue {
+                    size: values.len(),
+                    done: true,
+                    values,
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            });
+        });
+
+        let mut table_view = None;
+        let handle = cx.open_window(size(px(900.), px(400.)), |window, cx| {
+            let columns = vec![
+                KvTableColumn::new("Field", Some(160.)),
+                KvTableColumn::new_flex("Value"),
+            ];
+            let table = cx.new(|cx| ZedisKvTable::<BatchSampleFetcher>::new(columns, server_state.clone(), window, cx));
+            table_view = Some(table.clone());
+            Root::new(table, window, cx)
+        });
+        let table = table_view.expect("table view should open");
+
+        let row_pitch = |cx: &mut gpui::TestAppContext| -> f32 {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let labels = texts(window);
+                let top_of = |needle: &str| {
+                    labels
+                        .iter()
+                        .find(|entry| entry.text() == needle)
+                        .map(|entry| entry.bounds().top().as_f32())
+                        .expect("row label painted")
+                };
+                top_of("f1") - top_of("f0")
+            })
+            .expect("window is open")
+        };
+
+        let comfortable_pitch = row_pitch(cx);
+        assert!((comfortable_pitch - 30.0).abs() < 0.5, "{comfortable_pitch}");
+
+        cx.update(|cx| {
+            let store = cx.global::<ZedisGlobalStore>().clone();
+            store.update(cx, |state, cx| state.apply_row_density(RowDensity::Compact, cx));
+        });
+        cx.run_until_parked();
+        let compact_pitch = row_pitch(cx);
+        assert!(
+            compact_pitch < comfortable_pitch,
+            "compact pitch ({compact_pitch}) must be smaller than comfortable ({comfortable_pitch})"
+        );
+        assert!((compact_pitch - 26.0).abs() < 0.5, "{compact_pitch}");
+
+        table.read_with(cx, |table, cx| {
+            let col_paddings = table
+                .table_state
+                .read(cx)
+                .delegate()
+                .column(1, cx)
+                .paddings
+                .expect("column paddings present");
+            assert_eq!(col_paddings.top, px(1.));
+            assert_eq!(col_paddings.bottom, px(1.));
+        });
+    }
+
+    #[gpui::test]
+    fn kv_table_key_context_bindings_and_filter_input_isolation(cx: &mut gpui::TestAppContext) {
+        use gpui::{
+            AppContext, Focusable, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput,
+            Role, px, size,
+        };
+        use gpui_kit::component::Root;
+        use gpui_kit::test::TestWindowExt;
+        use std::sync::Arc;
+
+        init_ui(cx);
+        cx.update(|cx| cx.bind_keys(new_hot_keys(cx)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| state.select_key("hash:keys".into(), cx));
+        cx.run_until_parked();
+        let values: Vec<(KvElement, KvElement)> = (0..40)
+            .map(|i| {
+                let field = format!("f{i:02}");
+                let val = format!("val-{i:02}");
+                (KvElement::from_text(field.as_str()), KvElement::from_text(val.as_str()))
+            })
+            .collect();
+        server_state.update(cx, |state, _| {
+            state.show_value_for_test(RedisValue {
+                key_type: KeyType::Hash,
+                data: Some(RedisValueData::Hash(Arc::new(RedisHashValue {
+                    size: values.len(),
+                    done: true,
+                    values,
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            });
+        });
+
+        let mut table_view = None;
+        let handle = cx.open_window(size(px(900.), px(280.)), |window, cx| {
+            let columns = vec![
+                KvTableColumn::new("Field", Some(160.)),
+                KvTableColumn::new_flex("Value"),
+            ];
+            let table = cx.new(|cx| ZedisKvTable::<BatchSampleFetcher>::new(columns, server_state.clone(), window, cx));
+            table_view = Some(table.clone());
+            Root::new(table, window, cx)
+        });
+        let table = table_view.expect("table view should open");
+
+        // Filter Input focused: typing Space and Backspace goes strictly to the filter Input.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let kw_focus = table.read(cx).keyword_state.focus_handle(cx);
+            kw_focus.focus(window, cx);
+            window.render_frame(cx);
+            window.input("f", cx);
+            window.press("space", cx);
+            window.input("0", cx);
+            window.press("backspace", cx);
+        })
+        .expect("filter input receives Space and Backspace");
+        cx.run_until_parked();
+        table.read_with(cx, |table, cx| {
+            assert_eq!(table.keyword_state.read(cx).value(), "f ");
+            assert_eq!(table.table_state.read(cx).delegate().selected_count(), 0);
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            table.update(cx, |table, cx| {
+                table.clear_filter(window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .expect("clear filter");
+        cx.run_until_parked();
+
+        fn key(spec: &'static str) -> Keystroke {
+            Keystroke::parse(spec).expect("valid keystroke")
+        }
+
+        // Down selects row and opens entry panel; Escape while entry-panel input is focused closes
+        // entry panel, preserves scroll offset, and restores focus to the table; then Space toggles
+        // row 0 checkbox (while table is focused) and Enter re-opens the entry panel.
+        let expected_offset = px(-120.);
+        cx.update_window(handle.into(), |_, window, cx| {
+            let table_focus = table.read(cx).focus_handle.clone();
+            table_focus.focus(window, cx);
+            window.render_frame(cx);
+            window.dispatch_keystroke(key("down"), cx);
+        })
+        .expect("down selects first row");
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            table.update(cx, |table, cx| {
+                table.table_state.update(cx, |state, _| {
+                    state
+                        .vertical_scroll_handle
+                        .0
+                        .borrow()
+                        .base_handle
+                        .set_offset(gpui::point(px(0.), expected_offset));
+                });
+            });
+            let inputs = window
+                .within("kv-table-on-edit-overlay")
+                .find_all_by_role(Role::TextInput);
+            assert!(!inputs.is_empty(), "entry panel should expose an editable input");
+            let pt = inputs[0].bounds().center();
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position: pt,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position: pt,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+            window.dispatch_keystroke(key("escape"), cx);
+            window.render_frame(cx);
+        })
+        .expect("focus panel and escape");
+        cx.run_until_parked();
+        table.read_with(cx, |table, cx| {
+            assert_eq!(table.edit_row, None);
+            let ts = table.table_state.read(cx);
+            assert_eq!(ts.selected_row(), Some(0));
+            assert_eq!(
+                ts.vertical_scroll_handle.0.borrow().base_handle.offset().y,
+                expected_offset
+            );
+        });
+        let focused = cx
+            .update_window(handle.into(), |_, window, cx| {
+                table.read(cx).table_state.focus_handle(cx).is_focused(window)
+            })
+            .expect("window is open");
+        assert!(focused, "table focus should be restored after Escape");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.dispatch_keystroke(key("space"), cx);
+            window.render_frame(cx);
+        })
+        .expect("space toggles checkbox on selected row");
+        cx.run_until_parked();
+        table.read_with(cx, |table, cx| {
+            let ts = table.table_state.read(cx);
+            assert_eq!(ts.delegate().selected_rows(), vec![0]);
+            assert!(ts.delegate().has_select_column());
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.dispatch_keystroke(key("enter"), cx);
+            window.render_frame(cx);
+        })
+        .expect("enter opens selected row in entry panel");
+        cx.run_until_parked();
+        table.read_with(cx, |table, _| {
+            assert_eq!(table.edit_row, Some(0));
+        });
+    }
+
+    #[gpui::test]
+    fn footer_toolbar_controls_share_medium_height_with_small_nested_search(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext, px, size};
+        use gpui_kit::assets::IconName;
+        use gpui_kit::component::Root;
+        use gpui_kit::component::button::{Button, ButtonVariants};
+        use gpui_kit::test::TestWindowExt;
+        use std::sync::Arc;
+
+        init_ui(cx);
+        cx.update(|cx| {
+            gpui_kit::component::Theme::update(cx, |theme| {
+                theme.font_size = px(crate::helpers::DEFAULT_UI_FONT_SIZE);
+            });
+        });
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| state.select_key("hash:footer".into(), cx));
+        cx.run_until_parked();
+        server_state.update(cx, |state, _| {
+            state.show_value_for_test(RedisValue {
+                key_type: KeyType::Hash,
+                data: Some(RedisValueData::Hash(Arc::new(RedisHashValue {
+                    size: 1,
+                    done: true,
+                    values: vec![(KvElement::from_text("f1"), KvElement::from_text("v1"))],
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            });
+        });
+
+        let mut table_slot = None;
+        let handle = cx.open_window(size(px(900.), px(500.)), |window, cx| {
+            let columns = vec![
+                KvTableColumn::new("Field", Some(160.)),
+                KvTableColumn::new_flex("Value"),
+            ];
+            let table = cx.new(|cx| {
+                let mut table = ZedisKvTable::<BatchSampleFetcher>::new(columns, server_state.clone(), window, cx);
+                table.set_action_button_factory(Box::new(|_, _| {
+                    vec![Button::new("kv-table-test-action").ghost().icon(IconName::Info)]
+                }));
+                table
+            });
+            table_slot = Some(table.clone());
+            Root::new(table, window, cx)
+        });
+        let table = table_slot.expect("table opened");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let add_bounds = window.find("add-value-btn").bounds();
+            let kw_id = ("input", table.read(cx).keyword_state.entity_id());
+            let kw_bounds = window.find(kw_id).bounds();
+            let kw_h = kw_bounds.size.height.as_f32();
+            assert!((kw_h - 28.0).abs() < 1.0, "keyword input expected ~28px, got {kw_h}");
+            assert!(
+                (kw_bounds.center().y - add_bounds.center().y).abs() < px(1.0),
+                "keyword input center y {:?} should align with add-value-btn {:?}",
+                kw_bounds.center().y,
+                add_bounds.center().y
+            );
+            for id in [
+                "add-value-btn",
+                "kv-table-test-action",
+                "kv-table-export-btn",
+                "kv-table-multi-select-toggle",
+            ] {
+                let b = window.find(id).bounds();
+                let h = b.size.height.as_f32();
+                assert!((h - 28.0).abs() < 1.0, "{id} expected ~28px, got {h} ({b:?})");
+                assert!(
+                    (b.center().y - add_bounds.center().y).abs() < px(1.0),
+                    "{id} center y {:?} should align with add-value-btn {:?}",
+                    b.center().y,
+                    add_bounds.center().y
+                );
+            }
+            let search = window.find("kv-table-search-btn").bounds();
+            let search_h = search.size.height.as_f32();
+            assert!(
+                (search_h - 21.0).abs() < 1.0,
+                "nested search button expected ~21px, got {search_h}"
+            );
+            assert!(
+                (search.center().y - add_bounds.center().y).abs() < px(1.0),
+                "nested search button should share center y with sibling footer buttons"
+            );
+
+            // Enable multi-select and tick row 0 to verify selection footer controls too.
+            window.click("kv-table-multi-select-toggle", cx);
+        })
+        .expect("footer heights match");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("kv-select", 0usize), cx);
+        })
+        .expect("select row 0");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            for id in ["kv-table-remove-selected", "kv-table-clear-selection"] {
+                let h = window.find(id).bounds().size.height.as_f32();
+                assert!((h - 28.0).abs() < 1.0, "{id} expected ~28px, got {h}");
+            }
+        })
+        .expect("batch footer controls match");
     }
 }

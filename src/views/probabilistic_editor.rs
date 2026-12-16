@@ -197,10 +197,9 @@ impl ZedisProbabilisticEditor {
             .w_full()
             .items_center()
             .gap_2()
-            .child(Input::new(&self.probe_input).small().flex_1())
+            .child(Input::new(&self.probe_input).flex_1())
             .child(
                 Button::new("prob-probe-query")
-                    .small()
                     .outline()
                     .label(i18n_probabilistic(cx, "probe_query"))
                     .disabled(self.probing)
@@ -209,7 +208,6 @@ impl ZedisProbabilisticEditor {
         if can_add {
             row = row.child(
                 Button::new("prob-probe-add")
-                    .small()
                     .outline()
                     .label(i18n_probabilistic(cx, "probe_add"))
                     .disabled(self.probing)

@@ -248,21 +248,31 @@ impl RedisServer {
 
     /// Import **one or more** servers from pasted text — the entry point used
     /// by the paste-to-import dialog. Recognizes, in order:
-    /// 1. a connection URI (`redis://` / `rediss://` / `valkey://` /
-    ///    `valkeys://`) → one server,
+    /// 1. a **cloud CLI** JSON export (AWS ElastiCache, GCP Memorystore,
+    ///    Azure Cache for Redis) → one server per entry,
     /// 2. a **Redis Insight** database export (a JSON array — or a single
     ///    object — carrying a `connectionType` field) → one server per entry,
     /// 3. an **ARDM** (`connections.ano`) or **Tiny RDM**
     ///    (`connections.yaml`) export → one server per entry,
-    /// 4. a Zedis export produced by [`Self::to_export_json`] → one server.
+    /// 4. a connection URI (`redis://` / `rediss://` / `valkey://` /
+    ///    `valkeys://`) → one server,
+    /// 5. a Zedis export produced by [`Self::to_export_json`] (object or
+    ///    array) → one or more servers.
     ///
     /// Every returned server gets a fresh `id`, so importing twice never
     /// clobbers existing entries.
     pub fn from_import_multi(input: &str) -> Result<Vec<RedisServer>, ImportError> {
         let trimmed = input.trim();
-        // Redis Insight payloads are detected first (JSON with a distinctive
-        // `connectionType` marker); everything else — a Redis URI or a Zedis
-        // export — is a single server handled by `from_import`.
+        // Managed cloud CLI JSON exports (AWS ElastiCache, GCP Memorystore,
+        // Azure Cache for Redis) are matched first by their provider-specific
+        // envelopes or endpoint fields, before falling through to Redis
+        // Insight, ARDM, Tiny RDM, or Zedis JSON.
+        if let Some(servers) = cloud_import::try_cloud_import(trimmed)? {
+            return Ok(servers);
+        }
+        // Redis Insight payloads (JSON with a distinctive `connectionType`
+        // marker); everything else — a Redis URI or a Zedis export — is
+        // handled below.
         if let Some(servers) = Self::try_redis_insight_import(trimmed)? {
             return Ok(servers);
         }

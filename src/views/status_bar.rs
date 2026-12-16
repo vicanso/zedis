@@ -12,10 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::key_tree::db_select::{
-    DbLabelStyle, DbOptionValue, DbSelectItem, build_db_select_items, commit_selected_db, db_menu_width,
-    keyspace_key_counts, open_switch_db_dialog, should_show_db_switcher,
-};
+use super::key_tree::db_select::should_show_db_switcher;
 use crate::states::{command_status_label, i18n_features, i18n_trash, i18n_troubleshoot};
 use crate::{
     connection::{
@@ -36,15 +33,11 @@ use crate::{
     },
     views::{confirm_dangerous_command, open_connection_diagnostics},
 };
-use gpui::{
-    Anchor, App, ClipboardItem, DismissEvent, Entity, Hsla, MouseButton, SharedString, Subscription, Task, Window, div,
-    prelude::*, rems,
-};
+use gpui::{Anchor, App, ClipboardItem, Entity, Hsla, SharedString, Subscription, Task, Window, div, prelude::*, rems};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
-use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IndexPath, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
     label::Label,
@@ -182,27 +175,16 @@ struct StatusBarState {
 
 pub struct ZedisStatusBar {
     state: StatusBarState,
-
-    db_state: Entity<SelectState<Vec<DbSelectItem>>>,
-    /// The database list is open — from the press on its trigger until the
-    /// select reports a choice or a dismissal. The trigger's tooltip is
-    /// held back meanwhile: it opened over the bottom rows of the list.
-    db_menu_open: bool,
-    should_reset_db: Option<bool>,
-    should_rebuild_db_items: Option<usize>,
     server_state: Entity<ZedisServerState>,
     heartbeat_task: Option<Task<()>>,
     databases: usize,
     databases_known: bool,
     is_cluster: bool,
-    /// Latest per-db key counts (index = db) from `INFO keyspace`; a change
-    /// triggers a db-item rebuild so the dropdown shows fresh counts.
-    db_key_counts: Vec<u64>,
     readonly: bool,
     _subscriptions: Vec<Subscription>,
 }
 impl ZedisStatusBar {
-    pub fn new(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(server_state: Entity<ZedisServerState>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Initialize state from the current server state
         // Read only necessary fields to avoid cloning the entire state if it's large
 
@@ -227,18 +209,9 @@ impl ZedisStatusBar {
                 ServerEvent::ServerInfoUpdated => {
                     let s = server_state.read(cx);
                     this.readonly = s.readonly();
-                    let databases = s.databases();
-                    let databases_known = s.databases_known();
-                    let is_cluster = s.is_cluster();
-                    if this.databases != databases
-                        || this.databases_known != databases_known
-                        || this.is_cluster != is_cluster
-                    {
-                        this.databases = databases;
-                        this.databases_known = databases_known;
-                        this.is_cluster = is_cluster;
-                        this.should_rebuild_db_items = Some(databases);
-                    }
+                    this.databases = s.databases();
+                    this.databases_known = s.databases_known();
+                    this.is_cluster = s.is_cluster();
                     server_state.update(cx, |state, cx| {
                         state.refresh_redis_info(cx);
                     });
@@ -277,41 +250,6 @@ impl ZedisStatusBar {
             cx.notify();
         }));
 
-        let db_state = cx.new(|cx| SelectState::new(vec![], Some(IndexPath::new(0)), window, cx));
-        subscriptions.push(cx.subscribe_in(
-            &db_state,
-            window,
-            |view, state, event: &SelectEvent<Vec<DbSelectItem>>, window, cx| match event {
-                SelectEvent::Confirm(value) => {
-                    // A choice or a dismissal: either way the list is closed.
-                    view.db_menu_open = false;
-                    cx.notify();
-                    match value {
-                        Some(DbOptionValue::Db(db)) => {
-                            let server_id = view.server_state.read(cx).server_id().to_string();
-                            cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                                store.update(cx, |state, cx| {
-                                    state.set_selected_server((server_id, *db), cx);
-                                });
-                            });
-                        }
-                        Some(DbOptionValue::Other) => {
-                            let current_db = view.server_state.read(cx).db();
-                            state.update(cx, |select, cx| commit_selected_db(select, current_db, window, cx));
-                            open_switch_db_dialog(view.server_state.clone(), window, cx);
-                        }
-                        None => {}
-                    }
-                }
-            },
-        ));
-        subscriptions.push(cx.subscribe(&db_state, |view, _, _: &DismissEvent, cx| {
-            if view.db_menu_open {
-                view.db_menu_open = false;
-                cx.notify();
-            }
-        }));
-
         let (readonly, databases, databases_known, is_cluster) = {
             let s = server_state.read(cx);
             (s.readonly(), s.databases(), s.databases_known(), s.is_cluster())
@@ -321,12 +259,7 @@ impl ZedisStatusBar {
             databases,
             databases_known,
             is_cluster,
-            db_key_counts: Vec::new(),
-            should_rebuild_db_items: Some(databases),
             heartbeat_task: None,
-            db_state,
-            db_menu_open: false,
-            should_reset_db: None,
             server_state: server_state.clone(),
             _subscriptions: subscriptions,
             state: StatusBarState { ..Default::default() },
@@ -356,13 +289,6 @@ impl ZedisStatusBar {
             self.state.server_state.tag = SharedString::default();
             self.state.server_state.tag_color_key = None;
             self.state.server_state.is_high_risk = false;
-        }
-        self.should_reset_db = Some(true);
-        // Drop the previous server's key counts right away — the new
-        // server's arrive with its first heartbeat INFO.
-        if !self.db_key_counts.is_empty() {
-            self.db_key_counts.clear();
-            self.should_rebuild_db_items = Some(self.databases);
         }
         self.state.error = None;
     }
@@ -459,14 +385,6 @@ impl ZedisStatusBar {
             features: state.features(),
             active_alert_count: state.active_alerts().len(),
         };
-        // Per-db key counts for the DB dropdown (#116). Rebuild the select
-        // items only on an actual change so the 2s heartbeat doesn't churn
-        // the dropdown state.
-        let db_key_counts = keyspace_key_counts(&redis_info.keyspace, self.databases);
-        if self.db_key_counts != db_key_counts {
-            self.db_key_counts = db_key_counts;
-            self.should_rebuild_db_items = Some(self.databases);
-        }
     }
     /// Start the heartbeat task. 2-second cadence keeps the chips
     /// (latency, used memory, connected clients, replication lag)
@@ -619,43 +537,11 @@ impl ZedisStatusBar {
     }
 }
 
-impl Render for ZedisStatusBar {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl ZedisStatusBar {
+    pub(super) fn render_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         debug!("render status bar view");
         if self.state.server_state.server_id.is_empty() {
             return h_flex();
-        }
-        if let Some(true) = self.should_reset_db.take() {
-            let db = cx
-                .global::<ZedisGlobalStore>()
-                .read(cx)
-                .selected_server()
-                .map(|(_, db)| *db)
-                .unwrap_or_default();
-            self.db_state.update(cx, |state, cx| {
-                commit_selected_db(state, db, window, cx);
-            });
-        }
-        if let Some(databases) = self.should_rebuild_db_items.take() {
-            let db = cx
-                .global::<ZedisGlobalStore>()
-                .read(cx)
-                .selected_server()
-                .map(|(_, db)| *db)
-                .unwrap_or_default();
-            let db_items = build_db_select_items(
-                DbLabelStyle::StatusBar,
-                databases,
-                self.databases_known,
-                db,
-                self.server_state.read(cx).redis_info().map(|info| &info.keyspace),
-                true,
-                cx,
-            );
-            self.db_state.update(cx, |state, cx| {
-                state.set_items(db_items, window, cx);
-                commit_selected_db(state, db, window, cx);
-            });
         }
         let health_live = self.live_health_announcement(cx);
         let error_live = self.live_error_announcement();
@@ -666,9 +552,6 @@ impl Render for ZedisStatusBar {
             .w_full()
             .h(STATUS_BAR_HEIGHT)
             .text_sm()
-            // Monospace for the whole bar — cascades to every child label /
-            // button / select text (icons are SVGs, unaffected).
-            .font_family(get_mono_font_family())
             .px_3()
             .gap_2()
             .border_t_1()
@@ -697,15 +580,20 @@ impl Render for ZedisStatusBar {
     }
 }
 
+impl Render for ZedisStatusBar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_bar(window, cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::states::RedisKeySpaceStats;
     use crate::test_support::init_ui;
     use gpui::{AnyWindowHandle, ElementId, Role, TestAppContext, px, size};
-    use gpui_kit::component::Root;
+    use gpui_kit::base::test_support::{snapshots, texts};
+    use gpui_kit::component::{Root, Theme, ThemeMode};
     use gpui_kit::test::{TestQueryExt, TestWindowExt};
-    use std::collections::HashMap;
 
     fn open_bar(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ZedisStatusBar>, Entity<ZedisServerState>) {
         let server_state = cx.new(|_| ZedisServerState::default());
@@ -880,87 +768,6 @@ mod tests {
         );
     }
 
-    fn db_rows(count: usize) -> Vec<DbSelectItem> {
-        (0..count)
-            .map(|db| DbSelectItem {
-                label: format!("DB: {db}").into(),
-                value: DbOptionValue::Db(db),
-                keys: Some(0),
-            })
-            .collect()
-    }
-
-    /// The order the status bar builds its database select in: created
-    /// empty, told which database is open before the rows arrive, then given
-    /// them. Esc puts the list's cursor back on the committed choice, so an
-    /// empty one blanked the trigger.
-    #[gpui::test]
-    fn the_open_database_is_committed_once_the_rows_arrive(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::component::init);
-        let window = cx.add_empty_window();
-        window.update(|window, cx| {
-            let select = cx.new(|cx| SelectState::new(Vec::<DbSelectItem>::new(), Some(IndexPath::new(0)), window, cx));
-            select.update(cx, |state, cx| {
-                state.set_selected_index(Some(IndexPath::new(2)), window, cx);
-                state.set_items(db_rows(4), window, cx);
-                assert_eq!(state.selected_value(), None, "set_items commits nothing by itself");
-
-                commit_selected_db(state, 2, window, cx);
-                assert_eq!(state.selected_value(), Some(&DbOptionValue::Db(2)));
-                assert_eq!(state.selected_index(cx), Some(IndexPath::new(2)));
-
-                // New key counts rebuild the rows; the choice stands.
-                state.set_items(db_rows(4), window, cx);
-                commit_selected_db(state, 2, window, cx);
-                assert_eq!(state.selected_value(), Some(&DbOptionValue::Db(2)));
-            });
-        });
-    }
-
-    #[test]
-    fn format_size_groups_both_counts() {
-        assert_eq!(format_size(Some(500_000), 10_535).as_ref(), "10,535/500,000");
-        assert_eq!(format_size(None, 10_535).as_ref(), "--");
-    }
-
-    #[test]
-    fn keyspace_key_counts_maps_dense_and_ignores_out_of_range() {
-        let mut keyspace = HashMap::new();
-        keyspace.insert(
-            "db0".to_string(),
-            RedisKeySpaceStats {
-                keys: 42,
-                ..Default::default()
-            },
-        );
-        keyspace.insert(
-            "db15".to_string(),
-            RedisKeySpaceStats {
-                keys: 7,
-                ..Default::default()
-            },
-        );
-        // Out of range for the configured db count — must not panic or land.
-        keyspace.insert(
-            "db99".to_string(),
-            RedisKeySpaceStats {
-                keys: 1,
-                ..Default::default()
-            },
-        );
-        // Not a keyspace line shape — ignored.
-        keyspace.insert("dbx".to_string(), RedisKeySpaceStats::default());
-
-        let counts = keyspace_key_counts(&keyspace, 16);
-        assert_eq!(counts.len(), 16);
-        assert_eq!(counts[0], 42);
-        assert_eq!(counts[15], 7);
-        // Every db INFO didn't mention is empty.
-        assert!(counts[1..15].iter().all(|&c| c == 0));
-
-        assert!(keyspace_key_counts(&keyspace, 0).is_empty());
-    }
-
     /// The bar gives things up one at a time as the content narrows, in one
     /// order, and later with the editor's controls on it than without. The
     /// default window (1020 of content) used to cut "Viewer: Auto" at its
@@ -1037,5 +844,306 @@ mod tests {
             assert!(window.try_find("zedis-status-bar-error-clear").is_none());
         })
         .expect("the window is open");
+    }
+
+    #[gpui::test]
+    fn status_bar_limits_monospace_to_numeric_readouts(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, bar, server_state) = open_bar(cx);
+        bar.update(cx, |bar, cx| {
+            bar.databases = 16;
+            bar.databases_known = true;
+            bar.state.server_state.health = ConnectionHealth::Connected;
+            bar.state.server_state.latency = ("12ms".into(), healthy_color(false));
+            bar.state.server_state.used_memory = "12 MiB".into();
+            bar.state.server_state.clients = "4 / 1".into();
+            bar.state.server_state.slow_log_tips = "0 / 3".into();
+            bar.state.server_state.size = "100/500".into();
+            bar.state.server_state.nodes = "1 / 2".into();
+            cx.notify();
+        });
+        server_state.update(cx, |_, cx| {
+            cx.emit(ServerEvent::ErrorOccurred(ErrorMessage {
+                category: "test".into(),
+                message: "WRONGTYPE Operation".into(),
+                detail: SharedString::default(),
+            }));
+        });
+        cx.run_until_parked();
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            cx.update(|cx| Theme::change(mode, None, cx));
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let ui_font = cx.theme().font_family.clone();
+                let mono_font: SharedString = get_mono_font_family().into();
+                let muted = cx.theme().muted_foreground;
+
+                // Root container does not force monospace across prose or unit labels.
+                let root_font = bar.update(cx, |bar, cx| {
+                    bar.render_bar(window, cx).style().text.font_family.clone()
+                });
+                assert_eq!(root_font, None, "root status bar must inherit UI font in {mode:?}");
+
+                // Numeric readouts use mono; inline units in telemetry chips override back to UI font.
+                let mut latency_chip = ZedisStatusBar::metric_chip(
+                    telemetry::MetricChip {
+                        disabled_reason: None,
+                        id: "test-latency",
+                        unit: None,
+                        icon: IconName::Activity,
+                        label: "12ms ".into(),
+                        label_color: muted,
+                        icon_color: muted,
+                        tooltip: "hint".into(),
+                        view: ServerView::Metrics,
+                    },
+                    ui_font.clone(),
+                );
+                assert_eq!(
+                    latency_chip.style().text.font_family,
+                    Some(mono_font.clone()),
+                    "metric chip numeric value must use mono"
+                );
+                let mut unit_label = ZedisStatusBar::unit_label("clients".into(), muted, ui_font.clone());
+                assert_eq!(
+                    unit_label.style().text.font_family,
+                    Some(ui_font.clone()),
+                    "telemetry unit label must explicitly reset to UI font"
+                );
+
+                // Server status DB prefix inherits UI font while DB index, key count, and nodes count use mono; nodes unit inherits UI font.
+                let mut db_prefix = ZedisStatusBar::db_prefix_label("DB:".into(), muted);
+                assert_eq!(db_prefix.style().text.font_family, None);
+                let mut db_index = ZedisStatusBar::db_index_label("0".into(), muted);
+                assert_eq!(db_index.style().text.font_family, Some(mono_font.clone()));
+                let mut key_count = ZedisStatusBar::key_count_label("100/500".into(), muted);
+                assert_eq!(key_count.style().text.font_family, Some(mono_font.clone()));
+                let mut nodes_count = ZedisStatusBar::nodes_count_label("1 / 2".into(), muted);
+                assert_eq!(nodes_count.style().text.font_family, Some(mono_font.clone()));
+                let mut nodes_unit = ZedisStatusBar::nodes_unit_label("nodes".into(), muted);
+                assert_eq!(nodes_unit.style().text.font_family, None);
+
+                // Rendered window preserves all controls, prose labels, units, and fixed latency width.
+                let latency_snap = window.find("zedis-status-bar-server-metrics");
+                assert_eq!(
+                    latency_snap.label().map(str::len),
+                    Some(telemetry::LATENCY_LABEL_CHARS),
+                    "latency label keeps fixed-width mono padding"
+                );
+                assert!(
+                    snapshots(window)
+                        .into_iter()
+                        .all(|snap| snap.role() != Some(Role::ComboBox)),
+                    "status bar DB indicator must be read-only without a ComboBox dropdown"
+                );
+                assert!(
+                    window.find("zedis-status-bar-db-select").visible(),
+                    "status bar DB label should be visible"
+                );
+                let db_labels: Vec<String> = window
+                    .within("zedis-status-bar-db-select")
+                    .find_all_by_role(Role::Label)
+                    .into_iter()
+                    .filter_map(|label| label.value().map(str::to_string))
+                    .collect();
+                assert_eq!(db_labels, vec!["DB:", "0"], "status bar DB label should show DB: 0");
+                assert_eq!(window.find("zedis-status-bar-conn-health").label(), Some("Connected"));
+                assert_eq!(
+                    window.find("zedis-status-bar-server-memory-analysis").label(),
+                    Some("12 MiB")
+                );
+                assert_eq!(window.find("zedis-status-bar-clients").label(), Some("4 / 1"));
+                assert_eq!(window.find("zedis-status-bar-server-slow-logs").label(), Some("0 / 3"));
+                assert_eq!(
+                    window.find("zedis-status-bar-error").label(),
+                    Some("WRONGTYPE Operation")
+                );
+                let rendered: Vec<String> = texts(window).into_iter().map(|t| t.text().to_string()).collect();
+                for expected in ["clients", "slow", "nodes", "100/500", "1 / 2"] {
+                    assert!(
+                        rendered.iter().any(|text| text.contains(expected)),
+                        "expected {expected:?} in rendered status bar texts {rendered:?}"
+                    );
+                }
+            })
+            .expect("the window is open");
+        }
+
+        // Minimum width (960px window -> 780px bar content) and enlarged 18px UI font fit cleanly.
+        cx.update_window(handle, |_, window, cx| {
+            window.resize(size(px(780.), px(200.)));
+            window.set_rem_size(px(18.));
+            window.render_frame(cx);
+            for id in [
+                "zedis-status-bar-conn-health",
+                "zedis-status-bar-server-terminal",
+                "zedis-status-bar-server-toggle-readonly",
+                "zedis-status-bar-tools",
+                "zedis-status-bar-server-metrics",
+                "zedis-status-bar-server-memory-analysis",
+            ] {
+                assert!(window.find(id).visible(), "{id} stays visible at 780px / 18px font");
+            }
+            assert!(
+                window.find("zedis-status-bar-db-select").visible(),
+                "DB label stays visible at 780px / 18px font"
+            );
+            let db_labels: Vec<String> = window
+                .within("zedis-status-bar-db-select")
+                .find_all_by_role(Role::Label)
+                .into_iter()
+                .filter_map(|label| label.value().map(str::to_string))
+                .collect();
+            assert_eq!(
+                db_labels,
+                vec!["DB:", "0"],
+                "DB label stays readable at 780px / 18px font"
+            );
+            let rendered: Vec<String> = texts(window).into_iter().map(|t| t.text().to_string()).collect();
+            for expected in ["100/500", "1 / 2"] {
+                assert!(
+                    rendered.iter().any(|text| text.contains(expected)),
+                    "expected {expected:?} to remain visible at 780px / 18px font: {rendered:?}"
+                );
+            }
+            window.set_rem_size(px(DEFAULT_UI_FONT_SIZE));
+        })
+        .expect("the window is open");
+    }
+
+    #[gpui::test]
+    fn status_bar_db_label_is_read_only_and_hides_on_single_db_cluster(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, bar, server_state) = open_bar(cx);
+
+        // Multi-DB standalone: renders read-only DB: 0 with tooltip, no ComboBox/popup on click.
+        bar.update(cx, |bar, cx| {
+            bar.databases = 16;
+            bar.databases_known = true;
+            bar.is_cluster = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let tooltip_quads = |window: &Window, cx: &App| -> usize {
+            let border = cx.theme().border;
+            window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| {
+                    quad.border_color == border && quad.border_widths.top.0 > 0.0 && quad.border_widths.bottom.0 > 0.0
+                })
+                .count()
+        };
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("zedis-status-bar-db-select").visible());
+            let labels: Vec<String> = window
+                .within("zedis-status-bar-db-select")
+                .find_all_by_role(Role::Label)
+                .into_iter()
+                .filter_map(|label| label.value().map(str::to_string))
+                .collect();
+            assert_eq!(labels, vec!["DB:", "0"]);
+            assert!(
+                snapshots(window)
+                    .into_iter()
+                    .all(|snap| snap.role() != Some(Role::ComboBox)),
+                "status bar must not render an interactive ComboBox DB switcher"
+            );
+            assert_eq!(tooltip_quads(window, cx), 0);
+            window.hover("zedis-status-bar-db-select", cx);
+        })
+        .expect("the window is open");
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                tooltip_quads(window, cx) > 0,
+                "hovering status bar DB label must paint db_tooltip"
+            );
+            window.click("zedis-status-bar-db-select", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("popup-menu").is_none());
+            assert!(
+                snapshots(window)
+                    .into_iter()
+                    .all(|snap| !matches!(snap.role(), Some(Role::Menu | Role::ListBox))),
+                "clicking read-only status bar DB label must not open a dropdown popup"
+            );
+        })
+        .expect("the window is open");
+
+        // Switching DB updates the read-only label to reflect the active DB.
+        server_state.update(cx, |state, cx| state.select("scratch".into(), 3, cx));
+        cx.run_until_parked();
+        bar.update(cx, |bar, cx| {
+            bar.databases = 16;
+            bar.databases_known = true;
+            bar.is_cluster = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let labels: Vec<String> = window
+                .within("zedis-status-bar-db-select")
+                .find_all_by_role(Role::Label)
+                .into_iter()
+                .filter_map(|label| label.value().map(str::to_string))
+                .collect();
+            assert_eq!(labels, vec!["DB:", "3"]);
+        })
+        .expect("the window is open");
+
+        // Single-DB Redis Cluster (whether CONFIG databases is known or blocked): stays hidden.
+        for known in [true, false] {
+            bar.update(cx, |bar, cx| {
+                bar.databases = 1;
+                bar.databases_known = known;
+                bar.is_cluster = true;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(
+                    window.try_find("zedis-status-bar-db-select").is_none(),
+                    "single-DB cluster (known={known}) must hide status bar DB label"
+                );
+            })
+            .expect("the window is open");
+        }
+
+        // Valkey 9 multi-DB cluster and non-cluster fallback keep the DB label visible.
+        for (databases, known, is_cluster) in [(16, true, true), (1, false, false)] {
+            bar.update(cx, |bar, cx| {
+                bar.databases = databases;
+                bar.databases_known = known;
+                bar.is_cluster = is_cluster;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(
+                    window.find("zedis-status-bar-db-select").visible(),
+                    "DB label should show for databases={databases} known={known} cluster={is_cluster}"
+                );
+            })
+            .expect("the window is open");
+        }
+    }
+
+    #[test]
+    fn format_size_groups_both_counts() {
+        assert_eq!(format_size(Some(500_000), 10_535).as_ref(), "10,535/500,000");
+        assert_eq!(format_size(None, 10_535).as_ref(), "--");
     }
 }

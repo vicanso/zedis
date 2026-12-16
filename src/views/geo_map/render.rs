@@ -322,11 +322,11 @@ impl Render for GeoAddForm {
             .w_full()
             .gap_2()
             .child(Label::new(self.lon_label.clone()).text_xs())
-            .child(Input::new(&self.lon).small().h(px(32.)))
+            .child(Input::new(&self.lon))
             .child(Label::new(self.lat_label.clone()).text_xs())
-            .child(Input::new(&self.lat).small().h(px(32.)))
+            .child(Input::new(&self.lat))
             .child(Label::new(self.member_label.clone()).text_xs())
-            .child(Input::new(&self.member).small().h(px(32.)))
+            .child(Input::new(&self.member))
             .child(Label::new(self.hint.clone()).text_xs())
     }
 }
@@ -344,8 +344,8 @@ impl Render for GeoDistanceForm {
             .w_full()
             .gap_2()
             .child(Label::new(self.from_label.clone()).text_xs())
-            .child(Input::new(&self.from).small().h(px(32.)))
+            .child(Input::new(&self.from))
             .child(Label::new(self.to_label.clone()).text_xs())
-            .child(Input::new(&self.to).small().h(px(32.)))
+            .child(Input::new(&self.to))
     }
 }

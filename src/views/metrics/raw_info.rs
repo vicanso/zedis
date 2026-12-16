@@ -475,11 +475,10 @@ impl ZedisServerInfo {
         let controls = h_flex()
             .gap_3()
             .items_center()
-            .child(Input::new(&self.filter_input_state).small().w(px(260.)))
+            .child(Input::new(&self.filter_input_state).w(px(260.)))
             .child(
                 Button::new("server-info-snapshot")
                     .outline()
-                    .small()
                     .label(i18n_server_info(cx, "snapshot"))
                     .tooltip(i18n_server_info(cx, "snapshot_tooltip"))
                     .disabled(self.rows.is_empty())
@@ -491,7 +490,6 @@ impl ZedisServerInfo {
                 this.child(
                     Button::new("server-info-export")
                         .outline()
-                        .small()
                         .icon(Icon::new(IconName::Download))
                         .label(i18n_common(cx, "export"))
                         .disabled(self.visible_count == 0)
@@ -503,7 +501,6 @@ impl ZedisServerInfo {
             .child(
                 Button::new("server-info-refresh")
                     .outline()
-                    .small()
                     .icon(Icon::new(IconName::RotateCw))
                     .loading(self.loading)
                     .disabled(self.loading)

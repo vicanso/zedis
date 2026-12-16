@@ -151,15 +151,40 @@ pub(super) fn fit_columns(mut columns: Vec<KvTableColumn>, table_width: f32) -> 
     columns
 }
 
+/// Result of projecting [`ZedisKvTable::columns`] into visible `DataTable`
+/// delegate columns alongside each column's true 1-based fetcher index.
+pub(super) struct DelegateColumns {
+    pub(super) columns: Vec<KvTableColumn>,
+    pub(super) fetcher_cols: Vec<usize>,
+}
+
 impl<T: ZedisKvFetcher> ZedisKvTable<T> {
-    /// The delegate's columns: the caller's, with the row number (and the
-    /// tick box) in front, fitted to a table `table_width` wide.
+    /// The delegate's columns: visible caller columns paired with their
+    /// 1-based fetcher indices, with the row number (and optional tick box)
+    /// in front, fitted to a table `table_width` wide.
     pub(super) fn new_columns(
-        columns: Vec<KvTableColumn>,
+        columns: &[KvTableColumn],
+        fetcher: &T,
         selectable: bool,
         table_width: Pixels,
-    ) -> Vec<KvTableColumn> {
-        fit_columns(with_leading_columns(columns, selectable), table_width.as_f32())
+    ) -> DelegateColumns {
+        let mut visible = Vec::with_capacity(columns.len());
+        let mut fetcher_cols = Vec::with_capacity(columns.len() + 2);
+        if selectable {
+            fetcher_cols.push(0);
+        }
+        fetcher_cols.push(0);
+        for (ix, column) in columns.iter().enumerate() {
+            let fetcher_col_ix = ix + 1;
+            if fetcher.is_table_column_visible(fetcher_col_ix) {
+                visible.push(column.clone());
+                fetcher_cols.push(fetcher_col_ix);
+            }
+        }
+        DelegateColumns {
+            columns: fit_columns(with_leading_columns(visible, selectable), table_width.as_f32()),
+            fetcher_cols,
+        }
     }
 
     /// The table's width before it has been laid out once: the app's own

@@ -15,19 +15,22 @@
 use super::{ListLook, sidebar_focus_button};
 use crate::connection::ServerFeatures;
 use crate::states::{
-    ServerView, ZedisGlobalStore, ZedisServerState, i18n_clients_manager, i18n_memory_analysis, i18n_metrics,
-    i18n_sidebar, i18n_slowlog_editor,
+    ServerView, SidebarShortcut, ZedisGlobalStore, ZedisServerState, i18n_acl, i18n_clients_manager,
+    i18n_config_editor, i18n_functions, i18n_hotkeys, i18n_keyspace_notifications, i18n_lua_scripts,
+    i18n_memory_analysis, i18n_metrics, i18n_monitor, i18n_persistence, i18n_search, i18n_sidebar, i18n_slowlog_editor,
+    i18n_timeseries, i18n_topology, i18n_value_search, update_app_state_and_save,
 };
 use crate::views::ZedisStatusBar;
 use gpui::{Anchor, AnyElement, App, ClickEvent, Entity, SharedString, Window, div, prelude::*};
 use gpui_kit::TestSupportExt;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::Button as BaseButton;
 use gpui_kit::component::{
-    Icon, Sizable, StyledExt,
+    Icon, Side, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     h_flex,
     label::Label,
-    menu::DropdownMenu,
+    menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     tooltip::Tooltip,
     v_flex,
 };
@@ -42,59 +45,105 @@ const SIDEBAR_TOOL_MEMORY_ID: &str = "sidebar-tool-memory";
 const SIDEBAR_TOOL_CLIENTS_ID: &str = "sidebar-tool-clients";
 const SIDEBAR_TOOL_ALL_ID: &str = "sidebar-tool-all";
 
-#[derive(Clone, Copy)]
-enum ToolTarget {
-    Keys,
-    Terminal,
-    Panel(ServerView),
-}
-
 struct SidebarToolSpec {
     id: &'static str,
     icon: IconName,
     label: SharedString,
-    target: ToolTarget,
+    shortcut: SidebarShortcut,
 }
 
-fn tool_specs(cx: &App) -> [SidebarToolSpec; 6] {
-    [
-        SidebarToolSpec {
-            id: SIDEBAR_TOOL_KEYS_ID,
-            icon: IconName::KeyRound,
-            label: i18n_sidebar(cx, "tool_keys"),
-            target: ToolTarget::Keys,
-        },
-        SidebarToolSpec {
-            id: SIDEBAR_TOOL_TERMINAL_ID,
-            icon: IconName::SquareTerminal,
-            label: i18n_sidebar(cx, "tool_terminal"),
-            target: ToolTarget::Terminal,
-        },
-        SidebarToolSpec {
-            id: SIDEBAR_TOOL_METRICS_ID,
-            icon: IconName::Activity,
-            label: i18n_metrics(cx, "title"),
-            target: ToolTarget::Panel(ServerView::Metrics),
-        },
-        SidebarToolSpec {
-            id: SIDEBAR_TOOL_SLOWLOG_ID,
-            icon: IconName::Snail,
-            label: i18n_slowlog_editor(cx, "panel_title"),
-            target: ToolTarget::Panel(ServerView::Slowlog),
-        },
-        SidebarToolSpec {
-            id: SIDEBAR_TOOL_MEMORY_ID,
-            icon: IconName::MemoryStick,
-            label: i18n_memory_analysis(cx, "title"),
-            target: ToolTarget::Panel(ServerView::MemoryAnalysis),
-        },
-        SidebarToolSpec {
-            id: SIDEBAR_TOOL_CLIENTS_ID,
-            icon: IconName::AudioWaveform,
-            label: i18n_clients_manager(cx, "title"),
-            target: ToolTarget::Panel(ServerView::Clients),
-        },
-    ]
+fn shortcut_spec(shortcut: SidebarShortcut, cx: &App) -> SidebarToolSpec {
+    let (id, icon, label) = match shortcut {
+        SidebarShortcut::Keys | SidebarShortcut::Panel(ServerView::Editor) => {
+            (SIDEBAR_TOOL_KEYS_ID, IconName::KeyRound, i18n_sidebar(cx, "tool_keys"))
+        }
+        SidebarShortcut::Terminal => (
+            SIDEBAR_TOOL_TERMINAL_ID,
+            IconName::SquareTerminal,
+            i18n_sidebar(cx, "tool_terminal"),
+        ),
+        SidebarShortcut::Panel(ServerView::Metrics) => {
+            (SIDEBAR_TOOL_METRICS_ID, IconName::Activity, i18n_metrics(cx, "title"))
+        }
+        SidebarShortcut::Panel(ServerView::Slowlog) => (
+            SIDEBAR_TOOL_SLOWLOG_ID,
+            IconName::Snail,
+            i18n_slowlog_editor(cx, "panel_title"),
+        ),
+        SidebarShortcut::Panel(ServerView::MemoryAnalysis) => (
+            SIDEBAR_TOOL_MEMORY_ID,
+            IconName::MemoryStick,
+            i18n_memory_analysis(cx, "title"),
+        ),
+        SidebarShortcut::Panel(ServerView::Clients) => (
+            SIDEBAR_TOOL_CLIENTS_ID,
+            IconName::AudioWaveform,
+            i18n_clients_manager(cx, "title"),
+        ),
+        SidebarShortcut::Panel(ServerView::Monitor) => {
+            ("sidebar-tool-monitor", IconName::Radar, i18n_monitor(cx, "title"))
+        }
+        SidebarShortcut::Panel(ServerView::Config) => (
+            "sidebar-tool-config",
+            IconName::Settings,
+            i18n_config_editor(cx, "title"),
+        ),
+        SidebarShortcut::Panel(ServerView::Acl) => ("sidebar-tool-acl", IconName::CircleUser, i18n_acl(cx, "title")),
+        SidebarShortcut::Panel(ServerView::Search) => {
+            ("sidebar-tool-search", IconName::Search, i18n_search(cx, "title"))
+        }
+        SidebarShortcut::Panel(ServerView::Functions) => (
+            "sidebar-tool-functions",
+            IconName::Asterisk,
+            i18n_functions(cx, "title"),
+        ),
+        SidebarShortcut::Panel(ServerView::LuaScripts) => (
+            "sidebar-tool-lua-scripts",
+            IconName::SquareTerminal,
+            i18n_lua_scripts(cx, "title"),
+        ),
+        SidebarShortcut::Panel(ServerView::Persistence) => (
+            "sidebar-tool-persistence",
+            IconName::HardDrive,
+            i18n_persistence(cx, "title"),
+        ),
+        SidebarShortcut::Panel(ServerView::KeyspaceNotifications) => (
+            "sidebar-tool-keyspace-notifications",
+            IconName::AudioWaveform,
+            i18n_keyspace_notifications(cx, "title"),
+        ),
+        SidebarShortcut::Panel(ServerView::Topology) => {
+            ("sidebar-tool-topology", IconName::Network, i18n_topology(cx, "title"))
+        }
+        SidebarShortcut::Panel(ServerView::Hotkeys) => {
+            ("sidebar-tool-hotkeys", IconName::Flame, i18n_hotkeys(cx, "title"))
+        }
+        SidebarShortcut::Panel(ServerView::ValueSearch) => (
+            "sidebar-tool-value-search",
+            IconName::Search,
+            i18n_value_search(cx, "title"),
+        ),
+        SidebarShortcut::Panel(ServerView::TimeSeriesExplorer) => (
+            "sidebar-tool-timeseries",
+            IconName::Activity,
+            i18n_timeseries(cx, "explorer_title"),
+        ),
+    };
+    SidebarToolSpec {
+        id,
+        icon,
+        label,
+        shortcut,
+    }
+}
+
+fn tool_specs(cx: &App) -> Vec<SidebarToolSpec> {
+    cx.global::<ZedisGlobalStore>()
+        .read(cx)
+        .sidebar_shortcuts()
+        .into_iter()
+        .map(|shortcut| shortcut_spec(shortcut, cx))
+        .collect()
 }
 
 fn go_to_server_view(view: ServerView, cx: &mut App) {
@@ -107,9 +156,9 @@ fn go_to_server_view(view: ServerView, cx: &mut App) {
     });
 }
 
-fn activate_tool(target: ToolTarget, server_state: Option<Entity<ZedisServerState>>, cx: &mut App) {
-    match target {
-        ToolTarget::Keys => {
+fn activate_tool(shortcut: SidebarShortcut, server_state: Option<Entity<ZedisServerState>>, cx: &mut App) {
+    match shortcut {
+        SidebarShortcut::Keys | SidebarShortcut::Panel(ServerView::Editor) => {
             if let Some(state) = server_state
                 && state.read(cx).is_terminal()
             {
@@ -117,7 +166,7 @@ fn activate_tool(target: ToolTarget, server_state: Option<Entity<ZedisServerStat
             }
             go_to_server_view(ServerView::Editor, cx);
         }
-        ToolTarget::Terminal => {
+        SidebarShortcut::Terminal => {
             let on_editor = cx.global::<ZedisGlobalStore>().read(cx).route().server_view() == Some(ServerView::Editor);
             if let Some(state) = server_state {
                 let is_terminal = state.read(cx).is_terminal();
@@ -131,22 +180,24 @@ fn activate_tool(target: ToolTarget, server_state: Option<Entity<ZedisServerStat
                 go_to_server_view(ServerView::Editor, cx);
             }
         }
-        ToolTarget::Panel(view) => {
+        SidebarShortcut::Panel(view) => {
             go_to_server_view(view, cx);
         }
     }
 }
 
 fn resolve_gate(
-    target: ToolTarget,
+    shortcut: SidebarShortcut,
     state_ref: Option<&ZedisServerState>,
     test_features: Option<&Arc<ServerFeatures>>,
     cx: &App,
 ) -> Option<Result<(), SharedString>> {
-    match target {
-        ToolTarget::Keys => ZedisStatusBar::server_view_gate(ServerView::Editor, state_ref, cx),
-        ToolTarget::Terminal => Some(Ok(())),
-        ToolTarget::Panel(view) => {
+    match shortcut {
+        SidebarShortcut::Keys | SidebarShortcut::Panel(ServerView::Editor) => {
+            ZedisStatusBar::server_view_gate(ServerView::Editor, state_ref, cx)
+        }
+        SidebarShortcut::Terminal => Some(Ok(())),
+        SidebarShortcut::Panel(view) => {
             #[cfg(test)]
             if let Some(features) = test_features {
                 let readonly = state_ref.is_some_and(ZedisServerState::readonly);
@@ -158,23 +209,138 @@ fn resolve_gate(
     }
 }
 
-fn is_tool_active(target: ToolTarget, active_view: Option<ServerView>, is_terminal: bool) -> bool {
-    match target {
-        ToolTarget::Keys => active_view == Some(ServerView::Editor) && !is_terminal,
-        ToolTarget::Terminal => active_view == Some(ServerView::Editor) && is_terminal,
-        ToolTarget::Panel(view) => active_view == Some(view),
+fn is_tool_active(shortcut: SidebarShortcut, active_view: Option<ServerView>, is_terminal: bool) -> bool {
+    match shortcut {
+        SidebarShortcut::Keys | SidebarShortcut::Panel(ServerView::Editor) => {
+            active_view == Some(ServerView::Editor) && !is_terminal
+        }
+        SidebarShortcut::Terminal => active_view == Some(ServerView::Editor) && is_terminal,
+        SidebarShortcut::Panel(view) => active_view == Some(view),
     }
 }
 
-fn render_destination_row(
+struct DestinationButtonInput<'a> {
+    spec: &'a SidebarToolSpec,
+    active: bool,
+    disabled_reason: Option<&'a SharedString>,
+    server_state: Option<Entity<ZedisServerState>>,
+    look: &'a ListLook,
+}
+
+fn destination_button(input: DestinationButtonInput<'_>, window: &mut Window, cx: &mut App) -> BaseButton {
+    let DestinationButtonInput {
+        spec,
+        active,
+        disabled_reason,
+        server_state,
+        look,
+    } = input;
+    let disabled = disabled_reason.is_some();
+    let tooltip_text = match disabled_reason {
+        Some(reason) => Some(SharedString::from(format!("{} · {reason}", spec.label))),
+        None if look.sidebar_collapsed => Some(spec.label.clone()),
+        None => None,
+    };
+
+    let shortcut = spec.shortcut;
+    sidebar_focus_button(spec.id, spec.label.clone(), active, false, look, window, cx)
+        .aria_selected(active)
+        .disabled(disabled)
+        .when(!disabled, |this| {
+            this.on_click(move |_: &ClickEvent, _window, cx| {
+                activate_tool(shortcut, server_state.clone(), cx);
+            })
+        })
+        .when_some(tooltip_text, |this, tip| {
+            let hover_tip = tip.clone();
+            this.aria_description(tip)
+                .tooltip(move |window, cx| Tooltip::new(hover_tip.clone()).build(window, cx))
+        })
+}
+
+#[derive(Clone)]
+struct RowMenuContext {
+    can_move_up: bool,
+    can_move_down: bool,
+    visible: Vec<SidebarShortcut>,
+}
+
+fn build_shortcut_context_menu(
+    menu: PopupMenu,
+    shortcut: SidebarShortcut,
+    ctx: &RowMenuContext,
+    cx: &App,
+) -> PopupMenu {
+    let can_unpin = shortcut != SidebarShortcut::Keys;
+    let visible_up = ctx.visible.clone();
+    let visible_down = ctx.visible.clone();
+    let is_custom = cx.global::<ZedisGlobalStore>().read(cx).has_custom_sidebar_shortcuts();
+    let mut menu = menu
+        .item(
+            PopupMenuItem::new(i18n_sidebar(cx, "shortcut_move_up"))
+                .icon(IconName::ChevronUp)
+                .disabled(!ctx.can_move_up)
+                .on_click(move |_, _window, cx| {
+                    let visible = visible_up.clone();
+                    update_app_state_and_save(cx, "move_sidebar_shortcut_up", move |state, _| {
+                        state.move_sidebar_shortcut_up_among(shortcut, &visible);
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new(i18n_sidebar(cx, "shortcut_move_down"))
+                .icon(IconName::ChevronDown)
+                .disabled(!ctx.can_move_down)
+                .on_click(move |_, _window, cx| {
+                    let visible = visible_down.clone();
+                    update_app_state_and_save(cx, "move_sidebar_shortcut_down", move |state, _| {
+                        state.move_sidebar_shortcut_down_among(shortcut, &visible);
+                    });
+                }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(i18n_sidebar(cx, "shortcut_unpin"))
+                .icon(IconName::X)
+                .disabled(!can_unpin)
+                .on_click(move |_, _window, cx| {
+                    update_app_state_and_save(cx, "unpin_sidebar_shortcut", move |state, _| {
+                        state.unpin_sidebar_shortcut(shortcut);
+                    });
+                }),
+        );
+    if is_custom {
+        menu = menu.item(
+            PopupMenuItem::new(i18n_sidebar(cx, "shortcuts_reset"))
+                .icon(IconName::Undo2)
+                .on_click(|_, _window, cx| {
+                    update_app_state_and_save(cx, "reset_sidebar_shortcuts", |state, _| {
+                        state.reset_sidebar_shortcuts();
+                    });
+                }),
+        );
+    }
+    menu
+}
+
+struct DestinationRowInput<'a> {
     spec: SidebarToolSpec,
     active: bool,
     disabled_reason: Option<SharedString>,
     server_state: Option<Entity<ZedisServerState>>,
-    look: &ListLook,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
+    menu_ctx: RowMenuContext,
+    look: &'a ListLook,
+}
+
+fn render_destination_row(input: DestinationRowInput<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
+    let DestinationRowInput {
+        spec,
+        active,
+        disabled_reason,
+        server_state,
+        menu_ctx,
+        look,
+    } = input;
     let disabled = disabled_reason.is_some();
     let (icon_color, text_color) = if disabled {
         let dim = look.muted_fg.opacity(0.5);
@@ -184,30 +350,23 @@ fn render_destination_row(
     } else {
         (look.muted_fg, look.row_fg)
     };
-    let tooltip_text = match &disabled_reason {
-        Some(reason) => Some(SharedString::from(format!("{} · {reason}", spec.label))),
-        None if look.sidebar_collapsed => Some(spec.label.clone()),
-        None => None,
-    };
-
-    let target = spec.target;
-    let button = sidebar_focus_button(spec.id, spec.label.clone(), active, false, look, window, cx)
-        .aria_selected(active)
-        .disabled(disabled)
-        .when(active, |this| this.bg(look.list_active_bg))
-        .when(!disabled, |this| {
-            this.on_click(move |_: &ClickEvent, _window, cx| {
-                activate_tool(target, server_state.clone(), cx);
-            })
-        })
-        .when_some(tooltip_text, |this, tip| {
-            let hover_tip = tip.clone();
-            this.aria_description(tip)
-                .tooltip(move |window, cx| Tooltip::new(hover_tip.clone()).build(window, cx))
-        });
+    let shortcut = spec.shortcut;
+    let wrap_id: SharedString = format!("{}-wrap", spec.id).into();
+    let button = destination_button(
+        DestinationButtonInput {
+            spec: &spec,
+            active,
+            disabled_reason: disabled_reason.as_ref(),
+            server_state,
+            look,
+        },
+        window,
+        cx,
+    );
 
     if look.sidebar_collapsed {
         return h_flex()
+            .id(wrap_id)
             .w_full()
             .justify_center()
             .child(
@@ -217,42 +376,109 @@ fn render_destination_row(
                     .justify_center()
                     .child(Icon::new(spec.icon).xsmall().text_color(icon_color)),
             )
+            .context_menu(move |menu, _window, cx| build_shortcut_context_menu(menu, shortcut, &menu_ctx, cx))
             .into_any_element();
     }
 
-    button
+    div()
+        .id(wrap_id)
         .w_full()
-        .h_7()
-        .pl_5()
-        .pr_2()
-        .justify_start()
         .child(
-            h_flex()
-                .items_center()
-                .gap_1p5()
-                .w_full()
-                .min_w_0()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .flex_none()
-                        .child(Icon::new(spec.icon).xsmall().text_color(icon_color)),
-                )
-                .child(
-                    Label::new(spec.label)
-                        .text_xs()
-                        .when(active, |label| label.font_semibold())
-                        .text_color(text_color)
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .flex_1()
-                        .min_w_0(),
-                ),
+            button.w_full().h_7().pl_5().pr_2().justify_start().child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(Icon::new(spec.icon).xsmall().text_color(icon_color)),
+                    )
+                    .child(
+                        Label::new(spec.label)
+                            .text_xs()
+                            .when(active, |label| label.font_semibold())
+                            .text_color(text_color)
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .flex_1()
+                            .min_w_0(),
+                    ),
+            ),
         )
+        .context_menu(move |menu, _window, cx| build_shortcut_context_menu(menu, shortcut, &menu_ctx, cx))
         .into_any_element()
 }
 
-fn render_all_tools_trigger(server_state: Option<Entity<ZedisServerState>>, look: &ListLook, cx: &App) -> AnyElement {
+fn render_sidebar_shortcuts_submenu(
+    menu: PopupMenu,
+    server_state: Option<&Entity<ZedisServerState>>,
+    test_features: Option<&Arc<ServerFeatures>>,
+    window: &mut Window,
+    cx: &mut gpui::Context<PopupMenu>,
+) -> PopupMenu {
+    let (pinned, has_custom) = {
+        let store = cx.global::<ZedisGlobalStore>().read(cx);
+        (store.sidebar_shortcuts(), store.has_custom_sidebar_shortcuts())
+    };
+    let items: Vec<(SidebarShortcut, SidebarToolSpec, bool)> = {
+        let state_ref = server_state.map(|entity| entity.read(cx));
+        SidebarShortcut::ALL_PINNABLE
+            .iter()
+            .copied()
+            .filter_map(|shortcut| {
+                let _ = resolve_gate(shortcut, state_ref, test_features, cx)?;
+                let spec = shortcut_spec(shortcut, cx);
+                let is_pinned = pinned.contains(&shortcut);
+                Some((shortcut, spec, is_pinned))
+            })
+            .collect()
+    };
+    let reset_label = i18n_sidebar(cx, "shortcuts_reset");
+    let submenu_label = i18n_sidebar(cx, "shortcuts_submenu");
+
+    menu.separator().submenu_with_icon(
+        Some(Icon::new(IconName::ListCheck)),
+        submenu_label,
+        window,
+        cx,
+        move |submenu, _, _| {
+            let mut submenu = submenu.check_side(Side::Right);
+            for (shortcut, spec, is_pinned) in &items {
+                let shortcut = *shortcut;
+                submenu = submenu.item(
+                    PopupMenuItem::new(spec.label.clone())
+                        .icon(spec.icon)
+                        .checked(*is_pinned)
+                        .on_click(move |_, _window, cx| {
+                            update_app_state_and_save(cx, "toggle_sidebar_shortcut", move |state, _| {
+                                state.toggle_sidebar_shortcut(shortcut);
+                            });
+                        }),
+                );
+            }
+            submenu.separator().item(
+                PopupMenuItem::new(reset_label.clone())
+                    .icon(IconName::Undo2)
+                    .disabled(!has_custom)
+                    .on_click(|_, _window, cx| {
+                        update_app_state_and_save(cx, "reset_sidebar_shortcuts", |state, _| {
+                            state.reset_sidebar_shortcuts();
+                        });
+                    }),
+            )
+        },
+    )
+}
+
+fn render_all_tools_trigger(
+    server_state: Option<Entity<ZedisServerState>>,
+    test_features: Option<Arc<ServerFeatures>>,
+    look: &ListLook,
+    cx: &App,
+) -> AnyElement {
     let label = i18n_sidebar(cx, "all_tools");
     let anchor = if look.sidebar_collapsed {
         Anchor::LeftCenter
@@ -304,7 +530,8 @@ fn render_all_tools_trigger(server_state: Option<Entity<ZedisServerState>>, look
             )
     }
     .dropdown_menu_with_anchor(anchor, move |this, window, cx| {
-        ZedisStatusBar::render_server_tools_menu(this, menu_state.as_ref(), window, cx)
+        let menu = ZedisStatusBar::render_server_tools_menu(this, menu_state.as_ref(), window, cx);
+        render_sidebar_shortcuts_submenu(menu, menu_state.as_ref(), test_features.as_ref(), window, cx)
     });
 
     if look.sidebar_collapsed {
@@ -314,9 +541,9 @@ fn render_all_tools_trigger(server_state: Option<Entity<ZedisServerState>>, look
     }
 }
 
-/// Render the nested destination list (`Keys`, `Terminal`, `Metrics`, `Slow log`,
-/// `Memory analysis`, `Clients`, and `All tools…`) beneath the active connected
-/// server row, or square icon triggers when the sidebar is collapsed to the rail.
+/// Render the nested destination list (pinned shortcuts + `All tools…`) beneath
+/// the active connected server row, or square icon triggers when the sidebar is
+/// collapsed to the rail.
 pub(super) fn render_active_server_tools(
     server_state: Option<Entity<ZedisServerState>>,
     test_features: Option<Arc<ServerFeatures>>,
@@ -329,27 +556,41 @@ pub(super) fn render_active_server_tools(
         .as_ref()
         .is_some_and(|entity| entity.read(cx).is_terminal());
 
-    let mut rows = Vec::with_capacity(7);
-    for spec in tool_specs(cx) {
-        let gate = {
-            let state_ref = server_state.as_ref().map(|entity| entity.read(cx));
-            resolve_gate(spec.target, state_ref, test_features.as_ref(), cx)
+    let visible: Vec<(SidebarToolSpec, Option<SharedString>)> = {
+        let state_ref = server_state.as_ref().map(|entity| entity.read(cx));
+        tool_specs(cx)
+            .into_iter()
+            .filter_map(|spec| {
+                let gate = resolve_gate(spec.shortcut, state_ref, test_features.as_ref(), cx)?;
+                Some((spec, gate.err()))
+            })
+            .collect()
+    };
+    let visible_shortcuts: Vec<SidebarShortcut> = visible.iter().map(|(spec, _)| spec.shortcut).collect();
+    let total = visible.len();
+
+    let mut rows = Vec::with_capacity(total + 1);
+    for (idx, (spec, disabled_reason)) in visible.into_iter().enumerate() {
+        let active = is_tool_active(spec.shortcut, active_view, is_terminal);
+        let menu_ctx = RowMenuContext {
+            can_move_up: idx > 0,
+            can_move_down: idx + 1 < total,
+            visible: visible_shortcuts.clone(),
         };
-        let Some(gate) = gate else {
-            continue;
-        };
-        let active = is_tool_active(spec.target, active_view, is_terminal);
         rows.push(render_destination_row(
-            spec,
-            active,
-            gate.err(),
-            server_state.clone(),
-            look,
+            DestinationRowInput {
+                spec,
+                active,
+                disabled_reason,
+                server_state: server_state.clone(),
+                menu_ctx,
+                look,
+            },
             window,
             cx,
         ));
     }
-    rows.push(render_all_tools_trigger(server_state, look, cx));
+    rows.push(render_all_tools_trigger(server_state, test_features, look, cx));
 
     let container = v_flex().id(SIDEBAR_TOOLS_ID).test_support().gap_0p5().my_0p5();
     if look.sidebar_collapsed {
@@ -364,13 +605,15 @@ mod tests {
     use super::*;
     use crate::connection::{CommandStatus, ServerCommand};
     use crate::constants::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH};
-    use crate::states::{ConnectionHealth, ZedisGlobalStore, update_app_state_and_save};
+    use crate::states::{ConnectionHealth, ZedisAppState, ZedisGlobalStore, update_app_state_and_save};
     use crate::test_support::init_ui;
-    use crate::views::sidebar::{SIDEBAR_CONTAINER_ID, SidebarSection, SidebarServerEntry, ZedisSidebar};
-    use gpui::{AnyWindowHandle, Entity, Pixels, TestAppContext, px, size};
-    use gpui_kit::component::{Root, Theme, ThemeMode};
-    use gpui_kit::test::TestWindowExt;
+    use crate::views::sidebar::{SIDEBAR_CONTAINER_ID, SidebarSection, SidebarServerEntry, ZedisSidebar, list_look};
+    use gpui::{AnyWindowHandle, Context, Entity, Fill, MouseButton, Pixels, Render, TestAppContext, px, size};
+    use gpui_kit::component::{ActiveTheme, Root, Theme, ThemeMode};
+    use gpui_kit::test::{TestEventExt, TestWindowExt};
+    use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::rc::Rc;
 
     const TOOL_IDS: [&str; 7] = [
         SIDEBAR_TOOL_KEYS_ID,
@@ -542,7 +785,7 @@ mod tests {
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.try_find("popup-menu").is_some());
+            assert!(!window.find_all("popup-menu").is_empty());
             window.press("escape", cx);
         })
         .expect("window is open");
@@ -692,8 +935,255 @@ mod tests {
         cx.run_until_parked();
         cx.update_window(rail_handle, |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.try_find("popup-menu").is_some());
+            assert!(!window.find_all("popup-menu").is_empty());
         })
         .expect("window is open");
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct CapturedToolBackgrounds {
+        active: Option<Fill>,
+        inactive: Option<Fill>,
+    }
+
+    struct ToolsStyleProbe {
+        server_state: Entity<ZedisServerState>,
+        captured: Rc<RefCell<CapturedToolBackgrounds>>,
+    }
+
+    impl Render for ToolsStyleProbe {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let look = list_look(cx);
+            let specs = tool_specs(cx);
+            let mut active_btn = destination_button(
+                DestinationButtonInput {
+                    spec: &specs[0],
+                    active: true,
+                    disabled_reason: None,
+                    server_state: Some(self.server_state.clone()),
+                    look: &look,
+                },
+                window,
+                cx,
+            );
+            let mut inactive_btn = destination_button(
+                DestinationButtonInput {
+                    spec: &specs[2],
+                    active: false,
+                    disabled_reason: None,
+                    server_state: Some(self.server_state.clone()),
+                    look: &look,
+                },
+                window,
+                cx,
+            );
+            *self.captured.borrow_mut() = CapturedToolBackgrounds {
+                active: active_btn.style().background.clone(),
+                inactive: inactive_btn.style().background.clone(),
+            };
+            v_flex().child(active_btn).child(inactive_btn)
+        }
+    }
+
+    #[gpui::test]
+    fn active_destination_row_uses_list_active_fill_in_light_and_dark_themes(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let captured = Rc::new(RefCell::new(CapturedToolBackgrounds::default()));
+        let handle = cx.open_window(size(SIDEBAR_WIDTH, px(700.)), {
+            let captured = captured.clone();
+            let server_state = server_state.clone();
+            move |window, cx| {
+                let probe = cx.new(|_| ToolsStyleProbe { server_state, captured });
+                Root::new(probe, window, cx)
+            }
+        });
+
+        for collapsed in [false, true] {
+            if collapsed {
+                cx.update(|cx| {
+                    update_app_state_and_save(cx, "collapse_for_tools_fill_test", |state, _| {
+                        state.toggle_sidebar_collapsed();
+                    });
+                });
+            }
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                cx.update(|cx| Theme::change(mode, None, cx));
+                cx.update_window(handle.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    let active_fill: Fill = cx.theme().list_active.into();
+                    let rows = captured.borrow();
+                    assert_eq!(
+                        rows.active,
+                        Some(active_fill),
+                        "active destination must use theme.list_active in {mode:?} (collapsed={collapsed})"
+                    );
+                    assert_eq!(
+                        rows.inactive, None,
+                        "inactive destination must have no background fill in {mode:?} (collapsed={collapsed})"
+                    );
+                })
+                .expect("window is open");
+            }
+        }
+    }
+
+    fn click_menu_item_by_label(cx: &mut TestAppContext, handle: AnyWindowHandle, scope: &'static str, label: &str) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let center = window.within(scope).find_by_label(label).bounds().center();
+            window.pointer_down(center, MouseButton::Left, cx);
+            window.pointer_up(center, MouseButton::Left, cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn pin_unpin_reorder_and_persist_sidebar_shortcuts(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, sidebar, _server_state) = open_tools_sidebar(cx, SIDEBAR_WIDTH, px(700.));
+        set_health(cx, &sidebar, "a", ConnectionHealth::Connected);
+
+        let shortcuts_label = cx.read(|cx| i18n_sidebar(cx, "shortcuts_submenu").to_string());
+        let monitor_label = cx.read(|cx| i18n_monitor(cx, "title").to_string());
+        let reset_label = cx.read(|cx| i18n_sidebar(cx, "shortcuts_reset").to_string());
+        let move_up_label = cx.read(|cx| i18n_sidebar(cx, "shortcut_move_up").to_string());
+        let unpin_label = cx.read(|cx| i18n_sidebar(cx, "shortcut_unpin").to_string());
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("sidebar-tool-monitor").is_none());
+            window.click(SIDEBAR_TOOL_ALL_ID, cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let sub_center = window
+                .within("popup-menu")
+                .find_by_label(&shortcuts_label)
+                .bounds()
+                .center();
+            window.pointer_move(sub_center, None, cx);
+            window.render_frame(cx);
+            assert!(window.within("submenu").try_find_by_label(&monitor_label).is_some());
+        })
+        .expect("window is open");
+
+        click_menu_item_by_label(cx, handle, "submenu", &monitor_label);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("sidebar-tool-monitor").is_some(),
+                "Monitor should now be pinned in the sidebar"
+            );
+        })
+        .expect("window is open");
+
+        // Right-click Keys: Move up and Unpin from sidebar must both be disabled.
+        cx.update_window(handle, |_, window, cx| {
+            window.right_click(SIDEBAR_TOOL_KEYS_ID, cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.within("popup-menu").find_by_label(&move_up_label).disabled(),
+                Some(true)
+            );
+            assert_eq!(
+                window.within("popup-menu").find_by_label(&unpin_label).disabled(),
+                Some(true)
+            );
+            window.press("escape", cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        // Right-click Metrics -> Move up swaps it above Terminal.
+        let (terminal_y_before, metrics_y_before) = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                (
+                    window.find(SIDEBAR_TOOL_TERMINAL_ID).bounds().origin.y,
+                    window.find(SIDEBAR_TOOL_METRICS_ID).bounds().origin.y,
+                )
+            })
+            .expect("window is open");
+        assert!(terminal_y_before < metrics_y_before);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.right_click(SIDEBAR_TOOL_METRICS_ID, cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+        click_menu_item_by_label(cx, handle, "popup-menu", &move_up_label);
+
+        let (terminal_y_after, metrics_y_after) = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                (
+                    window.find(SIDEBAR_TOOL_TERMINAL_ID).bounds().origin.y,
+                    window.find(SIDEBAR_TOOL_METRICS_ID).bounds().origin.y,
+                )
+            })
+            .expect("window is open");
+        assert!(
+            metrics_y_after < terminal_y_after,
+            "Metrics should now render above Terminal"
+        );
+
+        // Right-click Clients -> Unpin removes it from the sidebar.
+        cx.update_window(handle, |_, window, cx| {
+            window.right_click(SIDEBAR_TOOL_CLIENTS_ID, cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+        click_menu_item_by_label(cx, handle, "popup-menu", &unpin_label);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(SIDEBAR_TOOL_CLIENTS_ID).is_none());
+        })
+        .expect("window is open");
+
+        // Persisted config reloads the customized order & pins.
+        let persisted = ZedisAppState::try_new().expect("reload zedis.toml");
+        assert_eq!(
+            persisted.sidebar_shortcuts(),
+            vec![
+                SidebarShortcut::Keys,
+                SidebarShortcut::Panel(ServerView::Metrics),
+                SidebarShortcut::Terminal,
+                SidebarShortcut::Panel(ServerView::Slowlog),
+                SidebarShortcut::Panel(ServerView::MemoryAnalysis),
+                SidebarShortcut::Panel(ServerView::Monitor),
+            ]
+        );
+
+        // Reset via context menu restores the default 6 shortcuts.
+        cx.update_window(handle, |_, window, cx| {
+            window.right_click(SIDEBAR_TOOL_METRICS_ID, cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+        click_menu_item_by_label(cx, handle, "popup-menu", &reset_label);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("sidebar-tool-monitor").is_none());
+            assert!(window.try_find(SIDEBAR_TOOL_CLIENTS_ID).is_some());
+        })
+        .expect("window is open");
+        cx.read(|cx| {
+            assert_eq!(
+                cx.global::<ZedisGlobalStore>().read(cx).sidebar_shortcuts(),
+                SidebarShortcut::DEFAULT_SHORTCUTS.to_vec()
+            );
+        });
     }
 }

@@ -1084,13 +1084,11 @@ impl Render for ZedisValueSearch {
         let action = if self.running {
             Button::new("vs-stop")
                 .outline()
-                .small()
                 .label(i18n_value_search(cx, "stop"))
                 .on_click(cx.listener(|this, _, _w, cx| this.stop_search(cx)))
         } else {
             Button::new("vs-search")
                 .outline()
-                .small()
                 .icon(IconName::Search)
                 .label(i18n_value_search(cx, "search"))
                 .on_click(cx.listener(|this, _, _w, cx| this.start_search(cx)))
@@ -1100,7 +1098,6 @@ impl Render for ZedisValueSearch {
         let all_types = i18n_value_search(cx, "type_all");
         let type_picker = Button::new("vs-type")
             .outline()
-            .small()
             .label(only.map_or(all_types.clone(), |t| type_label(t).into()))
             .dropdown_caret(true)
             .tooltip(i18n_value_search(cx, "type_tooltip"))
@@ -1118,15 +1115,14 @@ impl Render for ZedisValueSearch {
             .w_full()
             .gap_2()
             .items_center()
-            .child(div().w(px(220.)).child(Input::new(&self.prefix_input).small()))
+            .child(div().w(px(220.)).child(Input::new(&self.prefix_input)))
             .child(type_picker)
-            .child(div().flex_1().child(Input::new(&self.query_input).small()))
+            .child(div().flex_1().child(Input::new(&self.query_input)))
             .child(action)
             .when(saves_files() && !self.matches.is_empty(), |this| {
                 this.child(
                     Button::new("vs-export-csv")
                         .outline()
-                        .small()
                         .label(i18n_common(cx, "export_csv"))
                         .tooltip(i18n_value_search(cx, "export_tooltip"))
                         .on_click(cx.listener(|this, _, _w, cx| this.export_csv(cx))),
@@ -1147,7 +1143,7 @@ impl Render for ZedisValueSearch {
                 .gap_2()
                 .items_center()
                 .px_2()
-                .py_1()
+                .py_1p5()
                 .border_b_1()
                 .border_color(border)
                 .child(
@@ -1163,7 +1159,7 @@ impl Render for ZedisValueSearch {
                     .text_xs()
                     .text_color(muted),
                 )
-                .child(div().flex_1().child(Input::new(&self.filter_input).small()));
+                .child(div().flex_1().child(Input::new(&self.filter_input)));
 
             h_flex()
                 .flex_1()
@@ -1241,9 +1237,10 @@ impl Render for ZedisValueSearch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
     use crate::test_support::init_ui;
     use gpui::{AppContext, TestAppContext, size};
-    use gpui_kit::component::Root;
+    use gpui_kit::component::{Root, Theme};
     use gpui_kit::test::TestWindowExt;
 
     fn hit(key: &str) -> ValueMatch {
@@ -1337,6 +1334,7 @@ mod tests {
     #[gpui::test]
     fn continue_is_offered_while_the_form_asks_what_the_stopped_search_did(cx: &mut TestAppContext) {
         init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
         let server_state = cx.new(|_| ZedisServerState::default());
         let mut panel = None;
         let handle = cx.open_window(size(px(1000.), px(600.)), |window, cx| {
@@ -1398,6 +1396,23 @@ mod tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(window.find("vs-type").label(), Some("Hash"));
+            let (prefix_id, query_id, filter_id) = {
+                let state = panel.read(cx);
+                (
+                    ("input", state.prefix_input.entity_id()),
+                    ("input", state.query_input.entity_id()),
+                    ("input", state.filter_input.entity_id()),
+                )
+            };
+            let vs_type = window.find("vs-type").bounds();
+            assert_eq!(vs_type.size.height, px(28.));
+            assert_eq!(window.find("vs-search").bounds().size.height, px(28.));
+            for id in [prefix_id, query_id] {
+                let b = window.find(id).bounds();
+                assert_eq!(b.size.height, px(28.));
+                assert!((b.center().y - vs_type.center().y).abs() < px(1.0));
+            }
+            assert_eq!(window.find(filter_id).bounds().size.height, px(28.));
         })
         .expect("the window is open");
         // And the query field says what a hash is searched for (#239).

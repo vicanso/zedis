@@ -78,7 +78,6 @@ impl ZedisServers {
             )
             .child(
                 Input::new(&self.search_state)
-                    .small()
                     .w(rems(SEARCH_INPUT_WIDTH_REMS))
                     .prefix(Icon::new(IconName::Search).text_color(muted_fg)),
             )
@@ -87,7 +86,6 @@ impl ZedisServers {
             .child(
                 Button::new("servers-toolbar-sort")
                     .outline()
-                    .small()
                     .icon(IconName::SortAscending)
                     .tooltip(i18n_servers(cx, "sort_tooltip"))
                     .label(i18n_servers(cx, sort.i18n_key()))
@@ -118,7 +116,6 @@ impl ZedisServers {
                             .child(
                                 Button::new(SERVERS_TOOLBAR_ADD_ID)
                                     .primary()
-                                    .small()
                                     .icon(IconName::Plus)
                                     .label(i18n_servers(cx, "toolbar_new"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -135,7 +132,6 @@ impl ZedisServers {
                             .child(
                                 Button::new("servers-toolbar-import")
                                     .outline()
-                                    .small()
                                     .icon(IconName::Upload)
                                     .label(i18n_servers(cx, "toolbar_import"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -146,7 +142,6 @@ impl ZedisServers {
                     .child(
                         Button::new("servers-toolbar-export")
                             .outline()
-                            .small()
                             .icon(IconName::ExternalLink)
                             .label(i18n_servers(cx, "toolbar_export"))
                             .on_click(cx.listener(move |this, _, window, cx| {

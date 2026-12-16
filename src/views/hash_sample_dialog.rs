@@ -129,7 +129,7 @@ impl Render for HashSampleDialog {
                             .text_xs()
                             .text_color(muted),
                     )
-                    .child(div().w(px(96.)).child(Input::new(&self.count_input).small()))
+                    .child(div().w(px(96.)).child(Input::new(&self.count_input)))
                     .when(self.loading, |row| row.child(Spinner::new().small())),
             )
             .when_some(self.pairs.clone(), |this, outcome| match outcome {

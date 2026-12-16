@@ -619,7 +619,6 @@ impl ZedisTopology {
                     .child(
                         Button::new("topo-addslots")
                             .outline()
-                            .small()
                             .label(i18n_topology(cx, "slots_assign_button"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let addr = this.addslots_target_input.read(cx).value().trim().to_string();

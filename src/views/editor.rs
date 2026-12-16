@@ -39,15 +39,16 @@ use crate::{
         BitmapEvent, CopyDialogPurpose, DiffCloseCallback, GeoMapEvent, ZedisBitmapEditor, ZedisBytesEditor,
         ZedisCopyKeyDialog, ZedisExpireAtDialog, ZedisGeoMap, ZedisHashEditor, ZedisHllEditor, ZedisListEditor,
         ZedisProbabilisticEditor, ZedisSetEditor, ZedisStreamEditor, ZedisTimeSeriesEditor, ZedisValueDiff,
-        ZedisVectorSetEditor, ZedisZsetEditor, bitmap_eligible, confirm_delete_key, export_to_file,
-        json_invalid_message, key_op_title_key, looks_like_bitmap, looks_like_hll, open_change_log_dialog, open_file,
-        open_key_op_dialog, open_key_timeline_dialog, open_lcs_dialog,
+        ZedisVectorSetEditor, ZedisZsetEditor, bitmap_eligible, confirm_delete_key, export_to_file, key_op_title_key,
+        looks_like_bitmap, looks_like_hll, open_change_log_dialog, open_file, open_key_op_dialog,
+        open_key_timeline_dialog, open_lcs_dialog,
     },
 };
 use crate::{states::i18n_servers, views::open_connection_diagnostics};
 use bytes::Bytes;
 use gpui::{
-    ClipboardItem, Entity, FocusHandle, Focusable, SharedString, Subscription, Task, Window, div, prelude::*, px,
+    ClipboardItem, Entity, FocusHandle, Focusable, Pixels, SharedString, Subscription, Task, Window, div, prelude::*,
+    px,
 };
 use gpui_kit::TestSupportExt;
 use gpui_kit::assets::IconName;
@@ -68,13 +69,15 @@ use gpui_kit::component::{
 };
 use humansize::{DECIMAL, format_size};
 use rust_i18n::t;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 use tracing::{debug, info};
 use web_time::Instant;
-use zedis_core::json::check_json;
 use zedis_ui::{ZedisDialog, ZedisSkeletonLoading};
 
 mod dialogs;
+mod guide;
 mod more_menu;
 mod render;
 mod toolbar;
@@ -220,6 +223,10 @@ pub struct ZedisEditor {
     /// `close_diff_session` so we don't leak the view past the
     /// session it was built for.
     diff_view: Option<Entity<ZedisValueDiff>>,
+
+    /// Measured width of the no-key guide viewport so the shortcut grid stacks
+    /// to one column at narrow pane widths.
+    guide_pane_width: Rc<Cell<Option<Pixels>>>,
 
     /// Event subscriptions for reactive updates
     _subscriptions: Vec<Subscription>,
@@ -549,6 +556,7 @@ impl ZedisEditor {
             loading_reveal_task: None,
             diff_session: None,
             diff_view: None,
+            guide_pane_width: Rc::new(Cell::new(None)),
         }
     }
 
@@ -784,102 +792,15 @@ impl ZedisEditor {
         });
     }
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The value editor is no longer `.disabled()` in read-only mode (kept
-        // legible), so the read-only lock has to be enforced here instead — this
-        // hard-blocks every save path (Save button, cmd-s, …) at the source. The
-        // button is disabled, so cmd-s is what reaches here; surface a toast so
-        // the otherwise-silent no-op is explained.
-        if self.readonly {
+        if let Some(editor) = self.bytes_editor.clone() {
+            editor.update(cx, |state, cx| {
+                let _ = state.save(true, window, cx);
+            });
+        } else if self.readonly {
             self.server_state.update(cx, |state, cx| {
                 state.emit_warning_notification(i18n_common(cx, "disable_in_readonly"), cx);
             });
-            return;
         }
-        let server_state = self.server_state.read(cx);
-        let is_busy = server_state.value().map(|v| v.is_busy()).unwrap_or(false);
-        if is_busy {
-            return;
-        }
-        let Some(key) = server_state.key() else {
-            return;
-        };
-        // What the text has to be before it is written: a RedisJSON
-        // document must parse; a string that was JSON when it was loaded
-        // is asked about, because a string may hold anything.
-        let (is_redis_json, is_json_string) = server_state
-            .value()
-            .map(|value| {
-                let json_string = value
-                    .bytes_value()
-                    .is_some_and(|bytes| bytes.format == DataFormat::Json);
-                (value.is_redis_json(), json_string)
-            })
-            .unwrap_or((false, false));
-        let Some(editor) = self.bytes_editor.as_ref() else {
-            return;
-        };
-        editor.clone().update(cx, move |state, cx| {
-            // The Hex format's dump is not text to save — ⌘S there would
-            // write whatever the hidden editor last held.
-            if state.shows_hex_dump() {
-                return;
-            }
-            // We only reach here when the server isn't read-only (that's caught
-            // above), so `is_readonly()` here means the *value* can't be saved
-            // as-is: a binary / truncated / decompressed preview whose editor
-            // text isn't the raw stored bytes. Explain that at save time rather
-            // than with a banner (editor space is tight).
-            if state.is_readonly() {
-                self.server_state.update(cx, |s, cx| {
-                    s.emit_warning_notification(i18n_editor(cx, "value_readonly"), cx);
-                });
-                return;
-            }
-            // Hex view mode round-trips through hex text — decode back to
-            // raw bytes here and use the bytes save path so we can write
-            // arbitrary binary data, not just UTF-8 strings.
-            match state.value_bytes_for_save(cx) {
-                Some(Ok(bytes)) => {
-                    self.server_state.update(cx, move |state, cx| {
-                        state.update_value_bytes(key, bytes, false, cx);
-                    });
-                }
-                Some(Err(msg)) => {
-                    self.server_state.update(cx, |state, cx| {
-                        state.emit_error_notification(format!("Hex parse error: {msg}").into(), cx);
-                    });
-                }
-                None => {
-                    let value = state.value(cx);
-                    if (is_redis_json || is_json_string)
-                        && let Err(error) = check_json(value.as_ref())
-                    {
-                        let message = json_invalid_message(&error, cx);
-                        if is_redis_json {
-                            self.server_state
-                                .update(cx, |state, cx| state.emit_error_notification(message, cx));
-                            return;
-                        }
-                        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
-                        let body = t!("editor.json_invalid_save_body", error = message, locale = locale).to_string();
-                        let server_state = self.server_state.clone();
-                        ZedisDialog::new_alert(i18n_editor(cx, "json_invalid_save_title"), body)
-                            .button_props(dialog_button_props(cx).ok_text(i18n_editor(cx, "json_invalid_save_anyway")))
-                            .on_ok(move |_, window, cx| {
-                                let (key, value) = (key.clone(), value.clone());
-                                server_state.update(cx, |state, cx| state.update_value(key, value, cx));
-                                window.close_dialog(cx);
-                                true
-                            })
-                            .open(window, cx);
-                        return;
-                    }
-                    self.server_state.update(cx, move |state, cx| {
-                        state.update_value(key, value, cx);
-                    });
-                }
-            }
-        });
     }
     /// Open the inline TTL editor, which always reads a countdown
     /// (`EXPIRE`). An absolute deadline goes through
@@ -1044,7 +965,7 @@ impl ZedisEditor {
 #[cfg(test)]
 mod tests {
     use super::ZedisEditor;
-    use super::render::{ACT_HINTS, EMPTY_NEW_KEY_ID, FIND_HINTS};
+    use super::guide::{ACT_HINTS, EMPTY_NEW_KEY_ID, FIND_HINTS, is_single_column};
     use super::{
         bitmap_override_for, format_ttl_string, suggested_value_filename, ttl_field_text, value_export_extension,
     };
@@ -1296,5 +1217,146 @@ mod tests {
     fn export_extension_falls_back_to_bin() {
         assert_eq!(value_export_extension(DataFormat::Bytes), "bin");
         assert_eq!(value_export_extension(DataFormat::Gzip), "gz");
+    }
+
+    #[test]
+    fn guide_breakpoint_stacks_in_narrow_or_enlarged_panes() {
+        assert!(is_single_column(px(450.), px(14.)));
+        assert!(is_single_column(px(399.), px(18.)));
+        assert!(is_single_column(px(450.), px(18.)));
+        assert!(!is_single_column(px(690.), px(14.)));
+        assert!(!is_single_column(px(639.), px(18.)));
+    }
+
+    /// Paired shortcut cells on the same row must share `bounds().origin.y`
+    /// even when a localized description (e.g. `de` locale or "Multi-database
+    /// search") wraps onto multiple lines, and subsequent rows must advance
+    /// below the tallest cell in the row.
+    #[gpui::test]
+    fn paired_shortcut_rows_stay_aligned_when_labels_wrap(cx: &mut TestAppContext) {
+        use crate::helpers::hot_key_label;
+        use crate::states::ZedisGlobalStore;
+
+        init_ui(cx);
+        for locale in ["en", "de"] {
+            cx.update(|cx| {
+                let store = cx.global::<ZedisGlobalStore>().clone();
+                store.update(cx, |state, _| state.set_locale(locale.to_string()));
+            });
+            let server_state = cx.new(|_| ZedisServerState::default());
+            let handle = cx.open_window(size(px(560.), px(680.)), |window, cx| {
+                window.set_rem_size(px(14.));
+                let view = cx.new(|cx| ZedisEditor::new(server_state.clone(), window, cx));
+                Root::new(view, window, cx)
+            });
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let scroll_bounds = window.find("editor-no-key-scroll").bounds();
+                let mut prev_row_bottom: Option<gpui::Pixels> = None;
+                let mut max_row_height = px(0.);
+                let mut min_row_height = px(10_000.);
+
+                for (left_id, right_id) in FIND_HINTS.iter().zip(&ACT_HINTS) {
+                    assert!(
+                        hot_key_label(left_id).is_some() && hot_key_label(right_id).is_some(),
+                        "desktop build should render both hints on row ({left_id}, {right_id})"
+                    );
+                    let left = window.find(format!("empty-guide-hint-{left_id}")).bounds();
+                    let right = window.find(format!("empty-guide-hint-{right_id}")).bounds();
+                    assert_eq!(
+                        left.origin.y, right.origin.y,
+                        "locale `{locale}` row ({left_id}, {right_id}) misaligned: left={left:?}, right={right:?}"
+                    );
+                    assert!(
+                        left.right() < right.left(),
+                        "locale `{locale}` cells overlap on ({left_id}, {right_id}): left={left:?}, right={right:?}"
+                    );
+                    assert!(
+                        right.right() <= scroll_bounds.right(),
+                        "locale `{locale}` cell clipped outside pane on {right_id}: right={right:?}, scroll={scroll_bounds:?}"
+                    );
+                    if let Some(prev_bottom) = prev_row_bottom {
+                        assert!(
+                            left.origin.y > prev_bottom,
+                            "locale `{locale}` row ({left_id}, {right_id}) overlapped previous row: prev_bottom={prev_bottom:?}, y={:?}",
+                            left.origin.y
+                        );
+                    }
+                    let row_height = left.size.height.max(right.size.height);
+                    max_row_height = max_row_height.max(row_height);
+                    min_row_height = min_row_height.min(row_height);
+                    prev_row_bottom = Some(left.bottom().max(right.bottom()));
+                }
+                assert!(
+                    max_row_height > min_row_height,
+                    "locale `{locale}` should wrap at least one hint label to exercise shared row growth"
+                );
+            })
+            .expect("the window is open");
+        }
+    }
+
+    /// Narrow panes (e.g. `960×600` default split or enlarged `18px` UI font)
+    /// stack shortcuts into one column cleanly without horizontal clipping,
+    /// including when a wide window is resized below the breakpoint.
+    #[gpui::test]
+    fn narrow_guide_stacks_to_one_column_and_adapts_on_resize(cx: &mut TestAppContext) {
+        use crate::states::ZedisGlobalStore;
+
+        init_ui(cx);
+        cx.update(|cx| {
+            let store = cx.global::<ZedisGlobalStore>().clone();
+            store.update(cx, |state, _| state.set_locale("de".to_string()));
+        });
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let handle = cx.open_window(size(px(560.), px(760.)), |window, cx| {
+            window.set_rem_size(px(14.));
+            let view = cx.new(|cx| ZedisEditor::new(server_state.clone(), window, cx));
+            Root::new(view, window, cx)
+        });
+        let window_handle: gpui::AnyWindowHandle = handle.into();
+        cx.update_window(window_handle, |_, window, cx| {
+            window.render_frame(cx);
+            let search = window.find("empty-guide-hint-search").bounds();
+            let new_key = window.find("empty-guide-hint-new_key").bounds();
+            assert_eq!(search.origin.y, new_key.origin.y, "wide pane starts in two columns");
+        })
+        .expect("the window is open");
+
+        cx.simulate_window_resize(window_handle, size(px(399.), px(760.)));
+        cx.update_window(window_handle, |_, window, cx| {
+            window.set_rem_size(px(18.));
+            window.render_frame(cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        cx.update_window(window_handle, |_, window, cx| {
+            window.render_frame(cx);
+            let scroll_bounds = window.find("editor-no-key-scroll").bounds();
+            let mut expected_x = None;
+            let mut prev_bottom = None;
+            for id in FIND_HINTS.iter().chain(&ACT_HINTS) {
+                let bounds = window.find(format!("empty-guide-hint-{id}")).bounds();
+                match expected_x {
+                    None => expected_x = Some(bounds.origin.x),
+                    Some(x) => assert_eq!(
+                        bounds.origin.x, x,
+                        "stacked single column should align {id} to shared x={x:?}: {bounds:?}"
+                    ),
+                }
+                if let Some(bottom) = prev_bottom {
+                    assert!(
+                        bounds.origin.y > bottom,
+                        "stacked hint {id} should sit strictly below previous cell: bottom={bottom:?}, bounds={bounds:?}"
+                    );
+                }
+                assert!(
+                    bounds.right() <= scroll_bounds.right(),
+                    "stacked hint {id} clipped horizontally: bounds={bounds:?}, scroll={scroll_bounds:?}"
+                );
+                prev_bottom = Some(bounds.bottom());
+            }
+        })
+        .expect("the window is open");
     }
 }

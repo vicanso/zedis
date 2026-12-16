@@ -322,7 +322,6 @@ impl ZedisTopology {
                 .child(
                     Button::new("topo-repl-make-replica")
                         .outline()
-                        .small()
                         .label(i18n_topology(cx, "repl_make_replica_button"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             let value = this.replicaof_input.read(cx).value().to_string();
@@ -343,7 +342,6 @@ impl ZedisTopology {
                 form = form.child(
                     Button::new("topo-repl-promote")
                         .danger()
-                        .small()
                         .label(i18n_topology(cx, "repl_promote_button"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_promote_dialog(master_addr.clone(), window, cx);
@@ -354,7 +352,6 @@ impl ZedisTopology {
                 form = form.child(
                     Button::new("topo-repl-abort-failover")
                         .outline()
-                        .small()
                         .label(i18n_topology(cx, "repl_abort_failover_button"))
                         .on_click(cx.listener(|this, _, _window, cx| {
                             this.server_state.update(cx, |state, cx| state.failover_abort(cx));

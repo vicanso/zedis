@@ -14,11 +14,13 @@
 
 //! What a test in this crate starts from.
 
+use crate::db::init_database;
 use crate::helpers::override_config_dir;
 use crate::states::{GlobalEvent, ServerEvent, ZedisAppState, ZedisGlobalStore, ZedisServerState};
 use gpui::{AppContext, Entity, TestAppContext};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Once;
 
 /// Point the config directory at a scratch one. The first call in a process
 /// wins, so every test names the same directory.
@@ -29,8 +31,12 @@ use std::rc::Rc;
 /// is unsigned and new on each build. With it the list is empty and the key,
 /// if one is ever needed, is a file in the scratch directory.
 pub(crate) fn isolate_config() {
-    let dir = std::env::temp_dir().join(format!("zedis-test-config-{}", std::process::id()));
-    override_config_dir(dir);
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let dir = std::env::temp_dir().join(format!("zedis-test-config-{}", std::process::id()));
+        override_config_dir(dir);
+        let _ = init_database();
+    });
 }
 
 /// What a view needs before a test can build it in a window: the component

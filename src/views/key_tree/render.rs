@@ -226,6 +226,14 @@ impl ZedisKeyTree {
         }
 
         let sticky = self.sticky_ancestors(cx);
+        let sticky_uniform_type = sticky.last().and_then(|(row_ix, _, _)| {
+            self.key_tree_list_state
+                .read(cx)
+                .delegate()
+                .items
+                .get(*row_ix)
+                .and_then(|item| item.uniform_leaf_type)
+        });
         let border_color = cx.theme().border;
         let sticky_bg = cx.theme().sidebar;
         let icon_color = cx.theme().foreground.alpha(0.9);
@@ -287,6 +295,9 @@ impl ZedisKeyTree {
                 let sticky_tooltip = path;
                 let hover_bg = cx.theme().list_hover;
                 let radius = cx.theme().radius;
+                let compact = cx
+                    .try_global::<ZedisGlobalStore>()
+                    .is_some_and(|store| store.read(cx).row_density() == RowDensity::Compact);
                 let mut crumb = h_flex()
                     .id("ktree-sticky-path")
                     .absolute()
@@ -297,8 +308,7 @@ impl ZedisKeyTree {
                     .top_0()
                     .left(px(4.))
                     .right(px(4.))
-                    .pt_3()
-                    .pb_2()
+                    .when_else(compact, |this| this.pt_1p5().pb_1(), |this| this.pt_3().pb_2())
                     .px_2()
                     // Root indent + 3px for the rows' selection border so
                     // the icon lines up with top-level rows.
@@ -310,7 +320,11 @@ impl ZedisKeyTree {
                     .border_b_1()
                     .border_color(border_color)
                     .tooltip(move |window, cx| Tooltip::new(sticky_tooltip.clone()).build(window, cx))
-                    .child(Icon::new(IconName::FolderOpen).text_color(icon_color));
+                    .child(
+                        Icon::new(IconName::FolderOpen)
+                            .when(compact, |this| this.small())
+                            .text_color(icon_color),
+                    );
                 for (seg_idx, (ix, label, _)) in sticky.iter().enumerate() {
                     if seg_idx > 0 {
                         crumb = crumb.child(Label::new(separator.clone()).text_xs().text_color(muted));
@@ -337,6 +351,9 @@ impl ZedisKeyTree {
                             ),
                     );
                 }
+                crumb = crumb.when_some(sticky_uniform_type, |this, ty| {
+                    this.child(div().flex_none().pr_2().child(KeyTypeBadge::new(ty).plain(true)))
+                });
                 this.child(crumb)
             })
             .into_any_element()
@@ -410,14 +427,14 @@ impl ZedisKeyTree {
         let dot_color = cx.theme().primary;
         let query_mode_dropdown = Button::new("key-tree-query-mode-btn")
             .ghost()
-            .xsmall()
+            .small()
             .px_1p5()
             .tooltip(i18n_key_tree(cx, "filter_menu_tooltip"))
             .child(
                 h_flex()
                     .items_center()
                     .gap_0p5()
-                    .child(icon.xsmall())
+                    .child(icon.small())
                     .child(Icon::new(IconName::ChevronDown).xsmall())
                     .when(has_active_filter, |this| {
                         this.child(div().flex_none().size(px(6.)).rounded_full().bg(dot_color))
@@ -429,10 +446,10 @@ impl ZedisKeyTree {
         let same_keyword_in_flight = scanning && self.keyword_state.read(cx).value() == self.state.keyword;
         let search_btn = Button::new("key-tree-search-btn")
             .ghost()
-            .xsmall()
+            .small()
             .loading(scanning)
             .disabled(same_keyword_in_flight)
-            .tooltip(i18n_common(cx, "search"))
+            .tooltip(with_hot_key("search", &i18n_common(cx, "search")))
             .icon(IconName::Search)
             .on_click(cx.listener(|this, _, _, cx| {
                 // Explicit search from the box → always a fresh query.
@@ -440,7 +457,6 @@ impl ZedisKeyTree {
             }));
         // keyword input
         let keyword_input = Input::new(&self.keyword_state)
-            .small()
             .w_full()
             .flex_1()
             .min_w_0()
@@ -469,7 +485,6 @@ impl ZedisKeyTree {
         };
         let more_dropdown = Button::new("key-tree-more-dropdown")
             .outline()
-            .small()
             .icon(Icon::new(IconName::Ellipsis))
             .tooltip(i18n_key_tree(cx, "more_tooltip"))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
@@ -737,7 +752,6 @@ impl ZedisKeyTree {
 fn add_key_button(readonly: bool, cx: &Context<ZedisKeyTree>) -> Button {
     let can_create = Capability::CreateKey.allowed(readonly);
     Button::new("key-tree-add-btn")
-        .small()
         .disabled(!can_create)
         .when(!can_create, |this| this.tooltip(i18n_common(cx, "disable_in_readonly")))
         .when(can_create, |this| {
@@ -1203,5 +1217,130 @@ mod tests {
         cx.update_window(handle, |_, window, cx| window.render_frame(cx))
             .expect("the window is open");
         assert_eq!(tree.read_with(cx, |tree, cx| tree.keyword_state.read(cx).value()), "");
+    }
+
+    #[gpui::test]
+    fn top_bar_controls_align_at_medium_height_without_overflow_at_min_width(cx: &mut TestAppContext) {
+        use super::super::db_select::{KEY_TREE_DB_SELECT_ID, TestDbOverride};
+        use crate::helpers::DEFAULT_UI_FONT_SIZE;
+        use gpui_kit::component::Theme;
+
+        init_ui(cx);
+        cx.update(|cx| {
+            Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE));
+        });
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| state.select("scratch-min-width".into(), 0, cx));
+        cx.run_until_parked();
+
+        let mut tree_slot = None;
+        let handle = cx.open_window(size(px(330.), px(600.)), |window, cx| {
+            let view = cx.new(|cx| ZedisKeyTree::new(server_state.clone(), window, cx));
+            tree_slot = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let tree = tree_slot.expect("the window built the tree");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            let db_select = tree.read(cx).db_select.clone();
+            db_select.update(cx, |db, cx| {
+                db.seed_for_test(
+                    TestDbOverride {
+                        server_id: "scratch-min-width".into(),
+                        db: 0,
+                        databases: 16,
+                        databases_known: true,
+                        is_cluster: false,
+                        keyspace: HashMap::new(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+
+            let db = window.find(KEY_TREE_DB_SELECT_ID).bounds();
+            let kw_id = ("input", tree.read(cx).keyword_state.entity_id());
+            let kw = window.find(kw_id).bounds();
+            let qm = window.find("key-tree-query-mode-btn").bounds();
+            let search = window.find("key-tree-search-btn").bounds();
+            let add = window.find("key-tree-add-btn").bounds();
+            let more = window.find("key-tree-more-dropdown").bounds();
+
+            assert_eq!(
+                tree.read(cx)
+                    .keyword_state
+                    .read(cx)
+                    .presentation()
+                    .placeholder()
+                    .as_ref(),
+                i18n_common(cx, "keyword_placeholder").as_ref()
+            );
+            let expected_search_tooltip = with_hot_key("search", &i18n_common(cx, "search"));
+            assert_eq!(
+                window.find("key-tree-search-btn").label(),
+                Some(expected_search_tooltip.as_str())
+            );
+
+            for (name, b, expected_h) in [
+                ("db_select", db, 28.0_f32),
+                ("keyword_input", kw, 28.0_f32),
+                ("query_mode", qm, 21.0_f32),
+                ("search_btn", search, 21.0_f32),
+                ("add_btn", add, 28.0_f32),
+                ("more_dropdown", more, 28.0_f32),
+            ] {
+                let h = b.size.height.as_f32();
+                assert!(
+                    (h - expected_h).abs() < 1.0,
+                    "{name} height expected ~{expected_h}px, got {h}px ({b:?})"
+                );
+                assert!(
+                    (b.center().y - add.center().y).abs() < px(1.0),
+                    "{name} center y {:?} should align with add_btn {:?}",
+                    b.center().y,
+                    add.center().y
+                );
+            }
+
+            assert!(db.right() <= qm.left(), "db={db:?} qm={qm:?}");
+            assert!(qm.right() <= search.left(), "qm={qm:?} search={search:?}");
+            assert!(search.right() <= add.left(), "search={search:?} add={add:?}");
+            assert!(add.right() <= more.left(), "add={add:?} more={more:?}");
+            assert!(more.right() <= px(330.), "more={more:?} overflows 330px");
+        })
+        .expect("window open at 14px rem");
+
+        // Enlarged UI font (20px rem) at the same 330px min width: controls scale and never clip/overflow.
+        cx.update(|cx| {
+            Theme::update(cx, |theme| theme.font_size = px(20.));
+        });
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let db = window.find(KEY_TREE_DB_SELECT_ID).bounds();
+            let qm = window.find("key-tree-query-mode-btn").bounds();
+            let search = window.find("key-tree-search-btn").bounds();
+            let add = window.find("key-tree-add-btn").bounds();
+            let more = window.find("key-tree-more-dropdown").bounds();
+
+            assert!(
+                (add.size.height.as_f32() - 40.0).abs() < 1.5,
+                "add_btn should scale to ~40px at 20px rem, got {:?}",
+                add.size
+            );
+            assert!(
+                (more.size.height.as_f32() - 40.0).abs() < 1.5,
+                "more_dropdown should scale to ~40px at 20px rem, got {:?}",
+                more.size
+            );
+            assert!(db.right() <= qm.left(), "20px rem: db={db:?} qm={qm:?}");
+            assert!(qm.right() <= search.left(), "20px rem: qm={qm:?} search={search:?}");
+            assert!(search.right() <= add.left(), "20px rem: search={search:?} add={add:?}");
+            assert!(add.right() <= more.left(), "20px rem: add={add:?} more={more:?}");
+            assert!(more.right() <= px(330.), "20px rem: more={more:?} overflows 330px");
+        })
+        .expect("window open at 20px rem");
     }
 }

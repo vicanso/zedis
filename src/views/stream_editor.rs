@@ -449,7 +449,6 @@ impl ZedisStreamEditor {
                 let mut actions = vec![
                     Button::new("info-view-btn")
                         .ghost()
-                        .small()
                         .selected(is_info)
                         .icon(icon)
                         .tooltip(tooltip)
@@ -466,7 +465,6 @@ impl ZedisStreamEditor {
                         }),
                     Button::new("stream-tail-btn")
                         .ghost()
-                        .small()
                         .selected(is_tailing)
                         .icon(tail_icon)
                         .tooltip(tail_tooltip)
@@ -481,7 +479,6 @@ impl ZedisStreamEditor {
                     actions.push(
                         Button::new("stream-tail-mode-btn")
                             .outline()
-                            .small()
                             .selected(has_group_mode)
                             .icon(IconName::Settings2)
                             .tooltip(i18n_stream_editor(cx, "tail_mode_group"))
@@ -573,15 +570,21 @@ impl Render for ZedisStreamEditor {
             .when(is_info, |this| {
                 this.child(div().flex_1().min_h_0().child(self.render_info_view(cx)))
                     .child(
-                        h_flex().flex_none().h(px(FOOTER_HEIGHT)).px_3().gap_2().child(
-                            Button::new("info-view-btn")
-                                .icon(IconName::LayoutDashboard)
-                                .tooltip(i18n_kv_table(cx, "data_tooltip"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.is_info_view = false;
-                                    cx.notify();
-                                })),
-                        ),
+                        h_flex()
+                            .flex_none()
+                            .min_h(px(FOOTER_HEIGHT))
+                            .px_3()
+                            .py_1p5()
+                            .gap_2()
+                            .child(
+                                Button::new("info-view-btn")
+                                    .icon(IconName::LayoutDashboard)
+                                    .tooltip(i18n_kv_table(cx, "data_tooltip"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.is_info_view = false;
+                                        cx.notify();
+                                    })),
+                            ),
                     )
             })
             .when(!is_info, |this| {

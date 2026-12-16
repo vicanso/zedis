@@ -26,7 +26,7 @@ use crate::helpers::normalize_score_bound;
 use crate::states::{ZedisServerState, dialog_button_props, i18n_common, i18n_zset_editor};
 use gpui::{App, Entity, SharedString, Window, prelude::*, px};
 use gpui_kit::component::{
-    ActiveTheme, Sizable,
+    ActiveTheme,
     input::{Input, InputState},
     label::Label,
     v_flex,
@@ -85,9 +85,7 @@ impl Render for ZedisScoreFilterDialog {
                             .text_xs()
                             .text_color(muted),
                     )
-                    // Inputs paint `size_full` and their state carries
-                    // `flex_1`; pin the height so they don't inflate here.
-                    .child(Input::new(&self.min).small().h(px(32.))),
+                    .child(Input::new(&self.min)),
             )
             .child(
                 v_flex()
@@ -97,7 +95,7 @@ impl Render for ZedisScoreFilterDialog {
                             .text_xs()
                             .text_color(muted),
                     )
-                    .child(Input::new(&self.max).small().h(px(32.))),
+                    .child(Input::new(&self.max)),
             )
     }
 }
@@ -124,4 +122,39 @@ pub fn open_score_filter_dialog(server_state: Entity<ZedisServerState>, window: 
             true
         })
         .open(window, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, TestAppContext, size};
+    use gpui_kit::component::{Root, Theme};
+    use gpui_kit::test::TestWindowExt;
+
+    #[gpui::test]
+    fn score_filter_inputs_render_at_medium_height(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let mut dialog = None;
+        let handle = cx.open_window(size(px(460.), px(320.)), |window, cx| {
+            let view = cx.new(|cx| ZedisScoreFilterDialog::new(None, window, cx));
+            dialog = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let dialog = dialog.expect("dialog built");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let (min_id, max_id) = {
+                let state = dialog.read(cx);
+                (("input", state.min.entity_id()), ("input", state.max.entity_id()))
+            };
+            for id in [min_id, max_id] {
+                assert_eq!(window.find(id).bounds().size.height, px(28.));
+            }
+        })
+        .expect("window renders");
+    }
 }

@@ -14,7 +14,7 @@
 
 use crate::helpers::get_mono_font_family;
 use crate::states::KeyType;
-use gpui::{App, FontWeight, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window, div};
+use gpui::{App, FontWeight, Hsla, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window, div};
 use gpui_kit::component::{ActiveTheme, label::Label, tag::Tag};
 
 // Constants for key type badge styling
@@ -23,9 +23,9 @@ const KEY_TYPE_FADE_ALPHA: f32 = 0.8; // Background transparency for key type ba
 #[derive(IntoElement)]
 pub struct KeyTypeBadge {
     key_type: KeyType,
-    /// Plain colored text (no pill chrome) using the spelled-out type name —
-    /// the key-tree style from the design. Default `false` keeps the filled
-    /// pill (with the compact `as_str` code) used in the editor header.
+    /// Plain uppercase text in muted foreground (no pill chrome) — the
+    /// key-tree and search-list style. Default `false` keeps the colored
+    /// filled pill (with the compact `badge_code`) used in the editor header.
     plain: bool,
 }
 
@@ -34,10 +34,18 @@ impl KeyTypeBadge {
         Self { key_type, plain: false }
     }
 
-    /// Render as plain colored uppercase text instead of a filled pill.
+    /// Render as plain neutral uppercase text instead of a colored filled pill.
     pub fn plain(mut self, plain: bool) -> Self {
         self.plain = plain;
         self
+    }
+
+    fn text_color(&self, cx: &App) -> Hsla {
+        if self.plain {
+            cx.theme().muted_foreground
+        } else {
+            self.key_type.color(cx.theme().is_dark())
+        }
     }
 }
 
@@ -47,15 +55,15 @@ impl RenderOnce for KeyTypeBadge {
             return div().into_any_element();
         }
 
-        let color = self.key_type.color(cx.theme().is_dark());
+        let color = self.text_color(cx);
 
         let code = self.key_type.badge_code();
         let label_id = SharedString::from(format!("key-type-badge-{code}"));
 
         if self.plain {
-            // Plain colored uppercase text (compact `as_str` codes — STR / STRM
-            // / VEC) — the design renders types as a quiet colored label, not a
-            // pill.
+            // Plain neutral uppercase text (compact `badge_code` — STR / STRM
+            // / VEC) keeps list and tree rows quiet while preserving the fixed
+            // column alignment.
             return Label::new(code)
                 .id(label_id)
                 .text_xs()
@@ -98,5 +106,108 @@ impl RenderOnce for KeyTypeBadge {
                     .text_color(color),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, Context, InteractiveElement, Render, Role, TestAppContext, px, size};
+    use gpui_kit::TestSupportExt;
+    use gpui_kit::base::test_support::texts;
+    use gpui_kit::component::{Root, Theme, ThemeMode, h_flex};
+    use gpui_kit::test::{TestQueryExt, TestWindowExt};
+
+    struct BadgeShowcase;
+
+    impl Render for BadgeShowcase {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            h_flex()
+                .gap_2()
+                .p_2()
+                .child(
+                    div()
+                        .id("plain-wrap")
+                        .child(KeyTypeBadge::new(KeyType::Hash).plain(true)),
+                )
+                .child(
+                    div()
+                        .id("pill-wrap")
+                        .child(KeyTypeBadge::new(KeyType::String).plain(false)),
+                )
+                .child(
+                    div()
+                        .id("unknown-wrap")
+                        .test_support()
+                        .child(KeyTypeBadge::new(KeyType::Unknown).plain(true)),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn plain_and_pill_colors_follow_theme_mode(cx: &mut TestAppContext) {
+        init_ui(cx);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            cx.update(|cx| {
+                Theme::change(mode, None, cx);
+                let muted = cx.theme().muted_foreground;
+                let plain = KeyTypeBadge::new(KeyType::Hash).plain(true);
+                let pill = KeyTypeBadge::new(KeyType::Hash).plain(false);
+                assert_eq!(plain.text_color(cx), muted);
+                assert_eq!(pill.text_color(cx), KeyType::Hash.color(cx.theme().is_dark()));
+                assert_ne!(plain.text_color(cx), pill.text_color(cx));
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn plain_renders_quiet_label_and_pill_renders_tinted_tag(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let handle = cx.open_window(size(px(320.), px(120.)), |window, cx| {
+            let view = cx.new(|_| BadgeShowcase);
+            Root::new(view, window, cx)
+        });
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            cx.update(|cx| Theme::change(mode, None, cx));
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+
+                let plain = window.within("plain-wrap").find("key-type-badge-HASH");
+                assert_eq!(plain.role(), Some(Role::Label));
+                assert_eq!(plain.value(), Some("HASH"));
+                assert!(plain.visible());
+
+                let pill = window.within("pill-wrap").find("key-type-badge-STR");
+                assert_eq!(pill.role(), Some(Role::Label));
+                assert_eq!(pill.value(), Some("STR"));
+                assert!(pill.visible());
+
+                assert!(window.within("unknown-wrap").elements().is_empty());
+                assert_eq!(window.find_all_by_role(Role::Label).len(), 2);
+
+                let observed_texts = texts(window);
+                assert!(observed_texts.iter().any(|t| t.text() == "HASH" && t.visible()));
+                assert!(observed_texts.iter().any(|t| t.text() == "STR" && t.visible()));
+
+                let is_dark = cx.theme().is_dark();
+                let mut pill_bg = KeyType::String.color(is_dark);
+                pill_bg.fade_out(KEY_TYPE_FADE_ALPHA);
+                let mut plain_type_bg = KeyType::Hash.color(is_dark);
+                plain_type_bg.fade_out(KEY_TYPE_FADE_ALPHA);
+
+                let quads = window.painted_quads();
+                assert!(
+                    quads.iter().any(|quad| quad.background == pill_bg.into()),
+                    "pill badge must paint its tinted tag background in {mode:?}"
+                );
+                assert!(
+                    !quads.iter().any(|quad| quad.background == plain_type_bg.into()),
+                    "plain badge must not paint a tinted tag background in {mode:?}"
+                );
+            })
+            .expect("the window is open");
+        }
     }
 }

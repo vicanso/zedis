@@ -34,8 +34,9 @@ use crate::states::{ZedisGlobalStore, i18n_common, i18n_copy, i18n_migration};
 use gpui::{AnyElement, App, Entity, SharedString, Subscription, Task, Window, prelude::*, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, Selectable, Sizable,
+    ActiveTheme, Disableable, Icon, Selectable, Sizable, WindowExt,
     button::{Button, ButtonVariants},
+    dialog::DialogFooter,
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
@@ -49,6 +50,11 @@ use rust_i18n::t;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use zedis_ui::ZedisDialog;
+
+mod import;
+mod render;
+
+pub(crate) use import::open_key_import_dialog;
 
 /// Keys read or copied per round trip to the bridge.
 const CHUNK_KEYS: usize = 64;
@@ -136,17 +142,25 @@ pub struct ZedisKeyExport {
     _subs: Vec<Subscription>,
 }
 
+struct KeyExportOptions {
+    server_id: SharedString,
+    server_name: SharedString,
+    db: usize,
+    keys: Vec<SharedString>,
+    source: ExportSource,
+    preset: Option<CopyPreset>,
+}
+
 impl ZedisKeyExport {
-    fn new(
-        server_id: SharedString,
-        server_name: SharedString,
-        db: usize,
-        keys: Vec<SharedString>,
-        source: ExportSource,
-        preset: Option<CopyPreset>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    fn new(options: KeyExportOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let KeyExportOptions {
+            server_id,
+            server_name,
+            db,
+            keys,
+            source,
+            preset,
+        } = options;
         let prefix_input_state = cx.new(|cx| {
             InputState::new(window, cx)
                 .clean_on_escape()
@@ -555,307 +569,6 @@ impl ZedisKeyExport {
     }
 }
 
-impl Render for ZedisKeyExport {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let warning = theme.warning;
-        let danger = theme.danger;
-        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
-        let limit = format_size(MAX_EXPORT_BYTES as u64, DECIMAL);
-        let hint = t!("migration.web_export_hint", limit = limit, locale = &locale).to_string();
-        let total_count = self.keys.len();
-        let filtered_count = self.export_keys(cx).count();
-        let is_running = self.is_running();
-        let is_copy = self.destination == Destination::Server;
-        let target_is_source = self.target_is_source(cx);
-
-        let destination_labels = vec![
-            i18n_migration(cx, "destination_file").to_string(),
-            i18n_migration(cx, "destination_server").to_string(),
-        ];
-        let destination_index = match self.destination {
-            Destination::File => 0,
-            Destination::Server => 1,
-        };
-
-        let status = match &self.phase {
-            Phase::Idle => None,
-            Phase::RunningFile { done, total, .. } => {
-                let text = t!(
-                    "migration.web_export_progress",
-                    done = done,
-                    total = total,
-                    locale = &locale
-                );
-                let share = if *total == 0 {
-                    0.
-                } else {
-                    *done as f32 * 100. / *total as f32
-                };
-                Some(
-                    v_flex()
-                        .gap_1()
-                        .child(Progress::new("key-export-progress").value(share))
-                        .child(Label::new(text.to_string()).text_xs().text_color(muted))
-                        .into_any_element(),
-                )
-            }
-            Phase::FinishedFile {
-                exported,
-                bytes,
-                stopped_early,
-            } => {
-                let size = format_size(*bytes as u64, DECIMAL);
-                let done = t!(
-                    "migration.web_export_done",
-                    count = exported,
-                    size = size,
-                    locale = &locale
-                );
-                let stopped = stopped_early.then(|| {
-                    t!(
-                        "migration.web_export_stopped",
-                        limit = &limit,
-                        count = exported,
-                        locale = &locale
-                    )
-                    .to_string()
-                });
-                Some(
-                    v_flex()
-                        .gap_1()
-                        .child(Label::new(done.to_string()).text_sm())
-                        .children(stopped.map(|text| Label::new(text).text_xs().text_color(warning)))
-                        .into_any_element(),
-                )
-            }
-            Phase::RunningCopy {
-                done,
-                total,
-                written,
-                skipped,
-                failed,
-                bytes,
-            } => {
-                let share = if *total == 0 {
-                    0.
-                } else {
-                    *done as f32 * 100. / *total as f32
-                };
-                let text = format!(
-                    "{}: {} / {} ({}) · written {written}, skipped {skipped}, failed {failed}",
-                    i18n_migration(cx, "phase_running"),
-                    done,
-                    total,
-                    format_size(*bytes, DECIMAL),
-                );
-                Some(
-                    v_flex()
-                        .gap_1()
-                        .child(Progress::new("key-export-copy-progress").value(share))
-                        .child(Label::new(text).text_xs().text_color(muted))
-                        .into_any_element(),
-                )
-            }
-            Phase::FinishedCopy {
-                written,
-                skipped,
-                failed,
-                bytes,
-                cancelled,
-            } => {
-                let phase_name = if *cancelled {
-                    i18n_migration(cx, "phase_cancelled")
-                } else {
-                    i18n_migration(cx, "phase_finished")
-                };
-                let summary = format!(
-                    "{phase_name}: {written} ({}) · skipped {skipped} · failed {failed}",
-                    format_size(*bytes, DECIMAL),
-                );
-                Some(Label::new(summary).text_sm().into_any_element())
-            }
-            Phase::Failed(error) => Some(
-                Label::new(error.clone())
-                    .text_xs()
-                    .text_color(danger)
-                    .into_any_element(),
-            ),
-        };
-
-        let copy_controls = is_copy.then(|| {
-            let selected = self.target_server_id.clone();
-            let mut server_row = h_flex().gap_2().flex_wrap();
-            for (id, name) in &self.servers {
-                let is_selected = selected.as_ref() == Some(id);
-                let id_click = id.clone();
-                let button = Button::new(SharedString::from(format!("key-export-target-{id}")))
-                    .small()
-                    .outline()
-                    .selected(is_selected)
-                    .label(name.clone())
-                    .disabled(is_running);
-                server_row = server_row.child(
-                    button.on_click(cx.listener(move |this, _, _window, cx| this.select_target(id_click.clone(), cx))),
-                );
-            }
-            let conflict_labels = vec![
-                i18n_migration(cx, "conflict_skip").to_string(),
-                i18n_migration(cx, "conflict_overwrite").to_string(),
-                i18n_migration(cx, "conflict_abort").to_string(),
-            ];
-            let sample_lines = self.preview_sample();
-            v_flex()
-                .gap_2()
-                .child(Label::new(i18n_copy(cx, "target_server")).text_sm())
-                .child(server_row)
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(Label::new(i18n_copy(cx, "target_db")).text_sm())
-                        .child(
-                            Input::new(&self.target_db_input)
-                                .small()
-                                .w(px(100.))
-                                .disabled(is_running),
-                        )
-                        .when(target_is_source, |this| {
-                            this.child(
-                                Label::new(i18n_migration(cx, "same_target_note"))
-                                    .text_xs()
-                                    .text_color(theme.yellow),
-                            )
-                        }),
-                )
-                .child(Label::new(i18n_migration(cx, "conflict_label")).text_sm())
-                .child(
-                    RadioGroup::horizontal("key-export-conflict")
-                        .children(conflict_labels)
-                        .selected_index(Some(self.conflict_mode.index()))
-                        .disabled(is_running)
-                        .on_click(cx.listener(|this, index, _window, cx| {
-                            this.conflict_mode = ConflictMode::from_index(*index);
-                            cx.notify();
-                        })),
-                )
-                .child(Label::new(self.preview_summary(cx)).text_xs().text_color(muted))
-                .when(!sample_lines.is_empty(), |this| {
-                    this.child(
-                        Label::new(i18n_migration(cx, "preview_sample_label"))
-                            .text_xs()
-                            .text_color(muted),
-                    )
-                    .child(sample_block(sample_lines, cx))
-                })
-                .child(
-                    Label::new(i18n_copy(cx, "version_note"))
-                        .text_xs()
-                        .text_color(theme.yellow),
-                )
-        });
-
-        let action_row = if is_copy {
-            let can_copy = self.target_server_id.is_some() && !target_is_source && filtered_count > 0;
-            let start_label = if matches!(self.phase, Phase::FinishedCopy { .. }) {
-                "start_copy_again"
-            } else {
-                "start_copy"
-            };
-            let mut row = h_flex().w_full().gap_2().justify_end();
-            if is_running || self.preview_running {
-                row = row.child(
-                    Button::new("key-export-cancel")
-                        .small()
-                        .danger()
-                        .label(i18n_migration(cx, "cancel"))
-                        .on_click(cx.listener(|this, _, _window, _cx| {
-                            this.cancel.store(true, Ordering::Release);
-                        })),
-                );
-            } else {
-                row = row
-                    .child(
-                        Button::new("key-export-preview")
-                            .small()
-                            .outline()
-                            .disabled(!can_copy)
-                            .label(i18n_migration(cx, "preview_conflicts"))
-                            .on_click(cx.listener(|this, _, _window, cx| this.preview_copy(cx))),
-                    )
-                    .child(
-                        Button::new("key-export-start-copy")
-                            .small()
-                            .primary()
-                            .disabled(!can_copy)
-                            .label(i18n_migration(cx, start_label))
-                            .on_click(cx.listener(|this, _, _window, cx| this.start_copy(cx))),
-                    );
-            }
-            row
-        } else {
-            h_flex()
-                .w_full()
-                .gap_2()
-                .justify_end()
-                .child(self.export_button(Format::CommandScript, filtered_count, cx))
-                .child(self.export_button(Format::Csv, filtered_count, cx))
-                .child(self.export_button(Format::Json, filtered_count, cx))
-        };
-
-        v_flex()
-            .w_full()
-            .gap_3()
-            .child(Label::new(self.summary(cx)).text_sm())
-            .when_some(self.destination_summary(cx), |this, text| {
-                this.child(Label::new(text).text_xs().text_color(muted))
-            })
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(Label::new(i18n_migration(cx, "destination_label")).text_sm())
-                    .child(
-                        RadioGroup::horizontal("key-export-destination")
-                            .children(destination_labels)
-                            .selected_index(Some(destination_index))
-                            .disabled(is_running)
-                            .on_click(cx.listener(|this, index, _window, cx| {
-                                let destination = if *index == 1 {
-                                    Destination::Server
-                                } else {
-                                    Destination::File
-                                };
-                                this.set_destination(destination, cx);
-                            })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(Label::new(i18n_migration(cx, "prefix_filter")).text_sm())
-                    .child(
-                        Input::new(&self.prefix_input_state)
-                            .small()
-                            .w(px(220.))
-                            .disabled(is_running),
-                    )
-                    .child(
-                        Label::new(SharedString::from(format!("{filtered_count}/{total_count}")))
-                            .text_xs()
-                            .text_color(muted),
-                    ),
-            )
-            .when(!is_copy, |this| {
-                this.child(Label::new(hint).text_xs().text_color(muted))
-            })
-            .children(copy_controls)
-            .children(status)
-            .child(action_row)
-    }
-}
-
 fn sample_block(sample_lines: Vec<SharedString>, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let long = sample_lines.len() > 5;
@@ -878,6 +591,19 @@ fn sample_block(sample_lines: Vec<SharedString>, cx: &App) -> AnyElement {
     }
 }
 
+fn dialog_close_footer(id: &'static str, close_label: SharedString) -> impl Fn() -> AnyElement + 'static {
+    move || {
+        DialogFooter::new()
+            .child(
+                Button::new(id)
+                    .outline()
+                    .label(close_label.clone())
+                    .on_click(|_, window, cx| window.close_dialog(cx)),
+            )
+            .into_any_element()
+    }
+}
+
 /// Open the export over the page. Closing it stops an export under way.
 pub(crate) fn open_key_export_dialog(
     server_id: SharedString,
@@ -888,10 +614,23 @@ pub(crate) fn open_key_export_dialog(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let view = cx.new(|cx| ZedisKeyExport::new(server_id, server_name, db, keys, source, None, window, cx));
+    let view = cx.new(|cx| {
+        ZedisKeyExport::new(
+            KeyExportOptions {
+                server_id,
+                server_name,
+                db,
+                keys,
+                source,
+                preset: None,
+            },
+            window,
+            cx,
+        )
+    });
     ZedisDialog::new(i18n_migration(cx, "export_title"))
         .w(px(580.))
-        .ok_text(i18n_common(cx, "close"))
+        .footer_child(dialog_close_footer("key-export-close", i18n_common(cx, "close")))
         .child(move || view.clone())
         .open(window, cx);
 }
@@ -908,464 +647,219 @@ pub(crate) fn open_key_copy_dialog(
 ) {
     let view = cx.new(|cx| {
         ZedisKeyExport::new(
-            server_id,
-            server_name,
-            db,
-            keys,
-            ExportSource::Selection,
-            Some(preset),
+            KeyExportOptions {
+                server_id,
+                server_name,
+                db,
+                keys,
+                source: ExportSource::Selection,
+                preset: Some(preset),
+            },
             window,
             cx,
         )
     });
     ZedisDialog::new(i18n_migration(cx, "copy_title"))
         .w(px(580.))
-        .ok_text(i18n_common(cx, "close"))
+        .footer_child(dialog_close_footer("key-copy-close", i18n_common(cx, "close")))
         .child(move || view.clone())
         .open(window, cx);
 }
 
-struct LoadedImportFile {
-    name: SharedString,
-    entries: Vec<ReadableEntry>,
-}
+#[cfg(test)]
+mod tests {
+    use super::import::{LoadedImportFile, ZedisKeyImport};
+    use super::*;
+    use crate::connection::{ReadableValue, RedisServer, set_servers_cache};
+    use crate::test_support::{hold_the_server_list, init_ui};
+    use gpui::{AnyWindowHandle, AppContext, Background, Render, Role, TestAppContext, div, size};
+    use gpui_kit::component::Root;
+    use gpui_kit::test::{TestQueryExt, TestWindowExt};
 
-enum ImportPhase {
-    Idle,
-    Running {
-        done: usize,
-        total: usize,
-        written: u64,
-        skipped: u64,
-        failed: u64,
-    },
-    Finished {
-        written: u64,
-        skipped: u64,
-        failed: u64,
-        cancelled: bool,
-    },
-    Failed(SharedString),
-}
+    struct Host;
 
-pub struct ZedisKeyImport {
-    server_id: SharedString,
-    server_name: SharedString,
-    db: usize,
-    conflict_mode: ConflictMode,
-    chosen_file: Option<LoadedImportFile>,
-    preview: Option<ConflictPreview>,
-    preview_running: bool,
-    preview_error: Option<SharedString>,
-    cancel: Arc<AtomicBool>,
-    phase: ImportPhase,
-    _task: Option<Task<()>>,
-}
-
-impl ZedisKeyImport {
-    fn new(server_id: SharedString, server_name: SharedString, db: usize) -> Self {
-        Self {
-            server_id,
-            server_name,
-            db,
-            conflict_mode: ConflictMode::default(),
-            chosen_file: None,
-            preview: None,
-            preview_running: false,
-            preview_error: None,
-            cancel: Arc::new(AtomicBool::new(false)),
-            phase: ImportPhase::Idle,
-            _task: None,
+    impl Render for Host {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
         }
     }
 
-    fn is_running(&self) -> bool {
-        matches!(self.phase, ImportPhase::Running { .. })
-    }
+    struct RestoreServers(Vec<RedisServer>);
 
-    fn destination_summary(&self, cx: &App) -> SharedString {
-        i18n_migration(cx, "destination_summary")
-            .replace("{server}", &self.server_name)
-            .replace("{db}", &self.db.to_string())
-            .into()
-    }
-
-    fn drop_preview(&mut self) {
-        self.cancel.store(true, Ordering::Release);
-        self.preview_running = false;
-        self.preview = None;
-        self.preview_error = None;
-    }
-
-    fn pick_file(&mut self, cx: &mut Context<Self>) {
-        if self.is_running() || self.preview_running {
-            return;
-        }
-        let pick_task = open_file(cx, ".json,.csv", MAX_EXPORT_BYTES as u64);
-        self._task = Some(cx.spawn(async move |this, cx| {
-            let Some(picked) = pick_task.await else {
-                return;
-            };
-            let _ = this.update(cx, |view, cx| {
-                view.drop_preview();
-                match picked {
-                    Err(PickFailure::TooLarge { size }) => {
-                        view.chosen_file = None;
-                        view.phase = ImportPhase::Failed(
-                            format!(
-                                "{} (max {})",
-                                format_size(size, DECIMAL),
-                                format_size(MAX_EXPORT_BYTES as u64, DECIMAL)
-                            )
-                            .into(),
-                        );
-                    }
-                    Err(PickFailure::Unreadable(msg)) => {
-                        view.chosen_file = None;
-                        view.phase = ImportPhase::Failed(msg.into());
-                    }
-                    Ok(PickedFile { name, bytes }) => match parse_picked_readable(&bytes) {
-                        Ok(entries) => {
-                            view.chosen_file = Some(LoadedImportFile {
-                                name: name.into(),
-                                entries,
-                            });
-                            view.phase = ImportPhase::Idle;
-                        }
-                        Err(msg) => {
-                            view.chosen_file = None;
-                            view.phase = ImportPhase::Failed(msg.into());
-                        }
-                    },
-                }
-                cx.notify();
-            });
-        }));
-    }
-
-    fn preview_conflicts(&mut self, cx: &mut Context<Self>) {
-        let Some(loaded) = &self.chosen_file else {
-            return;
-        };
-        if self.is_running() || self.preview_running || loaded.entries.is_empty() {
-            return;
-        }
-        let keys: Vec<String> = loaded.entries.iter().map(|e| e.key.clone()).collect();
-        let server_id = self.server_id.to_string();
-        let db = self.db;
-        self.cancel = Arc::new(AtomicBool::new(false));
-        let cancel = self.cancel.clone();
-        let superseded = cancel.clone();
-        self.preview_running = true;
-        self.preview_error = None;
-        self.preview = None;
-        cx.notify();
-
-        self._task = Some(cx.spawn(async move |this, cx| {
-            let result = preview_key_conflicts(&server_id, db, &keys, PREVIEW_SAMPLE_LIMIT, &cancel).await;
-            let _ = this.update(cx, |view, cx| {
-                if superseded.load(Ordering::Acquire) && !result.as_ref().is_ok_and(|p| p.cancelled) {
-                    return;
-                }
-                view.preview_running = false;
-                match result {
-                    Ok(preview) => {
-                        view.preview = Some(preview);
-                        view.preview_error = None;
-                    }
-                    Err(e) => {
-                        view.preview = None;
-                        view.preview_error = Some(e.to_string().into());
-                    }
-                }
-                cx.notify();
-            });
-        }));
-    }
-
-    fn start_import(&mut self, cx: &mut Context<Self>) {
-        let Some(loaded) = &self.chosen_file else {
-            return;
-        };
-        if self.is_running() || loaded.entries.is_empty() {
-            return;
-        }
-        let entries = loaded.entries.clone();
-        let total = entries.len();
-        self.drop_preview();
-        let at = ServerDb::new(self.server_id.as_str(), self.db);
-        let conflict = self.conflict_mode;
-        self.cancel = Arc::new(AtomicBool::new(false));
-        let cancel = self.cancel.clone();
-        self.phase = ImportPhase::Running {
-            done: 0,
-            total,
-            written: 0,
-            skipped: 0,
-            failed: 0,
-        };
-        cx.notify();
-
-        self._task = Some(cx.spawn(async move |this, cx| {
-            let mut done = 0usize;
-            let mut written = 0u64;
-            let mut skipped = 0u64;
-            let mut failed = 0u64;
-
-            for chunk in entries.chunks(CHUNK_KEYS) {
-                if cancel.load(Ordering::Acquire) {
-                    break;
-                }
-                let statuses = match write_readable_chunk(&at, chunk, conflict).await {
-                    Ok(statuses) => statuses,
-                    Err(e) => {
-                        let _ = this.update(cx, |view, cx| {
-                            view.phase = ImportPhase::Failed(e.to_string().into());
-                            cx.notify();
-                        });
-                        return;
-                    }
-                };
-                for status in statuses {
-                    match status {
-                        ReadableWriteStatus::Written => written += 1,
-                        ReadableWriteStatus::SkippedExists
-                        | ReadableWriteStatus::SkippedTruncated
-                        | ReadableWriteStatus::SkippedUnsupported
-                        | ReadableWriteStatus::SkippedEmpty => skipped += 1,
-                        ReadableWriteStatus::Failed(_) => failed += 1,
-                    }
-                }
-                done += chunk.len();
-                let progressed = this.update(cx, |view, cx| {
-                    view.phase = ImportPhase::Running {
-                        done,
-                        total,
-                        written,
-                        skipped,
-                        failed,
-                    };
-                    cx.notify();
-                });
-                if progressed.is_err() {
-                    return;
-                }
-            }
-
-            let cancelled = cancel.load(Ordering::Acquire);
-            let _ = this.update(cx, |view, cx| {
-                view.phase = ImportPhase::Finished {
-                    written,
-                    skipped,
-                    failed,
-                    cancelled,
-                };
-                cx.notify();
-            });
-        }));
-    }
-
-    fn preview_summary(&self, cx: &App) -> SharedString {
-        if self.preview_running {
-            i18n_migration(cx, "preview_running")
-        } else if let Some(err) = &self.preview_error {
-            format!("{}: {err}", i18n_migration(cx, "preview_failed")).into()
-        } else if let Some(p) = &self.preview {
-            if p.cancelled {
-                i18n_migration(cx, "preview_cancelled")
-            } else {
-                i18n_migration(cx, "preview_summary")
-                    .replace("{total}", &p.total.to_string())
-                    .replace("{conflicts}", &p.conflicting.to_string())
-                    .replace("{free}", &p.free.to_string())
-                    .into()
-            }
-        } else {
-            i18n_migration(cx, "preview_idle")
+    impl Drop for RestoreServers {
+        fn drop(&mut self) {
+            set_servers_cache(std::mem::take(&mut self.0));
         }
     }
 
-    fn preview_sample(&self) -> Vec<SharedString> {
-        self.preview
-            .as_ref()
-            .map(|p| p.sample_keys.iter().map(|k| SharedString::from(k.clone())).collect())
-            .unwrap_or_default()
+    fn setup_servers() -> RestoreServers {
+        let prev = get_servers().unwrap_or_default();
+        let server = |id: &str| RedisServer {
+            id: id.into(),
+            name: id.into(),
+            host: "127.0.0.1".into(),
+            port: 0,
+            ..Default::default()
+        };
+        set_servers_cache(vec![server("kexp-a"), server("kexp-b")]);
+        RestoreServers(prev)
     }
-}
 
-fn parse_picked_readable(bytes: &[u8]) -> Result<Vec<ReadableEntry>, String> {
-    let format = sniff_import_format(bytes).map_err(|e| e.to_string())?;
-    if format == ImportFormat::Binary {
-        return Err(
-            "binary .zedis-dump bundles are imported in the desktop app; choose a JSON or CSV export".to_string(),
-        );
+    fn open_host_window(cx: &mut TestAppContext) -> AnyWindowHandle {
+        cx.open_window(size(px(900.), px(720.)), |window, cx| {
+            let host = cx.new(|_| Host);
+            Root::new(host, window, cx)
+        })
+        .into()
     }
-    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
-    parse_readable_entries(text, format).map_err(|e| e.to_string())
-}
 
-impl Render for ZedisKeyImport {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let danger = theme.danger;
-        let is_running = self.is_running();
-        let has_file = self.chosen_file.is_some();
-
-        let conflict_labels = vec![
-            i18n_migration(cx, "conflict_skip").to_string(),
-            i18n_migration(cx, "conflict_overwrite").to_string(),
-            i18n_migration(cx, "conflict_abort").to_string(),
-        ];
-        let file_label: SharedString = match &self.chosen_file {
-            Some(loaded) => format!("{} ({})", loaded.name, loaded.entries.len()).into(),
-            None => i18n_migration(cx, "no_file_chosen"),
-        };
-        let pick_label = if has_file {
-            i18n_migration(cx, "pick_file_again")
-        } else {
-            i18n_migration(cx, "pick_file")
-        };
-        let sample_lines = self.preview_sample();
-
-        let status = match &self.phase {
-            ImportPhase::Idle => None,
-            ImportPhase::Running {
-                done,
-                total,
-                written,
-                skipped,
-                failed,
-            } => {
-                let share = if *total == 0 {
-                    0.
-                } else {
-                    *done as f32 * 100. / *total as f32
-                };
-                let text = format!(
-                    "{}: {done} / {total} · written {written}, skipped {skipped}, failed {failed}",
-                    i18n_migration(cx, "phase_running"),
-                );
-                Some(
-                    v_flex()
-                        .gap_1()
-                        .child(Progress::new("key-import-progress").value(share))
-                        .child(Label::new(text).text_xs().text_color(muted))
-                        .into_any_element(),
-                )
-            }
-            ImportPhase::Finished {
-                written,
-                skipped,
-                failed,
-                cancelled,
-            } => {
-                let phase_name = if *cancelled {
-                    i18n_migration(cx, "phase_cancelled")
-                } else {
-                    i18n_migration(cx, "phase_finished")
-                };
-                let text = format!("{phase_name}: {written} · skipped {skipped} · failed {failed}");
-                Some(Label::new(text).text_sm().into_any_element())
-            }
-            ImportPhase::Failed(err) => Some(Label::new(err.clone()).text_xs().text_color(danger).into_any_element()),
-        };
-
-        let mut action_row = h_flex().w_full().gap_2().justify_end();
-        if is_running || self.preview_running {
-            action_row = action_row.child(
-                Button::new("key-import-cancel")
-                    .small()
-                    .danger()
-                    .label(i18n_migration(cx, "cancel"))
-                    .on_click(cx.listener(|this, _, _window, _cx| {
-                        this.cancel.store(true, Ordering::Release);
-                    })),
-            );
-        } else {
-            action_row = action_row
-                .child(
-                    Button::new("key-import-pick")
-                        .small()
-                        .outline()
-                        .label(pick_label)
-                        .on_click(cx.listener(|this, _, _window, cx| this.pick_file(cx))),
-                )
-                .child(
-                    Button::new("key-import-preview")
-                        .small()
-                        .outline()
-                        .disabled(!has_file)
-                        .label(i18n_migration(cx, "preview_conflicts"))
-                        .on_click(cx.listener(|this, _, _window, cx| this.preview_conflicts(cx))),
-                )
-                .child(
-                    Button::new("key-import-start")
-                        .small()
-                        .primary()
-                        .disabled(!has_file)
-                        .label(i18n_migration(cx, "start_import"))
-                        .on_click(cx.listener(|this, _, _window, cx| this.start_import(cx))),
-                );
-        }
-
-        v_flex()
-            .w_full()
-            .gap_3()
-            .child(Label::new(self.destination_summary(cx)).text_sm())
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(Label::new(i18n_migration(cx, "conflict_label")).text_sm())
-                    .child(
-                        Label::new(i18n_migration(cx, "conflict_hint"))
-                            .text_xs()
-                            .text_color(muted),
-                    )
-                    .child(
-                        RadioGroup::horizontal("key-import-conflict")
-                            .children(conflict_labels)
-                            .selected_index(Some(self.conflict_mode.index()))
-                            .disabled(is_running)
-                            .on_click(cx.listener(|this, index, _window, cx| {
-                                this.conflict_mode = ConflictMode::from_index(*index);
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(Label::new(i18n_migration(cx, "file_label")).text_sm())
-                    .child(Label::new(file_label).text_xs().text_color(muted).text_ellipsis()),
-            )
-            .child(Label::new(self.preview_summary(cx)).text_xs().text_color(muted))
-            .when(!sample_lines.is_empty(), |this| {
-                this.child(
-                    Label::new(i18n_migration(cx, "preview_sample_label"))
-                        .text_xs()
-                        .text_color(muted),
-                )
-                .child(sample_block(sample_lines, cx))
+    fn frame<T>(cx: &mut TestAppContext, handle: AnyWindowHandle, act: impl FnOnce(&mut Window, &mut App) -> T) -> T {
+        let out = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                act(window, cx)
             })
-            .children(status)
-            .child(action_row)
+            .expect("the window is open");
+        cx.run_until_parked();
+        out
     }
-}
 
-/// Open the JSON/CSV key import dialog over the page.
-pub(crate) fn open_key_import_dialog(
-    server_id: SharedString,
-    server_name: SharedString,
-    db: usize,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let view = cx.new(|_| ZedisKeyImport::new(server_id, server_name, db));
-    ZedisDialog::new(i18n_migration(cx, "import_title"))
-        .w(px(580.))
-        .ok_text(i18n_common(cx, "close"))
-        .child(move || view.clone())
-        .open(window, cx);
+    fn primary_button_counts(window: &Window, cx: &App) -> (usize, usize) {
+        let enabled_bg: Background = cx.theme().tokens.button_primary.into();
+        let disabled_bg: Background = cx.theme().tokens.button_primary.background.opacity(0.15);
+        let buttons = window.find_all_by_role(Role::Button);
+        let quads = window.painted_quads();
+        let scale = window.scale_factor();
+        let mut enabled = 0usize;
+        let mut disabled = 0usize;
+        for btn in buttons {
+            let bounds = btn.bounds().scale(scale);
+            if quads.iter().any(|q| q.bounds == bounds && q.background == enabled_bg) {
+                enabled += 1;
+            } else if quads.iter().any(|q| q.bounds == bounds && q.background == disabled_bg) {
+                disabled += 1;
+            }
+        }
+        (enabled, disabled)
+    }
+
+    #[gpui::test]
+    fn key_export_copy_and_import_dialogs_render_at_most_one_primary_cta(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let _lock = hold_the_server_list();
+        let _restore = setup_servers();
+        let handle = open_host_window(cx);
+        cx.run_until_parked();
+
+        // 1. open_key_export_dialog starts in File mode (0 primary CTAs; Close is outline),
+        //    then switching to Server/Copy mode activates one enabled primary CTA.
+        frame(cx, handle, |window, cx| {
+            open_key_export_dialog(
+                "kexp-a".into(),
+                "Server A".into(),
+                0,
+                vec!["user:1".into()],
+                ExportSource::Selection,
+                window,
+                cx,
+            );
+        });
+        frame(cx, handle, |window, cx| {
+            assert!(window.has_active_dialog(cx));
+            assert!(window.try_find("zedis-dialog-ok").is_none());
+            assert!(window.try_find("key-export-close").is_some());
+            assert_eq!(primary_button_counts(window, cx), (0, 0));
+
+            window
+                .within("key-export-destination")
+                .click(i18n_migration(cx, "destination_server"), cx);
+        });
+        frame(cx, handle, |window, cx| {
+            assert!(window.try_find("zedis-dialog-ok").is_none());
+            assert_eq!(window.find("key-export-start-copy").disabled(), None);
+            assert_eq!(primary_button_counts(window, cx), (1, 0));
+            window.click("key-export-close", cx);
+        });
+        frame(cx, handle, |window, cx| {
+            assert!(!window.has_active_dialog(cx));
+        });
+
+        // 2. open_key_copy_dialog starts directly in Server/Copy mode with one enabled primary CTA.
+        frame(cx, handle, |window, cx| {
+            open_key_copy_dialog(
+                "kexp-a".into(),
+                "Server A".into(),
+                0,
+                vec!["user:1".into()],
+                CopyPreset {
+                    target_id: "kexp-b".into(),
+                    target_db: 1,
+                    conflict: ConflictMode::Skip,
+                },
+                window,
+                cx,
+            );
+        });
+        frame(cx, handle, |window, cx| {
+            assert!(window.has_active_dialog(cx));
+            assert!(window.try_find("zedis-dialog-ok").is_none());
+            assert!(window.try_find("key-copy-close").is_some());
+            assert_eq!(window.find("key-export-start-copy").disabled(), None);
+            assert_eq!(primary_button_counts(window, cx), (1, 0));
+            window.click("key-copy-close", cx);
+        });
+        frame(cx, handle, |window, cx| {
+            assert!(!window.has_active_dialog(cx));
+        });
+
+        // 3. open_key_import_dialog without a chosen file keeps key-import-start disabled
+        //    and renders no zedis-dialog-ok button.
+        frame(cx, handle, |window, cx| {
+            open_key_import_dialog("kexp-a".into(), "Server A".into(), 0, window, cx);
+        });
+        frame(cx, handle, |window, cx| {
+            assert!(window.has_active_dialog(cx));
+            assert!(window.try_find("zedis-dialog-ok").is_none());
+            assert!(window.try_find("key-import-close").is_some());
+            assert_eq!(window.find("key-import-start").disabled(), Some(true));
+            assert_eq!(primary_button_counts(window, cx), (0, 1));
+            window.click("key-import-close", cx);
+        });
+        frame(cx, handle, |window, cx| {
+            assert!(!window.has_active_dialog(cx));
+        });
+
+        // 4. Import dialog with a loaded file enables key-import-start as the sole primary CTA.
+        frame(cx, handle, |window, cx| {
+            let view = cx.new(|_| {
+                let mut import = ZedisKeyImport::new("kexp-a".into(), "Server A".into(), 0);
+                import.chosen_file = Some(LoadedImportFile {
+                    name: "keys.json".into(),
+                    entries: vec![ReadableEntry {
+                        key: "user:1".to_string(),
+                        key_type: "string".to_string(),
+                        pttl_ms: -1,
+                        value: Some(ReadableValue::Text("v1".to_string())),
+                        truncated: false,
+                    }],
+                });
+                import
+            });
+            ZedisDialog::new(i18n_migration(cx, "import_title"))
+                .w(px(580.))
+                .footer_child(dialog_close_footer("key-import-close", i18n_common(cx, "close")))
+                .child(move || view.clone())
+                .open(window, cx);
+        });
+        frame(cx, handle, |window, cx| {
+            assert!(window.has_active_dialog(cx));
+            assert!(window.try_find("zedis-dialog-ok").is_none());
+            assert_eq!(window.find("key-import-start").disabled(), None);
+            assert_eq!(primary_button_counts(window, cx), (1, 0));
+            window.click("key-import-close", cx);
+        });
+        frame(cx, handle, |window, cx| {
+            assert!(!window.has_active_dialog(cx));
+        });
+    }
 }

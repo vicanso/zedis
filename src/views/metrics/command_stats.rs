@@ -34,7 +34,7 @@ use gpui::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Disableable, Icon, Selectable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputState},
@@ -495,14 +495,9 @@ impl ZedisServerLoad {
             .flex_wrap()
             .border_b_1()
             .border_color(theme.border)
-            .child(
-                div()
-                    .w(px(200.))
-                    .child(Input::new(&self.filter).appearance(true).small()),
-            )
+            .child(div().w(px(200.)).child(Input::new(&self.filter).appearance(true)))
             .child(
                 Button::new("sl-show-idle")
-                    .xsmall()
                     .outline()
                     .selected(self.show_idle)
                     .label(i18n_server_load(cx, "show_idle"))
@@ -514,7 +509,6 @@ impl ZedisServerLoad {
             )
             .child(
                 Button::new("sl-hide-self")
-                    .xsmall()
                     .outline()
                     .selected(self.hide_self)
                     .label(i18n_server_load(cx, "hide_self"))
@@ -526,7 +520,6 @@ impl ZedisServerLoad {
             )
             .child(
                 Button::new("sl-top-25")
-                    .xsmall()
                     .outline()
                     .selected(self.top_n == 25)
                     .label("Top 25")
@@ -537,7 +530,6 @@ impl ZedisServerLoad {
             )
             .child(
                 Button::new("sl-top-50")
-                    .xsmall()
                     .outline()
                     .selected(self.top_n == 50)
                     .label("Top 50")
@@ -548,7 +540,6 @@ impl ZedisServerLoad {
             )
             .child(
                 Button::new("sl-top-all")
-                    .xsmall()
                     .outline()
                     .selected(self.top_n == 0)
                     .label(i18n_server_load(cx, "top_all"))
@@ -561,7 +552,6 @@ impl ZedisServerLoad {
             .child(
                 Button::new("sl-export")
                     .ghost()
-                    .small()
                     .label(i18n_server_load(cx, "export"))
                     .tooltip(i18n_server_load(cx, "export_tooltip"))
                     .disabled(self.cmd_rows.is_empty())
@@ -571,7 +561,6 @@ impl ZedisServerLoad {
                 this.child(
                     Button::new("sl-reset")
                         .ghost()
-                        .small()
                         .label(i18n_server_load(cx, "reset"))
                         .tooltip(i18n_server_load(cx, "reset_tooltip"))
                         .on_click(cx.listener(|this, _, w, cx| this.confirm_resetstat(w, cx))),
@@ -586,7 +575,6 @@ impl ZedisServerLoad {
             .child(
                 Button::new("sl-refresh")
                     .outline()
-                    .small()
                     .icon(Icon::new(IconName::RotateCw))
                     .tooltip(i18n_server_load(cx, "refresh_tooltip"))
                     .on_click(cx.listener(|this, _, _w, cx| this.request_refresh(cx))),

@@ -19,11 +19,21 @@
 use super::render::tag_color_label_key;
 use super::row_menu::RowMenu;
 use super::*;
-use crate::helpers::{get_key_tree_widths, ttl_warning_color};
+use crate::helpers::{effective_key_tree_width, ttl_warning_color};
+use crate::states::content_area_width;
 use gpui::{AnyElement, DismissEvent, Div, rems};
+use gpui_kit::TestSupportExt;
+
+fn current_row_density(cx: &App) -> RowDensity {
+    cx.try_global::<ZedisGlobalStore>()
+        .map(|store| store.read(cx).row_density())
+        .unwrap_or_default()
+}
 
 /// The selection checkbox of a key row, with the row's index.
 const ROW_CHECKBOX_ID: &str = "ktree-check";
+/// The child-count label of a folder row, with the row's index.
+const FOLDER_COUNT_ID: &str = "ktree-folder-count";
 
 /// The keys between two rows, in visual order. Folders and the synthetic
 /// "Load more" row are skipped: a folder id is a prefix, and every batch op
@@ -184,13 +194,15 @@ impl ListDelegate for KeyTreeDelegate {
         cx: &mut Context<ListState<Self>>,
     ) -> Option<Self::Item> {
         let entry = self.items.get(ix.row)?;
+        let compact = current_row_density(cx) == RowDensity::Compact;
         if entry.load_more_prefix.is_some() {
-            return Some(load_more_row(ix, entry, cx));
+            return Some(load_more_row(ix, entry, compact, cx));
         }
-        let icon = row_icon(entry, cx);
+        let is_folder = entry.is_folder;
+        let hide_type_badge = !is_folder && entry.hide_type_badge;
+        let icon = (!hide_type_badge).then(|| row_icon(entry, compact, cx));
 
         let is_dark = cx.theme().is_dark();
-        let is_folder = entry.is_folder;
         let is_scanning = entry.is_scanning;
 
         // Selection — highlight either the folder currently focused in the
@@ -201,18 +213,10 @@ impl ListDelegate for KeyTreeDelegate {
             None => !is_folder && self.server_state.read(cx).key().as_ref() == Some(&entry.id),
         };
         // Theme-neutral selection fill (`list_active`) so the active key reads
-        // clearly on any theme without competing with tag stripes; checked
+        // clearly on any theme without competing with tag bars; checked
         // multi-select rows use a softer accent wash distinct from `list_active`.
         let selected_row_bg = cx.theme().list_active;
         let checked_row_bg = cx.theme().primary.alpha(if is_dark { 0.14 } else { 0.09 });
-        // Faint zebra stripe fill for banded leaf rows. Dark needs a higher
-        // alpha than light — white-on-dark reads weaker than black-on-light at
-        // the same opacity.
-        let stripe_bg = if is_dark {
-            Hsla::white().alpha(0.06)
-        } else {
-            Hsla::black().alpha(0.03)
-        };
 
         let show_ttl = self.server_state.read(cx).show_key_tree_ttl();
         let ttl_chip = ttl_chip(entry, show_ttl, cx);
@@ -228,12 +232,8 @@ impl ListDelegate for KeyTreeDelegate {
         } else {
             false
         };
-        let row_surface = if entry.stripe {
-            cx.theme().sidebar.blend(stripe_bg)
-        } else {
-            cx.theme().sidebar
-        };
-        let opaque_selected_bg = cx.theme().sidebar.blend(selected_row_bg);
+        let row_surface = cx.theme().sidebar;
+        let opaque_selected_bg = row_surface.blend(selected_row_bg);
         let opaque_hover_bg = if is_selected_row {
             opaque_selected_bg
         } else if selected {
@@ -270,17 +270,21 @@ impl ListDelegate for KeyTreeDelegate {
         // slot (hover the chip to swap it for the delete) instead of revealing
         // on hover of the whole row. Rows without a chip fall back to row-hover.
         let has_ttl_chip = ttl_chip.is_some();
-        let (pane_width, _, _) = get_key_tree_widths(cx.global::<ZedisGlobalStore>().read(cx).key_tree_width());
-        let max_label_cols = leaf_label_col_budget(
-            pane_width.as_f32(),
-            window.rem_size().as_f32(),
-            entry.depth,
-            show_check_icon,
-            has_ttl_chip,
-        );
+        let content_width = content_area_width(window, cx);
+        let stored_width = cx.global::<ZedisGlobalStore>().read(cx).key_tree_width();
+        let (pane_width, _, _) = effective_key_tree_width(stored_width, window.rem_size(), content_width);
+        let max_label_cols = leaf_label_col_budget(LeafLabelLayout {
+            pane_width_px: pane_width.as_f32(),
+            rem_px: window.rem_size().as_f32(),
+            depth: entry.depth,
+            has_type_badge: !hide_type_badge,
+            has_checkbox: show_check_icon,
+            has_ttl: has_ttl_chip,
+            compact,
+        });
         let delete_tooltip = i18n_key_tree(cx, "delete_key_tooltip");
         let guide_color = cx.theme().muted_foreground.alpha(0.5);
-        let guides = depth_guides(entry.depth, guide_color);
+        let guides = depth_guides(entry.depth, guide_color, compact);
         let row_menu = RowMenu {
             id: entry.id.clone(),
             is_folder,
@@ -298,7 +302,7 @@ impl ListDelegate for KeyTreeDelegate {
                 // own padding here.
                 .py_0()
                 .px_0()
-                .mb_1()
+                .when_else(compact, |this| this.mb_0().text_xs(), |this| this.mb_1())
                 .child(
                     div()
                         // Hover group so the inline delete button (below)
@@ -307,7 +311,7 @@ impl ListDelegate for KeyTreeDelegate {
                         // Positioning context for the absolute dashed guides.
                         .relative()
                         .w_full()
-                        .py_1p5()
+                        .when_else(compact, |this| this.py_0p5(), |this| this.py_1p5())
                         .px_2()
                         .pl(px(TREE_INDENT_BASE) * entry.depth + px(TREE_INDENT_OFFSET))
                         // Extra right padding so the floating scrollbar (16px
@@ -318,11 +322,8 @@ impl ListDelegate for KeyTreeDelegate {
                         // untagged, so the row never shifts.
                         .border_l_3()
                         .border_color(row_border)
-                        // Zebra: every second leaf under a folder gets a faint
-                        // stripe; checked rows get a distinct tint; the
-                        // active row's fill overrides both, and hover stays
-                        // quieter than selection.
-                        .when(entry.stripe, |this| this.bg(stripe_bg))
+                        // Checked rows get a subtle tint; the active row's fill
+                        // overrides it, and hover stays quieter than selection.
                         .when(selected && !is_selected_row, |this| this.bg(checked_row_bg))
                         .when(is_selected_row, |this| this.bg(opaque_selected_bg))
                         .when(!is_selected_row, |this| this.hover(|s| s.bg(opaque_hover_bg)))
@@ -352,8 +353,8 @@ impl ListDelegate for KeyTreeDelegate {
                                 // width). The TTL chip hides on hover so the button
                                 // takes its spot without overlapping it.
                                 .relative()
-                                .child(icon)
-                                .child(row_name(ix, entry, menu_open_here, max_label_cols, cx))
+                                .children(icon)
+                                .child(row_name(ix, entry, menu_open_here, max_label_cols, compact, cx))
                                 // A checkbox of its own, not a picture of one: it
                                 // picks the key whether or not the mode is on (a
                                 // selection made with modifier clicks shows it
@@ -364,6 +365,7 @@ impl ListDelegate for KeyTreeDelegate {
                                     let row = ix.row;
                                     this.child(
                                         Checkbox::new((ROW_CHECKBOX_ID, ix.row))
+                                            .when(compact, |this| this.small())
                                             .checked(selected)
                                             .tab_stop(false)
                                             .flex_none()
@@ -389,13 +391,11 @@ impl ListDelegate for KeyTreeDelegate {
                                     // prefix-scan is still in flight.
                                     this.child(Spinner::new().small().color(cx.theme().muted_foreground))
                                 })
+                                .when_some(entry.uniform_leaf_type, |this, uniform_type| {
+                                    this.child(KeyTypeBadge::new(uniform_type).plain(true))
+                                })
                                 .when(entry.is_folder, |this| {
-                                    let count_text = if entry.is_incomplete_folder {
-                                        format!("{}+", group_thousands(entry.children_count as u64))
-                                    } else {
-                                        group_thousands(entry.children_count as u64)
-                                    };
-                                    this.child(Label::new(count_text).text_sm().text_color(cx.theme().muted_foreground))
+                                    this.child(folder_count(ix, entry, menu_open_here, compact, cx))
                                 })
                                 .when(show_inline_delete && !has_ttl_chip, |this| {
                                     this.child(row_hover_delete(
@@ -460,13 +460,13 @@ impl ListDelegate for KeyTreeDelegate {
 /// clickable line indented to the folder's child level. The list's
 /// Select event routes the click to `load_more_prefix` (see
 /// `select_item_by_index`).
-fn load_more_row(ix: IndexPath, entry: &KeyTreeItem, cx: &App) -> ListItem {
+fn load_more_row(ix: IndexPath, entry: &KeyTreeItem, compact: bool, cx: &App) -> ListItem {
     let muted = cx.theme().muted_foreground;
     let loaded_count = entry.children_count;
     let label = entry.label.clone();
     ListItem::new(ix)
         .w_full()
-        .py_1p5()
+        .when_else(compact, |this| this.py_0p5().mb_0().text_xs(), |this| this.py_1p5())
         .pl_2()
         .pr(px(ROW_RIGHT_PADDING_PX))
         .child(
@@ -482,10 +482,14 @@ fn load_more_row(ix: IndexPath, entry: &KeyTreeItem, cx: &App) -> ListItem {
                 // Same as kv-table headers: body foreground + bold mono
                 // (no primary accent). System UI fonts often don't
                 // paint BOLD without a real family face.
-                .child(Icon::new(IconName::ChevronsDown).text_color(cx.theme().foreground))
+                .child(
+                    Icon::new(IconName::ChevronsDown)
+                        .when(compact, |this| this.small())
+                        .text_color(cx.theme().foreground),
+                )
                 .child(
                     Label::new(label)
-                        .text_sm()
+                        .when_else(compact, |this| this.text_xs(), |this| this.text_sm())
                         .font_family(get_mono_font_family())
                         .font_weight(FontWeight::BOLD)
                         .text_ellipsis(),
@@ -495,7 +499,7 @@ fn load_more_row(ix: IndexPath, entry: &KeyTreeItem, cx: &App) -> ListItem {
                 .when(loaded_count > 0, |this| {
                     this.child(div().flex_1()).child(
                         Label::new(group_thousands(loaded_count as u64))
-                            .text_sm()
+                            .when_else(compact, |this| this.text_xs(), |this| this.text_sm())
                             .text_color(muted),
                     )
                 }),
@@ -503,7 +507,7 @@ fn load_more_row(ix: IndexPath, entry: &KeyTreeItem, cx: &App) -> ListItem {
 }
 
 /// A key's type label, or a folder's icon, open or closed.
-fn row_icon(entry: &KeyTreeItem, cx: &App) -> AnyElement {
+fn row_icon(entry: &KeyTreeItem, compact: bool, cx: &App) -> AnyElement {
     // Folder icons use a calm neutral instead of a loud yellow — the folder
     // name (brighter) already carries the emphasis and the design keeps the
     // tree quiet.
@@ -525,11 +529,13 @@ fn row_icon(entry: &KeyTreeItem, cx: &App) -> AnyElement {
         // the brighter label below) so open folders are scannable among
         // collapsed siblings without adding a chevron column.
         Icon::new(IconName::FolderOpen)
+            .when(compact, |this| this.small())
             .text_color(cx.theme().foreground.alpha(0.9))
             .into_any_element()
     } else {
         // Collapsed folder: Show closed folder icon
         Icon::new(IconName::Folder)
+            .when(compact, |this| this.small())
             .text_color(folder_icon_color)
             .into_any_element()
     }
@@ -573,16 +579,16 @@ fn ttl_chip(entry: &KeyTreeItem, show_ttl: bool, cx: &App) -> Option<(SharedStri
 
 /// Dashed tree connectors: one vertical guide per ancestor level so the
 /// children under an expanded folder read as a connected group. Each
-/// segment bridges the row's `mb_1` gap (bottom −4px) to meet the row
-/// below into a continuous dashed line. Top-level rows (depth 0) have
-/// none.
-fn depth_guides(depth: usize, guide_color: Hsla) -> Vec<AnyElement> {
+/// segment bridges the row's bottom gap (`-4px` in Comfortable, `0px` in
+/// Compact) to meet the row below into a continuous dashed line. Top-level
+/// rows (depth 0) have none.
+fn depth_guides(depth: usize, guide_color: Hsla, compact: bool) -> Vec<AnyElement> {
     (1..=depth)
         .map(|level| {
             div()
                 .absolute()
                 .top_0()
-                .bottom(px(-4.))
+                .when_else(compact, |this| this.bottom_0(), |this| this.bottom(px(-4.)))
                 // Centered on the ancestor folder's icon (one indent level
                 // left of the child content) so the line drops from the
                 // folder; the wider TREE_INDENT_BASE leaves the gap before
@@ -599,7 +605,7 @@ fn depth_guides(depth: usize, guide_color: Hsla) -> Vec<AnyElement> {
 
 const MIDDLE_TRUNCATE_MIN_COLS: usize = 8;
 const MIDDLE_TRUNCATE_MAX_COLS: usize = 64;
-const ROW_RIGHT_PADDING_PX: f32 = 20.0;
+const ROW_RIGHT_PADDING_PX: f32 = 12.0;
 
 fn char_display_width(c: char) -> usize {
     if c.is_ascii() || c == '…' { 1 } else { 2 }
@@ -609,17 +615,32 @@ fn display_width(s: &str) -> usize {
     s.chars().map(char_display_width).sum()
 }
 
+struct LeafLabelLayout {
+    pane_width_px: f32,
+    rem_px: f32,
+    depth: usize,
+    has_type_badge: bool,
+    has_checkbox: bool,
+    has_ttl: bool,
+    compact: bool,
+}
+
 /// Estimate how many monospace ASCII columns fit in a leaf row's label slot
 /// so middle truncation adapts to pane width, UI rem size, nesting depth, and
 /// trailing badges without colliding with trailing `.text_ellipsis()`.
-fn leaf_label_col_budget(pane_width_px: f32, rem_px: f32, depth: usize, has_checkbox: bool, has_ttl: bool) -> usize {
-    let rem = rem_px.max(10.0);
-    let indent_px = depth as f32 * TREE_INDENT_BASE + TREE_INDENT_OFFSET + 3.0;
+fn leaf_label_col_budget(layout: LeafLabelLayout) -> usize {
+    let rem = layout.rem_px.max(10.0);
+    let indent_px = layout.depth as f32 * TREE_INDENT_BASE + TREE_INDENT_OFFSET + 3.0;
     let outer_and_pad = 0.5 * rem + ROW_RIGHT_PADDING_PX;
-    let icon_and_gap = (TYPE_BADGE_COL_REMS + 1.0) * rem;
-    let trailing = if has_checkbox { 1.5 * rem } else { 0.0 } + if has_ttl { 3.2 * rem } else { 0.0 };
-    let avail = (pane_width_px - indent_px - outer_and_pad - icon_and_gap - trailing).max(0.0);
-    let cols = (avail / (0.62 * rem)).floor() as usize;
+    let icon_and_gap = if layout.has_type_badge {
+        (TYPE_BADGE_COL_REMS + 1.0) * rem
+    } else {
+        0.5 * rem
+    };
+    let trailing = if layout.has_checkbox { 1.5 * rem } else { 0.0 } + if layout.has_ttl { 3.2 * rem } else { 0.0 };
+    let avail = (layout.pane_width_px - indent_px - outer_and_pad - icon_and_gap - trailing).max(0.0);
+    let char_px = if layout.compact { 0.45 * rem } else { 0.60 * rem };
+    let cols = (avail / char_px).floor() as usize;
     cols.clamp(MIDDLE_TRUNCATE_MIN_COLS, MIDDLE_TRUNCATE_MAX_COLS)
 }
 
@@ -666,6 +687,7 @@ fn row_name(
     entry: &KeyTreeItem,
     menu_open_here: bool,
     max_label_cols: usize,
+    compact: bool,
     cx: &App,
 ) -> impl IntoElement {
     let is_folder = entry.is_folder;
@@ -689,6 +711,7 @@ fn row_name(
     // without it a long folder name wraps to a second line instead
     // (same pairing as the editor-header key name).
     let row_label = Label::new(display_label)
+        .when(compact, |this| this.text_xs())
         .text_color(label_color)
         .text_ellipsis()
         .whitespace_nowrap();
@@ -715,6 +738,7 @@ fn row_name(
         .id(("ktree-label", ix.row))
         .flex_1()
         .min_w_0()
+        .when(!is_folder && entry.hide_type_badge, |this| this.ml_2())
         // Hover tooltip: full key / prefix path
         // (visible label is last segment only),
         // plus leaf note or folder tag aggregate —
@@ -728,10 +752,54 @@ fn row_name(
                 } else {
                     entry.id.clone()
                 };
-                move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+                move |window, cx| Tooltip::new(text.clone()).build(window, cx)
             })
         })
         .child(row_label)
+}
+
+/// Localized explanation for a partial-scan folder count (`"40+"`), withheld
+/// while the row's context menu is open so the tooltip never overlaps it.
+fn incomplete_folder_count_tooltip(
+    entry: &KeyTreeItem,
+    grouped_count: &str,
+    menu_open_here: bool,
+    cx: &App,
+) -> Option<SharedString> {
+    (entry.is_folder && entry.is_incomplete_folder && !menu_open_here).then(|| {
+        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
+        t!(
+            "key_tree.incomplete_folder_count_tooltip",
+            count = grouped_count,
+            locale = locale
+        )
+        .to_string()
+        .into()
+    })
+}
+
+/// A folder's child count at the row's trailing edge, showing `"{count}+"`
+/// with a hover explanation when `is_incomplete_folder` is true.
+fn folder_count(ix: IndexPath, entry: &KeyTreeItem, menu_open_here: bool, compact: bool, cx: &App) -> impl IntoElement {
+    let grouped_count = group_thousands(entry.children_count as u64);
+    let count_text = if entry.is_incomplete_folder {
+        format!("{grouped_count}+")
+    } else {
+        grouped_count.clone()
+    };
+    let tooltip_text = incomplete_folder_count_tooltip(entry, &grouped_count, menu_open_here, cx);
+    div()
+        .id((FOLDER_COUNT_ID, ix.row))
+        .test_support()
+        .flex_none()
+        .when_some(tooltip_text, |this, text| {
+            this.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+        })
+        .child(
+            Label::new(count_text)
+                .when_else(compact, |this| this.text_xs(), |this| this.text_sm())
+                .text_color(cx.theme().muted_foreground),
+        )
 }
 
 /// A key's TTL, right-aligned; with the inline delete, the delete takes
@@ -1288,14 +1356,510 @@ mod tests {
 
     #[test]
     fn leaf_label_col_budget_scales_with_pane_and_rem() {
-        let wide = leaf_label_col_budget(500.0, 14.0, 1, false, false);
-        let default_16 = leaf_label_col_budget(330.0, 16.0, 1, false, false);
-        let narrow_18_ttl = leaf_label_col_budget(330.0, 18.0, 2, true, true);
+        let wide = leaf_label_col_budget(LeafLabelLayout {
+            pane_width_px: 500.0,
+            rem_px: 14.0,
+            depth: 1,
+            has_type_badge: true,
+            has_checkbox: false,
+            has_ttl: false,
+            compact: false,
+        });
+        let default_16 = leaf_label_col_budget(LeafLabelLayout {
+            pane_width_px: 330.0,
+            rem_px: 16.0,
+            depth: 1,
+            has_type_badge: true,
+            has_checkbox: false,
+            has_ttl: false,
+            compact: false,
+        });
+        let narrow_18_ttl = leaf_label_col_budget(LeafLabelLayout {
+            pane_width_px: 330.0,
+            rem_px: 18.0,
+            depth: 2,
+            has_type_badge: true,
+            has_checkbox: true,
+            has_ttl: true,
+            compact: false,
+        });
         assert!(wide > default_16, "wide={wide} default_16={default_16}");
         assert!(
             default_16 > narrow_18_ttl,
             "default_16={default_16} narrow_18_ttl={narrow_18_ttl}"
         );
         assert!(narrow_18_ttl >= MIDDLE_TRUNCATE_MIN_COLS);
+
+        // At 20px enlarged UI font with proportional 471px default key-tree width,
+        // 16-18 char key labels stay un-truncated even with type badge or depth 2.
+        let rem20_uniform = leaf_label_col_budget(LeafLabelLayout {
+            pane_width_px: 471.0,
+            rem_px: 20.0,
+            depth: 2,
+            has_type_badge: false,
+            has_checkbox: false,
+            has_ttl: false,
+            compact: false,
+        });
+        let rem20_badged = leaf_label_col_budget(LeafLabelLayout {
+            pane_width_px: 471.0,
+            rem_px: 20.0,
+            depth: 2,
+            has_type_badge: true,
+            has_checkbox: false,
+            has_ttl: false,
+            compact: false,
+        });
+        let rem20_compact = leaf_label_col_budget(LeafLabelLayout {
+            pane_width_px: 471.0,
+            rem_px: 20.0,
+            depth: 2,
+            has_type_badge: false,
+            has_checkbox: false,
+            has_ttl: false,
+            compact: true,
+        });
+        assert!(rem20_uniform >= 24, "rem20_uniform={rem20_uniform}");
+        assert!(rem20_badged >= 20, "rem20_badged={rem20_badged}");
+        assert!(rem20_compact > rem20_uniform, "rem20_compact={rem20_compact}");
+    }
+
+    #[gpui::test]
+    fn incomplete_folder_count_shows_plus_and_tooltip_until_complete(cx: &mut TestAppContext) {
+        use gpui_kit::base::test_support::texts;
+
+        init_ui(cx);
+        let incomplete = KeyTreeItem {
+            children_count: 40,
+            is_incomplete_folder: true,
+            ..folder("cart")
+        };
+        let complete = KeyTreeItem {
+            children_count: 12,
+            is_incomplete_folder: false,
+            ..folder("sessions")
+        };
+        let items = vec![incomplete, complete];
+
+        cx.update(|cx| {
+            assert_eq!(
+                incomplete_folder_count_tooltip(&items[0], "40", false, cx).as_deref(),
+                Some("At least 40 keys loaded — folder scan incomplete")
+            );
+            assert_eq!(incomplete_folder_count_tooltip(&items[0], "40", true, cx), None);
+            assert_eq!(incomplete_folder_count_tooltip(&items[1], "12", false, cx), None);
+            assert_eq!(
+                t!("key_tree.incomplete_folder_count_tooltip", count = "40", locale = "zh").as_ref(),
+                "已加载至少 40 个键 — 文件夹尚未扫描完成"
+            );
+        });
+
+        let (handle, list, _) = open_rows(cx, items, false);
+        let tooltip_quads = |window: &Window, cx: &App| -> usize {
+            let border = cx.theme().border;
+            window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| quad.border_color == border && quad.border_widths.top.0 > 0.0)
+                .count()
+        };
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let visible_texts: Vec<String> = texts(window).into_iter().map(|t| t.text().to_string()).collect();
+            assert!(visible_texts.iter().any(|t| t == "40+"), "{visible_texts:?}");
+            assert!(visible_texts.iter().any(|t| t == "12"), "{visible_texts:?}");
+            assert!(!visible_texts.iter().any(|t| t == "12+"), "{visible_texts:?}");
+            assert_eq!(tooltip_quads(window, cx), 0);
+
+            window.hover((FOLDER_COUNT_ID, 0usize), cx);
+        })
+        .expect("the window is open");
+
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                tooltip_quads(window, cx) > 0,
+                "hovering incomplete folder count must paint its tooltip"
+            );
+            window.hover((FOLDER_COUNT_ID, 1usize), cx);
+        })
+        .expect("the window is open");
+
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                tooltip_quads(window, cx),
+                0,
+                "complete folder count must not paint a partial-scan tooltip"
+            );
+        })
+        .expect("the window is open");
+
+        // While the row's context menu is open (`menu_row`), the tooltip is withheld.
+        list.update(cx, |state, cx| {
+            state.delegate().menu_row.replace(Some("cart".into()));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.hover((FOLDER_COUNT_ID, 0usize), cx);
+        })
+        .expect("the window is open");
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                tooltip_quads(window, cx),
+                0,
+                "open context menu must withhold incomplete folder count tooltip"
+            );
+        })
+        .expect("the window is open");
+        list.update(cx, |state, cx| {
+            state.delegate().menu_row.borrow_mut().take();
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // Once the folder scan completes, `+` disappears and no partial tooltip renders.
+        list.update(cx, |state, cx| {
+            state.delegate_mut().items[0].is_incomplete_folder = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let visible_texts: Vec<String> = texts(window).into_iter().map(|t| t.text().to_string()).collect();
+            assert!(visible_texts.iter().any(|t| t == "40"), "{visible_texts:?}");
+            assert!(!visible_texts.iter().any(|t| t == "40+"), "{visible_texts:?}");
+            window.hover((FOLDER_COUNT_ID, 0usize), cx);
+        })
+        .expect("the window is open");
+
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                tooltip_quads(window, cx),
+                0,
+                "completed folder must not show the incomplete-scan tooltip"
+            );
+        })
+        .expect("the window is open");
+    }
+
+    #[gpui::test]
+    fn leaf_rows_keep_fixed_type_badge_lane_alignment(cx: &mut TestAppContext) {
+        use gpui::Role;
+
+        init_ui(cx);
+        let items = vec![
+            KeyTreeItem {
+                key_type: KeyType::String,
+                ..leaf("k:str")
+            },
+            KeyTreeItem {
+                key_type: KeyType::Stream,
+                ..leaf("k:strm")
+            },
+            KeyTreeItem {
+                key_type: KeyType::TimeSeries,
+                ..leaf("k:ts")
+            },
+            KeyTreeItem {
+                key_type: KeyType::Zset,
+                ..leaf("k:zset")
+            },
+        ];
+        let (handle, _, _) = open_rows(cx, items, false);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let expected_x = window.within(("ktree-label", 0usize)).find_all_by_role(Role::Label)[0]
+                .bounds()
+                .origin
+                .x;
+            for row in 1usize..4 {
+                let row_x = window.within(("ktree-label", row)).find_all_by_role(Role::Label)[0]
+                    .bounds()
+                    .origin
+                    .x;
+                assert_eq!(row_x, expected_x, "row {row} label misaligned with fixed type lane");
+            }
+            for code in ["STR", "STRM", "TS", "ZSET"] {
+                let badge = window.find(SharedString::from(format!("key-type-badge-{code}")));
+                assert_eq!(badge.role(), Some(Role::Label));
+                assert_eq!(badge.value(), Some(code));
+            }
+        })
+        .expect("the window is open");
+    }
+
+    #[gpui::test]
+    fn homogeneous_expanded_folder_hoists_type_badge_and_aligns_leaves(cx: &mut TestAppContext) {
+        use gpui::Role;
+
+        init_ui(cx);
+        let mut items = vec![
+            KeyTreeItem {
+                expanded: true,
+                children_count: 3,
+                ..folder("cart:items")
+            },
+            KeyTreeItem {
+                depth: 1,
+                key_type: KeyType::Hash,
+                ..leaf("cart:items:a")
+            },
+            KeyTreeItem {
+                depth: 1,
+                key_type: KeyType::Hash,
+                ..leaf("cart:items:b")
+            },
+            KeyTreeItem {
+                depth: 1,
+                key_type: KeyType::Hash,
+                ..leaf("cart:items:c")
+            },
+            KeyTreeItem {
+                expanded: true,
+                children_count: 2,
+                ..folder("mixed")
+            },
+            KeyTreeItem {
+                depth: 1,
+                key_type: KeyType::Hash,
+                ..leaf("mixed:h")
+            },
+            KeyTreeItem {
+                depth: 1,
+                key_type: KeyType::String,
+                ..leaf("mixed:s")
+            },
+        ];
+        fill_parent_indices(&mut items);
+        stamp_uniform_folder_types(&mut items);
+
+        let (handle, _, _) = open_rows(cx, items, false);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+
+            // Homogeneous folder hoists HASH onto row 0 and omits it on rows 1..=3.
+            let folder_badge = window.within(IndexPath::new(0)).find("key-type-badge-HASH");
+            assert_eq!(folder_badge.value(), Some("HASH"));
+            for row in 1usize..=3 {
+                assert!(
+                    window
+                        .within(IndexPath::new(row))
+                        .try_find("key-type-badge-HASH")
+                        .is_none(),
+                    "leaf row {row} under homogeneous folder must omit redundant type badge"
+                );
+            }
+
+            let leaf1_x = window.within(("ktree-label", 1usize)).find_all_by_role(Role::Label)[0]
+                .bounds()
+                .origin
+                .x;
+            for row in 2usize..=3 {
+                let row_x = window.within(("ktree-label", row)).find_all_by_role(Role::Label)[0]
+                    .bounds()
+                    .origin
+                    .x;
+                assert_eq!(row_x, leaf1_x, "homogeneous leaf {row} must share alignment spine");
+            }
+
+            // Mixed folder row 4 keeps no hoisted badge; leaves 5 and 6 keep their own badges.
+            assert!(
+                window
+                    .within(IndexPath::new(4))
+                    .try_find("key-type-badge-HASH")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .within(IndexPath::new(4))
+                    .try_find("key-type-badge-STR")
+                    .is_none()
+            );
+            assert_eq!(
+                window.within(IndexPath::new(5)).find("key-type-badge-HASH").value(),
+                Some("HASH")
+            );
+            assert_eq!(
+                window.within(IndexPath::new(6)).find("key-type-badge-STR").value(),
+                Some("STR")
+            );
+        })
+        .expect("the window is open");
+    }
+
+    #[gpui::test]
+    fn rows_render_cleanly_without_alternating_stripe_fills(cx: &mut TestAppContext) {
+        use gpui_kit::component::{Theme, ThemeMode};
+
+        init_ui(cx);
+        let items = vec![folder("ns"), leaf("ns:0"), leaf("ns:1"), leaf("ns:2"), leaf("ns:3")];
+        let (handle, list, _) = open_rows(cx, items, false);
+        let row_fill_backgrounds = |window: &Window| -> Vec<Vec<gpui::Background>> {
+            let scale = window.scale_factor();
+            let quads = window.painted_quads();
+            (0usize..5)
+                .map(|row| {
+                    let row_bounds = window.find(IndexPath::new(row)).bounds().scale(scale);
+                    quads
+                        .iter()
+                        .filter(|quad| {
+                            quad.bounds.origin.y >= row_bounds.origin.y
+                                && quad.bounds.bottom() <= row_bounds.bottom()
+                                && quad.bounds.size.width > px(100.).scale(scale)
+                        })
+                        .map(|quad| quad.background)
+                        .collect()
+                })
+                .collect()
+        };
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            cx.update(|cx| Theme::change(mode, None, cx));
+            cx.update_window(handle, |_, window, cx| {
+                // Move pointer off row 0 so default (0, 0) hover doesn't mask resting rows.
+                window.pointer_move(gpui::point(px(10.), px(280.)), None, cx);
+                window.render_frame(cx);
+                let fills = row_fill_backgrounds(window);
+                assert!(
+                    fills.iter().all(Vec::is_empty),
+                    "resting tree rows must have no alternating stripe fills in {mode:?}: {fills:?}"
+                );
+            })
+            .expect("the window is open");
+
+            // Active folder selection uses sidebar.blend(list_active) only on the selected row.
+            list.update(cx, |state, cx| {
+                state.delegate_mut().selected_folder = Some("ns".into());
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let expected_active: gpui::Background = cx.theme().sidebar.blend(cx.theme().list_active).into();
+                let fills = row_fill_backgrounds(window);
+                assert!(
+                    fills[0].contains(&expected_active),
+                    "selected folder fill in {mode:?}: {:?}",
+                    fills[0]
+                );
+                assert!(fills[1..].iter().all(Vec::is_empty), "unselected rows remain unstriped");
+            })
+            .expect("the window is open");
+
+            // Multi-select check uses primary alpha tint on checked rows only; hover uses list_hover.
+            list.update(cx, |state, cx| {
+                let delegate = state.delegate_mut();
+                delegate.selected_folder = None;
+                delegate.set_pick("ns:2".into(), true, 3);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let checked_bg: gpui::Background = cx
+                    .theme()
+                    .primary
+                    .alpha(if cx.theme().is_dark() { 0.14 } else { 0.09 })
+                    .into();
+                let fills = row_fill_backgrounds(window);
+                assert!(
+                    fills[3].contains(&checked_bg),
+                    "checked row fill in {mode:?}: {:?}",
+                    fills[3]
+                );
+                assert!(fills[1].is_empty() && fills[2].is_empty() && fills[4].is_empty());
+
+                window.hover(IndexPath::new(2), cx);
+                let hover_bg: gpui::Background = cx.theme().sidebar.blend(cx.theme().list_hover).into();
+                let hovered_fills = row_fill_backgrounds(window);
+                assert!(
+                    hovered_fills[2].contains(&hover_bg),
+                    "hovered row fill in {mode:?}: {:?}",
+                    hovered_fills[2]
+                );
+                assert!(hovered_fills[1].is_empty() && hovered_fills[4].is_empty());
+            })
+            .expect("the window is open");
+
+            list.update(cx, |state, cx| {
+                state.delegate_mut().clear_selection();
+                cx.notify();
+            });
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn compact_density_shrinks_item_and_load_more_heights_uniformly(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let items = vec![
+            KeyTreeItem {
+                expanded: true,
+                children_count: 12,
+                ..folder("ns")
+            },
+            KeyTreeItem {
+                depth: 1,
+                key_type: KeyType::String,
+                ..leaf("ns:1")
+            },
+            KeyTreeItem {
+                id: "ns:more".into(),
+                label: "Load more…".into(),
+                depth: 1,
+                children_count: 12,
+                load_more_prefix: Some("ns:".into()),
+                ..Default::default()
+            },
+        ];
+        let (handle, _, _) = open_rows(cx, items, false);
+        let measure_heights = |cx: &mut TestAppContext| -> (f32, f32, f32, f32) {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let folder_bounds = window.find(IndexPath::new(0)).bounds();
+                let item_bounds = window.find(IndexPath::new(1)).bounds();
+                let load_more_bounds = window.find(IndexPath::new(2)).bounds();
+                let pitch = item_bounds.top().as_f32() - folder_bounds.top().as_f32();
+                (
+                    item_bounds.size.height.as_f32(),
+                    folder_bounds.size.height.as_f32(),
+                    load_more_bounds.size.height.as_f32(),
+                    pitch,
+                )
+            })
+            .expect("window is open")
+        };
+
+        let (comf_item, comf_folder, _, comf_pitch) = measure_heights(cx);
+        assert_eq!(comf_item, comf_folder, "comfortable folder and leaf rows align");
+
+        cx.update(|cx| {
+            let store = cx.global::<ZedisGlobalStore>().clone();
+            store.update(cx, |state, cx| state.apply_row_density(RowDensity::Compact, cx));
+        });
+        cx.run_until_parked();
+        let (comp_item, comp_folder, comp_load_more, comp_pitch) = measure_heights(cx);
+        assert!(
+            comp_item < comf_item && comp_pitch < comf_pitch,
+            "compact row height ({comp_item}, pitch={comp_pitch}) must be smaller than comfortable ({comf_item}, pitch={comf_pitch})"
+        );
+        assert!(
+            (comp_item - comp_folder).abs() < 0.01 && (comp_item - comp_load_more).abs() < 0.01,
+            "compact rows must share uniform height for List/sticky_ancestors: leaf={comp_item}, folder={comp_folder}, load_more={comp_load_more}"
+        );
     }
 }

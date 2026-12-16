@@ -27,7 +27,7 @@ use crate::error::Error;
 use crate::helpers::set_configured_proxy;
 use crate::helpers::{
     ConfigRecovery, DEFAULT_EDITOR_FONT_SIZE, DEFAULT_UI_FONT_SIZE, EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN,
-    UpdateInfo, get_key_tree_widths, load_config_with_recovery,
+    UpdateInfo, effective_key_tree_width, load_config_with_recovery,
 };
 use crate::helpers::{DEFAULT_DATE_FORMAT, TimeZonePref};
 use crate::startup::is_nightly_build;
@@ -49,6 +49,7 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 // The route types, persistence helpers, update/hint state, and server-list
 // operations are their own files; all remain under `states::app` to callers.
 mod persistence;
+mod prefs;
 mod route;
 mod servers;
 mod updates;
@@ -58,6 +59,7 @@ pub use persistence::{
     update_app_state_and_save, update_app_state_and_save_debounced, update_app_state_and_save_quiet,
     update_app_state_and_save_quiet_debounced,
 };
+pub use prefs::{RowDensity, SidebarShortcut};
 pub use route::{MetricsTab, Route, ServerView};
 pub use servers::default_server_name;
 
@@ -292,6 +294,8 @@ pub enum GlobalEvent {
     ServerListUpdated,
     /// Route has been changed.
     RouteChanged(Route),
+    /// Row density preference changed in Settings.
+    RowDensityChanged(RowDensity),
     /// Update availability changed (a newer release was found, or the prompt was
     /// cleared). The status bar re-reads `available_update` from the store.
     UpdateAvailable,
@@ -478,6 +482,12 @@ pub struct ZedisAppState {
     /// bucket). A renamed/deleted group simply leaves a harmless
     /// stale string here that no section ever matches.
     collapsed_server_groups: Option<Vec<String>>,
+    /// Preferred row density in the key tree and collection tables.
+    #[serde(default)]
+    row_density: Option<RowDensity>,
+    /// Pinned tool shortcuts under the active connection in the sidebar.
+    #[serde(default, deserialize_with = "prefs::deserialize_sidebar_shortcuts")]
+    sidebar_shortcuts: Option<Vec<SidebarShortcut>>,
     /// Whether the navigation sidebar is collapsed to an icon-only rail.
     #[serde(default)]
     sidebar_collapsed: Option<bool>,
@@ -681,9 +691,10 @@ impl ZedisAppState {
     }
     pub fn content_width(&self) -> Option<Pixels> {
         let bounds = self.bounds?;
-        let width = bounds.size.width.as_f32();
-        let (key_tree_width, _, _) = get_key_tree_widths(self.key_tree_width);
-        Some((width - self.sidebar_px().as_f32() - key_tree_width.as_f32()).into())
+        let rem_size = px(self.font_rem_px.unwrap_or(DEFAULT_UI_FONT_SIZE));
+        let content_area = (bounds.size.width - self.sidebar_px()).max(Pixels::ZERO);
+        let (key_tree_width, _, _) = effective_key_tree_width(self.key_tree_width, rem_size, content_area);
+        Some((content_area - key_tree_width).max(Pixels::ZERO))
     }
     /// The sidebar's *current* width — the icon rail is far narrower than the
     /// expanded panel, so anything sizing itself against the sidebar has to ask
@@ -734,11 +745,13 @@ impl ZedisAppState {
     /// plus `ServerSelected` (only when the connection actually changed, so
     /// returning to the same server from an app page doesn't reload it).
     fn apply_route(&mut self, route: Route, cx: &mut Context<Self>) {
+        let prev_view = self.route.server_view();
         if route.server_view() != Some(ServerView::Metrics) {
             self.pending_metrics_tab = None;
         }
         self.route_token = route.as_str().to_string();
         self.route = route.clone();
+        prefs::record_server_view_open(prev_view, &route, cx);
         if let Some((id, db)) = route.server() {
             let changed = self
                 .selected_server

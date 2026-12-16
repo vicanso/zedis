@@ -356,6 +356,8 @@ impl ZedisSidebar {
                 let entry = server.clone();
                 let is_current = is_match_route && entry.id == current_server_id;
                 let health = self.state.health.get(entry.id.as_ref()).copied().unwrap_or_default();
+                let shows_tools =
+                    is_current && matches!(health, ConnectionHealth::Connected | ConnectionHealth::Reconnecting);
                 let monogram: SharedString = if sidebar_collapsed {
                     monograms.next().unwrap_or_else(|| "?".to_string()).into()
                 } else {
@@ -380,6 +382,7 @@ impl ZedisSidebar {
                     ServerRowInput {
                         entry,
                         is_current,
+                        shows_tools,
                         is_menu_open,
                         health,
                         monogram,
@@ -390,7 +393,7 @@ impl ZedisSidebar {
                     cx,
                 ));
 
-                if is_current && matches!(health, ConnectionHealth::Connected | ConnectionHealth::Reconnecting) {
+                if shows_tools {
                     let active_server_state = self
                         .server_state
                         .clone()
@@ -451,7 +454,11 @@ impl ZedisSidebar {
         } else {
             self.logo.clone()
         };
-        let label_color = if is_home_current { look.selected_fg } else { look.row_fg };
+        let label_color = if is_home_current {
+            look.list_active_fg
+        } else {
+            look.row_fg
+        };
 
         let home_button = sidebar_focus_button(
             SIDEBAR_HOME_ITEM_ID,
@@ -525,6 +532,7 @@ impl ZedisSidebar {
 struct ServerRowInput<'a> {
     entry: SidebarServerEntry,
     is_current: bool,
+    shows_tools: bool,
     is_menu_open: bool,
     health: ConnectionHealth,
     monogram: SharedString,
@@ -540,6 +548,7 @@ struct ResolvedServerRow<'a> {
     tooltip_text: SharedString,
     monogram: SharedString,
     is_current: bool,
+    shows_tools: bool,
     is_menu_open: bool,
     tag_chip: Option<(Hsla, Hsla)>,
     tag_dot: Option<Hsla>,
@@ -552,6 +561,7 @@ fn server_row(input: ServerRowInput<'_>, window: &mut Window, cx: &mut App) -> A
     let ServerRowInput {
         entry,
         is_current,
+        shows_tools,
         is_menu_open,
         health,
         monogram,
@@ -601,6 +611,7 @@ fn server_row(input: ServerRowInput<'_>, window: &mut Window, cx: &mut App) -> A
         tooltip_text: tooltip_text.clone(),
         monogram,
         is_current,
+        shows_tools,
         is_menu_open,
         tag_chip,
         tag_dot,
@@ -668,7 +679,7 @@ pub(super) fn sidebar_focus_button(
         .clone();
     let is_focused = focus_handle.is_focused(window);
     let ListLook {
-        selected_bg,
+        list_active_bg,
         hover_bg,
         pressed_bg,
         radius,
@@ -680,7 +691,7 @@ pub(super) fn sidebar_focus_button(
         .track_focus(&focus_handle)
         .relative()
         .rounded(radius)
-        .when(selected, |this| this.bg(selected_bg))
+        .when(selected, |this| this.bg(list_active_bg))
         .when(!selected && open, |this| this.bg(hover_bg))
         // Register hover/active unconditionally so state transitions never leave stale hover fills.
         .hover(move |s| if selected { s } else { s.bg(hover_bg) })
@@ -695,11 +706,12 @@ fn rail_monogram_button(row: &ResolvedServerRow<'_>, window: &mut Window, cx: &m
     } else {
         look.muted_fg
     };
+    let show_selected_fill = row.is_current && !row.shows_tools;
 
     sidebar_focus_button(
         row.item_id.clone(),
         row.tooltip_text.clone(),
-        row.is_current,
+        show_selected_fill,
         row.is_menu_open,
         look,
         window,
@@ -751,12 +763,17 @@ fn expanded_server_button(row: &ResolvedServerRow<'_>, window: &mut Window, cx: 
     } else {
         look.muted_fg
     };
-    let name_color = if row.is_current { look.selected_fg } else { look.row_fg };
+    let name_color = if row.is_current {
+        look.list_active_fg
+    } else {
+        look.row_fg
+    };
+    let show_selected_fill = row.is_current && !row.shows_tools;
 
     sidebar_focus_button(
         row.item_id.clone(),
         row.tooltip_text.clone(),
-        row.is_current,
+        show_selected_fill,
         row.is_menu_open,
         look,
         window,
@@ -869,8 +886,6 @@ pub(super) struct ListLook {
     pub(super) sidebar_collapsed: bool,
     new_tab_hint: SharedString,
     dup_tab_hint: SharedString,
-    selected_bg: Hsla,
-    selected_fg: Hsla,
     pub(super) list_active_bg: Hsla,
     pub(super) list_active_fg: Hsla,
     hover_bg: Hsla,
@@ -887,7 +902,7 @@ pub(super) struct ListLook {
     pub(super) radius: Pixels,
 }
 
-fn list_look(cx: &App) -> ListLook {
+pub(super) fn list_look(cx: &App) -> ListLook {
     let store = cx.global::<ZedisGlobalStore>().read(cx);
     let locale = store.locale().to_string();
     let new_tab_hint: SharedString = if store.sidebar_click_new_tab() {
@@ -915,17 +930,14 @@ fn list_look(cx: &App) -> ListLook {
 
     let theme = cx.theme();
     let dark = theme.is_dark();
-    let selected_bg = theme.sidebar_accent;
     ListLook {
         sidebar_collapsed: store.sidebar_collapsed(),
         new_tab_hint,
         dup_tab_hint,
-        selected_bg,
-        selected_fg: theme.sidebar_accent_foreground,
         list_active_bg: theme.list_active,
         list_active_fg: theme.foreground,
         hover_bg: theme.list_hover,
-        pressed_bg: selected_bg.opacity(0.8),
+        pressed_bg: theme.sidebar_accent.opacity(0.8),
         row_fg: theme.sidebar_foreground,
         muted_fg: theme.muted_foreground,
         divider_color: theme.sidebar_border,
@@ -1068,8 +1080,8 @@ mod tests {
     use super::*;
     use crate::states::ServerView;
     use crate::test_support::init_ui;
-    use gpui::{AnyWindowHandle, Entity, MouseButton, TestAppContext, point, px, size};
-    use gpui_kit::component::Root;
+    use gpui::{AnyWindowHandle, Entity, Fill, MouseButton, TestAppContext, point, px, size};
+    use gpui_kit::component::{Root, Theme, ThemeMode};
     use gpui_kit::test::{TestEventExt, TestWindowExt};
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -1482,5 +1494,153 @@ mod tests {
             let state = cx.global::<ZedisGlobalStore>().read(cx);
             assert_eq!(state.selected_server(), Some(&("b".to_string(), 0)));
         });
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct CapturedRowBackgrounds {
+        home_active: Option<Fill>,
+        offline_expanded: Option<Fill>,
+        offline_rail: Option<Fill>,
+        connected_expanded: Option<Fill>,
+        connected_rail: Option<Fill>,
+        inactive_expanded: Option<Fill>,
+        inactive_rail: Option<Fill>,
+    }
+
+    struct RowStyleProbe {
+        captured: Rc<RefCell<CapturedRowBackgrounds>>,
+    }
+
+    impl Render for RowStyleProbe {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let look = list_look(cx);
+            let row_base =
+                |id: &str, is_current: bool, shows_tools: bool, health_color: Option<Hsla>| ResolvedServerRow {
+                    item_id: id.into(),
+                    server_id: "a".into(),
+                    name: "Alpha".into(),
+                    tag: SharedString::default(),
+                    tooltip_text: "Alpha".into(),
+                    monogram: "A".into(),
+                    is_current,
+                    shows_tools,
+                    is_menu_open: false,
+                    tag_chip: None,
+                    tag_dot: None,
+                    health_color,
+                    look: &look,
+                };
+
+            let mut home_active = sidebar_focus_button("probe-home", "Home".into(), true, false, &look, window, cx);
+            let mut offline_expanded = expanded_server_button(
+                &row_base("probe-off-exp", true, false, Some(look.offline_color)),
+                window,
+                cx,
+            );
+            let mut offline_rail = rail_monogram_button(
+                &row_base("probe-off-rail", true, false, Some(look.offline_color)),
+                window,
+                cx,
+            );
+            let mut connected_expanded = expanded_server_button(
+                &row_base("probe-conn-exp", true, true, Some(look.connected_color)),
+                window,
+                cx,
+            );
+            let mut connected_rail = rail_monogram_button(
+                &row_base("probe-conn-rail", true, true, Some(look.connected_color)),
+                window,
+                cx,
+            );
+            let mut inactive_expanded =
+                expanded_server_button(&row_base("probe-inact-exp", false, false, None), window, cx);
+            let mut inactive_rail = rail_monogram_button(&row_base("probe-inact-rail", false, false, None), window, cx);
+
+            *self.captured.borrow_mut() = CapturedRowBackgrounds {
+                home_active: home_active.style().background.clone(),
+                offline_expanded: offline_expanded.style().background.clone(),
+                offline_rail: offline_rail.style().background.clone(),
+                connected_expanded: connected_expanded.style().background.clone(),
+                connected_rail: connected_rail.style().background.clone(),
+                inactive_expanded: inactive_expanded.style().background.clone(),
+                inactive_rail: inactive_rail.style().background.clone(),
+            };
+
+            v_flex()
+                .child(home_active)
+                .child(offline_expanded)
+                .child(offline_rail)
+                .child(connected_expanded)
+                .child(connected_rail)
+                .child(inactive_expanded)
+                .child(inactive_rail)
+        }
+    }
+
+    #[gpui::test]
+    fn unified_selection_fill_moves_from_connection_row_when_tools_are_shown(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let captured = Rc::new(RefCell::new(CapturedRowBackgrounds::default()));
+        let probe_handle = cx.open_window(size(px(280.), px(640.)), {
+            let captured = captured.clone();
+            move |window, cx| {
+                let probe = cx.new(|_| RowStyleProbe { captured });
+                Root::new(probe, window, cx)
+            }
+        });
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            cx.update(|cx| Theme::change(mode, None, cx));
+            cx.update_window(probe_handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let look = list_look(cx);
+                let active_fill: Fill = cx.theme().list_active.into();
+                assert_eq!(look.list_active_bg, cx.theme().list_active);
+                assert_eq!(look.list_active_fg, cx.theme().foreground);
+
+                let rows = captured.borrow();
+                assert_eq!(rows.home_active, Some(active_fill.clone()));
+                assert_eq!(rows.offline_expanded, Some(active_fill.clone()));
+                assert_eq!(rows.offline_rail, Some(active_fill));
+                assert_eq!(
+                    rows.connected_expanded, None,
+                    "connected server with nested tools must not paint a competing selection fill in {mode:?}"
+                );
+                assert_eq!(rows.connected_rail, None);
+                assert_eq!(rows.inactive_expanded, None);
+                assert_eq!(rows.inactive_rail, None);
+            })
+            .expect("the probe window is open");
+        }
+
+        // End-to-end window state: selecting a server preserves aria_selected on the connection row
+        // while showing nested tools when Connected.
+        let (handle, sidebar, _) = open_sidebar(cx);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("sidebar-srv-a", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("sidebar-srv-a").selected(), Some(true));
+            assert!(window.try_find("sidebar-active-tools").is_none());
+        })
+        .expect("the window is open");
+
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_health(HashMap::from([("a".to_string(), ConnectionHealth::Connected)]), cx);
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("sidebar-srv-a").selected(), Some(true));
+            assert!(window.try_find("sidebar-active-tools").is_some());
+            assert_eq!(window.find("sidebar-tool-keys").selected(), Some(true));
+        })
+        .expect("the window is open");
     }
 }

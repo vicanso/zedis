@@ -14,9 +14,10 @@
 
 use super::{KvTableColumn, KvTableColumnType, select_offset};
 use crate::states::{
-    DataFormat, KeyType, KvElement, RedisValue, ZedisGlobalStore, ZedisServerState, i18n_common, i18n_kv_table,
+    DataFormat, KeyType, KvElement, RedisValue, RowDensity, ZedisGlobalStore, ZedisServerState, i18n_common,
+    i18n_kv_table,
 };
-use gpui::{App, ClipboardItem, Edges, Entity, Pixels, SharedString, Window, prelude::*, px};
+use gpui::{App, ClipboardItem, Edges, Entity, Hsla, Pixels, SharedString, TextAlign, Window, prelude::*, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Sizable, StyledExt, WindowExt,
@@ -31,6 +32,11 @@ use gpui_kit::component::{
 };
 use rust_i18n::t;
 use std::{cell::Cell, collections::HashSet, rc::Rc, sync::Arc};
+
+/// Test/element ID for a uniform format badge hoisted into a column header.
+const HEADER_FORMAT_CHIP_ID: &str = "kv-header-format";
+/// Test/element ID for a per-cell format badge shown when formats are mixed.
+const CELL_FORMAT_CHIP_ID: &str = "kv-cell-format";
 
 /// What a row's right-click menu offers besides copying, mirrored from the
 /// table before each render like the open row: the delegate draws the
@@ -208,6 +214,15 @@ pub trait ZedisKvFetcher: 'static {
         None
     }
 
+    /// Whether the data column at 1-based `fetcher_col_ix` (matching
+    /// [`Self::get`] / [`Self::element`]) should be displayed in the table.
+    ///
+    /// Hidden columns remain in `ZedisKvTable::columns` for add/edit forms
+    /// and CSV export while being omitted from the `DataTable` delegate.
+    fn is_table_column_visible(&self, _fetcher_col_ix: usize) -> bool {
+        true
+    }
+
     /// Whether the edit form should be readonly when viewing an existing row.
     /// When `true`, selecting a row shows values as read-only; only adding allows editing.
     fn readonly_on_edit(&self) -> bool {
@@ -238,12 +253,18 @@ pub trait ZedisKvFetcher: 'static {
 pub struct ZedisKvDelegate<T: ZedisKvFetcher> {
     /// Configuration for table columns.
     table_columns: Vec<KvTableColumn>,
+    /// True 1-based fetcher column index for each entry in `table_columns`
+    /// (`0` for leading `Select` / `Index` columns).
+    fetcher_cols: Vec<usize>,
     /// State tracking if an async operation (like delete/load) is in progress.
     processing: Rc<Cell<bool>>,
     /// The data source provider.
     fetcher: Arc<T>,
     /// Column definitions for the UI component.
     columns: Vec<Column>,
+    /// Uniform non-text element format per delegate column, recomputed when
+    /// columns or the fetcher change so `render_th` and `render_td` stay O(1).
+    uniform_formats: Vec<Option<DataFormat>>,
     /// Rows ticked in the multi-select column, as indices into the visible
     /// rows.
     ///
@@ -252,6 +273,8 @@ pub struct ZedisKvDelegate<T: ZedisKvFetcher> {
     /// that can renumber rows (a delete, a filter, a new key). `load_more`
     /// only appends, so a selection survives paging.
     selected_rows: HashSet<usize>,
+    /// Current user row-density preference mirrored from `ZedisGlobalStore`.
+    row_density: RowDensity,
     /// The row the table draws as selected — the one open in the entry
     /// panel. Mirrored from the table's state before each render
     /// (`set_open_row`), which a cell cannot read while it is being drawn.
@@ -266,18 +289,123 @@ pub struct ZedisKvDelegate<T: ZedisKvFetcher> {
 /// A column's own paddings, inside the table's. The two leading columns hold
 /// a checkbox and a row number, not text to read, and are as narrow as those
 /// allow — every pixel they give up is the value column's.
-fn column_paddings(column_type: KvTableColumnType) -> Edges<Pixels> {
+fn column_paddings(column_type: KvTableColumnType, row_density: RowDensity) -> Edges<Pixels> {
     let (left, right) = match column_type {
         KvTableColumnType::Select => (2., 2.),
         KvTableColumnType::Index => (2., 8.),
         KvTableColumnType::Value => (10., 10.),
     };
+    let vertical = match row_density {
+        RowDensity::Comfortable => 2.,
+        RowDensity::Compact => 1.,
+    };
     Edges {
-        top: px(2.),
-        bottom: px(2.),
+        top: px(vertical),
+        bottom: px(vertical),
         left: px(left),
         right: px(right),
     }
+}
+
+/// Builds the default 1-based fetcher column mapping for `columns` when no
+/// columns were filtered out (`0` for `Select` / `Index`, `1..` for `Value`).
+fn default_fetcher_cols(columns: &[KvTableColumn]) -> Vec<usize> {
+    let offset = select_offset(columns);
+    columns
+        .iter()
+        .enumerate()
+        .map(|(col_ix, column)| {
+            if column.column_type == KvTableColumnType::Value {
+                col_ix.saturating_sub(offset)
+            } else {
+                0
+            }
+        })
+        .collect()
+}
+
+/// Builds UI `Column` definitions from `KvTableColumn` metadata and fetcher sort capabilities.
+fn build_ui_columns<T: ZedisKvFetcher>(
+    columns: &[KvTableColumn],
+    fetcher_cols: &[usize],
+    fetcher: &T,
+    row_density: RowDensity,
+) -> Vec<Column> {
+    let primary_fetcher_ix = fetcher.primary_index();
+    let default_primary_ix = primary_fetcher_ix + select_offset(columns);
+    let support_reverse = fetcher.support_reverse();
+    let is_reverse = fetcher.current_reverse();
+    columns
+        .iter()
+        .enumerate()
+        .map(|(ix, item)| {
+            let is_primary = if primary_fetcher_ix == 0 {
+                ix == default_primary_ix
+            } else {
+                item.column_type == KvTableColumnType::Value
+                    && fetcher_cols.get(ix).copied() == Some(primary_fetcher_ix)
+            };
+            Column::new(item.name.clone(), item.name.clone())
+                .when_some(item.width, |col, width| col.width(width))
+                .when(is_primary && support_reverse, |col| {
+                    col.sort(if is_reverse {
+                        ColumnSort::Descending
+                    } else {
+                        ColumnSort::Ascending
+                    })
+                })
+                .map(|mut col| {
+                    if let Some(align) = item.align {
+                        col.align = align;
+                    }
+                    col.paddings = Some(column_paddings(item.column_type, row_density));
+                    col
+                })
+        })
+        .collect()
+}
+
+/// Computes the uniform non-text [`DataFormat`] for each delegate column.
+///
+/// A `Value` column gets a uniform format when `rows_count() > 0` and every
+/// loaded row's `element()` resolves to the same non-text `DataFormat`.
+fn compute_uniform_formats<T: ZedisKvFetcher>(
+    table_columns: &[KvTableColumn],
+    fetcher_cols: &[usize],
+    fetcher: &T,
+) -> Vec<Option<DataFormat>> {
+    let rows_count = fetcher.rows_count();
+    table_columns
+        .iter()
+        .enumerate()
+        .map(|(col_ix, column)| {
+            if column.column_type != KvTableColumnType::Value || rows_count == 0 {
+                return None;
+            }
+            let fetcher_col = fetcher_cols.get(col_ix).copied().unwrap_or(0);
+            let first = fetcher.element(0, fetcher_col).map(|element| element.format())?;
+            if first == DataFormat::Text {
+                return None;
+            }
+            for row_ix in 1..rows_count {
+                match fetcher.element(row_ix, fetcher_col).map(|element| element.format()) {
+                    Some(format) if format == first => {}
+                    _ => return None,
+                }
+            }
+            Some(first)
+        })
+        .collect()
+}
+
+/// Renders a compact neutral format tag for column headers or individual cells.
+fn format_chip(format: DataFormat, label_id: &'static str, text_color: Hsla) -> Tag {
+    Tag::secondary().small().flex_none().px_1().py_0().child(
+        Label::new(format.as_str())
+            .id(label_id)
+            .text_xs()
+            .text_color(text_color),
+    )
 }
 
 impl<T: ZedisKvFetcher> ZedisKvDelegate<T> {
@@ -288,46 +416,63 @@ impl<T: ZedisKvFetcher> ZedisKvDelegate<T> {
     /// * `fetcher` - Data source implementing ZedisKvFetcher trait
     /// * `window` - GPUI window context
     /// * `cx` - GPUI application context
-    pub fn new(columns: Vec<KvTableColumn>, fetcher: Arc<T>, _window: &mut Window, _cx: &mut App) -> Self {
-        // Convert KvTableColumns to UI Columns and initialize input states.
-        // `primary_index` is in fetcher space, so shift it past the
-        // multi-select column when there is one — see `fetcher_col`.
-        let primary_ix = fetcher.primary_index() + select_offset(&columns);
-        let support_reverse = fetcher.support_reverse();
-        let is_reverse = fetcher.current_reverse();
-        let ui_columns = columns
-            .iter()
-            .enumerate()
-            .map(|(ix, item)| {
-                Column::new(item.name.clone(), item.name.clone())
-                    .when_some(item.width, |col, width| col.width(width))
-                    .when(ix == primary_ix && support_reverse, |col| {
-                        col.sort(if is_reverse {
-                            ColumnSort::Descending
-                        } else {
-                            ColumnSort::Ascending
-                        })
-                    })
-                    .map(|mut col| {
-                        if let Some(align) = item.align {
-                            col.align = align;
-                        }
-                        col.paddings = Some(column_paddings(item.column_type));
-                        col
-                    })
-            })
-            .collect();
+    pub fn new(columns: Vec<KvTableColumn>, fetcher: Arc<T>, window: &mut Window, cx: &mut App) -> Self {
+        let fetcher_cols = default_fetcher_cols(&columns);
+        Self::new_with_fetcher_cols(columns, fetcher_cols, fetcher, window, cx)
+    }
+
+    /// Creates a delegate with an explicit 1-based fetcher column index per
+    /// column (`0` for leading `Select`/`Index` columns), preserving exact
+    /// column addressing when invisible columns are omitted.
+    pub fn new_with_fetcher_cols(
+        columns: Vec<KvTableColumn>,
+        fetcher_cols: Vec<usize>,
+        fetcher: Arc<T>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let row_density = cx
+            .try_global::<ZedisGlobalStore>()
+            .map(|store| store.read(cx).row_density())
+            .unwrap_or_default();
+        let ui_columns = build_ui_columns(&columns, &fetcher_cols, fetcher.as_ref(), row_density);
+        let uniform_formats = compute_uniform_formats(&columns, &fetcher_cols, fetcher.as_ref());
 
         Self {
             table_columns: columns,
+            fetcher_cols,
             columns: ui_columns,
+            uniform_formats,
             fetcher,
             processing: Rc::new(Cell::new(false)),
             selected_rows: HashSet::new(),
+            row_density,
             open_row: None,
             row_menu: KvRowMenu::default(),
             on_row_action: None,
         }
+    }
+
+    /// Updates row density and refreshes column cell paddings immediately.
+    pub fn set_row_density(&mut self, density: RowDensity) {
+        if self.row_density == density {
+            return;
+        }
+        self.row_density = density;
+        for (col, table_col) in self.columns.iter_mut().zip(self.table_columns.iter()) {
+            col.paddings = Some(column_paddings(table_col.column_type, density));
+        }
+    }
+
+    /// Toggles batch selection for `row_ix` when valid, returning whether it existed.
+    pub fn toggle_row_selection(&mut self, row_ix: usize) -> bool {
+        if row_ix >= self.fetcher.rows_count() {
+            return false;
+        }
+        if !self.selected_rows.remove(&row_ix) {
+            self.selected_rows.insert(row_ix);
+        }
+        true
     }
 
     /// Tell the cells which row the table draws as selected.
@@ -365,16 +510,41 @@ impl<T: ZedisKvFetcher> ZedisKvDelegate<T> {
         self.fetcher.clone()
     }
 
+    /// Returns the uniform non-text format for delegate column `col_ix`, if any.
+    pub fn uniform_format(&self, col_ix: usize) -> Option<DataFormat> {
+        self.uniform_formats.get(col_ix).copied().flatten()
+    }
+
+    fn refresh_uniform_formats(&mut self) {
+        self.uniform_formats = compute_uniform_formats(&self.table_columns, &self.fetcher_cols, self.fetcher.as_ref());
+    }
+
     /// Replaces the current fetcher with a new one (e.g., when switching keys).
     /// Resets processing state to ensure clean transition.
     pub fn set_fetcher(&mut self, fetcher: Arc<T>) {
         self.fetcher = fetcher;
         self.processing = Rc::new(Cell::new(false));
+        self.refresh_uniform_formats();
     }
 
     /// Clears the in-flight pagination guard (e.g., when loading more fails).
     pub fn clear_processing(&mut self) {
         self.processing.set(false);
+    }
+
+    /// Whether the multi-select checkbox column is currently present.
+    pub fn has_select_column(&self) -> bool {
+        self.select_column().is_some()
+    }
+
+    /// True 1-based fetcher column indices for the currently visible data columns.
+    pub fn visible_fetcher_cols(&self) -> Vec<usize> {
+        self.table_columns
+            .iter()
+            .zip(self.fetcher_cols.iter())
+            .filter(|(column, _)| column.column_type == KvTableColumnType::Value)
+            .map(|(_, &fetcher_col)| fetcher_col)
+            .collect()
     }
 
     /// Index of the multi-select column, when the table has one.
@@ -386,44 +556,29 @@ impl<T: ZedisKvFetcher> ZedisKvDelegate<T> {
 
     /// Delegate column index → the index a fetcher speaks.
     ///
-    /// Fetchers address their columns with the Index column prepended and
-    /// nothing else — `col_ix == 2` is the second value, `TTL_COL_IX` is 3.
-    /// The multi-select column is inserted *before* that, so it is subtracted
-    /// back out here rather than teaching five fetchers about a column that
-    /// carries none of their data.
+    /// Uses the preserved 1-based fetcher column index for each visible data
+    /// column so hiding any column (trailing or intermediate) keeps `get`,
+    /// `element`, `uniform_format`, and `context_menu` aligned with the fetcher.
     fn fetcher_col(&self, col_ix: usize) -> usize {
-        col_ix.saturating_sub(select_offset(&self.table_columns))
+        self.fetcher_cols
+            .get(col_ix)
+            .copied()
+            .unwrap_or_else(|| col_ix.saturating_sub(select_offset(&self.table_columns)))
     }
 
     /// Replaces the column definitions (e.g., when Stream fields change).
     pub fn set_columns(&mut self, columns: Vec<KvTableColumn>) {
-        let primary_ix = self.fetcher.primary_index() + select_offset(&columns);
-        let support_reverse = self.fetcher.support_reverse();
-        let is_reverse = self.fetcher.current_reverse();
-        let ui_columns = columns
-            .iter()
-            .enumerate()
-            .map(|(ix, item)| {
-                Column::new(item.name.clone(), item.name.clone())
-                    .when_some(item.width, |col, width| col.width(width))
-                    .when(ix == primary_ix && support_reverse, |col| {
-                        col.sort(if is_reverse {
-                            ColumnSort::Descending
-                        } else {
-                            ColumnSort::Ascending
-                        })
-                    })
-                    .map(|mut col| {
-                        if let Some(align) = item.align {
-                            col.align = align;
-                        }
-                        col.paddings = Some(column_paddings(item.column_type));
-                        col
-                    })
-            })
-            .collect();
+        let fetcher_cols = default_fetcher_cols(&columns);
+        self.set_columns_with_fetcher_cols(columns, fetcher_cols);
+    }
+
+    /// Replaces the column definitions alongside an explicit 1-based fetcher
+    /// column mapping (`0` for leading `Select`/`Index` columns).
+    pub fn set_columns_with_fetcher_cols(&mut self, columns: Vec<KvTableColumn>, fetcher_cols: Vec<usize>) {
+        self.columns = build_ui_columns(&columns, &fetcher_cols, self.fetcher.as_ref(), self.row_density);
         self.table_columns = columns;
-        self.columns = ui_columns;
+        self.fetcher_cols = fetcher_cols;
+        self.refresh_uniform_formats();
     }
 }
 
@@ -452,6 +607,7 @@ impl<T: ZedisKvFetcher + 'static> TableDelegate for ZedisKvDelegate<T> {
         // as checked only when everything loaded is ticked, so paging in more
         // rows visibly un-checks it rather than silently claiming a selection
         // that no longer covers the table.
+        let compact = self.row_density == RowDensity::Compact;
         if self.select_column() == Some(col_ix) {
             let rows = self.fetcher.rows_count();
             let all = rows > 0 && self.selected_rows.len() >= rows;
@@ -459,36 +615,56 @@ impl<T: ZedisKvFetcher + 'static> TableDelegate for ZedisKvDelegate<T> {
                 .size_full()
                 .justify_center()
                 .items_center()
-                .child(Checkbox::new("kv-select-all").checked(all).on_click(cx.listener(
-                    move |table, checked: &bool, _window, cx| {
-                        let delegate = table.delegate_mut();
-                        delegate.selected_rows.clear();
-                        if *checked {
-                            delegate.selected_rows.extend(0..rows);
-                        }
-                        cx.notify();
-                    },
-                )))
+                .child(
+                    Checkbox::new("kv-select-all")
+                        .when(compact, |this| this.small())
+                        .checked(all)
+                        .on_click(cx.listener(move |table, checked: &bool, _window, cx| {
+                            let delegate = table.delegate_mut();
+                            delegate.selected_rows.clear();
+                            if *checked {
+                                delegate.selected_rows.extend(0..rows);
+                            }
+                            cx.notify();
+                        })),
+                )
                 .into_any_element();
         }
 
         // h_flex (items_center) matches render_td below, so the header text
         // is vertically centered like the cells; flex_1 keeps the label
         // full-width so per-column text_align (e.g. the right-aligned index
-        // column) still applies.
+        // column) still applies when no hoisted format tag sits beside it.
         // Same foreground as body cells (no primary accent) — hierarchy is
         // bold weight only. JetBrains Mono is required so BOLD actually
         // paints (system UI fonts often don't synthesize heavy weights).
+        let uniform_format = self.uniform_format(col_ix);
+        let chip_text = cx.theme().foreground.opacity(0.7);
         h_flex()
             .size_full()
+            .min_w_0()
             .when_some(column.paddings, |this, paddings| this.paddings(paddings))
+            .when(uniform_format.is_some(), |this| {
+                this.gap_1p5().map(|this| match column.align {
+                    TextAlign::Right => this.justify_end(),
+                    TextAlign::Center => this.justify_center(),
+                    TextAlign::Left => this,
+                })
+            })
             .child(
                 Label::new(column.name.clone())
                     .text_align(column.align)
-                    .text_sm()
+                    .when_else(compact, |this| this.text_xs(), |this| this.text_sm())
                     .font_semibold()
-                    .flex_1(),
+                    .when_else(
+                        uniform_format.is_some(),
+                        |this| this.whitespace_nowrap().text_ellipsis().min_w_0(),
+                        |this| this.flex_1(),
+                    ),
             )
+            .when_some(uniform_format, |this, format| {
+                this.child(format_chip(format, HEADER_FORMAT_CHIP_ID, chip_text))
+            })
             .into_any_element()
     }
 
@@ -524,6 +700,7 @@ impl<T: ZedisKvFetcher + 'static> TableDelegate for ZedisKvDelegate<T> {
             .when_some(column.paddings, |this, paddings| this.paddings(paddings));
 
         // Handle special column types
+        let compact = self.row_density == RowDensity::Compact;
         let column_type = self.table_columns.get(col_ix).map(|item| item.column_type);
         if column_type == Some(KvTableColumnType::Select) {
             let checked = self.selected_rows.contains(&row_ix);
@@ -537,6 +714,7 @@ impl<T: ZedisKvFetcher + 'static> TableDelegate for ZedisKvDelegate<T> {
                 .on_click(|_, _, cx: &mut App| cx.stop_propagation())
                 .child(
                     Checkbox::new(("kv-select", row_ix))
+                        .when(compact, |this| this.small())
                         .checked(checked)
                         .on_click(cx.listener(move |table, checked: &bool, _window, cx| {
                             let delegate = table.delegate_mut();
@@ -564,12 +742,17 @@ impl<T: ZedisKvFetcher + 'static> TableDelegate for ZedisKvDelegate<T> {
             .unwrap_or_else(|| "--".into());
         // Anything but plain text gets its format named beside it: the
         // decoded ones (msgpack, gzip, …) so the shown JSON is not mistaken
-        // for what is stored, binary so the hex is.
-        let format_chip = self
-            .fetcher
-            .element(row_ix, self.fetcher_col(col_ix))
-            .map(|element| element.format())
-            .filter(|format| *format != DataFormat::Text);
+        // for what is stored, binary so the hex is. When every loaded row in
+        // this column shares the same format, that tag is hoisted to the
+        // column header and suppressed on each row.
+        let row_format = if self.uniform_format(col_ix).is_some() {
+            None
+        } else {
+            self.fetcher
+                .element(row_ix, self.fetcher_col(col_ix))
+                .map(|element| element.format())
+                .filter(|format| *format != DataFormat::Text)
+        };
         // The format name is 12px text on a tinted ground: the muted colour
         // itself was 3.7:1 there in light. The foreground at 70% is past 6:1
         // in both themes and still quieter than the value beside it.
@@ -591,16 +774,8 @@ impl<T: ZedisKvFetcher + 'static> TableDelegate for ZedisKvDelegate<T> {
         base.relative()
             .group(group_name.clone())
             .overflow_hidden()
-            .when_some(format_chip, |this, format| {
-                this.child(
-                    Tag::secondary()
-                        .small()
-                        .flex_none()
-                        .mr_1()
-                        .px_1()
-                        .py_0()
-                        .child(Label::new(format.as_str()).text_xs().text_color(chip_text)),
-                )
+            .when_some(row_format, |this, format| {
+                this.child(format_chip(format, CELL_FORMAT_CHIP_ID, chip_text).mr_1())
             })
             .child(
                 Label::new(value.clone())
@@ -737,5 +912,510 @@ impl<T: ZedisKvFetcher + 'static> TableDelegate for ZedisKvDelegate<T> {
         }
 
         self.fetcher.load_more(window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CELL_FORMAT_CHIP_ID, DataFormat, HEADER_FORMAT_CHIP_ID, KeyType, KvElement, KvTableColumn, RedisValue,
+        ZedisKvDelegate, ZedisKvFetcher, ZedisServerState, compute_uniform_formats, default_fetcher_cols,
+    };
+    use crate::components::with_leading_columns;
+    use crate::test_support::init_ui;
+    use gpui::{
+        AnyWindowHandle, App, AppContext, Context, Entity, Render, SharedString, TestAppContext, Window, div,
+        prelude::*, px, size,
+    };
+    use gpui_kit::component::{
+        Root, Sizable,
+        table::{DataTable, TableState},
+    };
+    use gpui_kit::test::TestWindowExt;
+    use std::sync::Arc;
+
+    struct StubFetcher {
+        rows: Vec<(KvElement, KvElement)>,
+    }
+
+    impl StubFetcher {
+        fn new_rows(rows: Vec<(KvElement, KvElement)>) -> Self {
+            Self { rows }
+        }
+    }
+
+    impl ZedisKvFetcher for StubFetcher {
+        fn key_type(&self) -> KeyType {
+            KeyType::Hash
+        }
+
+        fn get(&self, row_ix: usize, col_ix: usize) -> Option<SharedString> {
+            self.element(row_ix, col_ix).map(|el| el.text().clone())
+        }
+
+        fn element(&self, row_ix: usize, col_ix: usize) -> Option<KvElement> {
+            let (field, value) = self.rows.get(row_ix)?;
+            match col_ix {
+                1 => Some(field.clone()),
+                2 => Some(value.clone()),
+                _ => None,
+            }
+        }
+
+        fn count(&self) -> usize {
+            self.rows.len()
+        }
+
+        fn rows_count(&self) -> usize {
+            self.rows.len()
+        }
+
+        fn is_done(&self) -> bool {
+            true
+        }
+
+        fn load_more(&self, _window: &mut Window, _cx: &mut App) {}
+
+        fn remove(&self, _index: usize, _cx: &mut App) {}
+
+        fn filter(&self, _keyword: SharedString, _cx: &mut App) {}
+
+        fn handle_add_value(&self, _values: Vec<SharedString>, _window: &mut Window, _cx: &mut App) {}
+
+        fn new(_server_state: Entity<ZedisServerState>, _value: RedisValue) -> Self {
+            Self { rows: Vec::new() }
+        }
+    }
+
+    struct TableHost {
+        table_state: Entity<TableState<ZedisKvDelegate<StubFetcher>>>,
+    }
+
+    impl Render for TableHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(DataTable::new(&self.table_state).small())
+        }
+    }
+
+    fn msgpack_element(value: serde_json::Value) -> KvElement {
+        KvElement::from_raw(rmp_serde::to_vec(&value).expect("serialize msgpack"))
+    }
+
+    fn hash_columns(selectable: bool) -> Vec<KvTableColumn> {
+        with_leading_columns(
+            vec![
+                KvTableColumn::new("Field", Some(160.)),
+                KvTableColumn::new("Value", Some(320.)),
+                KvTableColumn::new("TTL", Some(90.)),
+            ],
+            selectable,
+        )
+    }
+
+    fn open_table_window(
+        cx: &mut TestAppContext,
+        selectable: bool,
+        rows: Vec<(KvElement, KvElement)>,
+    ) -> (AnyWindowHandle, Entity<TableState<ZedisKvDelegate<StubFetcher>>>) {
+        init_ui(cx);
+        let mut table_state_slot = None;
+        let handle = cx.open_window(size(px(900.), px(500.)), |window, cx| {
+            let delegate = ZedisKvDelegate::new(
+                hash_columns(selectable),
+                Arc::new(StubFetcher::new_rows(rows)),
+                window,
+                cx,
+            );
+            let table_state = cx.new(|cx| TableState::new(delegate, window, cx));
+            table_state_slot = Some(table_state.clone());
+            let host = cx.new(|_| TableHost { table_state });
+            Root::new(host, window, cx)
+        });
+        (handle.into(), table_state_slot.expect("table state should initialize"))
+    }
+
+    #[test]
+    fn compute_uniform_formats_covers_homogeneous_mixed_text_empty_and_derived_columns() {
+        let cols_with_select = hash_columns(true);
+        let cols_without_select = hash_columns(false);
+
+        let homogeneous = StubFetcher::new_rows(vec![
+            (KvElement::from_text("f1"), msgpack_element(serde_json::json!({"a": 1}))),
+            (KvElement::from_text("f2"), msgpack_element(serde_json::json!({"b": 2}))),
+        ]);
+        assert_eq!(
+            compute_uniform_formats(
+                &cols_with_select,
+                &default_fetcher_cols(&cols_with_select),
+                &homogeneous
+            ),
+            vec![None, None, None, Some(DataFormat::MessagePack), None]
+        );
+        assert_eq!(
+            compute_uniform_formats(
+                &cols_without_select,
+                &default_fetcher_cols(&cols_without_select),
+                &homogeneous
+            ),
+            vec![None, None, Some(DataFormat::MessagePack), None]
+        );
+
+        let mixed_text = StubFetcher::new_rows(vec![
+            (KvElement::from_text("f1"), msgpack_element(serde_json::json!({"a": 1}))),
+            (KvElement::from_text("f2"), KvElement::from_text("plain")),
+        ]);
+        assert_eq!(
+            compute_uniform_formats(
+                &cols_without_select,
+                &default_fetcher_cols(&cols_without_select),
+                &mixed_text
+            ),
+            vec![None, None, None, None]
+        );
+
+        let mixed_formats = StubFetcher::new_rows(vec![
+            (KvElement::from_text("f1"), msgpack_element(serde_json::json!({"a": 1}))),
+            (KvElement::from_text("f2"), KvElement::from_text(r#"{"b":2}"#)),
+        ]);
+        assert_eq!(
+            compute_uniform_formats(
+                &cols_without_select,
+                &default_fetcher_cols(&cols_without_select),
+                &mixed_formats
+            ),
+            vec![None, None, None, None]
+        );
+
+        let plain_text = StubFetcher::new_rows(vec![
+            (KvElement::from_text("f1"), KvElement::from_text("hello")),
+            (KvElement::from_text("f2"), KvElement::from_text("world")),
+        ]);
+        assert_eq!(
+            compute_uniform_formats(
+                &cols_without_select,
+                &default_fetcher_cols(&cols_without_select),
+                &plain_text
+            ),
+            vec![None, None, None, None]
+        );
+
+        let empty = StubFetcher::new_rows(Vec::new());
+        assert_eq!(
+            compute_uniform_formats(
+                &cols_without_select,
+                &default_fetcher_cols(&cols_without_select),
+                &empty
+            ),
+            vec![None, None, None, None]
+        );
+    }
+
+    #[gpui::test]
+    fn homogeneous_msgpack_rows_hoist_to_header_and_hide_cell_chips(cx: &mut TestAppContext) {
+        let (handle, table_state) = open_table_window(
+            cx,
+            true,
+            vec![
+                (KvElement::from_text("f1"), msgpack_element(serde_json::json!({"a": 1}))),
+                (KvElement::from_text("f2"), msgpack_element(serde_json::json!({"b": 2}))),
+                (KvElement::from_text("f3"), msgpack_element(serde_json::json!({"c": 3}))),
+            ],
+        );
+
+        // Select=0, Index=1, Field=2, Value=3, TTL=4.
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+
+            let header_chip = window.within(("col-header", 3usize)).find(HEADER_FORMAT_CHIP_ID);
+            assert!(header_chip.visible());
+            assert_eq!(header_chip.value(), Some("messagepack"));
+
+            let header_bounds = window.find(("col-header", 3usize)).bounds();
+            let chip_bounds = header_chip.bounds();
+            assert!(chip_bounds.left() >= header_bounds.left());
+            assert!(chip_bounds.right() <= header_bounds.right());
+            assert!(chip_bounds.top() >= header_bounds.top());
+            assert!(chip_bounds.bottom() <= header_bounds.bottom());
+
+            assert!(
+                window
+                    .within(("col-header", 2usize))
+                    .try_find(HEADER_FORMAT_CHIP_ID)
+                    .is_none()
+            );
+            assert!(
+                window
+                    .within(("col-header", 4usize))
+                    .try_find(HEADER_FORMAT_CHIP_ID)
+                    .is_none()
+            );
+            assert!(window.find_all(CELL_FORMAT_CHIP_ID).is_empty());
+        })
+        .expect("window renders");
+
+        table_state.read_with(cx, |state, _| {
+            assert_eq!(state.delegate().uniform_format(3), Some(DataFormat::MessagePack));
+        });
+    }
+
+    #[gpui::test]
+    fn mixed_format_rows_keep_per_cell_chips_and_clean_header(cx: &mut TestAppContext) {
+        let (handle, _) = open_table_window(
+            cx,
+            false,
+            vec![
+                (KvElement::from_text("f1"), msgpack_element(serde_json::json!({"a": 1}))),
+                (KvElement::from_text("f2"), KvElement::from_text("plain")),
+                (KvElement::from_text("f3"), KvElement::from_text(r#"{"c":3}"#)),
+            ],
+        );
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+
+            assert!(window.try_find(HEADER_FORMAT_CHIP_ID).is_none());
+
+            let row0_chip = window.within(("row", 0usize)).find(CELL_FORMAT_CHIP_ID);
+            assert_eq!(row0_chip.value(), Some("messagepack"));
+            assert!(window.within(("row", 1usize)).try_find(CELL_FORMAT_CHIP_ID).is_none());
+            let row2_chip = window.within(("row", 2usize)).find(CELL_FORMAT_CHIP_ID);
+            assert_eq!(row2_chip.value(), Some("json"));
+            assert_eq!(window.find_all(CELL_FORMAT_CHIP_ID).len(), 2);
+        })
+        .expect("window renders");
+    }
+
+    #[gpui::test]
+    fn plain_text_rows_show_no_chips_anywhere(cx: &mut TestAppContext) {
+        let (handle, _) = open_table_window(
+            cx,
+            false,
+            vec![
+                (KvElement::from_text("f1"), KvElement::from_text("alpha")),
+                (KvElement::from_text("f2"), KvElement::from_text("beta")),
+            ],
+        );
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(HEADER_FORMAT_CHIP_ID).is_none());
+            assert!(window.find_all(CELL_FORMAT_CHIP_ID).is_empty());
+        })
+        .expect("window renders");
+    }
+
+    #[gpui::test]
+    fn context_menu_copy_label_keeps_base_column_name_when_hoisted(cx: &mut TestAppContext) {
+        let (handle, _) = open_table_window(
+            cx,
+            false,
+            vec![
+                (KvElement::from_text("f1"), msgpack_element(serde_json::json!({"a": 1}))),
+                (KvElement::from_text("f2"), msgpack_element(serde_json::json!({"b": 2}))),
+            ],
+        );
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window
+                    .within(("col-header", 2usize))
+                    .find(HEADER_FORMAT_CHIP_ID)
+                    .value(),
+                Some("messagepack")
+            );
+            window.right_click(("row", 0usize), cx);
+        })
+        .expect("window opens menu");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let menu = window.within("popup-menu");
+            assert!(menu.find_by_label("Copy Field").visible());
+            assert!(menu.find_by_label("Copy Value").visible());
+            assert!(menu.try_find_by_label("Copy Value · messagepack").is_none());
+        })
+        .expect("popup menu renders");
+    }
+
+    #[gpui::test]
+    fn set_fetcher_and_set_columns_update_cached_uniform_format(cx: &mut TestAppContext) {
+        let (handle, table_state) = open_table_window(
+            cx,
+            true,
+            vec![
+                (KvElement::from_text("f1"), msgpack_element(serde_json::json!({"a": 1}))),
+                (KvElement::from_text("f2"), msgpack_element(serde_json::json!({"b": 2}))),
+            ],
+        );
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window
+                    .within(("col-header", 3usize))
+                    .find(HEADER_FORMAT_CHIP_ID)
+                    .value(),
+                Some("messagepack")
+            );
+        })
+        .expect("initial render");
+
+        // Switch fetcher to homogeneous JSON and toggle off the select column via set_columns.
+        table_state.update(cx, |state, cx| {
+            let delegate = state.delegate_mut();
+            delegate.set_fetcher(Arc::new(StubFetcher::new_rows(vec![
+                (KvElement::from_text("f1"), KvElement::from_text(r#"{"a":1}"#)),
+                (KvElement::from_text("f2"), KvElement::from_text(r#"{"b":2}"#)),
+            ])));
+            delegate.set_columns(hash_columns(false));
+            state.refresh(cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window
+                    .within(("col-header", 2usize))
+                    .find(HEADER_FORMAT_CHIP_ID)
+                    .value(),
+                Some("json")
+            );
+            assert!(window.find_all(CELL_FORMAT_CHIP_ID).is_empty());
+        })
+        .expect("updated render");
+    }
+
+    struct ThreeColHiddenFetcher {
+        rows: Vec<(KvElement, KvElement, KvElement)>,
+    }
+
+    impl ZedisKvFetcher for ThreeColHiddenFetcher {
+        fn key_type(&self) -> KeyType {
+            KeyType::Hash
+        }
+        fn get(&self, row_ix: usize, col_ix: usize) -> Option<SharedString> {
+            self.element(row_ix, col_ix).map(|el| el.text().clone())
+        }
+        fn element(&self, row_ix: usize, col_ix: usize) -> Option<KvElement> {
+            let (c1, c2, c3) = self.rows.get(row_ix)?;
+            match col_ix {
+                1 => Some(c1.clone()),
+                2 => Some(c2.clone()),
+                3 => Some(c3.clone()),
+                _ => None,
+            }
+        }
+        fn is_table_column_visible(&self, fetcher_col_ix: usize) -> bool {
+            fetcher_col_ix != 2
+        }
+        fn count(&self) -> usize {
+            self.rows.len()
+        }
+        fn rows_count(&self) -> usize {
+            self.rows.len()
+        }
+        fn is_done(&self) -> bool {
+            true
+        }
+        fn load_more(&self, _window: &mut Window, _cx: &mut App) {}
+        fn remove(&self, _index: usize, _cx: &mut App) {}
+        fn filter(&self, _keyword: SharedString, _cx: &mut App) {}
+        fn handle_add_value(&self, _values: Vec<SharedString>, _window: &mut Window, _cx: &mut App) {}
+        fn new(_server_state: Entity<ZedisServerState>, _value: RedisValue) -> Self {
+            Self { rows: Vec::new() }
+        }
+    }
+
+    struct ThreeColTableHost {
+        table_state: Entity<TableState<ZedisKvDelegate<ThreeColHiddenFetcher>>>,
+    }
+
+    impl Render for ThreeColTableHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(DataTable::new(&self.table_state).small())
+        }
+    }
+
+    #[gpui::test]
+    fn non_trailing_hidden_column_preserves_fetcher_col_mapping(cx: &mut TestAppContext) {
+        use gpui::Role;
+
+        init_ui(cx);
+        let rows = vec![
+            (
+                KvElement::from_text("f1"),
+                KvElement::from_text("hidden-1"),
+                msgpack_element(serde_json::json!({"x": 1})),
+            ),
+            (
+                KvElement::from_text("f2"),
+                KvElement::from_text("hidden-2"),
+                msgpack_element(serde_json::json!({"y": 2})),
+            ),
+        ];
+        let mut table_state_slot = None;
+        let handle: AnyWindowHandle = cx
+            .open_window(size(px(900.), px(500.)), |window, cx| {
+                let columns = with_leading_columns(
+                    vec![
+                        KvTableColumn::new("Field", Some(160.)),
+                        KvTableColumn::new("Payload", Some(320.)),
+                    ],
+                    false,
+                );
+                let delegate = ZedisKvDelegate::new_with_fetcher_cols(
+                    columns,
+                    vec![0, 1, 3],
+                    Arc::new(ThreeColHiddenFetcher { rows }),
+                    window,
+                    cx,
+                );
+                let table_state = cx.new(|cx| TableState::new(delegate, window, cx));
+                table_state_slot = Some(table_state.clone());
+                let host = cx.new(|_| ThreeColTableHost { table_state });
+                Root::new(host, window, cx)
+            })
+            .into();
+        let table_state = table_state_slot.expect("table state should initialize");
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window
+                    .within(("col-header", 2usize))
+                    .find(HEADER_FORMAT_CHIP_ID)
+                    .value(),
+                Some("messagepack")
+            );
+            let row0_texts: Vec<String> = window
+                .within(("row", 0usize))
+                .find_all_by_role(Role::Label)
+                .into_iter()
+                .filter_map(|snap| snap.value().map(str::to_string))
+                .collect();
+            assert!(row0_texts.iter().any(|t| t.contains("{ \"x\": 1 }")), "{row0_texts:?}");
+            assert!(!row0_texts.iter().any(|t| t.contains("hidden-1")), "{row0_texts:?}");
+            window.right_click(("row", 0usize), cx);
+        })
+        .expect("window renders and opens menu");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let menu = window.within("popup-menu");
+            assert!(menu.find_by_label("Copy Field").visible());
+            assert!(menu.find_by_label("Copy Payload").visible());
+        })
+        .expect("popup menu renders");
+
+        table_state.read_with(cx, |state, _| {
+            let delegate = state.delegate();
+            assert_eq!(delegate.visible_fetcher_cols(), vec![1, 3]);
+            assert_eq!(delegate.uniform_format(2), Some(DataFormat::MessagePack));
+        });
     }
 }

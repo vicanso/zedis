@@ -49,6 +49,13 @@ pub const EDITOR_KEY_BAR_HEIGHT: Pixels = px(40.0);
 
 const BASE_REM_PX: f32 = 14.0;
 
+/// Scales [`KEY_TREE_MIN_WIDTH`] proportionally when UI font size grows beyond 14 px.
+pub fn key_tree_default_width(rem_size: Pixels) -> Pixels {
+    (rem_size * (330.0 / BASE_REM_PX))
+        .clamp(KEY_TREE_MIN_WIDTH, KEY_TREE_MAX_WIDTH)
+        .round()
+}
+
 /// Scales [`EDITOR_KEY_BAR_HEIGHT`] proportionally when UI font size grows beyond 14 px.
 pub fn editor_key_bar_height(rem_size: Pixels) -> Pixels {
     (rem_size * (40.0 / BASE_REM_PX)).max(EDITOR_KEY_BAR_HEIGHT).round()
@@ -163,5 +170,12 @@ mod tests {
         assert_eq!(sidebar_collapse_threshold(px(14.0)), px(106.0));
         // At 18px rem: min = round(18 * 160 / 14) = 206, collapsed = round(18 * 52 / 14) = 67 -> 137
         assert_eq!(sidebar_collapse_threshold(px(18.0)), px(137.0));
+    }
+
+    #[test]
+    fn key_tree_default_width_scales_with_rem() {
+        assert_eq!(key_tree_default_width(px(14.0)), px(330.0));
+        assert_eq!(key_tree_default_width(px(18.0)), px(424.0));
+        assert_eq!(key_tree_default_width(px(20.0)), px(471.0));
     }
 }

@@ -149,7 +149,7 @@ impl Render for LcsDialog {
                             .text_xs()
                             .text_color(muted),
                     )
-                    .child(Input::new(&self.other_key).small()),
+                    .child(Input::new(&self.other_key)),
             )
             .when(self.loading, |this| {
                 this.child(
@@ -247,4 +247,35 @@ pub(crate) fn open_lcs_dialog(server_state: Entity<ZedisServerState>, window: &m
         })
         .open(window, cx);
     input.update(cx, |field, cx| field.focus(window, cx));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, TestAppContext, size};
+    use gpui_kit::component::{Root, Theme};
+    use gpui_kit::test::TestWindowExt;
+
+    #[gpui::test]
+    fn lcs_dialog_input_renders_at_medium_height(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let mut dialog = None;
+        let handle = cx.open_window(size(px(480.), px(360.)), |window, cx| {
+            let server_state = cx.new(|_| ZedisServerState::default());
+            let view = cx.new(|cx| LcsDialog::new(server_state, ServerDb::new("srv", 0), "k1".into(), window, cx));
+            dialog = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let dialog = dialog.expect("dialog built");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let input_id = ("input", dialog.read(cx).other_key.entity_id());
+            assert_eq!(window.find(input_id).bounds().size.height, px(28.));
+        })
+        .expect("window renders");
+    }
 }

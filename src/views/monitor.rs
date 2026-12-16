@@ -36,7 +36,7 @@ use gpui::{App, Entity, Render, SharedString, Subscription, Task, Window, div, p
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, Selectable, Sizable, WindowExt,
+    ActiveTheme, Disableable, Icon, Selectable, WindowExt,
     button::{Button, ButtonGroup},
     checkbox::Checkbox,
     dialog::DialogButtonProps,
@@ -1031,7 +1031,6 @@ impl Render for ZedisMonitor {
                             .child(
                                 Button::new("monitor-back")
                                     .ghost()
-                                    .small()
                                     .icon(IconName::ArrowLeft)
                                     .tooltip(back_to_editor_tooltip(cx))
                                     .on_click(|_, _w, cx| {
@@ -1061,7 +1060,6 @@ impl Render for ZedisMonitor {
                                 this.child(
                                     ButtonGroup::new("monitor-view-switch")
                                         .compact()
-                                        .small()
                                         .outline()
                                         .child(
                                             Button::new("monitor-view-summary")
@@ -1122,7 +1120,6 @@ impl Render for ZedisMonitor {
                                     this.child(
                                         Button::new("monitor-goto-hotkeys")
                                             .ghost()
-                                            .xsmall()
                                             .icon(Icon::new(IconName::Flame))
                                             .label(i18n_hotkeys(cx, "title"))
                                             .on_click(|_, _w, cx| {
@@ -1138,7 +1135,6 @@ impl Render for ZedisMonitor {
                                     this.child(
                                         Button::new("monitor-goto-slowlog")
                                             .ghost()
-                                            .xsmall()
                                             .icon(Icon::new(IconName::Snail))
                                             .label(i18n_slowlog_editor(cx, "panel_title"))
                                             .on_click(|_, _w, cx| {
@@ -1160,14 +1156,12 @@ impl Render for ZedisMonitor {
                             .child(
                                 Input::new(&self.keyword_state)
                                     .w(px(KEYWORD_INPUT_WIDTH))
-                                    .cleanable(true)
-                                    .small(),
+                                    .cleanable(true),
                             )
                             // The other filter: an unticked box is how the
                             // feed says it is filtered.
                             .child(
                                 Checkbox::new("monitor-show-own")
-                                    .small()
                                     .label(i18n_monitor(cx, "show_own"))
                                     .tooltip(i18n_monitor(cx, "show_own_tooltip"))
                                     .checked(self.show_own)
@@ -1179,7 +1173,6 @@ impl Render for ZedisMonitor {
                                 this.child(
                                     Button::new("start-monitor")
                                         .outline()
-                                        .small()
                                         .icon(Icon::new(IconName::Zap))
                                         .label(i18n_monitor(cx, "start"))
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1189,7 +1182,6 @@ impl Render for ZedisMonitor {
                                 .child(
                                     Button::new("sample-monitor")
                                         .outline()
-                                        .small()
                                         .icon(Icon::new(IconName::Clock3))
                                         .label(i18n_monitor(cx, "sample"))
                                         .tooltip(i18n_monitor(cx, "sample_tooltip"))
@@ -1220,7 +1212,6 @@ impl Render for ZedisMonitor {
                                 this.child(
                                     Button::new("pause-monitor")
                                         .outline()
-                                        .small()
                                         .label(if paused {
                                             i18n_monitor(cx, "resume")
                                         } else {
@@ -1236,7 +1227,6 @@ impl Render for ZedisMonitor {
                                 this.child(
                                     Button::new("stop-monitor")
                                         .outline()
-                                        .small()
                                         .icon(Icon::new(IconName::X))
                                         .label(i18n_monitor(cx, "stop"))
                                         .on_click(cx.listener(|this, _, _window, cx| {
@@ -1248,7 +1238,6 @@ impl Render for ZedisMonitor {
                                 this.child(
                                     Button::new("monitor-export")
                                         .outline()
-                                        .small()
                                         .icon(Icon::new(IconName::Download))
                                         .label(i18n_common(cx, "export"))
                                         .dropdown_menu(move |menu, _window, cx| {
@@ -1283,7 +1272,6 @@ impl Render for ZedisMonitor {
                             .child(
                                 Button::new("monitor-replay-btn")
                                     .outline()
-                                    .small()
                                     .icon(Icon::new(IconName::Zap))
                                     .label(i18n_monitor(cx, "replay_button"))
                                     .tooltip(i18n_monitor(cx, "replay_tooltip"))
@@ -1295,7 +1283,6 @@ impl Render for ZedisMonitor {
                             .child(
                                 Button::new("clear-monitor")
                                     .outline()
-                                    .small()
                                     .icon(Icon::new(IconName::Eraser))
                                     .label(i18n_monitor(cx, "clear"))
                                     .disabled(total == 0)
@@ -1353,10 +1340,13 @@ mod tests {
     use super::summary::{SampleResult, build_summary_csv, build_summary_json, format_csv_export};
     use super::{MonitorTally, RAW_LINE_CELL, ZedisMonitor, parse_monitor_line};
     use crate::connection::{RedisServer, get_servers, partition_replay_entries, set_servers_cache};
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
     use crate::states::ZedisServerState;
     use crate::test_support::init_ui;
     use gpui::{AppContext, TestAppContext, px, size};
-    use gpui_kit::component::Root;
+    use gpui_kit::component::{Root, Theme};
+    use gpui_kit::test::TestWindowExt;
+
     use std::time::Duration;
 
     struct ServerCacheGuard(Vec<RedisServer>);
@@ -1440,6 +1430,7 @@ mod tests {
     #[gpui::test]
     fn captured_replay_lines_and_dialog_filter_prod_targets(cx: &mut TestAppContext) {
         init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
         let _guard = ServerCacheGuard(get_servers().unwrap_or_default());
         set_servers_cache(vec![
             RedisServer {
@@ -1478,14 +1469,29 @@ mod tests {
 
         let server_state = cx.new(|_| ZedisServerState::default());
         let mut view = None;
-        cx.open_window(size(px(900.), px(720.)), |window, cx| {
+        let handle = cx.open_window(size(px(900.), px(720.)), |window, cx| {
             let panel = cx.new(|cx| ZedisMonitor::new(server_state.clone(), window, cx));
             view = Some(panel.clone());
             Root::new(panel, window, cx)
         });
         cx.run_until_parked();
-
         let panel = view.expect("monitor view opened");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let kw_id = ("input", panel.read(cx).keyword_state.entity_id());
+            assert_eq!(window.find(kw_id).bounds().size.height, px(28.));
+            for id in [
+                "monitor-back",
+                "start-monitor",
+                "sample-monitor",
+                "monitor-replay-btn",
+                "clear-monitor",
+            ] {
+                assert_eq!(window.find(id).bounds().size.height, px(28.), "{id}");
+            }
+        })
+        .expect("monitor window open");
+
         let older = r#"1700000001.000 [0 10.0.0.1:5000] "get" "user key""#;
         let newer = r#"1700000002.500 [0 10.0.0.1:5000] "set" "write:k" "v""#;
         let older_entry = parse_monitor_line(older, "n1").expect("older");

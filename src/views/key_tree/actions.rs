@@ -130,6 +130,7 @@ impl Render for ZedisKeyTree {
         }
         v_flex()
             .id("key-tree-container")
+            .key_context("KeyTree")
             .test_support()
             .track_focus(&self.focus_handle)
             .h_full()
@@ -140,6 +141,7 @@ impl Render for ZedisKeyTree {
             .on_action(cx.listener(on_query_mode))
             .on_action(cx.listener(on_type_filter))
             .on_action(cx.listener(on_tree_action))
+            .on_action(cx.listener(on_tree_nav_action))
             .on_action(cx.listener(on_editor_action))
     }
 }
@@ -388,6 +390,194 @@ fn on_tree_action(this: &mut ZedisKeyTree, e: &KeyTreeAction, window: &mut Windo
     }
 }
 
+/// Deletes the active multi-select picks, selected folder, or open leaf key when writable.
+fn delete_selected_tree_target(this: &mut ZedisKeyTree, window: &mut Window, cx: &mut Context<ZedisKeyTree>) {
+    let (multi, selected_folder, selected_leaf) = {
+        let state = this.key_tree_list_state.read(cx);
+        let delegate = state.delegate();
+        let selected_leaf = state
+            .selected_index()
+            .and_then(|ix| delegate.items.get(ix.row))
+            .filter(|item| !item.is_folder && item.load_more_prefix.is_none())
+            .map(|item| item.id.clone());
+        (
+            !delegate.selected_items.is_empty(),
+            delegate.selected_folder.clone(),
+            selected_leaf,
+        )
+    };
+    let (can_delete_keys, can_delete_folder, can_delete_key, open_key) = {
+        let server = this.server_state.read(cx);
+        (
+            server.can(Capability::DeleteKeys),
+            server.can(Capability::DeleteFolder),
+            server.can(Capability::DeleteKey),
+            server.key(),
+        )
+    };
+    if multi {
+        if can_delete_keys {
+            delete_picks(this, window, cx);
+        }
+    } else if let Some(folder) = selected_folder {
+        if can_delete_folder {
+            folder_delete::open_folder_delete_dialog(this, folder, window, cx);
+        }
+    } else if let Some(key) = open_key.or(selected_leaf)
+        && can_delete_key
+    {
+        delete_key(this, &key, window, cx);
+    }
+}
+
+/// Scoped `KeyTree` navigation, pick, delete, and escape handlers.
+fn on_tree_nav_action(
+    this: &mut ZedisKeyTree,
+    event: &KeyTreeNavAction,
+    window: &mut Window,
+    cx: &mut Context<ZedisKeyTree>,
+) {
+    if window.has_active_dialog(cx) {
+        cx.propagate();
+        return;
+    }
+    let list_focus = this.key_tree_list_state.focus_handle(cx);
+    let tree_focused = list_focus.is_focused(window) || this.focus_handle.is_focused(window);
+    match event {
+        KeyTreeNavAction::Up | KeyTreeNavAction::Down => {
+            if !tree_focused {
+                cx.propagate();
+                return;
+            }
+            let next_ix = this.key_tree_list_state.update(cx, |state, cx| {
+                let items = &state.delegate().items;
+                if items.is_empty() {
+                    return None;
+                }
+                let current = state.selected_index().map(|ix| ix.row).or_else(|| {
+                    let server_state = this.server_state.read(cx);
+                    if let Some(folder) = &state.delegate().selected_folder {
+                        items.iter().position(|item| item.is_folder && &item.id == folder)
+                    } else if let Some(key) = server_state.key() {
+                        items.iter().position(|item| !item.is_folder && item.id == key)
+                    } else {
+                        None
+                    }
+                });
+                let next_row = match (event, current) {
+                    (KeyTreeNavAction::Down, None) => 0,
+                    (KeyTreeNavAction::Up, None) => items.len() - 1,
+                    (KeyTreeNavAction::Down, Some(row)) => (row + 1) % items.len(),
+                    (KeyTreeNavAction::Up, Some(row)) => {
+                        if row == 0 {
+                            items.len() - 1
+                        } else {
+                            row - 1
+                        }
+                    }
+                    _ => return None,
+                };
+                let ix = IndexPath::new(next_row);
+                state.focus_handle(cx).focus(window, cx);
+                state.set_selected_index(Some(ix), window, cx);
+                state.scroll_to_item(ix, ScrollStrategy::Top, window, cx);
+                cx.notify();
+                Some(ix)
+            });
+            if let Some(ix) = next_ix {
+                this.select_item_by_index(&ix, false, cx);
+                cx.notify();
+            }
+            cx.stop_propagation();
+        }
+        KeyTreeNavAction::Confirm => {
+            if !tree_focused {
+                cx.propagate();
+                return;
+            }
+            let target = this.key_tree_list_state.read_with(cx, |state, cx| {
+                if let Some(ix) = state.selected_index() {
+                    return Some(ix);
+                }
+                let items = &state.delegate().items;
+                if let Some(folder) = &state.delegate().selected_folder {
+                    items
+                        .iter()
+                        .position(|item| item.is_folder && &item.id == folder)
+                        .map(IndexPath::new)
+                } else if let Some(key) = this.server_state.read(cx).key() {
+                    items
+                        .iter()
+                        .position(|item| !item.is_folder && item.id == key)
+                        .map(IndexPath::new)
+                } else {
+                    None
+                }
+            });
+            if let Some(ix) = target {
+                this.select_item_by_index(&ix, true, cx);
+                cx.stop_propagation();
+            } else {
+                cx.propagate();
+            }
+        }
+        KeyTreeNavAction::TogglePick => {
+            if !tree_focused {
+                cx.propagate();
+                return;
+            }
+            let toggled = this.key_tree_list_state.update(cx, |state, cx| {
+                let Some(ix) = state.selected_index() else {
+                    return false;
+                };
+                let delegate = state.delegate_mut();
+                let Some(item) = delegate.items.get(ix.row) else {
+                    return false;
+                };
+                if item.is_folder || item.load_more_prefix.is_some() {
+                    return false;
+                }
+                let id = item.id.clone();
+                let picked = !delegate.selected_items.contains(&id);
+                delegate.set_pick(id, picked, ix.row);
+                cx.notify();
+                true
+            });
+            if toggled {
+                cx.notify();
+                cx.stop_propagation();
+            } else {
+                cx.propagate();
+            }
+        }
+        KeyTreeNavAction::Delete => {
+            if !tree_focused {
+                cx.propagate();
+                return;
+            }
+            delete_selected_tree_target(this, window, cx);
+            cx.stop_propagation();
+        }
+        KeyTreeNavAction::Escape => {
+            let had_multi = this.key_tree_list_state.read(cx).delegate().is_multi_selecting();
+            if had_multi {
+                this.exit_or_clear_multi_select(cx);
+            }
+            if had_multi
+                || this.keyword_state.focus_handle(cx).is_focused(window)
+                || this.focus_handle.is_focused(window)
+            {
+                list_focus.focus(window, cx);
+                cx.stop_propagation();
+            } else if list_focus.is_focused(window) {
+                cx.stop_propagation();
+            } else {
+                cx.propagate();
+            }
+        }
+    }
+}
+
 /// The editor's ⌘F and ⌘⌫, where the tree has the focus; the rest go on.
 fn on_editor_action(
     this: &mut ZedisKeyTree,
@@ -403,19 +593,7 @@ fn on_editor_action(
             // `cmd-backspace` (or custom `delete_key`) while the tree is
             // focused deletes the current selection: multi-select picks first,
             // then a selected folder, else the open key in the editor.
-            let (multi, selected_folder) = {
-                let delegate = this.key_tree_list_state.read(cx).delegate();
-                (!delegate.selected_items.is_empty(), delegate.selected_folder.clone())
-            };
-            if multi {
-                window.dispatch_action(Box::new(KeyTreeAction::DeleteMultipleKeys), cx);
-            } else if let Some(folder) = selected_folder {
-                if this.server_state.read(cx).can(Capability::DeleteFolder) {
-                    window.dispatch_action(Box::new(KeyTreeAction::DeleteFolder(folder)), cx);
-                }
-            } else if let Some(key) = this.server_state.read(cx).key() {
-                window.dispatch_action(Box::new(KeyTreeAction::DeleteKey(key)), cx);
-            }
+            delete_selected_tree_target(this, window, cx);
         }
         EditorAction::DeleteWithoutConfirm => {
             let (server_id, open_key, can_delete_key, can_delete_keys, can_delete_folder) = {
@@ -604,8 +782,9 @@ fn on_tree_key_down(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::helpers::new_hot_keys;
     use crate::test_support::init_ui;
-    use gpui::{AnyWindowHandle, Role, TestAppContext, size};
+    use gpui::{AnyWindowHandle, Keystroke, Role, TestAppContext, point, size};
     use gpui_kit::component::Root;
     use gpui_kit::test::{TestQueryExt, TestWindowExt};
 
@@ -1425,5 +1604,221 @@ mod tests {
             assert!(!delegate.is_multi_selecting());
             assert!(delegate.selected_items.is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn row_density_change_updates_key_tree_layout_and_scroll(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, _tree, server_state) = open_tree(cx, Some("scratch"));
+        let names: Vec<String> = (0..40).map(|idx| format!("row:{idx:02}")).collect();
+        let keys: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "string")).collect();
+        server_state.update(cx, |state, cx| {
+            state.seed_keys_for_test(&keys, cx);
+        });
+        cx.run_until_parked();
+
+        let item_pitch = |cx: &mut TestAppContext| -> f32 {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let row0 = window.find(IndexPath::new(0)).bounds();
+                let row1 = window.find(IndexPath::new(1)).bounds();
+                row1.top().as_f32() - row0.top().as_f32()
+            })
+            .expect("window is open")
+        };
+
+        let comfortable_h = item_pitch(cx);
+        cx.update(|cx| {
+            let store = cx.global::<ZedisGlobalStore>().clone();
+            store.update(cx, |state, cx| state.apply_row_density(RowDensity::Compact, cx));
+        });
+        cx.run_until_parked();
+        let compact_h = item_pitch(cx);
+        assert!(
+            compact_h < comfortable_h,
+            "compact row pitch ({compact_h}) should shrink below comfortable ({comfortable_h})"
+        );
+
+        // Toggle back to Comfortable via GlobalEvent::RowDensityChanged and confirm it restores.
+        cx.update(|cx| {
+            let store = cx.global::<ZedisGlobalStore>().clone();
+            store.update(cx, |state, cx| state.apply_row_density(RowDensity::Comfortable, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(item_pitch(cx), comfortable_h);
+    }
+
+    #[gpui::test]
+    fn key_tree_key_context_bindings_and_filter_input_isolation(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| cx.bind_keys(new_hot_keys(cx)));
+        let (handle, tree, server_state) = open_tree(cx, Some("scratch"));
+        let mut seed_names = vec!["folder:a".to_string(), "folder:b".to_string(), "leaf".to_string()];
+        seed_names.extend((0..40).map(|idx| format!("z_{idx:02}")));
+        let seed_rows: Vec<(&str, &str)> = seed_names.iter().map(|name| (name.as_str(), "string")).collect();
+        server_state.update(cx, |state, cx| {
+            state.seed_keys_for_test(&seed_rows, cx);
+        });
+        cx.run_until_parked();
+
+        // Filter Input focused: typing Space and Backspace goes strictly to the filter Input,
+        // without triggering KeyTree pick/delete actions.
+        cx.update_window(handle, |_, window, cx| {
+            let kw_focus = tree.read(cx).keyword_state.focus_handle(cx);
+            kw_focus.focus(window, cx);
+            window.render_frame(cx);
+            window.input("a", cx);
+            window.press("space", cx);
+            window.input("b", cx);
+            window.press("backspace", cx);
+        })
+        .expect("filter input receives typing keys");
+        cx.run_until_parked();
+        tree.read_with(cx, |tree, cx| {
+            assert_eq!(tree.keyword_state.read(cx).value(), "a ");
+            assert!(tree.key_tree_list_state.read(cx).delegate().selected_items.is_empty());
+        });
+
+        // Clear filter text and restore tree items locally.
+        cx.update_window(handle, |_, window, cx| {
+            tree.update(cx, |tree, cx| {
+                tree.keyword_state
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                tree.state.keyword = SharedString::default();
+                tree.update_key_tree(false, cx);
+            });
+            window.render_frame(cx);
+        })
+        .expect("filter cleared");
+        cx.run_until_parked();
+
+        fn key(spec: &'static str) -> Keystroke {
+            Keystroke::parse(spec).expect("valid keystroke")
+        }
+
+        // Focus tree container: Down -> navigates row, Enter -> expands & collapses folder,
+        // Down -> leaf, Space -> toggles multi-select pick (even before toolbar toggle),
+        // Escape -> clears picks & preserves non-zero scroll offset + list focus,
+        // Delete & cmd-backspace -> open delete confirm when writable, no-op when readonly.
+        cx.update_window(handle, |_, window, cx| {
+            let tree_focus = tree.read(cx).focus_handle.clone();
+            tree_focus.focus(window, cx);
+            window.render_frame(cx);
+            window.dispatch_keystroke(key("down"), cx);
+        })
+        .expect("down selects first row");
+        cx.run_until_parked();
+        tree.read_with(cx, |tree, cx| {
+            assert_eq!(
+                tree.key_tree_list_state.read(cx).selected_index(),
+                Some(IndexPath::new(0))
+            );
+        });
+
+        // Enter toggles folder expand/collapse cleanly.
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_keystroke(key("enter"), cx);
+        })
+        .expect("enter expands folder");
+        cx.run_until_parked();
+        assert!(tree_state(cx, &tree, |s| s.expanded_items.contains("folder")));
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_keystroke(key("enter"), cx);
+        })
+        .expect("enter collapses folder");
+        cx.run_until_parked();
+        assert!(!tree_state(cx, &tree, |s| s.expanded_items.contains("folder")));
+
+        // Up/Down moves onto leaf `"leaf"` (index 1 when folder collapsed) and Enter opens it.
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_keystroke(key("down"), cx);
+            window.render_frame(cx);
+            window.dispatch_keystroke(key("enter"), cx);
+            window.render_frame(cx);
+            window.dispatch_keystroke(key("up"), cx);
+            window.render_frame(cx);
+            window.dispatch_keystroke(key("down"), cx);
+            window.render_frame(cx);
+            window.dispatch_keystroke(key("space"), cx);
+        })
+        .expect("navigate and space picks leaf key");
+        cx.run_until_parked();
+        assert_eq!(server_state.read_with(cx, |s, _| s.key()), Some("leaf".into()));
+        tree.read_with(cx, |tree, cx| {
+            assert!(
+                tree.key_tree_list_state
+                    .read(cx)
+                    .delegate()
+                    .selected_items
+                    .contains("leaf")
+            );
+        });
+
+        // Escape clears multi-select and leaves list focused without jumping scroll offset.
+        let preserved_offset = point(px(0.), px(-24.));
+        cx.update_window(handle, |_, window, cx| {
+            tree.read(cx)
+                .key_tree_list_state
+                .read(cx)
+                .scroll_handle()
+                .base_handle()
+                .set_offset(preserved_offset);
+            window.render_frame(cx);
+            window.dispatch_keystroke(key("escape"), cx);
+        })
+        .expect("escape clears picks");
+        cx.run_until_parked();
+        tree.read_with(cx, |tree, cx| {
+            let list = tree.key_tree_list_state.read(cx);
+            assert!(list.delegate().selected_items.is_empty());
+            assert_eq!(list.scroll_handle().base_handle().offset(), preserved_offset);
+        });
+
+        // Delete & cmd-backspace open confirm on writable tree, and Escape from empty filter restores list focus.
+        let secondary_delete = if cfg!(target_os = "macos") {
+            "cmd-backspace"
+        } else {
+            "ctrl-backspace"
+        };
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_keystroke(key("delete"), cx);
+            window.render_frame(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "delete key should open confirm on writable tree"
+            );
+            window.close_all_dialogs(cx);
+
+            window.dispatch_keystroke(key(secondary_delete), cx);
+            window.render_frame(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "cmd-backspace should open confirm on writable tree"
+            );
+            window.close_all_dialogs(cx);
+
+            let keyword_focus = tree.read(cx).keyword_state.focus_handle(cx);
+            keyword_focus.focus(window, cx);
+            window.render_frame(cx);
+            window.dispatch_keystroke(key("escape"), cx);
+            assert!(
+                tree.read(cx).key_tree_list_state.focus_handle(cx).is_focused(window),
+                "escape from empty filter should restore focus to the tree list"
+            );
+        })
+        .expect("delete and focus restoration");
+
+        // Readonly server ignores delete key.
+        server_state.update(cx, |state, cx| state.toggle_readonly(cx));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            let list_focus = tree.read(cx).key_tree_list_state.focus_handle(cx);
+            list_focus.focus(window, cx);
+            window.render_frame(cx);
+            window.dispatch_keystroke(key("delete"), cx);
+            window.render_frame(cx);
+            assert!(!window.has_active_dialog(cx), "readonly tree must not delete");
+        })
+        .expect("readonly delete guard");
     }
 }

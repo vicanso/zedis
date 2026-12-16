@@ -24,7 +24,7 @@ use crate::connection::SentinelMaster;
 use crate::states::i18n_topology;
 use gpui::{Entity, SharedString, Window, prelude::*, px};
 use gpui_kit::component::{
-    ActiveTheme, Sizable, h_flex,
+    ActiveTheme, h_flex,
     input::{Input, InputState},
     label::Label,
     v_flex,
@@ -249,7 +249,7 @@ impl Render for ZedisSentinelSetDialog {
 /// A labelled input: the label above the box, in the muted tone.
 fn field(label: SharedString, state: &Entity<InputState>, width: Option<f32>, muted: gpui::Hsla) -> impl IntoElement {
     let id = SharedString::from(format!("sentinel-field-{label}"));
-    let input = Input::new(state).small();
+    let input = Input::new(state);
     v_flex()
         .id(id)
         .gap_1()
@@ -258,4 +258,71 @@ fn field(label: SharedString, state: &Entity<InputState>, width: Option<f32>, mu
             Some(w) => input.w(px(w)).into_any_element(),
             None => input.w_full().into_any_element(),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, TestAppContext, size};
+    use gpui_kit::component::{Root, Theme};
+    use gpui_kit::test::TestWindowExt;
+
+    #[gpui::test]
+    fn sentinel_dialog_inputs_render_at_medium_height(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let mut monitor_view = None;
+        let mut set_view = None;
+        let monitor_win = cx.open_window(size(px(480.), px(400.)), |window, cx| {
+            let view = cx.new(|cx| ZedisSentinelMonitorDialog::new(window, cx));
+            monitor_view = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let set_win = cx.open_window(size(px(540.), px(440.)), |window, cx| {
+            let view = cx.new(|cx| ZedisSentinelSetDialog::new(SentinelMaster::default(), window, cx));
+            set_view = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+
+        let monitor_view = monitor_view.expect("monitor view built");
+        let set_view = set_view.expect("set view built");
+
+        cx.update_window(monitor_win.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let ids = {
+                let state = monitor_view.read(cx);
+                [
+                    ("input", state.name.entity_id()),
+                    ("input", state.host.entity_id()),
+                    ("input", state.port.entity_id()),
+                    ("input", state.quorum.entity_id()),
+                ]
+            };
+            for id in ids {
+                assert_eq!(window.find(id).bounds().size.height, px(28.));
+            }
+        })
+        .expect("monitor window renders");
+
+        cx.update_window(set_win.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let ids = {
+                let state = set_view.read(cx);
+                [
+                    ("input", state.quorum.entity_id()),
+                    ("input", state.parallel_syncs.entity_id()),
+                    ("input", state.down_after.entity_id()),
+                    ("input", state.failover_timeout.entity_id()),
+                    ("input", state.auth_pass.entity_id()),
+                ]
+            };
+            for id in ids {
+                assert_eq!(window.find(id).bounds().size.height, px(28.));
+            }
+        })
+        .expect("set window renders");
+    }
 }

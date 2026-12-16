@@ -572,7 +572,7 @@ impl ZedisMultiSearch {
         let muted = cx.theme().muted_foreground;
         let muted_bg = cx.theme().muted.opacity(0.35);
         let scope_button = |id: &'static str, label: SharedString, kind: ScopeKind, current: ScopeKind| {
-            Button::new(id).small().outline().selected(kind == current).label(label)
+            Button::new(id).outline().selected(kind == current).label(label)
         };
         // Segmented control on a subtle rail so the three modes read as one
         // control, not three loose buttons floating under the search field.
@@ -941,7 +941,7 @@ impl Render for ZedisMultiSearch {
                     .w_full()
                     .items_center()
                     .gap_2()
-                    .pt_3()
+                    .pt_2()
                     .border_t_1()
                     .border_color(border)
                     .child(
@@ -949,12 +949,11 @@ impl Render for ZedisMultiSearch {
                             .text_xs()
                             .text_color(muted),
                     )
-                    .child(div().w(px(72.)).child(Input::new(&self.scan_count_input).small()))
+                    .child(div().w(px(72.)).child(Input::new(&self.scan_count_input)))
                     .child(div().flex_1())
                     .when(saves_files() && !self.rows.is_empty(), |this| {
                         this.child(
                             Button::new("multi-search-export-csv")
-                                .small()
                                 .ghost()
                                 .icon(IconName::Download)
                                 .label(i18n_common(cx, "export_csv"))
@@ -964,7 +963,6 @@ impl Render for ZedisMultiSearch {
                     .when(show_scan_button, |this| {
                         this.child(
                             Button::new("multi-search-run-scan")
-                                .small()
                                 .outline()
                                 // Icon required: Button's loading spinner
                                 // replaces the icon slot, not the label.
@@ -1052,9 +1050,10 @@ impl Render for ZedisMultiSearch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
     use crate::test_support::init_ui;
     use gpui::{AppContext, TestAppContext, size};
-    use gpui_kit::component::Root;
+    use gpui_kit::component::{Root, Theme};
     use gpui_kit::test::TestWindowExt;
 
     #[gpui::test]
@@ -1132,5 +1131,64 @@ mod tests {
             assert!(!palette.read(cx).open);
         })
         .expect("open");
+    }
+
+    #[gpui::test]
+    fn multi_search_controls_share_medium_height_and_centerline(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let mut palette_view = None;
+        let handle = cx.open_window(size(px(900.), px(700.)), |window, cx| {
+            let page_focus = cx.focus_handle();
+            let view = cx.new(|cx| {
+                let mut palette = ZedisMultiSearch::new(page_focus, window, cx);
+                palette.toggle(cx);
+                palette.has_exact = true;
+                palette.scan_ran = false;
+                palette.rows = vec![HitRow {
+                    server_id: "s1".into(),
+                    server_name: "local".into(),
+                    db: 0,
+                    key: "user:1".into(),
+                    key_type: "string".into(),
+                    exact: true,
+                }];
+                palette
+            });
+            palette_view = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let palette = palette_view.expect("palette built");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let (query_id, scan_id) = {
+                let state = palette.read(cx);
+                (
+                    ("input", state.query.entity_id()),
+                    ("input", state.scan_count_input.entity_id()),
+                )
+            };
+            assert_eq!(window.find(query_id).bounds().size.height, px(28.));
+            let scan_bounds = window.find(scan_id).bounds();
+            assert_eq!(scan_bounds.size.height, px(28.));
+            for id in [
+                "multi-search-scope-open-tabs",
+                "multi-search-scope-group",
+                "multi-search-scope-servers",
+            ] {
+                assert_eq!(window.find(id).bounds().size.height, px(28.), "{id}");
+            }
+            let run_scan = window.find("multi-search-run-scan").bounds();
+            assert_eq!(run_scan.size.height, px(28.));
+            assert!((scan_bounds.center().y - run_scan.center().y).abs() < px(1.0));
+            if let Some(export_btn) = window.try_find("multi-search-export-csv") {
+                let export_bounds = export_btn.bounds();
+                assert_eq!(export_bounds.size.height, px(28.));
+                assert!((scan_bounds.center().y - export_bounds.center().y).abs() < px(1.0));
+            }
+        })
+        .expect("window renders");
     }
 }

@@ -55,6 +55,7 @@ mod metrics_history;
 /// too, for what it makes of a commit.
 #[cfg(any(target_family = "wasm", test))]
 mod page_data;
+mod panel_usage;
 mod protos;
 #[cfg(not(target_family = "wasm"))]
 mod scripts;
@@ -74,6 +75,7 @@ pub use lua_scripts::*;
 pub use metrics_history::*;
 #[cfg(target_family = "wasm")]
 pub use page_data::{PageChange, PageRefreshed, PageSeed, observe_page_data, refresh_page_data, seed_page_data};
+pub use panel_usage::*;
 pub use protos::*;
 #[cfg(not(target_family = "wasm"))]
 pub use scripts::*;
@@ -113,6 +115,8 @@ const KEY_TIMELINE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("k
 // "{deleted_at_ms:020}:{db}:{key}"; value = framed meta JSON + DUMP payload
 // (see `db/trash.rs`). Entries are purged after 24h.
 const TRASH_TABLE: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("key_trash");
+// Local-only `ServerView` panel open counts and last-opened timestamps.
+const PANEL_USAGE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("panel_usage");
 /// Database-level bookkeeping; today just the schema version.
 const META_TABLE: TableDefinition<&str, u32> = TableDefinition::new("meta");
 const SCHEMA_VERSION_KEY: &str = "schema_version";
@@ -199,6 +203,7 @@ fn ensure_schema(db: &Database) -> Result<()> {
         write_txn.open_table(JOBS_TABLE)?;
         write_txn.open_table(KEY_TIMELINE_TABLE)?;
         write_txn.open_table(TRASH_TABLE)?;
+        write_txn.open_table(PANEL_USAGE_TABLE)?;
         write_txn
             .open_table(META_TABLE)?
             .insert(SCHEMA_VERSION_KEY, SCHEMA_VERSION)?;
@@ -407,6 +412,7 @@ mod schema_tests {
                 "lua_script",
                 "meta",
                 "metrics_history",
+                "panel_usage",
                 "proto",
                 "recent_keys",
                 "script_viewer",

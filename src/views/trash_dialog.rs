@@ -387,10 +387,9 @@ impl Render for ZedisTrashDialog {
                     .w_full()
                     .gap_2()
                     .items_center()
-                    .child(Input::new(&self.filter_state).flex_1().cleanable(true).small())
+                    .child(Input::new(&self.filter_state).flex_1().min_w_0().cleanable(true))
                     .child(
                         Button::new("trash-restore-all")
-                            .xsmall()
                             .outline()
                             .label(i18n_trash(cx, "restore_all"))
                             // Spinner replaces the icon — without one, loading
@@ -434,4 +433,39 @@ pub fn open_trash_dialog(server_state: Entity<ZedisServerState>, window: &mut Wi
         .ok_text(i18n_common(cx, "close"))
         .child(move || view_child.clone())
         .open(window, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, TestAppContext, size};
+    use gpui_kit::component::{Root, Theme};
+    use gpui_kit::test::TestWindowExt;
+
+    #[gpui::test]
+    fn trash_filter_bar_controls_share_medium_height(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let mut dialog = None;
+        let handle = cx.open_window(size(px(600.), px(480.)), |window, cx| {
+            let server_state = cx.new(|_| ZedisServerState::default());
+            let view = cx.new(|cx| ZedisTrashDialog::new("trash-srv".to_string(), server_state, window, cx));
+            dialog = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let dialog = dialog.expect("dialog built");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let filter_id = ("input", dialog.read(cx).filter_state.entity_id());
+            let filter_bounds = window.find(filter_id).bounds();
+            let restore_bounds = window.find("trash-restore-all").bounds();
+            assert_eq!(filter_bounds.size.height, px(28.));
+            assert_eq!(restore_bounds.size.height, px(28.));
+            assert!((filter_bounds.center().y - restore_bounds.center().y).abs() < px(1.0));
+        })
+        .expect("window renders");
+    }
 }

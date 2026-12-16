@@ -168,7 +168,7 @@ impl Render for TtlForm {
             .gap_2()
             .w_full()
             .child(Label::new(self.prompt.clone()).text_sm())
-            .child(Input::new(&self.ttl).small())
+            .child(Input::new(&self.ttl))
             .when(self.show_jitter, |this| {
                 this.child(render_ttl_jitter_section(
                     "batch-ttl-jitter",
@@ -267,9 +267,10 @@ pub(crate) fn open_batch_ttl_dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
     use crate::test_support::init_ui;
     use gpui::{TestAppContext, div, size};
-    use gpui_kit::component::Root;
+    use gpui_kit::component::{Root, Theme};
     use gpui_kit::test::TestWindowExt;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -277,6 +278,7 @@ mod tests {
     #[gpui::test]
     fn batch_ttl_dialog_applies_jitter_preset_and_explicit_range(cx: &mut TestAppContext) {
         init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
         struct Page;
         impl Render for Page {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -333,5 +335,25 @@ mod tests {
         .expect("window open");
         cx.run_until_parked();
         assert_eq!(*submitted.borrow(), vec![(3240, 3960), (3600, 7200)]);
+    }
+
+    #[gpui::test]
+    fn ttl_form_input_renders_at_medium_height(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let mut form = None;
+        let handle = cx.open_window(size(px(420.), px(320.)), |window, cx| {
+            let view = cx.new(|cx| TtlForm::new("Set TTL".into(), false, false, window, cx));
+            form = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let form = form.expect("form built");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let input_id = ("input", form.read(cx).ttl.entity_id());
+            assert_eq!(window.find(input_id).bounds().size.height, px(28.));
+        })
+        .expect("window renders");
     }
 }

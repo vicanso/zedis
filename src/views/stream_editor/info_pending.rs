@@ -576,7 +576,6 @@ impl ZedisStreamEditor {
             let all_active = self.pending_group_filter.is_none();
             left = left.child(
                 Button::new("stream-pending-group-all")
-                    .xsmall()
                     .outline()
                     .selected(all_active)
                     .label(i18n_stream_editor(cx, "pending_all_groups"))
@@ -590,7 +589,6 @@ impl ZedisStreamEditor {
                 let group_name = g.name.clone();
                 left = left.child(
                     Button::new(SharedString::from(format!("stream-pending-group-{}", g.name)))
-                        .xsmall()
                         .outline()
                         .selected(is_active)
                         .label(format!("{} ({})", g.name, g.pending_count))
@@ -607,6 +605,7 @@ impl ZedisStreamEditor {
             .items_center()
             .justify_between()
             .gap_2()
+            .flex_wrap()
             .child(left)
             .child(
                 h_flex()
@@ -615,7 +614,7 @@ impl ZedisStreamEditor {
                     .child(
                         div()
                             .w(px(220.))
-                            .child(Input::new(&self.pending_filter_input).small().cleanable(true)),
+                            .child(Input::new(&self.pending_filter_input).cleanable(true)),
                     )
                     .when(
                         has_shown && self.server_state.read(cx).can(Capability::MutateContainer),
@@ -623,7 +622,6 @@ impl ZedisStreamEditor {
                             let batches = shown_batches.clone();
                             this.child(
                                 Button::new("stream-ack-shown")
-                                    .small()
                                     .outline()
                                     .icon(IconName::Check)
                                     .label(i18n_stream_editor(cx, "ack_shown"))

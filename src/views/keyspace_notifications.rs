@@ -994,7 +994,6 @@ impl ZedisKeyspaceNotifications {
                     )
                     .child(
                         Button::new("ksn-src-both")
-                            .xsmall()
                             .outline()
                             .selected(matches!(source_filter, SourceFilter::Both))
                             .label(i18n_keyspace_notifications(cx, "source_both"))
@@ -1002,7 +1001,6 @@ impl ZedisKeyspaceNotifications {
                     )
                     .child(
                         Button::new("ksn-src-ke")
-                            .xsmall()
                             .outline()
                             .selected(matches!(source_filter, SourceFilter::KeyeventOnly))
                             .label(i18n_keyspace_notifications(cx, "source_keyevent"))
@@ -1012,7 +1010,6 @@ impl ZedisKeyspaceNotifications {
                     )
                     .child(
                         Button::new("ksn-src-ks")
-                            .xsmall()
                             .outline()
                             .selected(matches!(source_filter, SourceFilter::KeyspaceOnly))
                             .label(i18n_keyspace_notifications(cx, "source_keyspace"))
@@ -1027,7 +1024,7 @@ impl ZedisKeyspaceNotifications {
                             .text_color(theme.muted_foreground),
                     )
                     // Wide enough for the placeholder, which names an example.
-                    .child(div().w(px(300.)).child(Input::new(&self.key_filter_input).small())),
+                    .child(div().w(px(300.)).child(Input::new(&self.key_filter_input))),
             )
     }
 
@@ -1197,11 +1194,13 @@ mod tests {
         EVENT_COLUMN, KEY_COLUMN, KEYEVENT_PATTERN, KEYSPACE_PATTERN, NotificationSource, SourceFilter,
         ZedisKeyspaceNotifications, parse_notification, row_predicate, subscription_patterns,
     };
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
     use crate::states::ZedisServerState;
     use crate::test_support::init_ui;
     use ahash::AHashSet;
     use gpui::{AppContext, SharedString, TestAppContext, px, size};
-    use gpui_kit::component::Root;
+    use gpui_kit::component::{Root, Theme};
+    use gpui_kit::test::TestWindowExt;
 
     #[test]
     fn parses_keyspace_channel() {
@@ -1278,18 +1277,34 @@ mod tests {
     #[gpui::test]
     fn pending_prefix_from_key_tree_narrows_filters_on_open(cx: &mut TestAppContext) {
         init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
         let server_state = cx.new(|_| ZedisServerState::default());
         server_state.update(cx, |state, _| {
             state.set_pending_keyspace_prefix("orders:".into());
         });
 
         let mut view = None;
-        cx.open_window(size(px(900.), px(720.)), |window, cx| {
+        let handle = cx.open_window(size(px(900.), px(720.)), |window, cx| {
             let panel = cx.new(|cx| ZedisKeyspaceNotifications::new(server_state.clone(), window, cx));
             view = Some(panel.clone());
             Root::new(panel, window, cx)
         });
         cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let input_id = (
+                "input",
+                view.as_ref().expect("panel").read(cx).key_filter_input.entity_id(),
+            );
+            let input_bounds = window.find(input_id).bounds();
+            assert_eq!(input_bounds.size.height, px(28.));
+            for id in ["ksn-src-both", "ksn-src-ke", "ksn-src-ks"] {
+                let b = window.find(id).bounds();
+                assert_eq!(b.size.height, px(28.), "{id}");
+                assert!((b.center().y - input_bounds.center().y).abs() < px(1.0), "{id}");
+            }
+        })
+        .expect("ksn window open");
 
         let panel = view.expect("the window built keyspace notifications");
         panel.read_with(cx, |panel, cx| {

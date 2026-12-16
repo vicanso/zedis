@@ -24,13 +24,13 @@ use crate::{
         get_search_history_manager, recent_keys_scope,
     },
     helpers::{
-        DeepLink, EditorAction, TtlChipKind, TtlFilter, TtlJitter, clearing_an_applied_filter, folder_prefixes,
-        format_ttl_chip, get_mono_font_family, group_thousands, humanize_keystroke, saves_files,
+        DeepLink, EditorAction, KeyTreeNavAction, TtlChipKind, TtlFilter, TtlJitter, clearing_an_applied_filter,
+        folder_prefixes, format_ttl_chip, get_mono_font_family, group_thousands, humanize_keystroke, saves_files,
         single_child_expanded_set, split_key_segments, theme_color_for_tag, ttl_chip_kind, ttl_secs, ttl_secs_range,
         validate_long_string, with_hot_key,
     },
     states::{
-        GlobalEvent, KeyType, KeyTypeFilter, LoadedKeys, ProbKind, QueryMode, ServerEvent, ServerView,
+        GlobalEvent, KeyType, KeyTypeFilter, LoadedKeys, ProbKind, QueryMode, RowDensity, ServerEvent, ServerView,
         ZedisGlobalStore, ZedisServerState, dialog_button_props, escalate_dangerous_body, get_session_option,
         i18n_common, i18n_editor, i18n_features, i18n_key_tag, i18n_key_tree, i18n_kv_table, i18n_shortcuts,
         i18n_timeseries, i18n_vector_set, key_tree_no_scan_body, save_session_option,
@@ -193,11 +193,6 @@ struct KeyTreeItem {
     expanded: bool,
     children_count: usize,
     is_folder: bool,
-    /// Zebra stripe flag for leaf rows: true on every second leaf within a
-    /// parent folder (2nd, 4th, …) so the key list reads as banded rows. The
-    /// count restarts under each folder; always false for folders / synthetic
-    /// rows.
-    stripe: bool,
     /// Remaining TTL in seconds for leaf items (`-1` = no expiry, `-2`
     /// = unknown/missing). `None` for folder nodes — folders don't have
     /// a meaningful aggregate TTL at the tree level.
@@ -231,6 +226,13 @@ struct KeyTreeItem {
     /// given (incomplete) folder prefix (or empty for top-level root pagination)
     /// — clicking it resumes the scan. `None` for real key / folder rows.
     load_more_prefix: Option<SharedString>,
+    /// Folder only: when an expanded folder has at least two visible direct
+    /// leaf children all sharing one known [`KeyType`], that type is hoisted
+    /// onto the folder row and omitted on those direct leaf rows.
+    uniform_leaf_type: Option<KeyType>,
+    /// Leaf only: `true` when the parent folder carries [`uniform_leaf_type`]
+    /// so the redundant per-row type label is suppressed.
+    hide_type_badge: bool,
 }
 
 /// Key tree view component for browsing and filtering Redis keys
@@ -432,6 +434,10 @@ impl ZedisKeyTree {
                     cx.notify();
                 }
             }
+            GlobalEvent::RowDensityChanged(_) => {
+                this.key_tree_list_state.update(cx, |_, cx| cx.notify());
+                cx.notify();
+            }
             _ => {}
         }));
 
@@ -527,12 +533,7 @@ impl ZedisKeyTree {
         // Single-line — a `\n` in a placeholder panics the wrapped-lines
         // cache (see CLAUDE.md).
         let mut placeholders = Placeholders::new(cx);
-        placeholders.add(
-            &keyword_state,
-            |cx| with_hot_key("search", &i18n_common(cx, "keyword_placeholder")).into(),
-            window,
-            cx,
-        );
+        placeholders.add(&keyword_state, |cx| i18n_common(cx, "keyword_placeholder"), window, cx);
         // initial focus
         keyword_state.update(cx, |state, cx| {
             state.focus(window, cx);
@@ -1060,6 +1061,7 @@ impl ZedisKeyTree {
                         append_top_level_load_more(&mut items, top_load_more_label);
                     }
                     fill_parent_indices(&mut items);
+                    stamp_uniform_folder_types(&mut items);
                     tracing::debug!("Key tree build time: {:?}", start.elapsed());
                     // What the status bar counts. Nothing to say while the
                     // tree lists every loaded key: the count then follows

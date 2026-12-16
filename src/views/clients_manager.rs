@@ -844,23 +844,21 @@ impl gpui::Render for ZedisClientsManager {
                     .child(
                         Input::new(&self.keyword_state)
                             .w(rems(KEYWORD_INPUT_WIDTH_REMS))
-                            .cleanable(true)
-                            .small(),
+                            .cleanable(true),
                     )
                     .when(is_all_mode, |this| {
                         this.child(
                             div()
                                 .w(rems(FLAG_SELECT_WIDTH_REMS))
                                 .flex_none()
-                                .child(Select::new(&self.flag_state).small()),
+                                .child(Select::new(&self.flag_state)),
                         )
-                        .child(Input::new(&self.idle_state).w(rems(5.0)).cleanable(true).small())
-                        .child(Input::new(&self.age_state).w(rems(5.0)).cleanable(true).small())
+                        .child(Input::new(&self.idle_state).w(rems(5.5)).cleanable(true))
+                        .child(Input::new(&self.age_state).w(rems(5.5)).cleanable(true))
                     })
                     .child(
                         Button::new("filter-clients")
                             .outline()
-                            .small()
                             .icon(IconName::Search)
                             .tooltip(i18n_common(cx, "search"))
                             .on_click(cx.listener(|this, _, _window, cx| {
@@ -908,9 +906,10 @@ impl gpui::Render for ZedisClientsManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
     use crate::test_support::init_ui;
     use gpui::{TestAppContext, size};
-    use gpui_kit::component::Root;
+    use gpui_kit::component::{Root, Theme};
     use gpui_kit::test::TestWindowExt;
 
     #[gpui::test]
@@ -1049,6 +1048,7 @@ mod tests {
     #[gpui::test]
     fn switching_to_by_ip_and_drilling_down_filters_raw_table(cx: &mut TestAppContext) {
         init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
         let server_state = cx.new(|_| ZedisServerState::default());
         let handle = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
             let view = cx.new(|cx| ZedisClientsManager::new(server_state.clone(), window, cx));
@@ -1068,8 +1068,31 @@ mod tests {
             window.render_frame(cx);
             assert!(window.try_find("clients-view-by-ip").is_some());
             assert!(window.try_find("filter-clients").is_some());
+            let view = root
+                .downcast::<Root>()
+                .expect("root")
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<ZedisClientsManager>()
+                .expect("clients manager");
+            let filter_btn = window.find("filter-clients").bounds();
+            assert_eq!(filter_btn.size.height, px(28.));
+            let (kw_id, idle_id, age_id) = {
+                let state = view.read(cx);
+                (
+                    ("input", state.keyword_state.entity_id()),
+                    ("input", state.idle_state.entity_id()),
+                    ("input", state.age_state.entity_id()),
+                )
+            };
+            for id in [kw_id, idle_id, age_id] {
+                let b = window.find(id).bounds();
+                assert_eq!(b.size.height, px(28.));
+                assert!((b.center().y - filter_btn.center().y).abs() < px(1.0));
+            }
+            assert_eq!(window.find("clients-back").bounds().size.height, px(21.));
             window.click("clients-view-by-ip", cx);
-            let _ = root;
         })
         .expect("window open");
         cx.run_until_parked();

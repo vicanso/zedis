@@ -321,10 +321,10 @@ impl ZedisEditor {
                 .w(px(TTL_INPUT_MAX_WIDTH))
                 .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
                 .child(
-                    Input::new(&self.ttl_input_state).small().id(TTL_INPUT_ID).suffix(
+                    Input::new(&self.ttl_input_state).id(TTL_INPUT_ID).suffix(
                         Button::new("zedis-editor-ttl-update-btn")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .tooltip(i18n_common(cx, "save"))
                             .icon(Icon::new(IconName::Check))
                             .on_click(cx.listener(move |this, _event, window, cx| {
@@ -774,6 +774,11 @@ mod tests {
         use gpui_kit::test::TestWindowExt;
 
         init_ui(cx);
+        cx.update(|cx| {
+            gpui_kit::component::Theme::update(cx, |theme| {
+                theme.font_size = px(crate::helpers::DEFAULT_UI_FONT_SIZE);
+            });
+        });
         let server_state = cx.new(|_| ZedisServerState::default());
         server_state.update(cx, |state, cx| state.select_key("list:1".into(), cx));
         // The load that selecting starts finds no server and gives up; the
@@ -804,6 +809,16 @@ mod tests {
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
+            let ttl_input_h = window.find(TTL_INPUT_ID).bounds().size.height.as_f32();
+            assert!(
+                (ttl_input_h - 28.0).abs() < 1.0,
+                "inline TTL field should render at Medium (~28px), got {ttl_input_h}"
+            );
+            let ttl_btn_h = window.find("zedis-editor-ttl-update-btn").bounds().size.height.as_f32();
+            assert!(
+                (ttl_btn_h - 21.0).abs() < 1.0,
+                "nested TTL confirm button should render at Small (~21px), got {ttl_btn_h}"
+            );
             assert_eq!(
                 window.find(TTL_INPUT_ID).focused(),
                 Some(true),

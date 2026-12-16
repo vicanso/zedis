@@ -259,11 +259,10 @@ impl Render for PatternOpsForm {
                         h_flex()
                             .gap_2()
                             .w_full()
-                            .child(div().flex_1().child(Input::new(&self.pattern).small()))
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.pattern)))
                             .child(
                                 Button::new("pattern-ops-preview-btn")
                                     .outline()
-                                    .small()
                                     .loading(self.counting)
                                     .icon(Icon::new(IconName::Search))
                                     .label(i18n_key_tree(cx, "pattern_ops_preview"))
@@ -307,7 +306,7 @@ impl Render for PatternOpsForm {
             .when(self.mode == PatternOpMode::SetTtl, |this| {
                 let raw_ttl = self.ttl.read(cx).value().to_string();
                 let entity = cx.entity().clone();
-                this.child(Input::new(&self.ttl).small())
+                this.child(Input::new(&self.ttl))
                     .child(render_ttl_jitter_section(
                         "pattern-ops-ttl-jitter",
                         &raw_ttl,
@@ -475,4 +474,59 @@ fn open_pattern_ops_dialog_configured(
         })
         .open(window, cx);
     focus_target.update(cx, |field, cx| field.focus(window, cx));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, TestAppContext, size};
+    use gpui_kit::component::{Root, Theme};
+    use gpui_kit::test::TestWindowExt;
+
+    #[gpui::test]
+    fn pattern_ops_inputs_and_preview_button_share_medium_height(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let mut form = None;
+        let handle = cx.open_window(size(px(460.), px(480.)), |window, cx| {
+            let view = cx.new(|cx| {
+                PatternOpsForm::new(
+                    PatternOpsConfig {
+                        server_id: "srv".to_string(),
+                        at: ServerDb::new("srv", 0),
+                        can_delete: true,
+                        can_mutate: true,
+                        show_condition: false,
+                        initial_pattern: String::new(),
+                        initial_mode: Some(PatternOpMode::SetTtl),
+                        initial_jitter: TtlJitter::Off,
+                        initial_condition: None,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            form = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let form = form.expect("form built");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let (pattern_id, ttl_id) = {
+                let state = form.read(cx);
+                (("input", state.pattern.entity_id()), ("input", state.ttl.entity_id()))
+            };
+            let pattern_bounds = window.find(pattern_id).bounds();
+            let ttl_bounds = window.find(ttl_id).bounds();
+            let preview_bounds = window.find("pattern-ops-preview-btn").bounds();
+            assert_eq!(pattern_bounds.size.height, px(28.));
+            assert_eq!(ttl_bounds.size.height, px(28.));
+            assert_eq!(preview_bounds.size.height, px(28.));
+            assert!((pattern_bounds.center().y - preview_bounds.center().y).abs() < px(1.0));
+        })
+        .expect("window renders");
+    }
 }

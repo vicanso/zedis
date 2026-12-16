@@ -495,10 +495,9 @@ impl ZedisBitmapEditor {
                     .gap_2()
                     .items_center()
                     .child(Label::new("BITFIELD").text_xs().text_color(muted))
-                    .child(div().flex_1().child(Input::new(&self.bitfield_input).small()))
+                    .child(div().flex_1().child(Input::new(&self.bitfield_input)))
                     .child(
                         Button::new("bitfield-run")
-                            .small()
                             .outline()
                             .label(i18n_bitmap(cx, "run"))
                             .on_click(cx.listener(|this, _, _window, cx| this.run_bitfield(cx))),
@@ -741,9 +740,7 @@ impl Render for BitOpForm {
             .child(Label::new(i18n_bitmap(cx, "bitop_sources")).text_xs())
             .child(Textarea::new(&self.sources))
             .child(Label::new(i18n_bitmap(cx, "bitop_destination")).text_xs())
-            // Inputs paint `size_full` and their state carries `flex_1`;
-            // pin the height so they don't inflate here.
-            .child(Input::new(&self.destination).small().h(px(32.)))
+            .child(Input::new(&self.destination))
             .child(Label::new(i18n_bitmap(cx, "bitop_hint")).text_xs())
     }
 }

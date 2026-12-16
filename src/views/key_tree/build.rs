@@ -645,15 +645,7 @@ pub(super) fn new_key_tree_items(input: KeyTreeBuildInput<'_>) -> (Vec<KeyTreeIt
         if let Some(mut children) = map.remove(parent_id) {
             children.sort_unstable_by(|a, b| sort.compare(a, b));
 
-            // Zebra index restarts under each parent: among this parent's leaf
-            // (non-folder) children, every second one (2nd, 4th, …) is striped.
-            // Folders are skipped and don't advance the count.
-            let mut leaf_ix = 0usize;
-            for mut child in children {
-                if !child.is_folder {
-                    child.stripe = leaf_ix % 2 == 1;
-                    leaf_ix += 1;
-                }
+            for child in children {
                 // SharedString clone instead of `to_string` — the id only
                 // needs to outlive the recursive call below.
                 let child_id = child.id.clone();
@@ -698,11 +690,6 @@ fn flat_key_items(
         })
         .collect();
     items.sort_unstable_by(|a, b| sort.compare(a, b));
-    // Zebra stripes run down the whole list here — there is no parent to
-    // restart them under.
-    for (index, item) in items.iter_mut().enumerate() {
-        item.stripe = index % 2 == 1;
-    }
     items
 }
 
@@ -852,6 +839,72 @@ pub(super) fn fill_parent_indices(items: &mut [KeyTreeItem]) {
         items[i].parent_ix = stack.last().copied();
         if items[i].is_folder {
             stack.push(i);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct FolderLeafStats {
+    leaf_count: usize,
+    uniform_type: Option<KeyType>,
+    mixed_or_unknown: bool,
+}
+
+/// Hoists a single neutral type label onto expanded folders whose visible direct
+/// leaf children (`>= 2`) all share one known [`KeyType`], and suppresses the
+/// redundant per-row type label on those direct leaf rows.
+pub(super) fn stamp_uniform_folder_types(items: &mut [KeyTreeItem]) {
+    for item in items.iter_mut() {
+        item.uniform_leaf_type = None;
+        item.hide_type_badge = false;
+    }
+
+    let mut stats = vec![FolderLeafStats::default(); items.len()];
+    for item in items.iter() {
+        if item.is_folder || item.load_more_prefix.is_some() {
+            continue;
+        }
+        let Some(parent_ix) = item.parent_ix else {
+            continue;
+        };
+        let Some(entry) = stats.get_mut(parent_ix) else {
+            continue;
+        };
+        if !items[parent_ix].is_folder {
+            continue;
+        }
+        entry.leaf_count += 1;
+        if entry.mixed_or_unknown || item.key_type == KeyType::Unknown {
+            entry.mixed_or_unknown = true;
+            entry.uniform_type = None;
+            continue;
+        }
+        match entry.uniform_type {
+            None => entry.uniform_type = Some(item.key_type),
+            Some(existing) if existing == item.key_type => {}
+            Some(_) => {
+                entry.mixed_or_unknown = true;
+                entry.uniform_type = None;
+            }
+        }
+    }
+
+    for (ix, stat) in stats.into_iter().enumerate() {
+        if stat.leaf_count >= 2 && !stat.mixed_or_unknown {
+            items[ix].uniform_leaf_type = stat.uniform_type;
+        }
+    }
+
+    for i in 0..items.len() {
+        if items[i].is_folder || items[i].load_more_prefix.is_some() {
+            continue;
+        }
+        if let Some(parent_ix) = items[i].parent_ix
+            && items
+                .get(parent_ix)
+                .is_some_and(|parent| parent.uniform_leaf_type.is_some())
+        {
+            items[i].hide_type_badge = true;
         }
     }
 }
@@ -1041,11 +1094,6 @@ mod sort_and_flat_tests {
             "full key names, no folder rows"
         );
         assert!(items.iter().all(|i| !i.is_folder && i.depth == 0));
-        // Stripes run down the whole list, since there is no parent.
-        assert_eq!(
-            items.iter().map(|i| i.stripe).collect::<Vec<_>>(),
-            vec![false, true, false]
-        );
         // The TTL order reaches across what would have been folders.
         let keys = vec![
             ("user:1".into(), KeyType::String),
@@ -1394,5 +1442,64 @@ mod load_more_tests {
         assert_eq!(last.load_more_prefix.as_deref(), Some(""));
         assert_eq!(last.depth, 0);
         assert_eq!(last.children_count, 0);
+    }
+
+    #[test]
+    fn uniform_folder_types_hoist_only_for_homogeneous_multi_leaf_folders() {
+        let leaf_of = |id: &str, depth: usize, key_type: KeyType| KeyTreeItem {
+            key_type,
+            ..leaf(id, depth)
+        };
+        let mut items = vec![
+            // 0: parent folder with 0 direct leaves, contains nested homogeneous folder
+            folder("cart", "cart", 0),
+            // 1: homogeneous nested folder with 3 Hash leaves
+            folder("cart:items", "items", 1),
+            leaf_of("cart:items:a", 2, KeyType::Hash),
+            leaf_of("cart:items:b", 2, KeyType::Hash),
+            leaf_of("cart:items:c", 2, KeyType::Hash),
+            // 5: mixed folder keeps per-row badges
+            folder("mixed", "mixed", 0),
+            leaf_of("mixed:a", 1, KeyType::Hash),
+            leaf_of("mixed:b", 1, KeyType::String),
+            // 8: single-leaf folder keeps its leaf badge
+            folder("solo", "solo", 0),
+            leaf_of("solo:a", 1, KeyType::Set),
+            // 10: folder with an Unknown leaf keeps badges
+            folder("unk", "unk", 0),
+            leaf_of("unk:a", 1, KeyType::String),
+            leaf_of("unk:b", 1, KeyType::Unknown),
+            // 13: folder with subfolder + 2 uniform direct leaves
+            folder("hybrid", "hybrid", 0),
+            folder("hybrid:sub", "sub", 1),
+            leaf_of("hybrid:sub:x", 2, KeyType::List),
+            leaf_of("hybrid:s1", 1, KeyType::String),
+            leaf_of("hybrid:s2", 1, KeyType::String),
+            // 18: root-level leaf keeps its badge
+            leaf_of("root_key", 0, KeyType::String),
+        ];
+
+        fill_parent_indices(&mut items);
+        stamp_uniform_folder_types(&mut items);
+
+        assert_eq!(items[0].uniform_leaf_type, None);
+        assert_eq!(items[1].uniform_leaf_type, Some(KeyType::Hash));
+        assert!(items[2].hide_type_badge && items[3].hide_type_badge && items[4].hide_type_badge);
+
+        assert_eq!(items[5].uniform_leaf_type, None);
+        assert!(!items[6].hide_type_badge && !items[7].hide_type_badge);
+
+        assert_eq!(items[8].uniform_leaf_type, None);
+        assert!(!items[9].hide_type_badge);
+
+        assert_eq!(items[10].uniform_leaf_type, None);
+        assert!(!items[11].hide_type_badge && !items[12].hide_type_badge);
+
+        assert_eq!(items[13].uniform_leaf_type, Some(KeyType::String));
+        assert_eq!(items[14].uniform_leaf_type, None);
+        assert!(!items[15].hide_type_badge);
+        assert!(items[16].hide_type_badge && items[17].hide_type_badge);
+
+        assert!(!items[18].hide_type_badge);
     }
 }

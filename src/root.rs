@@ -19,6 +19,8 @@
 use crate::connection::servers_toml_redacted;
 use crate::connection::{DangerKind, clear_expired_cache, get_server, get_servers};
 use crate::constants::{editor_key_bar_height, effective_sidebar_width};
+#[cfg(not(target_family = "wasm"))]
+use crate::db::PanelUsageManager;
 use crate::db::{TRASH_RETENTION_MS, purge_all_trash};
 use crate::dialogs::*;
 #[cfg(not(target_family = "wasm"))]
@@ -286,11 +288,12 @@ impl Zedis {
         ));
         }
         let servers_config = servers_toml_redacted().unwrap_or_else(|e| format!("<unavailable: {e}>"));
-        let input = DiagnosticsInput {
+        let mut input = DiagnosticsInput {
             summary,
             app_config,
             servers_config,
         };
+        input.append_panel_usage(&PanelUsageManager::list_all());
         // Reading the logs and writing the zip is file work: off the UI
         // thread, and the notice lands when it is done.
         cx.spawn_in(window, async move |_, cx| {

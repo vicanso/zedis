@@ -359,7 +359,6 @@ impl ZedisSlowlogEditor {
                             this.child(
                                 Button::new("slowlog-goto-monitor")
                                     .ghost()
-                                    .small()
                                     .icon(Icon::new(IconName::Activity))
                                     .label(i18n_monitor(cx, "title"))
                                     .on_click(|_, _w, cx| {
@@ -375,7 +374,6 @@ impl ZedisSlowlogEditor {
                             this.child(
                                 Button::new("slowlog-goto-hotkeys")
                                     .ghost()
-                                    .small()
                                     .icon(Icon::new(IconName::Flame))
                                     .label(i18n_hotkeys(cx, "title"))
                                     .on_click(|_, _w, cx| {
@@ -424,7 +422,6 @@ impl ZedisSlowlogEditor {
                                 // narrow refinement, so it follows.
                                 .child(
                                     Input::new(&self.keyword_state)
-                                        .small()
                                         .cleanable(true)
                                         .w(px(KEYWORD_INPUT_WIDTH))
                                         .mr_2(),
@@ -434,14 +431,13 @@ impl ZedisSlowlogEditor {
                                         .text_color(cx.theme().muted_foreground)
                                         .text_sm(),
                                 )
-                                .child(Input::new(&self.duration_input_state).small().w(px(60.)))
+                                .child(Input::new(&self.duration_input_state).w(px(60.)))
                                 .child(Label::new(unit_label).text_color(cx.theme().muted_foreground).text_sm()),
                         )
                         .when(!commands.is_empty(), |this| {
                             this.child(
                                 Button::new("slowlog-command-filter")
                                     .outline()
-                                    .small()
                                     .label(command_label.clone())
                                     .dropdown_menu(move |mut menu, _window, _cx| {
                                         menu = menu.menu_element_with_check(

@@ -69,7 +69,6 @@ impl ZedisTopology {
                     .child(
                         Button::new("topo-meet-btn")
                             .outline()
-                            .small()
                             .label(meet_label)
                             .disabled(!can_write)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -116,7 +115,6 @@ impl ZedisTopology {
                     .child(
                         Button::new("topo-replicate-btn")
                             .outline()
-                            .small()
                             .label(replicate_label)
                             .disabled(!can_write)
                             .on_click(cx.listener(|this, _, window, cx| {

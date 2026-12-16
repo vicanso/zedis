@@ -31,7 +31,7 @@ use crate::states::{ZedisServerState, dialog_button_props, i18n_common, i18n_key
 use gpui::{App, Entity, SharedString, Subscription, Window, div, prelude::*, px};
 use gpui_kit::TestSupportExt;
 use gpui_kit::component::{
-    ActiveTheme, Sizable, WindowExt,
+    ActiveTheme, WindowExt,
     input::{Input, InputEvent, InputState},
     label::Label,
     v_flex,
@@ -283,11 +283,7 @@ impl Render for ZedisKeyOpDialog {
                     .id(("key-op-field", ix))
                     .gap_1()
                     .child(Label::new(i18n_key_ops(cx, label)).text_xs().text_color(muted))
-                    .child(
-                        Input::new(state)
-                            .id(SharedString::from(format!("key-op-input-{ix}")))
-                            .small(),
-                    ),
+                    .child(Input::new(state).id(SharedString::from(format!("key-op-input-{ix}")))),
             );
         }
         if let Some(err) = self.error.clone() {
@@ -413,8 +409,9 @@ pub fn open_key_op_dialog_prefilled(
 mod tests {
     use super::{KEY_OP_ERROR_ID, KeyOpAction, KeyOpPrefill, ZedisKeyOpDialog, getex_ttl};
     use crate::connection::{FromEnd, KeyOp};
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
     use gpui::{AppContext, px, size};
-    use gpui_kit::component::Root;
+    use gpui_kit::component::{Root, Theme};
     use gpui_kit::test::TestWindowExt;
 
     /// GETEX reads a TTL the way the key bar and the hash field TTL do,
@@ -433,6 +430,7 @@ mod tests {
     #[gpui::test]
     fn invalid_input_shows_inline_error_and_edit_clears_it(cx: &mut gpui::TestAppContext) {
         crate::test_support::init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
         let mut dialog_entity = None;
         let handle = cx.open_window(size(px(480.), px(320.)), |window, cx| {
             let view =
@@ -443,7 +441,7 @@ mod tests {
         let dialog = dialog_entity.expect("dialog view builds");
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.find("key-op-input-0").bounds().size.height <= px(40.));
+            assert_eq!(window.find("key-op-input-0").bounds().size.height, px(28.));
         })
         .expect("window renders");
 

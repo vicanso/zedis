@@ -24,7 +24,7 @@ use super::*;
 /// the (now native, center-justified) latency button and shove the Connected
 /// chip beside it on each beat; padding the value to a fixed mono width keeps
 /// the button width constant instead.
-const LATENCY_LABEL_CHARS: usize = 5;
+pub(super) const LATENCY_LABEL_CHARS: usize = 5;
 
 /// Formats the latency string and determines the color based on the delay.
 #[inline]
@@ -49,20 +49,20 @@ pub(super) fn format_latency(latency: Option<Duration>, cx: &Context<ZedisStatus
 }
 
 /// Inputs for a clickable status-bar metric chip (icon + value → tool page).
-struct MetricChip {
-    id: &'static str,
-    icon: IconName,
-    label: SharedString,
-    label_color: Hsla,
-    icon_color: Hsla,
-    tooltip: SharedString,
-    view: ServerView,
+pub(super) struct MetricChip {
+    pub(super) id: &'static str,
+    pub(super) icon: IconName,
+    pub(super) label: SharedString,
+    pub(super) label_color: Hsla,
+    pub(super) icon_color: Hsla,
+    pub(super) tooltip: SharedString,
+    pub(super) view: ServerView,
     /// Set when the destination panel can't work on this server: the chip is
     /// disabled and this replaces the tooltip.
-    disabled_reason: Option<SharedString>,
+    pub(super) disabled_reason: Option<SharedString>,
     /// What the number counts — "clients", "slow" — and the colour to say
     /// it in, when the bar has room for it ([`ZedisStatusBar::shows_units`]).
-    unit: Option<(SharedString, Hsla)>,
+    pub(super) unit: Option<(SharedString, Hsla)>,
 }
 
 impl ZedisStatusBar {
@@ -72,6 +72,7 @@ impl ZedisStatusBar {
     pub(super) fn render_telemetry(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let server_state = &self.state.server_state;
         let shows_units = self.shows_units(window, cx);
+        let ui_font = cx.theme().font_family.clone();
         let unit_color = cx.theme().muted_foreground;
         let unit = |key: &str| shows_units.then(|| (i18n_status_bar(cx, key), unit_color));
         // Health icon + label. A chain link (connected) vs a broken one (link
@@ -266,76 +267,92 @@ impl ZedisStatusBar {
                     .gap_1()
                     // Whole chip is clickable (icon + value), with a tooltip that
                     // names both the metric and the destination page.
-                    .child(Self::metric_chip(MetricChip {
-                        disabled_reason: chip_block(ServerView::Metrics),
-                        id: "zedis-status-bar-server-metrics",
-                        unit: None,
-                        icon: IconName::Activity,
-                        label: latency_text,
-                        label_color: latency_color,
-                        icon_color: if server_state.active_alert_count > 0 {
-                            cx.theme().yellow
-                        } else {
-                            status_text
+                    .child(Self::metric_chip(
+                        MetricChip {
+                            disabled_reason: chip_block(ServerView::Metrics),
+                            id: "zedis-status-bar-server-metrics",
+                            unit: None,
+                            icon: IconName::Activity,
+                            label: latency_text,
+                            label_color: latency_color,
+                            icon_color: if server_state.active_alert_count > 0 {
+                                cx.theme().yellow
+                            } else {
+                                status_text
+                            },
+                            tooltip: SharedString::from(format!(
+                                "{} · {}",
+                                i18n_status_bar(cx, "metric_latency_hint"),
+                                i18n_status_bar(cx, "toggle_metrics_tooltip")
+                            )),
+                            view: ServerView::Metrics,
                         },
-                        tooltip: SharedString::from(format!(
-                            "{} · {}",
-                            i18n_status_bar(cx, "metric_latency_hint"),
-                            i18n_status_bar(cx, "toggle_metrics_tooltip")
-                        )),
-                        view: ServerView::Metrics,
-                    }))
-                    .child(Self::metric_chip(MetricChip {
-                        disabled_reason: chip_block(ServerView::MemoryAnalysis),
-                        id: "zedis-status-bar-server-memory-analysis",
-                        unit: None,
-                        icon: IconName::MemoryStick,
-                        label: server_state.used_memory.clone(),
-                        label_color: status_text,
-                        icon_color: status_text,
-                        tooltip: SharedString::from(format!(
-                            "{} · {}",
-                            stat_hint("metric_memory_hint"),
-                            i18n_status_bar(cx, "toggle_memory_analysis_tooltip")
-                        )),
-                        view: ServerView::MemoryAnalysis,
-                    }))
+                        ui_font.clone(),
+                    ))
+                    .child(Self::metric_chip(
+                        MetricChip {
+                            disabled_reason: chip_block(ServerView::MemoryAnalysis),
+                            id: "zedis-status-bar-server-memory-analysis",
+                            unit: None,
+                            icon: IconName::MemoryStick,
+                            label: server_state.used_memory.clone(),
+                            label_color: status_text,
+                            icon_color: status_text,
+                            tooltip: SharedString::from(format!(
+                                "{} · {}",
+                                stat_hint("metric_memory_hint"),
+                                i18n_status_bar(cx, "toggle_memory_analysis_tooltip")
+                            )),
+                            view: ServerView::MemoryAnalysis,
+                        },
+                        ui_font.clone(),
+                    ))
                     .when(!compact_telemetry, |this| {
-                        this.child(Self::metric_chip(MetricChip {
-                            disabled_reason: chip_block(ServerView::Clients),
-                            id: "zedis-status-bar-clients",
-                            unit: unit("unit_clients"),
-                            icon: IconName::AudioWaveform,
-                            label: server_state.clients.clone(),
-                            label_color: status_text,
-                            icon_color: status_text,
-                            tooltip: SharedString::from(format!(
-                                "{} · {}",
-                                // The Metrics page's card says the same: one label.
-                                info_reason
-                                    .clone()
-                                    .unwrap_or_else(|| i18n_common(cx, "clients_connected_blocked")),
-                                i18n_status_bar(cx, "toggle_clients_tooltip")
-                            )),
-                            view: ServerView::Clients,
-                        }))
-                        .child(Self::metric_chip(MetricChip {
-                            disabled_reason: chip_block(ServerView::Slowlog),
-                            id: "zedis-status-bar-server-slow-logs",
-                            unit: unit("unit_slow"),
-                            icon: IconName::Snail,
-                            label: server_state.slow_log_tips.clone(),
-                            label_color: status_text,
-                            icon_color: status_text,
-                            tooltip: SharedString::from(format!(
-                                "{} · {}",
-                                i18n_status_bar(cx, "slowlog_stat_tooltip"),
-                                i18n_status_bar(cx, "toggle_slowlog_tooltip")
-                            )),
-                            view: ServerView::Slowlog,
-                        }))
+                        this.child(Self::metric_chip(
+                            MetricChip {
+                                disabled_reason: chip_block(ServerView::Clients),
+                                id: "zedis-status-bar-clients",
+                                unit: unit("unit_clients"),
+                                icon: IconName::AudioWaveform,
+                                label: server_state.clients.clone(),
+                                label_color: status_text,
+                                icon_color: status_text,
+                                tooltip: SharedString::from(format!(
+                                    "{} · {}",
+                                    // The Metrics page's card says the same: one label.
+                                    info_reason
+                                        .clone()
+                                        .unwrap_or_else(|| i18n_common(cx, "clients_connected_blocked")),
+                                    i18n_status_bar(cx, "toggle_clients_tooltip")
+                                )),
+                                view: ServerView::Clients,
+                            },
+                            ui_font.clone(),
+                        ))
+                        .child(Self::metric_chip(
+                            MetricChip {
+                                disabled_reason: chip_block(ServerView::Slowlog),
+                                id: "zedis-status-bar-server-slow-logs",
+                                unit: unit("unit_slow"),
+                                icon: IconName::Snail,
+                                label: server_state.slow_log_tips.clone(),
+                                label_color: status_text,
+                                icon_color: status_text,
+                                tooltip: SharedString::from(format!(
+                                    "{} · {}",
+                                    i18n_status_bar(cx, "slowlog_stat_tooltip"),
+                                    i18n_status_bar(cx, "toggle_slowlog_tooltip")
+                                )),
+                                view: ServerView::Slowlog,
+                            },
+                            ui_font.clone(),
+                        ))
                     }),
             )
+    }
+
+    pub(super) fn unit_label(unit: SharedString, color: Hsla, ui_font: SharedString) -> Label {
+        Label::new(unit).font_family(ui_font).text_xs().text_color(color).ml_1()
     }
 
     /// Icon + value chip that opens a tool page on click. A native ghost
@@ -344,7 +361,7 @@ impl ZedisStatusBar {
     /// terminal / readonly / tools buttons on the left, rather than only
     /// flipping the cursor. The icon keeps its own color (muted, or the
     /// latency palette); `.text_color` colors just the value label.
-    fn metric_chip(chip: MetricChip) -> impl IntoElement {
+    pub(super) fn metric_chip(chip: MetricChip, ui_font: SharedString) -> Button {
         let MetricChip {
             id,
             icon,
@@ -366,11 +383,12 @@ impl ZedisStatusBar {
             // Status-bar metric chips sit edge-to-edge; compact halves the
             // horizontal padding (px_3 → px_1p5) so the cluster reads dense.
             .compact()
+            .font_family(get_mono_font_family())
             .icon(Icon::new(icon).mr_1().text_color(icon_color))
             .label(label)
             .text_color(label_color)
             .when_some(unit, |this, (unit, color)| {
-                this.child(Label::new(unit).text_xs().text_color(color).ml_1())
+                this.child(Self::unit_label(unit, color, ui_font))
             })
             .disabled(disabled)
             .tooltip(tooltip)

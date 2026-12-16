@@ -22,6 +22,7 @@ use gpui::SharedString;
 pub(super) struct AppearanceFields {
     pub(super) font_size_state: Entity<InputState>,
     pub(super) editor_font_size_state: Entity<InputState>,
+    pub(super) row_density_select: Entity<ZedisSelect>,
     pub(super) locale_select: Entity<ZedisSelect>,
     pub(super) ui_font_select: Entity<ZedisSelect>,
     pub(super) mono_font_select: Entity<ZedisSelect>,
@@ -130,6 +131,7 @@ impl ZedisSettingEditor {
         let store = cx.global::<ZedisGlobalStore>().read(cx);
         let font_rem = store.font_rem_px().unwrap_or(DEFAULT_UI_FONT_SIZE);
         let editor_font_size = store.editor_font_size_px().unwrap_or(DEFAULT_EDITOR_FONT_SIZE);
+        let row_density = store.row_density();
         let ui_font = store.ui_font_family();
         let mono_font = store.mono_font_family();
         let locale = store.locale().to_string();
@@ -174,6 +176,32 @@ impl ZedisSettingEditor {
             cx,
             subscriptions,
         );
+        let row_density_labels: Vec<String> = RowDensity::ALL
+            .iter()
+            .map(|density| {
+                let key = match density {
+                    RowDensity::Comfortable => "row_density_comfortable",
+                    RowDensity::Compact => "row_density_compact",
+                };
+                i18n_settings(cx, key).to_string()
+            })
+            .collect();
+        let row_density_index = RowDensity::ALL.iter().position(|d| *d == row_density);
+        let row_density_select = cx.new(|cx| ZedisSelect::new(row_density_labels, row_density_index, window, cx));
+        subscriptions.push(cx.subscribe_in(
+            &row_density_select,
+            window,
+            |_view, _select, event: &ZedisSelectEvent, _window, cx| {
+                let ZedisSelectEvent::Change(index) = event;
+                let density = RowDensity::ALL.get(*index).copied().unwrap_or_default();
+                cx.global::<ZedisGlobalStore>()
+                    .clone()
+                    .update(cx, |state, cx| state.apply_row_density(density, cx));
+                update_app_state_and_save(cx, "save_row_density", move |state, _| {
+                    state.set_row_density(density);
+                });
+            },
+        ));
         let locale_select = cx.new(|cx| {
             ZedisSelect::new(
                 LOCALES.iter().map(|(_, label)| label.to_string()).collect(),
@@ -237,6 +265,7 @@ impl ZedisSettingEditor {
         AppearanceFields {
             font_size_state,
             editor_font_size_state,
+            row_density_select,
             locale_select,
             ui_font_select,
             mono_font_select,

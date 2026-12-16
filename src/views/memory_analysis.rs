@@ -67,6 +67,8 @@ use zedis_core::schema::{DataDictionary, SchemaAccumulator};
 use zedis_ui::ZedisTextTable;
 use zedis_ui::{ZedisDivider, fitted_table, help_popover, panel_header};
 
+mod advice;
+mod charts;
 mod export;
 mod remediation;
 mod render;

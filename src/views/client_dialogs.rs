@@ -23,7 +23,7 @@ use crate::connection::{KillFilter, PauseMode, kill_filter_commands, kill_filter
 use crate::states::i18n_clients_manager;
 use gpui::{Entity, SharedString, Window, prelude::*, px};
 use gpui_kit::component::{
-    ActiveTheme, Sizable,
+    ActiveTheme,
     checkbox::Checkbox,
     h_flex,
     input::{Input, InputState},
@@ -328,7 +328,7 @@ fn gated_field(
     muted: gpui::Hsla,
 ) -> impl IntoElement {
     let id = SharedString::from(format!("client-field-{label}"));
-    let input = Input::new(state).small().disabled(!enabled);
+    let input = Input::new(state).disabled(!enabled);
     v_flex()
         .id(id)
         .gap_1()
@@ -337,4 +337,72 @@ fn gated_field(
             Some(w) => input.w(px(w)).into_any_element(),
             None => input.w_full().into_any_element(),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, TestAppContext, size};
+    use gpui_kit::component::{Root, Theme};
+    use gpui_kit::test::TestWindowExt;
+
+    #[gpui::test]
+    fn client_dialog_inputs_render_at_medium_height(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let mut pause_view = None;
+        let mut kill_view = None;
+        let pause_win = cx.open_window(size(px(460.), px(320.)), |window, cx| {
+            let view = cx.new(|cx| ZedisClientPauseDialog::new(true, window, cx));
+            pause_view = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let kill_win = cx.open_window(size(px(540.), px(460.)), |window, cx| {
+            let view = cx.new(|cx| {
+                ZedisClientKillFilterDialog::new(
+                    KillFilterSupport {
+                        user: true,
+                        laddr: true,
+                        maxage: true,
+                        ids: true,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            kill_view = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+
+        let pause_view = pause_view.expect("pause view built");
+        let kill_view = kill_view.expect("kill view built");
+
+        cx.update_window(pause_win.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let id = ("input", pause_view.read(cx).timeout.entity_id());
+            assert_eq!(window.find(id).bounds().size.height, px(28.));
+        })
+        .expect("pause window renders");
+
+        cx.update_window(kill_win.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let ids = {
+                let state = kill_view.read(cx);
+                [
+                    ("input", state.ids.entity_id()),
+                    ("input", state.addr.entity_id()),
+                    ("input", state.laddr.entity_id()),
+                    ("input", state.user.entity_id()),
+                    ("input", state.maxage.entity_id()),
+                ]
+            };
+            for id in ids {
+                assert_eq!(window.find(id).bounds().size.height, px(28.));
+            }
+        })
+        .expect("kill window renders");
+    }
 }

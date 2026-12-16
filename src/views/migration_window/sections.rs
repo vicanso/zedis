@@ -315,12 +315,7 @@ impl ZedisMigrationWindow {
                         .gap_2()
                         .items_center()
                         .child(Label::new(i18n_migration(cx, "prefix_filter")).text_sm())
-                        .child(
-                            Input::new(&self.prefix_input_state)
-                                .small()
-                                .w(px(220.))
-                                .disabled(is_running),
-                        )
+                        .child(Input::new(&self.prefix_input_state).w(px(220.)).disabled(is_running))
                         .child(
                             Label::new(SharedString::from(format!("{filtered_count}/{total_count}")))
                                 .text_xs()
@@ -334,12 +329,7 @@ impl ZedisMigrationWindow {
                         .gap_2()
                         .items_center()
                         .child(Label::new(i18n_migration(cx, "patterns_label")).text_sm())
-                        .child(
-                            Input::new(&self.patterns_input_state)
-                                .small()
-                                .w(px(300.))
-                                .disabled(is_running),
-                        ),
+                        .child(Input::new(&self.patterns_input_state).w(px(300.)).disabled(is_running)),
                 )
                 .child(
                     h_flex()
@@ -401,12 +391,7 @@ impl ZedisMigrationWindow {
                     .gap_2()
                     .items_center()
                     .child(Label::new(i18n_copy(cx, "target_db")).text_sm())
-                    .child(
-                        Input::new(&self.target_db_input)
-                            .small()
-                            .w(px(100.))
-                            .disabled(is_running),
-                    )
+                    .child(Input::new(&self.target_db_input).w(px(100.)).disabled(is_running))
                     .when(target_is_source, |this| {
                         this.child(
                             Label::new(i18n_migration(cx, "same_target_note"))

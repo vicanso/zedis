@@ -18,7 +18,7 @@ use crate::views::ZedisScriptEditor;
 use crate::views::{ZedisKeyspaceNotifications, ZedisMonitor, ZedisTopology};
 use crate::{
     constants::EDITOR_MIN_WIDTH,
-    helpers::{EditorAction, get_key_tree_widths},
+    helpers::{EditorAction, effective_key_tree_width},
     states::{
         GlobalEvent, Route, ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, content_area_width,
         i18n_common, update_app_state_and_save_quiet_debounced,
@@ -79,6 +79,11 @@ pub struct ZedisContent {
 
     /// Persisted width of the key tree panel (resizable by user)
     key_tree_width: Pixels,
+    /// Retained split state for `h_resizable("editor-container")`, reset when
+    /// the UI font size changes before the user has set a custom split width.
+    editor_resizable_state: Entity<ResizableState>,
+    /// UI rem size that `editor_resizable_state` was initialized for.
+    editor_resizable_rem: Pixels,
 
     /// Cached current route to avoid unnecessary updates
     current_route: Route,
@@ -333,6 +338,8 @@ impl ZedisContent {
         let global_store = cx.global::<ZedisGlobalStore>().read(cx);
         let key_tree_width = global_store.key_tree_width();
         let route = global_store.route();
+        let editor_resizable_state = cx.new(|_| ResizableState::default());
+        let editor_resizable_rem = window.rem_size();
         info!("Creating new content view");
 
         Self {
@@ -346,6 +353,8 @@ impl ZedisContent {
             placeholders: HashSet::new(),
             key_tree: None,
             key_tree_width,
+            editor_resizable_state,
+            editor_resizable_rem,
             should_focus: false,
             focus_handle,
             active: true,
@@ -557,13 +566,15 @@ impl ZedisContent {
             })
             .clone();
 
-        let (key_tree_width, min_width, max_width) = get_key_tree_widths(self.key_tree_width);
+        let rem_size = window.rem_size();
         let available = content_area_width(window, cx);
-        let effective_max = if available > Pixels::ZERO {
-            max_width.min((available - EDITOR_MIN_WIDTH).max(min_width))
-        } else {
-            max_width
-        };
+        let (key_tree_width, min_width, effective_max) =
+            effective_key_tree_width(self.key_tree_width, rem_size, available);
+        if self.key_tree_width <= Pixels::ZERO && (self.editor_resizable_rem.as_f32() - rem_size.as_f32()).abs() >= 0.5
+        {
+            self.editor_resizable_rem = rem_size;
+            self.editor_resizable_state = cx.new(|_| ResizableState::default());
+        }
 
         let right_panel_content = if server_state.read(cx).is_terminal() {
             let terminal = self
@@ -586,9 +597,10 @@ impl ZedisContent {
         };
 
         h_resizable("editor-container")
+            .with_state(&self.editor_resizable_state)
             .child(
                 resizable_panel()
-                    .size(key_tree_width.min(effective_max))
+                    .size(key_tree_width)
                     .size_range(min_width..effective_max)
                     .fixed()
                     .child(key_tree),

@@ -404,7 +404,6 @@ impl Render for ZedisTimeSeriesExplorer {
         for option in Window_::ALL {
             let label = i18n_timeseries(cx, option.i18n_key());
             let button = Button::new(("ts-explorer-range", option as usize))
-                .small()
                 .outline()
                 .selected(option == self.window)
                 .label(label);
@@ -420,7 +419,6 @@ impl Render for ZedisTimeSeriesExplorer {
             .child(
                 Button::new("ts-explorer-back")
                     .ghost()
-                    .small()
                     .icon(IconName::ArrowLeft)
                     .tooltip(back_to_editor_tooltip(cx))
                     .on_click(|_, _w, cx| {
@@ -434,17 +432,16 @@ impl Render for ZedisTimeSeriesExplorer {
                     .font_semibold()
                     .flex_none(),
             )
-            .child(div().flex_1().child(Input::new(&self.filter_input).small().h(px(32.))))
+            .child(div().flex_1().child(Input::new(&self.filter_input)))
             .child(
                 Label::new(i18n_timeseries(cx, "explorer_aggregation"))
                     .text_xs()
                     .text_color(muted),
             )
-            .child(Input::new(&self.aggregation_input).small().w(px(90.)).h(px(32.)))
+            .child(Input::new(&self.aggregation_input).w(px(90.)))
             .child(range_bar)
             .child(
                 Button::new("ts-explorer-run")
-                    .small()
                     .primary()
                     .loading(self.loading)
                     .disabled(self.loading)

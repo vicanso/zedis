@@ -322,6 +322,47 @@ pub enum ConfigEditAction {
     Cancel,
 }
 
+/// Navigation and selection actions scoped to the key tree (`KeyTree` context).
+#[derive(Clone, Copy, PartialEq, Debug, Deserialize, JsonSchema, Action)]
+pub enum KeyTreeNavAction {
+    /// Move tree selection to the previous row.
+    Up,
+    /// Move tree selection to the next row.
+    Down,
+    /// Open the selected key, toggle the selected folder, or load more rows.
+    Confirm,
+    /// Toggle the multi-select pick on the selected leaf key.
+    TogglePick,
+    /// Delete the active picks, selected folder, or open key when writable.
+    Delete,
+    /// Clear active multi-selection or restore focus to the key tree list.
+    Escape,
+}
+
+/// Navigation and entry-panel actions scoped to collection tables (`KvTable` context).
+#[derive(Clone, Copy, PartialEq, Debug, Deserialize, JsonSchema, Action)]
+pub enum KvTableAction {
+    /// Select the previous table row.
+    Up,
+    /// Select the next table row.
+    Down,
+    /// Open the selected row in the entry panel.
+    OpenRow,
+    /// Toggle the batch-selection checkbox on the selected row.
+    ToggleSelectRow,
+    /// Close the entry panel and restore table focus without shifting scroll.
+    Escape,
+}
+
+/// Save and exit-edit/search actions scoped to the string/bytes value editor (`ValueEditor` context).
+#[derive(Clone, Copy, PartialEq, Debug, Deserialize, JsonSchema, Action)]
+pub enum ValueEditorAction {
+    /// Save the active value when writable and modified.
+    Save,
+    /// Exit active search/JSONPath/edit bars and restore focus cleanly.
+    Escape,
+}
+
 /// Slow-log panel export actions, dispatched by the toolbar "Export"
 /// dropdown and handled by the panel's own `.on_action` (same pattern
 /// as `EditorAction`). They export the currently-filtered rows.
@@ -971,7 +1012,33 @@ pub fn new_hot_keys(cx: &App) -> Vec<KeyBinding> {
         // the handler propagates when no completion menu is open, so
         // normal focus movement still works.
         KeyBinding::new("tab", JsonPathAction::AcceptCompletion, Some("JsonPathBar")),
+        // Scoped to the key tree; `!Input` ensures typing Space, Backspace,
+        // Delete, Enter, or arrow keys inside the filter box stays untouched.
+        KeyBinding::new("up", KeyTreeNavAction::Up, Some("KeyTree && !Input")),
+        KeyBinding::new("down", KeyTreeNavAction::Down, Some("KeyTree && !Input")),
+        KeyBinding::new("enter", KeyTreeNavAction::Confirm, Some("KeyTree && !Input")),
+        KeyBinding::new("space", KeyTreeNavAction::TogglePick, Some("KeyTree && !Input")),
+        KeyBinding::new("delete", KeyTreeNavAction::Delete, Some("KeyTree && !Input")),
+        KeyBinding::new("escape", KeyTreeNavAction::Escape, Some("KeyTree")),
+        // Scoped to collection KV tables; `!Input` leaves filter inputs and
+        // entry-panel editors untouched.
+        KeyBinding::new("up", KvTableAction::Up, Some("KvTable && !Input")),
+        KeyBinding::new("down", KvTableAction::Down, Some("KvTable && !Input")),
+        KeyBinding::new("enter", KvTableAction::OpenRow, Some("KvTable && !Input")),
+        KeyBinding::new("space", KvTableAction::ToggleSelectRow, Some("KvTable && !Input")),
+        KeyBinding::new("escape", KvTableAction::Escape, Some("KvTable")),
+        // Scoped to the value editor; `Escape` closes active bars or restores focus.
+        KeyBinding::new("escape", ValueEditorAction::Escape, Some("ValueEditor")),
     ]);
+    if let Some(twin) = web_twin("secondary-s") {
+        keys.push(bind_keystroke(&twin, ValueEditorAction::Save, Some("ValueEditor"), cx));
+    }
+    keys.push(bind_keystroke(
+        "secondary-s",
+        ValueEditorAction::Save,
+        Some("ValueEditor"),
+        cx,
+    ));
     // Workspace tabs: ⌘1–⌘8 / Ctrl+1–8 → activate that tab (1-based key,
     // 0-based index). Cap matches `MAX_TABS` (8) in `main.rs`.
     for index in 0..8 {
@@ -1209,6 +1276,43 @@ mod tests {
                 assert!(predicate.eval(std::slice::from_ref(&workspace_ctx)));
                 assert!(predicate.eval(&[workspace_ctx.clone(), list_ctx.clone()]));
             }
+        });
+    }
+
+    #[gpui::test]
+    fn scoped_key_tree_kv_table_and_value_editor_bindings_respect_input_context(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let bindings = new_hot_keys(cx);
+            let input_ctx = KeyContext::parse("Input").expect("input context");
+            let key_tree_ctx = KeyContext::parse("KeyTree").expect("key tree context");
+            let list_ctx = KeyContext::parse("List").expect("list context");
+            let kv_table_ctx = KeyContext::parse("KvTable").expect("kv table context");
+            let data_table_ctx = KeyContext::parse("DataTable").expect("data table context");
+            let value_editor_ctx = KeyContext::parse("ValueEditor").expect("value editor context");
+
+            let space_key_tree = bindings
+                .iter()
+                .find(|binding| binding.action().partial_eq(&KeyTreeNavAction::TogglePick))
+                .expect("KeyTree TogglePick binding");
+            let predicate = space_key_tree.predicate().expect("KeyTree TogglePick predicate");
+            assert!(predicate.depth_of(&[key_tree_ctx.clone(), list_ctx]).is_some());
+            assert!(predicate.depth_of(&[key_tree_ctx.clone(), input_ctx.clone()]).is_none());
+
+            let space_kv_table = bindings
+                .iter()
+                .find(|binding| binding.action().partial_eq(&KvTableAction::ToggleSelectRow))
+                .expect("KvTable ToggleSelectRow binding");
+            let predicate = space_kv_table.predicate().expect("KvTable ToggleSelectRow predicate");
+            assert!(predicate.depth_of(&[kv_table_ctx.clone(), data_table_ctx]).is_some());
+            assert!(predicate.depth_of(&[kv_table_ctx, input_ctx]).is_none());
+
+            let value_save = bindings
+                .iter()
+                .find(|binding| binding.action().partial_eq(&ValueEditorAction::Save))
+                .expect("ValueEditor Save binding");
+            let predicate = value_save.predicate().expect("ValueEditor Save predicate");
+            assert!(predicate.depth_of(std::slice::from_ref(&value_editor_ctx)).is_some());
+            assert!(predicate.depth_of(std::slice::from_ref(&key_tree_ctx)).is_none());
         });
     }
 }

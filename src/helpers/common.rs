@@ -12,14 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::constants::KEY_TREE_MAX_WIDTH;
-use crate::constants::KEY_TREE_MIN_WIDTH;
+use crate::constants::{EDITOR_MIN_WIDTH, KEY_TREE_MAX_WIDTH, KEY_TREE_MIN_WIDTH, key_tree_default_width};
 use gpui::Pixels;
 
-pub fn get_key_tree_widths(width: Pixels) -> (Pixels, Pixels, Pixels) {
+/// Effective width, minimum width, and maximum width for the key-tree pane.
+///
+/// When the user has not dragged the split (`saved_width <= 0`), the default
+/// scales proportionally with `rem_size` so enlarged UI fonts keep readable
+/// labels and top-bar inputs. When `content_width > 0`, the maximum leaves at
+/// least [`EDITOR_MIN_WIDTH`] for the editor pane.
+pub fn effective_key_tree_width(
+    saved_width: Pixels,
+    rem_size: Pixels,
+    content_width: Pixels,
+) -> (Pixels, Pixels, Pixels) {
     let min_width = KEY_TREE_MIN_WIDTH;
-    let max_width = KEY_TREE_MAX_WIDTH;
-    (width.max(min_width), min_width, max_width)
+    let max_width = if content_width > Pixels::ZERO {
+        KEY_TREE_MAX_WIDTH.min((content_width - EDITOR_MIN_WIDTH).max(min_width))
+    } else {
+        KEY_TREE_MAX_WIDTH
+    };
+    let preferred = if saved_width > Pixels::ZERO {
+        saved_width.max(min_width)
+    } else {
+        key_tree_default_width(rem_size)
+    };
+    (preferred.min(max_width), min_width, max_width)
 }
 
 /// Compact human form for replication lag in bytes. Drops the unit when zero

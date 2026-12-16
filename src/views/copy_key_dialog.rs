@@ -162,7 +162,7 @@ impl Render for ZedisCopyKeyDialog {
             .child(Label::new(i18n_copy(cx, "target_server")).text_xs().text_color(muted))
             .child(server_row)
             .child(Label::new(i18n_copy(cx, "target_db")).text_xs().text_color(muted))
-            .child(Input::new(&self.db_input).small().w(px(120.)))
+            .child(Input::new(&self.db_input).w(px(120.)))
             .when(show_overwrite, |this| {
                 this.child(
                     Checkbox::new("copy-overwrite")
@@ -189,6 +189,11 @@ impl Render for ZedisCopyKeyDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, TestAppContext, size};
+    use gpui_kit::component::{Root, Theme};
+    use gpui_kit::test::TestWindowExt;
 
     fn servers() -> Vec<(SharedString, SharedString)> {
         ["aivencloud", "upstash", "local"]
@@ -225,5 +230,25 @@ mod tests {
             Some("id-local")
         );
         assert_eq!(default_target(&[], &local, CopyDialogPurpose::CopyKey), None);
+    }
+
+    #[gpui::test]
+    fn copy_key_dialog_db_input_renders_at_medium_height(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let mut dialog = None;
+        let handle = cx.open_window(size(px(460.), px(360.)), |window, cx| {
+            let view = cx.new(|cx| ZedisCopyKeyDialog::new("src".into(), 0, CopyDialogPurpose::CopyKey, window, cx));
+            dialog = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let dialog = dialog.expect("dialog built");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let input_id = ("input", dialog.read(cx).db_input.entity_id());
+            assert_eq!(window.find(input_id).bounds().size.height, px(28.));
+        })
+        .expect("window renders");
     }
 }
