@@ -267,18 +267,11 @@ pub fn now_datetime() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, MutexGuard};
-
-    /// The prefs slot is process-wide, so the tests that set it serialise.
-    static SERIAL: Mutex<()> = Mutex::new(());
-
-    fn lock() -> MutexGuard<'static, ()> {
-        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
-    }
+    use crate::test_support::hold_the_datetime_prefs;
 
     #[test]
     fn utc_zone_and_layout_apply_to_every_helper() {
-        let _guard = lock();
+        let _guard = hold_the_datetime_prefs();
         set_datetime_prefs(TimeZonePref::Utc, "rfc3339");
         // 2026-03-04T15:06:07Z
         let ts = 1_772_636_767;
@@ -298,7 +291,7 @@ mod tests {
 
     #[test]
     fn unknown_format_id_falls_back_to_the_default_layout() {
-        let _guard = lock();
+        let _guard = hold_the_datetime_prefs();
         set_datetime_prefs(TimeZonePref::Utc, "no-such-layout");
         assert_eq!(format_unix_secs(0).as_deref(), Some("1970-01-01 00:00:00"));
         set_datetime_prefs(TimeZonePref::Local, DEFAULT_DATE_FORMAT);
@@ -306,7 +299,7 @@ mod tests {
 
     #[test]
     fn every_layout_round_trips_through_the_date_and_time_parts() {
-        let _guard = lock();
+        let _guard = hold_the_datetime_prefs();
         // 2026-03-04T15:06:07Z — a whole second, so no precision is lost.
         let ts = 1_772_636_767;
         for zone in TimeZonePref::ALL {
@@ -342,7 +335,7 @@ mod tests {
 
     #[test]
     fn parts_are_read_in_the_configured_zone() {
-        let _guard = lock();
+        let _guard = hold_the_datetime_prefs();
         let date = jiff::civil::date(2026, 3, 4);
         let time = jiff::civil::time(15, 6, 7, 0);
         set_datetime_prefs(TimeZonePref::Utc, DEFAULT_DATE_FORMAT);

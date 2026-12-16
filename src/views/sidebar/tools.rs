@@ -605,8 +605,8 @@ mod tests {
     use super::*;
     use crate::connection::{CommandStatus, ServerCommand};
     use crate::constants::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH};
-    use crate::states::{ConnectionHealth, ZedisAppState, ZedisGlobalStore, update_app_state_and_save};
-    use crate::test_support::init_ui;
+    use crate::states::{ConnectionHealth, ZedisGlobalStore, update_app_state_and_save};
+    use crate::test_support::{init_ui, reload_persisted_app_state};
     use crate::views::sidebar::{SIDEBAR_CONTAINER_ID, SidebarSection, SidebarServerEntry, ZedisSidebar, list_look};
     use gpui::{AnyWindowHandle, Context, Entity, Fill, MouseButton, Pixels, Render, TestAppContext, px, size};
     use gpui_kit::component::{ActiveTheme, Root, Theme, ThemeMode};
@@ -1152,7 +1152,7 @@ mod tests {
         .expect("window is open");
 
         // Persisted config reloads the customized order & pins.
-        let persisted = ZedisAppState::try_new().expect("reload zedis.toml");
+        let persisted = reload_persisted_app_state(cx);
         assert_eq!(
             persisted.sidebar_shortcuts(),
             vec![

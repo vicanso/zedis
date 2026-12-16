@@ -26,6 +26,8 @@ use crate::helpers::{decrypt, encrypt};
 use crate::helpers::{format_human_duration, write_file_atomic_with_backup};
 #[cfg(target_family = "wasm")]
 use crate::states::save_preferences;
+#[cfg(test)]
+use crate::test_support::isolate_config;
 use gpui_kit::component::dialog::DialogButtonProps;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,6 +52,23 @@ pub(super) fn app_state_path() -> Result<PathBuf> {
 #[cfg(target_family = "wasm")]
 pub(super) fn app_state_path() -> Result<PathBuf> {
     Ok(browser_store_path("zedis.toml"))
+}
+
+#[cfg(not(test))]
+fn state_path_for(_state: &ZedisAppState) -> Result<PathBuf> {
+    app_state_path()
+}
+
+#[cfg(test)]
+fn state_path_for(state: &ZedisAppState) -> Result<PathBuf> {
+    if let Some(path) = &state.test_state_path {
+        #[cfg(not(target_family = "wasm"))]
+        if !path.exists() {
+            std::fs::write(path, "")?;
+        }
+        return Ok(path.clone());
+    }
+    app_state_path()
 }
 
 /// The form a secret setting is kept in: encrypted under the machine's key.
@@ -82,7 +101,7 @@ pub(super) fn unseal_secret(stored: &str) -> String {
 /// `zedis.toml.bak` of the previous version (see `write_file_atomic_with_backup`).
 #[cfg(not(target_family = "wasm"))]
 pub fn save_app_state(state: &ZedisAppState) -> Result<()> {
-    let path = app_state_path()?;
+    let path = state_path_for(state)?;
     let value = toml::to_string(state)?;
     write_file_atomic_with_backup(&path, value.as_bytes())?;
     Ok(())
@@ -91,7 +110,7 @@ pub fn save_app_state(state: &ZedisAppState) -> Result<()> {
 /// In a page: this browser's `localStorage`, and the account's copy.
 #[cfg(target_family = "wasm")]
 pub fn save_app_state(state: &ZedisAppState) -> Result<()> {
-    let path = app_state_path()?;
+    let path = state_path_for(state)?;
     // What a tab stores is readable by every script on the origin, and there
     // is no master key in a tab to encrypt it under — so the two secrets this
     // state can hold are not part of what is stored there. They stay in
@@ -314,4 +333,34 @@ pub fn escalate_dangerous_body(cx: &App, server_id: &str, body: impl Into<Shared
     let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
     let warning = rust_i18n::t!("danger.high_risk_warning", locale = &locale).to_string();
     format!("{body}\n\n{warning}").into()
+}
+
+#[cfg(test)]
+impl ZedisAppState {
+    /// Fresh default state backed by its own `zedis-test-<n>.toml` inside
+    /// the isolated scratch config directory.
+    pub(crate) fn for_test() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        isolate_config();
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path = app_state_path()
+            .expect("isolated app state path")
+            .with_file_name(format!("zedis-test-{id}.toml"));
+        Self {
+            test_state_path: Some(path),
+            ..Default::default()
+        }
+    }
+
+    /// Path where this test state writes its TOML snapshot.
+    pub(crate) fn test_file_path(&self) -> PathBuf {
+        state_path_for(self).expect("test app state path")
+    }
+
+    /// Reload a fresh `ZedisAppState` from this test state's persisted TOML
+    /// file through the real `load_config_with_recovery` + `try_load_from` path.
+    pub(crate) fn reload_persisted_for_test(&self) -> Result<Self> {
+        let path = state_path_for(self)?;
+        Self::try_load_from(&path)
+    }
 }

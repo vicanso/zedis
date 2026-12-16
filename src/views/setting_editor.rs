@@ -1081,8 +1081,9 @@ pub fn open_settings_window(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::helpers::DEFAULT_DATE_FORMAT;
     use crate::states::{GlobalEvent, ZedisAppState};
-    use crate::test_support::init_ui;
+    use crate::test_support::{hold_the_datetime_prefs, hold_the_proxy, init_ui, reload_persisted_app_state};
     use gpui::{ElementId, TestAppContext};
     use gpui_kit::component::{Root, Theme, ThemeMode};
     use gpui_kit::test::{TestQueryExt, TestWindowExt};
@@ -1292,12 +1293,16 @@ mod tests {
             )
         );
 
-        let proxy: Field = |v| v.http_proxy_state.clone();
-        enter(cx, handle, &view, proxy, "http:/");
-        assert_eq!(stored(cx, |s| s.http_proxy()), "");
-        assert_eq!(shown(cx, &view, proxy), "", "put back to the one in effect");
-        enter(cx, handle, &view, proxy, "http://127.0.0.1:8080");
-        assert_eq!(stored(cx, |s| s.http_proxy()), "http://127.0.0.1:8080");
+        {
+            let _proxy = hold_the_proxy();
+            let proxy: Field = |v| v.http_proxy_state.clone();
+            enter(cx, handle, &view, proxy, "http:/");
+            assert_eq!(stored(cx, |s| s.http_proxy()), "");
+            assert_eq!(shown(cx, &view, proxy), "", "put back to the one in effect");
+            enter(cx, handle, &view, proxy, "http://127.0.0.1:8080");
+            assert_eq!(stored(cx, |s| s.http_proxy()), "http://127.0.0.1:8080");
+            enter(cx, handle, &view, proxy, "");
+        }
 
         let font_size: Field = |v| v.font_size_state.clone();
         enter(cx, handle, &view, font_size, "25");
@@ -1344,14 +1349,18 @@ mod tests {
             (depth + 1).to_string()
         );
 
-        let utc = TimeZonePref::ALL
-            .iter()
-            .position(|zone| *zone == TimeZonePref::Utc)
-            .expect("UTC is offered");
-        pick(cx, |v| v.time_zone_select.clone(), utc);
-        assert_eq!(stored(cx, |s| s.time_zone()), TimeZonePref::Utc);
-        pick(cx, |v| v.date_format_select.clone(), 1);
-        assert_eq!(stored(cx, |s| s.date_format()), DATE_FORMATS[1].id);
+        {
+            let _dt = hold_the_datetime_prefs();
+            let utc = TimeZonePref::ALL
+                .iter()
+                .position(|zone| *zone == TimeZonePref::Utc)
+                .expect("UTC is offered");
+            pick(cx, |v| v.time_zone_select.clone(), utc);
+            assert_eq!(stored(cx, |s| s.time_zone()), TimeZonePref::Utc);
+            pick(cx, |v| v.date_format_select.clone(), 1);
+            assert_eq!(stored(cx, |s| s.date_format()), DATE_FORMATS[1].id);
+            set_datetime_prefs(TimeZonePref::Local, DEFAULT_DATE_FORMAT);
+        }
         let tree = JsonView::ALL
             .iter()
             .position(|view| *view == JsonView::Tree)
@@ -1362,6 +1371,7 @@ mod tests {
             pick(cx, |v| v.ui_font_select.clone(), 1);
             assert_eq!(stored(cx, |s| s.ui_font_family()), Some(font));
         }
+        cx.update(|cx| apply_fonts(cx, None, None));
         // Last: a language builds the page again.
         pick(cx, |v| v.locale_select.clone(), 1);
         assert_eq!(stored(cx, |s| s.locale().to_string()), LOCALES[1].0);
@@ -1441,7 +1451,7 @@ mod tests {
         assert_eq!(stored(cx, |s| s.row_density()), RowDensity::Compact);
         assert_eq!(events.borrow().as_slice(), &[RowDensity::Compact]);
 
-        let persisted = ZedisAppState::try_new().expect("reload zedis.toml");
+        let persisted = reload_persisted_app_state(cx);
         assert_eq!(persisted.row_density(), RowDensity::Compact);
 
         for mode in [ThemeMode::Light, ThemeMode::Dark] {

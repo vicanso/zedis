@@ -38,6 +38,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 use sys_locale::get_locale;
@@ -563,6 +566,11 @@ pub struct ZedisAppState {
     /// restart) is open. Runtime only; see [`Self::update_prompt_open`].
     #[serde(skip)]
     update_prompt_open: bool,
+    /// Per-test `zedis-test-<n>.toml` override so parallel UI tests never
+    /// overwrite one another's persisted snapshot on disk.
+    #[cfg(test)]
+    #[serde(skip)]
+    test_state_path: Option<PathBuf>,
 }
 
 impl EventEmitter<GlobalEvent> for ZedisAppState {}
@@ -623,11 +631,15 @@ fn system_language() -> &'static str {
 impl ZedisAppState {
     pub fn try_new() -> Result<Self> {
         let path = app_state_path()?;
+        Self::try_load_from(&path)
+    }
+
+    pub(super) fn try_load_from(path: &Path) -> Result<Self> {
         // A damaged file is quarantined and the `.bak` restored (or defaults
         // used) — never parsed-as-empty, which the next save would then
         // write over the user's preferences. The recovery is reported in the
         // UI once the window is up (`take_config_recoveries`).
-        let loaded = load_config_with_recovery(&path, |text| toml::from_str::<Self>(text).map_err(|e| e.to_string()))?;
+        let loaded = load_config_with_recovery(path, |text| toml::from_str::<Self>(text).map_err(|e| e.to_string()))?;
         match &loaded.recovery {
             Some(ConfigRecovery::RestoredFromBackup { corrupt_path, .. }) => {
                 warn!(corrupt = %corrupt_path.display(), "zedis.toml was unreadable; restored from backup")
@@ -1498,11 +1510,19 @@ mod tests {
     use crate::helpers::DeepLink;
     // Before any test triggers `persist_nav`: a stray background save must
     // never touch the real `zedis.toml`.
-    use crate::test_support::{hold_the_proxy, isolate_config};
+    use crate::test_support::{hold_the_proxy, hold_the_server_list, isolate_config};
     use gpui::{Subscription, TestAppContext};
     use std::cell::RefCell;
     use std::rc::Rc;
     use zedis_connection::set_servers_cache;
+
+    struct RestoreServers(Vec<RedisServer>);
+
+    impl Drop for RestoreServers {
+        fn drop(&mut self) {
+            set_servers_cache(std::mem::take(&mut self.0));
+        }
+    }
 
     /// The two secrets the settings hold are kept encrypted — the proxy only
     /// when it carries credentials — and read back plain. A value that does
@@ -1676,6 +1696,8 @@ mod tests {
     #[gpui::test]
     fn open_deep_link_resolves_server_and_queues_key(cx: &mut TestAppContext) {
         let (state, events, _sub) = state_with_recorder(cx);
+        let _list = hold_the_server_list();
+        let _restore = RestoreServers(get_servers().unwrap_or_default());
         set_servers_cache(vec![RedisServer {
             id: "srv-prod".to_string(),
             name: "Prod Cache".to_string(),
@@ -1736,19 +1758,13 @@ mod tests {
     mod quit_flush {
         use super::*;
 
-        fn config_file() -> std::path::PathBuf {
-            app_state_path().expect("config path")
-        }
-
-        fn file_text() -> String {
-            std::fs::read_to_string(config_file()).unwrap_or_default()
-        }
-
         #[gpui::test]
         fn quitting_writes_a_save_that_is_still_waiting_out_its_debounce(cx: &mut TestAppContext) {
             isolate_config();
             let probe = "quit-flush-probe";
-            let state = cx.new(|_| ZedisAppState::default());
+            let state = cx.new(|_| ZedisAppState::for_test());
+            let path = state.read_with(cx, |s, _| s.test_file_path());
+            let file_text = || std::fs::read_to_string(&path).unwrap_or_default();
 
             cx.update(|cx| {
                 cx.set_global(ZedisGlobalStore::new(state.clone()));

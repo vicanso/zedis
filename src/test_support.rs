@@ -53,9 +53,20 @@ pub(crate) fn init_ui(cx: &mut TestAppContext) {
     cx.update(gpui_kit::component::init);
     cx.update(|cx| {
         cx.set_reduce_motion(true);
-        let app_state = cx.new(|_| ZedisAppState::default());
+        let app_state = cx.new(|_| ZedisAppState::for_test());
         cx.set_global(ZedisGlobalStore::new(app_state));
     });
+}
+
+/// Reload the persisted `zedis.toml` snapshot written by this test's
+/// `ZedisGlobalStore` without racing other parallel tests' background saves.
+pub(crate) fn reload_persisted_app_state(cx: &mut TestAppContext) -> ZedisAppState {
+    cx.read(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .read(cx)
+            .reload_persisted_for_test()
+            .expect("reload isolated test zedis.toml")
+    })
 }
 
 /// Held by a test that changes the server list. The list is the process's,
@@ -72,6 +83,13 @@ pub(crate) fn hold_the_server_list() -> std::sync::MutexGuard<'static, ()> {
 pub(crate) fn hold_the_proxy() -> std::sync::MutexGuard<'static, ()> {
     static PROXY: std::sync::Mutex<()> = std::sync::Mutex::new(());
     PROXY.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Held by any test that mutates the process-wide date/time format or
+/// timezone slot (`helpers::set_datetime_prefs`).
+pub(crate) fn hold_the_datetime_prefs() -> std::sync::MutexGuard<'static, ()> {
+    static DATETIME_PREFS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    DATETIME_PREFS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// What a server state said, in the order it said it: each `ServerEvent` as

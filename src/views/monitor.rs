@@ -1342,7 +1342,7 @@ mod tests {
     use crate::connection::{RedisServer, get_servers, partition_replay_entries, set_servers_cache};
     use crate::helpers::DEFAULT_UI_FONT_SIZE;
     use crate::states::ZedisServerState;
-    use crate::test_support::init_ui;
+    use crate::test_support::{hold_the_server_list, init_ui};
     use gpui::{AppContext, TestAppContext, px, size};
     use gpui_kit::component::{Root, Theme};
     use gpui_kit::test::TestWindowExt;
@@ -1431,6 +1431,7 @@ mod tests {
     fn captured_replay_lines_and_dialog_filter_prod_targets(cx: &mut TestAppContext) {
         init_ui(cx);
         cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let _list = hold_the_server_list();
         let _guard = ServerCacheGuard(get_servers().unwrap_or_default());
         set_servers_cache(vec![
             RedisServer {
