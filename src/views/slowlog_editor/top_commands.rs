@@ -408,6 +408,14 @@ impl ZedisSlowlogEditor {
                     format!("{} ({selected_count})", i18n_slowlog_editor(cx, "command_filter")).into()
                 };
                 let unit_label = if self.log_kind.is_slow() { "ms" } else { "KB" };
+                let threshold_prefix = i18n_slowlog_editor(
+                    cx,
+                    if self.log_kind.is_slow() {
+                        "min_duration"
+                    } else {
+                        "min_size"
+                    },
+                );
                 let log_kind_switch = self.render_log_kind_switch(cx);
 
                 Some(
@@ -415,7 +423,7 @@ impl ZedisSlowlogEditor {
                         .when_some(log_kind_switch, |this, switch| this.child(switch))
                         .child(
                             h_flex()
-                                .gap_1()
+                                .gap_2()
                                 .items_center()
                                 // Keyword leads: it is the widest control and the one
                                 // reached for first. The duration threshold is a secondary,
@@ -423,16 +431,16 @@ impl ZedisSlowlogEditor {
                                 .child(
                                     Input::new(&self.keyword_state)
                                         .cleanable(true)
-                                        .w(px(KEYWORD_INPUT_WIDTH))
-                                        .mr_2(),
+                                        .w(px(KEYWORD_INPUT_WIDTH)),
                                 )
-                                .child(
-                                    Label::new(i18n_slowlog_editor(cx, "min_duration"))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .text_sm(),
-                                )
-                                .child(Input::new(&self.duration_input_state).w(px(60.)))
-                                .child(Label::new(unit_label).text_color(cx.theme().muted_foreground).text_sm()),
+                                .child({
+                                    let muted = cx.theme().muted_foreground;
+                                    Input::new(&self.duration_input_state)
+                                        .prefix(Label::new(threshold_prefix).text_xs().text_color(muted))
+                                        .suffix(Label::new(unit_label).text_xs().text_color(muted))
+                                        .w(rems(9.5))
+                                        .cleanable(true)
+                                }),
                         )
                         .when(!commands.is_empty(), |this| {
                             this.child(
@@ -458,12 +466,35 @@ impl ZedisSlowlogEditor {
                                     }),
                             )
                         })
+                        .child(
+                            Checkbox::new("slowlog-show-own")
+                                .label(i18n_slowlog_editor(cx, "show_own"))
+                                .tooltip(i18n_slowlog_editor(cx, "show_own_tooltip"))
+                                .checked(self.show_own)
+                                .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                                    this.set_show_own(*checked, cx);
+                                })),
+                        )
                         .child(div().flex_1())
                         .when_some(see_also, |this, links| this.child(links))
                         .into_any_element(),
                 )
             }
-            PerformanceTab::TopCommands => see_also.map(|links| panel_subbar().child(links).into_any_element()),
+            PerformanceTab::TopCommands => Some(
+                panel_subbar()
+                    .child(
+                        Checkbox::new("slowlog-show-own")
+                            .label(i18n_slowlog_editor(cx, "show_own"))
+                            .tooltip(i18n_slowlog_editor(cx, "show_own_tooltip"))
+                            .checked(self.show_own)
+                            .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                                this.set_show_own(*checked, cx);
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .when_some(see_also, |this, links| this.child(links))
+                    .into_any_element(),
+            ),
             PerformanceTab::Latency => None,
         }
     }
@@ -502,9 +533,15 @@ impl ZedisSlowlogEditor {
     pub(super) fn render_top_commands_body(&self, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let kind = self.log_kind;
-        let rows = aggregate_commands(&self.all_rows);
+        let visible_rows: Vec<SlowLogRow> = self
+            .all_rows
+            .iter()
+            .filter(|row| self.show_own || !row.is_own)
+            .cloned()
+            .collect();
+        let rows = aggregate_commands(&visible_rows);
         if rows.is_empty() {
-            return centered_message(self.empty_message(cx), muted).into_any_element();
+            return self.render_empty_state(cx);
         }
 
         let header = h_flex()

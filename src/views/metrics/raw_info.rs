@@ -638,7 +638,6 @@ impl Render for ZedisServerInfo {
                                 .child(fitted_table(
                                     &self.table_state,
                                     DataTable::new(&self.table_state)
-                                        .stripe(true)
                                         .bordered(false)
                                         .scrollbar_visible(true, true),
                                 )),

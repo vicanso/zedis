@@ -14,36 +14,33 @@
 
 mod alerts_dialog;
 mod command_stats;
+mod overview;
 mod raw_info;
 
 use crate::connection::{ServerCommand, get_server};
 use crate::helpers::saves_files;
-use crate::helpers::{build_csv, client_counts, format_unix_millis_with, pacing};
+use crate::helpers::{build_csv, format_unix_millis_with, pacing};
 use crate::states::{
     GlobalEvent, MetricsTab, RedisMetrics, Route, ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState,
-    back_to_editor_tooltip, content_area_width, get_metrics_cache, i18n_common, i18n_metrics, i18n_server_info,
-    i18n_server_load, load_persisted_metrics,
+    content_area_width, get_metrics_cache, i18n_common, i18n_metrics, i18n_server_info, i18n_server_load,
+    load_persisted_metrics,
 };
-use crate::views::{
-    ChartParams, ChartSeries, ServerReport, ValueLabel, export_to_file, make_line_chart, make_series_chart,
-    open_server_report_dialog,
-};
+use crate::views::{ServerReport, export_to_file, open_server_report_dialog};
 use alerts_dialog::open_server_alerts_dialog;
 use command_stats::ZedisServerLoad;
-use gpui::{
-    App, Entity, Pixels, SharedString, Subscription, Task, Window, div, linear_color_stop, linear_gradient, prelude::*,
-    px,
-};
+use gpui::{App, Entity, Pixels, SharedString, Subscription, Task, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::plot::label::{TEXT_SIZE, measure_text_width};
 use gpui_kit::component::h_flex;
 use gpui_kit::component::{
-    ActiveTheme, Selectable, Sizable, StyledExt,
+    Icon, Selectable, Sizable, StyledExt,
     button::{Button, ButtonGroup, ButtonVariants},
     label::Label,
     scroll::ScrollableElement,
     v_flex,
 };
+#[cfg(test)]
+use overview::{memory_axis, net_rate_label};
 use raw_info::ZedisServerInfo;
 use rust_i18n::t;
 use std::sync::Arc;
@@ -56,7 +53,6 @@ const METRICS_TAB_RAW_INFO_ID: &str = "metrics-tab-raw-info";
 const METRICS_TABS: [MetricsTab; 3] = [MetricsTab::Overview, MetricsTab::CommandStats, MetricsTab::RawInfo];
 
 const TIME_FORMAT: &str = "%H:%M:%S";
-const CHART_CARD_HEIGHT: Pixels = px(300.);
 const BYTES_TO_MB: f64 = 1_000_000.;
 
 /// Chart-ready series, computed once per heartbeat in
@@ -164,7 +160,6 @@ impl MetricsRange {
 }
 
 pub struct ZedisMetrics {
-    title: SharedString,
     server_state: Entity<ZedisServerState>,
     server_id: String,
     active_tab: MetricsTab,
@@ -192,8 +187,6 @@ pub(crate) fn format_timestamp_ms(ts_ms: i64) -> SharedString {
 
 /// The floor a chart's maximum is given so an all-zero series still has an
 /// axis; at or under it the series is drawn on 0–1 (see `chart_params`).
-const FLAT_SERIES_MAX: f64 = 0.01;
-
 /// The width a chart on the metrics page has to draw its x axis in: the
 /// content area split into `columns`, less the page's and the card's
 /// paddings and the y axis' labels.
@@ -401,7 +394,6 @@ fn convert_metrics_to_chart_data(history_metrics: Vec<RedisMetrics>, time_format
 impl ZedisMetrics {
     pub fn new(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let server_id = server_state.read(cx).server_id().to_string();
-        let title = Self::title_for(&server_state, cx);
         let metrics_history = get_metrics_cache().list_metrics(&server_id);
         let latest_metrics = metrics_history.last().copied();
         let metrics_chart_data = convert_metrics_to_chart_data(metrics_history, TIME_FORMAT);
@@ -432,7 +424,6 @@ impl ZedisMetrics {
         }));
 
         let mut this = Self {
-            title,
             server_state,
             server_id,
             active_tab: initial_tab,
@@ -471,21 +462,6 @@ impl ZedisMetrics {
             self.raw_info = None;
         }
         cx.notify();
-    }
-
-    /// `name - type(masters)`, or `--` while the tab has no connection yet.
-    /// The count of masters — the field it used to print is their addresses.
-    fn title_for(server_state: &Entity<ZedisServerState>, cx: &App) -> SharedString {
-        let state = server_state.read(cx);
-        let name = get_server(state.server_id())
-            .map(|server| server.name)
-            .unwrap_or_else(|_| "--".to_string());
-        format!(
-            "{name} - {}({})",
-            state.nodes_description().server_type,
-            state.nodes().0
-        )
-        .into()
     }
 
     /// Switch the chart window. `Live` re-renders from the in-memory cache
@@ -543,13 +519,8 @@ impl ZedisMetrics {
             self.range = MetricsRange::Live;
             self.latest_metrics = None;
         }
-        // Every beat: the topology lands after the switch that changed the
-        // id, and a title made then kept saying `(0)`.
-        let title = Self::title_for(&self.server_state, cx);
-        let title_changed = title != self.title;
-        self.title = title;
         if self.server_id.is_empty() {
-            if server_changed || title_changed {
+            if server_changed {
                 cx.notify();
             }
             return;
@@ -557,9 +528,6 @@ impl ZedisMetrics {
         let latest = get_metrics_cache().latest_metrics(&self.server_id);
         let sample_changed = latest.map(|m| m.timestamp_ms) != self.latest_metrics.map(|m| m.timestamp_ms);
         if !server_changed && !sample_changed {
-            if title_changed {
-                cx.notify();
-            }
             return;
         }
         self.latest_metrics = latest;
@@ -572,305 +540,6 @@ impl ZedisMetrics {
         }
         cx.notify();
     }
-    fn render_chart_card<E: IntoElement>(
-        &self,
-        cx: &mut Context<Self>,
-        label: impl Into<SharedString>,
-        chart: E,
-    ) -> impl IntoElement {
-        v_flex()
-            .flex_1()
-            .h(CHART_CARD_HEIGHT)
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(cx.theme().radius_lg)
-            .p_4()
-            .child(div().font_semibold().child(label.into()).mb_2())
-            .child(chart)
-    }
-
-    fn chart_params(
-        &self,
-        id: &'static str,
-        dates: Arc<Vec<SharedString>>,
-        y_max: f64,
-        y_label: ValueLabel,
-    ) -> ChartParams {
-        // A series that never left zero arrives with its floor for a maximum,
-        // and an axis from 0 to that reads "0" on every tick. It gets 0–1 and
-        // decimals instead (two: the ticks fall on quarters): a flat line on
-        // a scale, not five zeros.
-        let flat = y_max <= FLAT_SERIES_MAX;
-        let y_label = if flat { ValueLabel::decimals(2) } else { y_label };
-        ChartParams {
-            id: id.into(),
-            y_min: 0.0,
-            dates,
-            // A little room above the peak, which the axis rounds up to its
-            // next tick: it ends on a tick, so a peak of a whole step (1 ms,
-            // 2 clients) was otherwise drawn along the top edge.
-            y_max: if flat { 1.0 } else { y_max * 1.05 },
-            y_label,
-            tick_margin: self.tick_margin,
-        }
-    }
-
-    fn render_stat_card(&self, cx: &mut Context<Self>, label: SharedString, value: String) -> impl IntoElement {
-        let theme = cx.theme();
-        let id = SharedString::from(format!("metrics-stat-card-{label}"));
-        v_flex()
-            .id(id)
-            .flex_1()
-            .border_1()
-            .border_color(theme.border)
-            .rounded(theme.radius_lg)
-            .p_4()
-            .child(Label::new(label).text_sm().text_color(theme.muted_foreground))
-            .child(Label::new(value).font_semibold())
-    }
-
-    fn render_stat_cards(&self, columns: u16, cx: &mut Context<Self>) -> impl IntoElement {
-        let m = match self.latest_metrics {
-            Some(m) => m,
-            None => return div().into_any_element(),
-        };
-
-        let memory = if m.used_memory == 0 {
-            "--".to_string()
-        } else {
-            humansize::format_size(m.used_memory, humansize::FormatSizeOptions::default().decimal_places(0))
-        };
-
-        let clients = client_counts(m.connected_clients, m.blocked_clients);
-
-        let ops = format!("{} ops/s", m.instantaneous_ops_per_sec);
-
-        let latency = format!("{} ms", m.latency_ms);
-
-        let total = m.keyspace_hits + m.keyspace_misses;
-        let hit_rate = if total > 0 {
-            format!("{:.1}%", m.keyspace_hits as f64 / total as f64 * 100.)
-        } else {
-            "100%".to_string()
-        };
-
-        let net = net_rate_label(m.instantaneous_input_kbps, m.instantaneous_output_kbps);
-
-        // 0 means INFO did not report it (a proxy), not a perfect ratio.
-        let fragmentation = if m.mem_fragmentation_ratio > 0. {
-            format!("{:.2}", m.mem_fragmentation_ratio)
-        } else {
-            "--".to_string()
-        };
-
-        let evicted = m.evicted_keys.to_string();
-
-        div()
-            .col_span_full()
-            .w_full()
-            .grid()
-            .gap_2()
-            .grid_cols(columns * 2)
-            .child(self.render_stat_card(cx, i18n_metrics(cx, "memory"), memory))
-            // Named like the status bar's chip, the pair in the same order.
-            .child(self.render_stat_card(cx, i18n_common(cx, "clients_connected_blocked"), clients))
-            .child(self.render_stat_card(cx, i18n_metrics(cx, "ops"), ops))
-            .child(self.render_stat_card(cx, i18n_metrics(cx, "latency"), latency))
-            .child(self.render_stat_card(cx, i18n_metrics(cx, "hit_rate"), hit_rate))
-            .child(self.render_stat_card(cx, i18n_metrics(cx, "net"), net))
-            .child(self.render_stat_card(cx, i18n_metrics(cx, "fragmentation"), fragmentation))
-            .child(self.render_stat_card(cx, i18n_metrics(cx, "evicted_keys"), evicted))
-            .into_any_element()
-    }
-
-    fn render_cpu_usage_chart(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = format!(
-            "{}: {:.2}% - {:.2}%",
-            i18n_metrics(cx, "cpu_usage"),
-            self.metrics_chart_data.min_cpu_percent,
-            self.metrics_chart_data.max_cpu_percent
-        );
-        let dates = self.metrics_chart_data.dates.clone();
-        let sys_values = self.metrics_chart_data.cpu_sys.clone();
-        let user_values = self.metrics_chart_data.cpu_user.clone();
-        let max_val = self.metrics_chart_data.max_cpu_percent.max(0.01);
-        let chart_1 = cx.theme().chart_1;
-        let chart_2 = cx.theme().chart_2;
-        let bg = cx.theme().background;
-        let chart = make_series_chart(
-            self.chart_params("metrics-cpu", dates, max_val, ValueLabel::decimals(1).unit("%")),
-            vec![
-                ChartSeries {
-                    name: i18n_metrics(cx, "series_system"),
-                    values: sys_values,
-                    stroke: chart_1,
-                    fill: Some(linear_gradient(
-                        0.,
-                        linear_color_stop(chart_1.opacity(0.4), 1.),
-                        linear_color_stop(bg.opacity(0.3), 0.),
-                    )),
-                },
-                ChartSeries {
-                    name: i18n_metrics(cx, "series_user"),
-                    values: user_values,
-                    stroke: chart_2,
-                    fill: Some(linear_gradient(
-                        0.,
-                        linear_color_stop(chart_2.opacity(0.4), 1.),
-                        linear_color_stop(bg.opacity(0.3), 0.),
-                    )),
-                },
-            ],
-            false,
-        );
-        self.render_chart_card(cx, label, chart)
-    }
-
-    fn render_memory_usage_chart(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = format!(
-            "{}: {:.0}MB - {:.0}MB",
-            i18n_metrics(cx, "memory_usage"),
-            self.metrics_chart_data.min_memory,
-            self.metrics_chart_data.max_memory
-        );
-        let dates = self.metrics_chart_data.dates.clone();
-        let values = self.metrics_chart_data.memory.clone();
-        // A line on an axis drawn around the samples: as bars from zero, a
-        // steady 500 MB was a solid wall and a 5 MB climb did not show.
-        let (y_min, y_max) = memory_axis(self.metrics_chart_data.min_memory, self.metrics_chart_data.max_memory);
-        let mut params = self.chart_params("metrics-memory", dates, y_max, ValueLabel::decimals(0));
-        params.y_min = y_min;
-        let chart = make_line_chart(params, values, cx.theme().chart_2);
-        self.render_chart_card(cx, label, chart)
-    }
-
-    fn render_latency_chart(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = format!(
-            "{}: {:.0}ms - {:.0}ms",
-            i18n_metrics(cx, "latency"),
-            self.metrics_chart_data.min_latency_ms,
-            self.metrics_chart_data.max_latency_ms
-        );
-        let dates = self.metrics_chart_data.dates.clone();
-        let values = self.metrics_chart_data.latency.clone();
-        let max_val = self.metrics_chart_data.max_latency_ms.max(0.01);
-        let stroke = cx.theme().chart_2;
-        let chart = make_line_chart(
-            self.chart_params("metrics-latency", dates, max_val, ValueLabel::decimals(0)),
-            values,
-            stroke,
-        );
-        self.render_chart_card(cx, label, chart)
-    }
-
-    fn render_connected_clients_chart(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = format!(
-            "{}: {:.0} - {:.0} / {:.0}",
-            i18n_metrics(cx, "clients_chart"),
-            self.metrics_chart_data.min_connected_clients,
-            self.metrics_chart_data.max_connected_clients,
-            self.metrics_chart_data.max_blocked_clients.max(0.)
-        );
-        let dates = self.metrics_chart_data.dates.clone();
-        let connected = self.metrics_chart_data.connected_clients.clone();
-        let blocked = self.metrics_chart_data.blocked_clients.clone();
-        // Blocked clients are a subset of connected, so one axis fits both.
-        let max_val = self.metrics_chart_data.max_connected_clients.max(0.01);
-        let chart_1 = cx.theme().chart_1;
-        let chart_2 = cx.theme().chart_2;
-        let chart = make_series_chart(
-            self.chart_params("metrics-clients", dates, max_val, ValueLabel::decimals(0)),
-            vec![
-                ChartSeries {
-                    name: i18n_metrics(cx, "series_connected"),
-                    values: connected,
-                    stroke: chart_2,
-                    fill: None,
-                },
-                ChartSeries {
-                    name: i18n_metrics(cx, "series_blocked"),
-                    values: blocked,
-                    stroke: chart_1,
-                    fill: None,
-                },
-            ],
-            true,
-        );
-        self.render_chart_card(cx, label, chart)
-    }
-
-    fn render_fragmentation_chart(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = format!(
-            "{}: {:.2} - {:.2}",
-            i18n_metrics(cx, "fragmentation_ratio"),
-            self.metrics_chart_data.min_fragmentation,
-            self.metrics_chart_data.max_fragmentation
-        );
-        let dates = self.metrics_chart_data.dates.clone();
-        let values = self.metrics_chart_data.fragmentation.clone();
-        let max_val = self.metrics_chart_data.max_fragmentation.max(0.01);
-        let stroke = cx.theme().chart_2;
-        let chart = make_line_chart(
-            self.chart_params("metrics-fragmentation", dates, max_val, ValueLabel::decimals(2)),
-            values,
-            stroke,
-        );
-        self.render_chart_card(cx, label, chart)
-    }
-
-    fn render_total_commands_processed_chart(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = format!(
-            "{}: {:.0} - {:.0} /s",
-            i18n_metrics(cx, "total_commands_processed"),
-            self.metrics_chart_data.min_total_commands_processed,
-            self.metrics_chart_data.max_total_commands_processed
-        );
-        let dates = self.metrics_chart_data.dates.clone();
-        let values = self.metrics_chart_data.total_commands_processed.clone();
-        let max_val = self.metrics_chart_data.max_total_commands_processed.max(0.01);
-        let stroke = cx.theme().chart_2;
-        let chart = make_line_chart(
-            self.chart_params("metrics-commands", dates, max_val, ValueLabel::decimals(0)),
-            values,
-            stroke,
-        );
-        self.render_chart_card(cx, label, chart)
-    }
-
-    fn render_net_kbps_chart(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = format!(
-            "{}: {:.0} - {:.0}",
-            i18n_metrics(cx, "net_kbps"),
-            self.metrics_chart_data.min_net_kbps,
-            self.metrics_chart_data.max_net_kbps
-        );
-        let dates = self.metrics_chart_data.dates.clone();
-        let input = self.metrics_chart_data.input_kbps.clone();
-        let output = self.metrics_chart_data.output_kbps.clone();
-        let max_val = self.metrics_chart_data.max_net_kbps.max(0.01);
-        let chart_1 = cx.theme().chart_1;
-        let chart_2 = cx.theme().chart_2;
-        let chart = make_series_chart(
-            self.chart_params("metrics-net", dates, max_val, ValueLabel::decimals(0)),
-            vec![
-                ChartSeries {
-                    name: i18n_metrics(cx, "series_in"),
-                    values: input,
-                    stroke: chart_1,
-                    fill: Some(chart_1.opacity(0.4).into()),
-                },
-                ChartSeries {
-                    name: i18n_metrics(cx, "series_out"),
-                    values: output,
-                    stroke: chart_2,
-                    fill: Some(chart_2.opacity(0.4).into()),
-                },
-            ],
-            false,
-        );
-        self.render_chart_card(cx, label, chart)
-    }
-
     /// Export the samples of the shown range — every persisted one, not the
     /// decimated set the charts draw — as CSV, one row per sample.
     fn export_csv(&mut self, cx: &mut Context<Self>) {
@@ -925,49 +594,6 @@ impl ZedisMetrics {
             i18n_common(cx, "csv_exported"),
             i18n_common(cx, "csv_export_failed"),
         );
-    }
-
-    fn render_key_hit_rate_chart(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = format!(
-            "{}: {:.0}% - {:.0}%",
-            i18n_metrics(cx, "key_hit_rate"),
-            self.metrics_chart_data.min_key_hit_rate,
-            self.metrics_chart_data.max_key_hit_rate
-        );
-        let dates = self.metrics_chart_data.dates.clone();
-        let values = self.metrics_chart_data.key_hit_rate.clone();
-        // A line on a fixed 0–100% axis. As bars from zero, a rate that sat
-        // at 100% — the usual one — was a solid block that said nothing.
-        let stroke = cx.theme().chart_2;
-        let mut params = self.chart_params("metrics-hit-rate", dates, 100.0, ValueLabel::decimals(0).unit("%"));
-        // A percentage ends at 100, without the room above a peak.
-        params.y_max = 100.0;
-        let chart = make_line_chart(params, values, stroke);
-        self.render_chart_card(cx, label, chart)
-    }
-
-    fn render_evicted_keys_chart(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = format!(
-            "{}: {:.0} - {:.0}",
-            i18n_metrics(cx, "evicted_keys"),
-            self.metrics_chart_data.min_evicted_keys,
-            self.metrics_chart_data.max_evicted_keys
-        );
-        let dates = self.metrics_chart_data.dates.clone();
-        let values = self.metrics_chart_data.evicted_keys.clone();
-        let max_val = self.metrics_chart_data.max_evicted_keys.max(0.01);
-        let chart_2 = cx.theme().chart_2;
-        let chart = make_series_chart(
-            self.chart_params("metrics-evicted", dates, max_val, ValueLabel::decimals(0)),
-            vec![ChartSeries {
-                name: i18n_metrics(cx, "evicted_keys"),
-                values,
-                stroke: chart_2,
-                fill: Some(chart_2.opacity(0.4).into()),
-            }],
-            false,
-        );
-        self.render_chart_card(cx, label, chart)
     }
 }
 
@@ -1045,19 +671,8 @@ impl Render for ZedisMetrics {
                     .items_center()
                     .gap_2()
                     .flex_wrap()
-                    .child(
-                        Button::new("metrics-back")
-                            .ghost()
-                            .small()
-                            .icon(IconName::ArrowLeft)
-                            .tooltip(back_to_editor_tooltip(cx))
-                            .on_click(|_, _w, cx| {
-                                cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                                    store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-                                });
-                            }),
-                    )
-                    .child(Label::new(self.title.clone()).font_semibold())
+                    .child(Icon::new(IconName::Activity))
+                    .child(Label::new(i18n_metrics(cx, "title")).font_semibold())
                     .child(tabs),
             )
             .when(active_tab == MetricsTab::Overview, |this| {
@@ -1154,7 +769,7 @@ impl Render for ZedisMetrics {
                                 .grid_cols(columns)
                                 .items_start()
                                 .justify_start()
-                                .child(self.render_stat_cards(columns, cx))
+                                .child(self.render_stat_cards(window, cx))
                                 .when(has_chart_data, |this| {
                                     this.child(self.render_cpu_usage_chart(cx))
                                         .child(self.render_memory_usage_chart(cx))
@@ -1251,30 +866,6 @@ fn metrics_csv(samples: &[RedisMetrics]) -> String {
         ],
         &rows,
     )
-}
-
-/// The y axis of the memory chart, in the samples' own unit (MB): their
-/// range and a margin either side — a quarter of the range, and never less
-/// than 2% of the peak or one unit, so a flat series is a line across the
-/// middle rather than one drawn on the frame. Never below zero; `(0, 1)`
-/// while there is no sample.
-fn memory_axis(min: f64, max: f64) -> (f64, f64) {
-    if !min.is_finite() || !max.is_finite() || min > max {
-        return (0.0, 1.0);
-    }
-    let margin = ((max - min) * 0.25).max(max * 0.02).max(1.0);
-    ((min - margin).max(0.0), max + margin)
-}
-
-/// The Net In / Out card. A negative rate is not traffic: Dragonfly answers
-/// `instantaneous_input_kbps:-1` for a counter it does not keep, and the card
-/// read "-1.0 / -1.0 KB/s". Unmeasured is "--", as the fragmentation card
-/// beside it says for a ratio the server did not report.
-fn net_rate_label(input_kbps: f64, output_kbps: f64) -> String {
-    if input_kbps < 0. || output_kbps < 0. {
-        return "--".to_string();
-    }
-    format!("{input_kbps:.1} / {output_kbps:.1} KB/s")
 }
 
 #[cfg(test)]
@@ -1525,6 +1116,78 @@ mod tests {
             metrics.read_with(cx, |m, _| m.latest_metrics.map(|s| s.used_memory)),
             Some(2048)
         );
+
+        cache.remove_server(server_id);
+    }
+
+    #[gpui::test]
+    fn overview_kpi_tiles_and_multi_series_legends_render_without_back_button(cx: &mut TestAppContext) {
+        use crate::helpers::DEFAULT_UI_FONT_SIZE;
+        use gpui::Role;
+        use gpui_kit::component::Theme;
+
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_id = "metrics-overview-kpi-test";
+        let cache = get_metrics_cache();
+        cache.remove_server(server_id);
+        for (idx, ts) in [1_700_000_000_000_i64, 1_700_000_002_000_i64].into_iter().enumerate() {
+            cache.add_metrics(
+                server_id,
+                RedisMetrics {
+                    timestamp_ms: ts,
+                    used_memory: 1024 * 1024 * (10 + idx as u64),
+                    connected_clients: 4 + idx as u64,
+                    latency_ms: 2 + idx as u64,
+                    used_cpu_sys: 1.5 + idx as f64,
+                    used_cpu_user: 2.5 + idx as f64,
+                    mem_fragmentation_ratio: 1.05,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let server_state = cx.new(|_| ZedisServerState::new_for_test(server_id));
+        let handle = cx.open_window(size(px(1100.), px(760.)), |window, cx| {
+            let view = cx.new(|cx| ZedisMetrics::new(server_state.clone(), window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("metrics-back").is_none());
+            for key in [
+                "memory",
+                "clients",
+                "ops",
+                "latency",
+                "hit-rate",
+                "net",
+                "fragmentation",
+                "evicted",
+            ] {
+                assert!(
+                    window.find(format!("metrics-stat-card-{key}")).visible(),
+                    "missing compact KPI tile {key}"
+                );
+            }
+            let sys_labels: Vec<String> = window
+                .within("metrics-cpu-legend-0")
+                .find_all_by_role(Role::Label)
+                .into_iter()
+                .filter_map(|l| l.value().map(str::to_string))
+                .collect();
+            let user_labels: Vec<String> = window
+                .within("metrics-cpu-legend-1")
+                .find_all_by_role(Role::Label)
+                .into_iter()
+                .filter_map(|l| l.value().map(str::to_string))
+                .collect();
+            assert_eq!(sys_labels, vec!["System"]);
+            assert_eq!(user_labels, vec!["User"]);
+        })
+        .expect("metrics overview window open");
 
         cache.remove_server(server_id);
     }

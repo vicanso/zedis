@@ -314,7 +314,6 @@ impl Render for ZedisPubsubChannelsDialog {
                     .when(!first_listing && row_count > 0, |this| {
                         this.child(
                             DataTable::new(&self.table_state)
-                                .stripe(true)
                                 .bordered(true)
                                 .scrollbar_visible(true, true),
                         )

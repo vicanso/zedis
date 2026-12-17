@@ -786,8 +786,10 @@ impl Render for ZedisServers {
         for (_, group_servers) in groups.iter_mut() {
             sort.apply(group_servers, &last_used);
         }
+        let hide_ungrouped_header = groups.len() == 1 && groups[0].0.is_none();
         let look = PageLook {
             may_change,
+            hide_ungrouped_header,
             sort,
             cols,
             bg,
@@ -1180,6 +1182,61 @@ mod page_tests {
             ["Export(\"pagetest-a\")"]
         );
         pretend_account_read_only(false);
+    }
+
+    #[gpui::test]
+    fn single_ungrouped_section_hides_header_and_shows_sort_prefix(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let _list = hold_the_server_list();
+        let before = get_servers().unwrap_or_default();
+        let _restore = Restore(before);
+        let solo = RedisServer {
+            id: "pagetest-solo".into(),
+            name: "pagetest-solo".into(),
+            host: "127.0.0.1".into(),
+            port: 6379,
+            group: None,
+            sort_order: Some(0),
+            ..Default::default()
+        };
+        set_servers_cache(vec![solo]);
+        // Even if "__none__" was persisted collapsed, a lone ungrouped section
+        // stays visible because its toggle header is hidden.
+        cx.update(|cx| {
+            cx.global::<ZedisGlobalStore>().clone().update(cx, |state, _| {
+                if !state.is_server_group_collapsed("__none__") {
+                    state.toggle_server_group_collapsed("__none__");
+                }
+            });
+        });
+
+        let (handle, _page, _sent) = open_page(cx);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("group-header-__none__").is_none());
+            assert!(window.try_find("servers-card-edit-pagetest-solo").is_some());
+            assert_eq!(window.find("servers-toolbar-sort").label(), Some("Sort: Manual"));
+        })
+        .expect("the window is open");
+
+        // Restore group collapse state so other tests start clean.
+        cx.update(|cx| {
+            cx.global::<ZedisGlobalStore>().clone().update(cx, |state, _| {
+                if state.is_server_group_collapsed("__none__") {
+                    state.toggle_server_group_collapsed("__none__");
+                }
+            });
+        });
+
+        // With named + ungrouped groups present, both headers are shown.
+        set_servers_cache(own_servers());
+        _page.update(cx, |_, cx| cx.notify());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("group-header-pagetest-group").is_some());
+            assert!(window.try_find("group-header-__none__").is_some());
+        })
+        .expect("the window is open");
     }
 }
 

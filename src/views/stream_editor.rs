@@ -32,15 +32,17 @@ use gpui::{App, Entity, SharedString, Subscription, Task, Window, div, prelude::
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Selectable, Sizable,
-    button::{Button, ButtonVariants},
+    button::Button,
     h_flex,
     input::{InputEvent, InputState},
+    menu::PopupMenuItem,
     table::TableState,
     v_flex,
 };
 use info_pending::SimpleTableDelegate;
 #[cfg(test)]
 use info_pending::matches_pending_filter;
+use std::rc::Rc;
 use zedis_ui::ZedisFormFieldType;
 
 /// Width of the Entry Id column: a whole id ("1722990000000-12", a
@@ -416,13 +418,14 @@ impl ZedisStreamEditor {
                 .mode(KvTableMode::ADD | KvTableMode::REMOVE | KvTableMode::FILTER)
         });
 
-        // Register the info-view toggle button in the kv table footer.
-        // The factory is called each render so icon/tooltip reflect current state.
-        let weak = cx.weak_entity();
+        // Register the info-view and live-tail buttons in the kv table footer,
+        // and place tail mode configuration in the overflow menu.
+        let weak_actions = cx.weak_entity();
+        let weak_more = cx.weak_entity();
         table_state.update(cx, |table, _cx| {
-            let weak = weak.clone();
+            let weak_actions = weak_actions.clone();
             table.set_action_button_factory(Box::new(move |_window, cx| {
-                let Some(editor) = weak.upgrade() else {
+                let Some(editor) = weak_actions.upgrade() else {
                     return vec![];
                 };
                 let is_info = editor.read(cx).is_info_view;
@@ -432,6 +435,7 @@ impl ZedisStreamEditor {
                     IconName::Info
                 };
                 let tooltip: SharedString = i18n_kv_table(cx, if is_info { "data_tooltip" } else { "info_tooltip" });
+                let info_label = i18n_stream_editor(cx, if is_info { "data_btn" } else { "info_btn" });
                 let is_tailing = editor.read(cx).tailing;
                 let tail_icon = if is_tailing { IconName::Close } else { IconName::Play };
                 let tail_tooltip: SharedString = i18n_stream_editor(
@@ -442,15 +446,15 @@ impl ZedisStreamEditor {
                         "tail_start_tooltip"
                     },
                 );
-                let weak_click = weak.clone();
-                let weak_tail = weak.clone();
-                let writable = editor.read(cx).server_state.read(cx).can(Capability::MutateContainer);
-                let has_group_mode = editor.read(cx).tail_mode.group.is_some();
-                let mut actions = vec![
+                let tail_label = i18n_stream_editor(cx, if is_tailing { "tail_stop_btn" } else { "tail_btn" });
+                let weak_click = weak_actions.clone();
+                let weak_tail = weak_actions.clone();
+                vec![
                     Button::new("info-view-btn")
-                        .ghost()
+                        .outline()
                         .selected(is_info)
                         .icon(icon)
+                        .label(info_label)
                         .tooltip(tooltip)
                         .on_click(move |_, _, cx| {
                             if let Some(editor) = weak_click.upgrade() {
@@ -464,32 +468,39 @@ impl ZedisStreamEditor {
                             }
                         }),
                     Button::new("stream-tail-btn")
-                        .ghost()
+                        .outline()
                         .selected(is_tailing)
                         .icon(tail_icon)
+                        .label(tail_label)
                         .tooltip(tail_tooltip)
                         .on_click(move |_, _, cx| {
                             if let Some(editor) = weak_tail.upgrade() {
                                 editor.update(cx, |this, cx| this.toggle_tail(cx));
                             }
                         }),
-                ];
-                if writable && !is_tailing {
-                    let weak_mode = weak.clone();
-                    actions.push(
-                        Button::new("stream-tail-mode-btn")
-                            .outline()
-                            .selected(has_group_mode)
-                            .icon(IconName::Settings2)
-                            .tooltip(i18n_stream_editor(cx, "tail_mode_group"))
-                            .on_click(move |_, window, cx| {
-                                if let Some(editor) = weak_mode.upgrade() {
-                                    editor.update(cx, |this, cx| this.open_tail_mode_dialog(window, cx));
-                                }
-                            }),
-                    );
+                ]
+            }));
+            table.set_more_menu_factory(Rc::new(move |_window, cx| {
+                let Some(editor) = weak_more.upgrade() else {
+                    return Vec::new();
+                };
+                let is_tailing = editor.read(cx).tailing;
+                let writable = editor.read(cx).server_state.read(cx).can(Capability::MutateContainer);
+                if !(writable && !is_tailing) {
+                    return Vec::new();
                 }
-                actions
+                let has_group_mode = editor.read(cx).tail_mode.group.is_some();
+                let weak_mode = weak_more.clone();
+                vec![
+                    PopupMenuItem::new(i18n_stream_editor(cx, "tail_mode_group"))
+                        .icon(IconName::Settings2)
+                        .checked(has_group_mode)
+                        .on_click(move |_, window, cx| {
+                            if let Some(editor) = weak_mode.upgrade() {
+                                editor.update(cx, |this, cx| this.open_tail_mode_dialog(window, cx));
+                            }
+                        }),
+                ]
             }));
         });
 
@@ -578,7 +589,9 @@ impl Render for ZedisStreamEditor {
                             .gap_2()
                             .child(
                                 Button::new("info-view-btn")
+                                    .outline()
                                     .icon(IconName::LayoutDashboard)
+                                    .label(i18n_stream_editor(cx, "data_btn"))
                                     .tooltip(i18n_kv_table(cx, "data_tooltip"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.is_info_view = false;

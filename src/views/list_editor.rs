@@ -24,8 +24,9 @@ use crate::{
 };
 use gpui::{App, Entity, SharedString, Window, prelude::*};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::menu::PopupMenuItem;
 use pop_move_dialog::open_list_pop_move_dialog;
+use std::rc::Rc;
 use tracing::info;
 use zedis_ui::ZedisFormFieldType;
 
@@ -286,16 +287,14 @@ impl ZedisListEditor {
                 window,
                 cx,
             );
-            table.set_action_button_factory(Box::new(move |_window, cx| {
+            table.set_more_menu_factory(Rc::new(move |_window, cx| {
                 if !action_server_state.read(cx).can(Capability::MutateContainer) {
                     return Vec::new();
                 }
                 let state_for_click = action_server_state.clone();
                 vec![
-                    Button::new("list-pop-move-btn")
-                        .ghost()
+                    PopupMenuItem::new(i18n_list_editor(cx, "move_or_mpop"))
                         .icon(IconName::ArrowRight)
-                        .tooltip(i18n_list_editor(cx, "move_or_mpop"))
                         .on_click(move |_, window, cx| {
                             open_list_pop_move_dialog(state_for_click.clone(), window, cx);
                         }),

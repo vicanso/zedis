@@ -18,7 +18,7 @@
 #[cfg(not(target_family = "wasm"))]
 use crate::connection::servers_toml_redacted;
 use crate::connection::{DangerKind, clear_expired_cache, get_server, get_servers};
-use crate::constants::{editor_key_bar_height, effective_sidebar_width};
+use crate::constants::{SIDEBAR_AUTO_COLLAPSE_WIDTH, editor_key_bar_height, effective_sidebar_width};
 #[cfg(not(target_family = "wasm"))]
 use crate::db::PanelUsageManager;
 use crate::db::{TRASH_RETENTION_MS, purge_all_trash};
@@ -537,17 +537,18 @@ impl Render for Zedis {
         let status_bar = self.active_content().read(cx).status_bar();
         // Sidebar collapses to a narrow icon-only rail; the toggle saves state +
         // refreshes windows, so this re-reads the width on the next render.
+        let viewport_width = window.viewport_size().width;
+        let narrow = viewport_width > Pixels::ZERO && viewport_width < SIDEBAR_AUTO_COLLAPSE_WIDTH;
         let (sidebar_collapsed, saved_sidebar_width) = {
-            let store = cx.global::<ZedisGlobalStore>().read(cx);
-            (store.sidebar_collapsed(), store.sidebar_width())
+            let store = cx.global::<ZedisGlobalStore>().clone();
+            if store.read(cx).sidebar_auto_collapsed() != narrow {
+                store.update(cx, |state, _| state.set_sidebar_auto_collapsed(narrow));
+            }
+            let state = store.read(cx);
+            (state.sidebar_collapsed(), state.sidebar_width())
         };
         let rem_size = window.rem_size();
-        let sidebar_width = effective_sidebar_width(
-            sidebar_collapsed,
-            saved_sidebar_width,
-            rem_size,
-            window.viewport_size().width,
-        );
+        let sidebar_width = effective_sidebar_width(sidebar_collapsed, saved_sidebar_width, rem_size, viewport_width);
 
         let content = v_flex()
             .id(PKG_NAME)
@@ -1180,14 +1181,34 @@ mod ui_tests {
     fn narrow_window_clamps_rendered_sidebar_without_overwriting_saved_width(cx: &mut TestAppContext) {
         init_ui(cx);
         cx.update(|cx| {
-            cx.global::<ZedisGlobalStore>()
-                .clone()
-                .update(cx, |state, _| state.set_sidebar_width(Some(px(400.))));
+            cx.global::<ZedisGlobalStore>().clone().update(cx, |state, _| {
+                state.set_sidebar_collapsed(false);
+                state.set_sidebar_width(Some(px(400.)));
+            });
         });
 
         let (handle, _) = open_root_with_size(cx, px(960.), px(600.));
         assert_eq!(sidebar_width_px(cx, handle), px(360.));
         assert_eq!(stored(cx, |s| s.sidebar_width()), Some(px(400.)));
+    }
+
+    #[gpui::test]
+    fn narrow_window_auto_collapses_sidebar_until_user_expands(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, _) = open_root_with_size(cx, px(960.), px(600.));
+
+        assert_eq!(sidebar_width_px(cx, handle), px(52.));
+        assert!(stored(cx, |s| s.sidebar_collapsed()));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.click("sidebar-rail-toggle", cx);
+            window.render_frame(cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        assert_eq!(sidebar_width_px(cx, handle), px(180.));
+        assert!(!stored(cx, |s| s.sidebar_collapsed()));
     }
 
     #[gpui::test]

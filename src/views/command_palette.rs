@@ -18,8 +18,7 @@
 //! served by the ⌘F key-tree filter instead.
 
 use super::key_tree::db_select::{open_switch_db_dialog, selectable_db_indices, should_show_db_switcher};
-use crate::connection::get_servers;
-use crate::db::get_favorites_manager;
+use crate::db::{get_favorites_manager, get_recent_keys_manager, recent_keys_scope};
 use crate::helpers::{
     ShortcutsAction, fuzzy_score_prepared, get_mono_font_family, overlay_backdrop_color, prepare_fuzzy_query,
     saves_files,
@@ -40,13 +39,16 @@ use crate::{
 use gpui::{
     App, Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, SharedString, Window, div, prelude::*, px,
 };
+use gpui_kit::TestSupportExt;
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
-use gpui_kit::component::{ActiveTheme, kbd::Kbd, label::Label, v_flex};
+use gpui_kit::component::{ActiveTheme, StyledExt, kbd::Kbd, label::Label, v_flex};
 use rust_i18n::t;
 use std::collections::{BinaryHeap, HashMap};
 use std::mem::take;
-use tracing::warn;
+
+mod defaults;
+use defaults::{RECENT_KEYS_DEFAULT_LIMIT, build_empty_general_items, push_servers};
 
 /// Cap on loaded-key matches shown in the palette. Keeps a non-empty query
 /// on a large keyspace from turning tens of thousands of loaded keys into
@@ -118,9 +120,27 @@ enum Scope {
     Favorites,
 }
 
+/// Section headings used when `⌘K` opens with an empty query.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum PaletteSection {
+    RecentKeys,
+    QuickActions,
+    Servers,
+}
+
+impl PaletteSection {
+    fn i18n_key(self) -> &'static str {
+        match self {
+            Self::RecentKeys => "section_recent_keys",
+            Self::QuickActions => "section_quick_actions",
+            Self::Servers => "section_servers",
+        }
+    }
+}
+
 /// What activating a palette row does.
 #[derive(Clone)]
-enum PaletteCommand {
+pub(super) enum PaletteCommand {
     /// Connect to / switch to a configured server (by id).
     Server(String),
     /// Navigate to a route.
@@ -128,7 +148,7 @@ enum PaletteCommand {
     /// Jump to a sub-tab inside [`ServerView::Metrics`].
     MetricsTab(MetricsTab),
     /// Jump to a loaded key on the active server (select it + open the
-    /// editor). Only built for a non-empty query in a server context.
+    /// editor). Only built for a non-empty query or recent-key defaults.
     Key(gpui::SharedString),
     /// Switch the active server connection to database `usize`.
     SwitchDatabase(usize),
@@ -163,24 +183,25 @@ enum PaletteCommand {
 /// The application items of the title-bar menu, as the palette lists them.
 #[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum AppChore {
+pub(super) enum AppChore {
     About,
     CheckUpdates,
     OpenLogs,
     ExportDiagnostics,
 }
 
-struct PaletteItem {
-    label: gpui::SharedString,
+pub(super) struct PaletteItem {
+    pub(super) label: gpui::SharedString,
     /// Secondary muted text (host:port for servers, empty for commands).
-    hint: gpui::SharedString,
+    pub(super) hint: gpui::SharedString,
     /// String the fuzzy query is scored against.
-    search: String,
+    pub(super) search: String,
     /// Score already computed against the *current* query during
     /// `build_items` (key rows are scored there to cap them) — `ranked`
     /// reuses it instead of scoring the same string a second time.
-    prescore: Option<i32>,
-    command: PaletteCommand,
+    pub(super) prescore: Option<i32>,
+    pub(super) section: Option<PaletteSection>,
+    pub(super) command: PaletteCommand,
 }
 
 /// One `<sigil> label` segment of the palette footer's scope legend.
@@ -199,6 +220,8 @@ pub struct ZedisCommandPalette {
     /// Favorited keys for the active server, snapshotted when the palette
     /// opens so the per-keystroke `build_items` stays DB- and alloc-light.
     favorites: Vec<gpui::SharedString>,
+    /// Recently opened keys for the active `(server_id, db)`, snapshotted on open.
+    recent_keys: Vec<gpui::SharedString>,
     open: bool,
     query: gpui::Entity<gpui_kit::component::input::InputState>,
     selected: usize,
@@ -259,6 +282,7 @@ fn push_database_commands(items: &mut Vec<PaletteItem>, src: &DbCommandSource<'_
             hint: SharedString::default(),
             search,
             prescore: None,
+            section: None,
             command: PaletteCommand::SwitchDatabase(db),
         });
     }
@@ -269,6 +293,7 @@ fn push_database_commands(items: &mut Vec<PaletteItem>, src: &DbCommandSource<'_
         hint: SharedString::default(),
         search: switch_search,
         prescore: None,
+        section: None,
         command: PaletteCommand::OpenSwitchDatabaseDialog,
     });
 }
@@ -286,6 +311,7 @@ impl ZedisCommandPalette {
         Self {
             server_state,
             favorites: Vec::new(),
+            recent_keys: Vec::new(),
             open: false,
             query,
             selected: 0,
@@ -322,15 +348,30 @@ impl ZedisCommandPalette {
             // Rebuild on open: servers/favorites/route may have changed
             // since the cache was last filled.
             self.items_signature = None;
-            // Snapshot the active server's favorites once per open — the
-            // build_items run on every keystroke must stay DB-free.
-            let server_id = self.server_state.read(cx).server_id().to_string();
+            // Snapshot the active server's favorites + recent keys once per open —
+            // the `build_items` run on every keystroke must stay DB-free.
+            let (server_id, db) = {
+                let s = self.server_state.read(cx);
+                (s.server_id().to_string(), s.db())
+            };
             self.favorites = get_favorites_manager()
                 .records(&server_id)
                 .unwrap_or_default()
                 .into_iter()
                 .map(Into::into)
                 .collect();
+            let recent_scope = recent_keys_scope(&server_id, db);
+            self.recent_keys = if server_id.is_empty() {
+                Vec::new()
+            } else {
+                get_recent_keys_manager()
+                    .records(&recent_scope)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .take(RECENT_KEYS_DEFAULT_LIMIT)
+                    .map(Into::into)
+                    .collect()
+            };
             // The ScrollHandle keeps its offset across open/close, so
             // without this the list stays scrolled where it was last
             // time while the selection is back at the top.
@@ -425,6 +466,7 @@ impl ZedisCommandPalette {
                             hint: gpui::SharedString::default(),
                             search: key.to_string(),
                             prescore: None,
+                            section: None,
                             command: PaletteCommand::Key(key.clone()),
                         });
                     }
@@ -434,35 +476,21 @@ impl ZedisCommandPalette {
             // `>` — navigation commands / pages, then the shortcuts reference.
             Scope::Commands => self.push_commands(&mut items, &current_route, cx),
 
-            // No sigil — configured servers first, then (on a non-empty query)
-            // the active connection's loaded keys. Full-keyspace search stays
-            // with the ⌘F tree filter; we only score the SCAN-paginated subset
-            // the tree holds and cap at `KEY_RESULT_CAP`, so a big keyspace
-            // never materialises tens of thousands of rows per keystroke.
+            // No sigil — empty query surfaces sectioned defaults (recent keys,
+            // quick actions, configured servers); non-empty queries search servers,
+            // loaded keys, and commands together.
+            Scope::General if query.is_empty() => {
+                return build_empty_general_items(self, in_server_context, &current_route, cx);
+            }
             Scope::General => {
-                let servers = get_servers().unwrap_or_else(|e| {
-                    warn!(error = %e, "command palette: server list unavailable");
-                    Vec::new()
-                });
-                for server in servers {
-                    let hint = format!("{}:{}", server.host, server.port);
-                    // Match against name + address so "10.0" finds a server too.
-                    let search = format!("{} {hint}", server.name);
-                    items.push(PaletteItem {
-                        label: server.name.clone().into(),
-                        hint: hint.into(),
-                        search,
-                        prescore: None,
-                        command: PaletteCommand::Server(server.id.clone()),
-                    });
-                }
+                push_servers(&mut items, None);
                 // Scored live on every keystroke against the SCAN-paginated
                 // subset the tree holds (not the whole keyspace; that search
                 // is the ⌘F tree filter). "Load more" can grow that subset to
                 // hundreds of thousands, so a hit is a borrow until it makes
                 // the shown few: the best `KEY_RESULT_CAP` are picked out
                 // without sorting — or cloning — every key that matched.
-                if in_server_context && !query.is_empty() {
+                if in_server_context {
                     let state = self.server_state.read(cx);
                     for (score, key, type_hint) in top_matching_keys(state.keys(), query) {
                         items.push(PaletteItem {
@@ -472,6 +500,7 @@ impl ZedisCommandPalette {
                             // Carry the score so `ranked` doesn't fuzzy-match
                             // the same key against the same query again.
                             prescore: Some(score),
+                            section: None,
                             command: PaletteCommand::Key(key.clone()),
                         });
                     }
@@ -481,9 +510,7 @@ impl ZedisCommandPalette {
                 // nothing, on a palette the welcome dialog introduces as where
                 // every tool lives. The sigil still narrows the list to them
                 // and, with nothing typed, lists them all.
-                if !query.is_empty() {
-                    self.push_commands(&mut items, &current_route, cx);
-                }
+                self.push_commands(&mut items, &current_route, cx);
             }
         }
 
@@ -569,6 +596,7 @@ impl ZedisCommandPalette {
                 hint,
                 search: label.to_string(),
                 prescore: None,
+                section: None,
                 command: PaletteCommand::Route(route),
             });
         }
@@ -589,6 +617,7 @@ impl ZedisCommandPalette {
                     hint: hint.clone(),
                     search: label.to_string(),
                     prescore: None,
+                    section: None,
                     command: PaletteCommand::MetricsTab(tab),
                 });
             }
@@ -599,6 +628,7 @@ impl ZedisCommandPalette {
             hint: gpui::SharedString::default(),
             search: settings_label.to_string(),
             prescore: None,
+            section: None,
             command: PaletteCommand::OpenSettings,
         });
         #[cfg(not(target_family = "wasm"))]
@@ -611,6 +641,7 @@ impl ZedisCommandPalette {
                 hint: gpui::SharedString::default(),
                 search: label.to_string(),
                 prescore: None,
+                section: None,
                 command: PaletteCommand::PubsubMode,
             });
         }
@@ -667,6 +698,7 @@ impl ZedisCommandPalette {
                     hint: gpui::SharedString::default(),
                     search,
                     prescore: None,
+                    section: None,
                     command: PaletteCommand::Tool(action),
                 });
             }
@@ -700,6 +732,7 @@ impl ZedisCommandPalette {
             hint: gpui::SharedString::default(),
             search: shortcuts_label.to_string(),
             prescore: None,
+            section: None,
             command: PaletteCommand::ShowShortcuts,
         });
     }
@@ -737,6 +770,7 @@ impl ZedisCommandPalette {
                 hint: gpui::SharedString::default(),
                 search,
                 prescore: None,
+                section: None,
                 command: PaletteCommand::AppChore(chore),
             });
         }
@@ -951,6 +985,7 @@ impl Render for ZedisCommandPalette {
             .max_h(px(360.))
             .overflow_y_scroll()
             .track_scroll(&self.scroll_handle);
+        let mut row_to_child: Vec<usize> = Vec::with_capacity(count);
         if count == 0 {
             list = list.child(
                 Label::new(i18n_command_palette(cx, "empty"))
@@ -959,8 +994,35 @@ impl Render for ZedisCommandPalette {
                     .p_2(),
             );
         } else {
+            let mut last_section: Option<PaletteSection> = None;
+            let mut child_idx: usize = 0;
             for (row, &item_idx) in order.iter().enumerate() {
                 let it = &items[item_idx];
+                if query_str.is_empty()
+                    && let Some(section) = it.section
+                    && last_section != Some(section)
+                {
+                    last_section = Some(section);
+                    let header_idx = child_idx;
+                    child_idx += 1;
+                    list = list.child(
+                        div()
+                            .id(("zedis-palette-section", header_idx))
+                            .test_support()
+                            .px_2()
+                            .when(row > 0, |this| this.pt_2())
+                            .when(row == 0, |this| this.pt_0p5())
+                            .pb_0p5()
+                            .child(
+                                Label::new(i18n_command_palette(cx, section.i18n_key()))
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(muted),
+                            ),
+                    );
+                }
+                row_to_child.push(child_idx);
+                child_idx += 1;
                 let is_sel = row == selected;
                 let cmd = it.command.clone();
                 let is_key = matches!(it.command, PaletteCommand::Key(_));
@@ -1045,15 +1107,22 @@ impl Render for ZedisCommandPalette {
                             // Keep the (clamped) selection on-screen;
                             // without this the highlight scrolls out of
                             // the fixed-height list and looks like it
-                            // ran past the last item.
-                            this.scroll_handle.scroll_to_item(this.selected);
+                            // ran past the last item. Map logical row index to
+                            // actual child index (accounting for section headers).
+                            let child_ix = row_to_child.get(this.selected).copied().unwrap_or(this.selected);
+                            this.scroll_handle.scroll_to_item(child_ix);
                             cx.notify();
                         }
                         cx.stop_propagation();
                     }
                     "up" => {
                         this.selected = selected.saturating_sub(1);
-                        this.scroll_handle.scroll_to_item(this.selected);
+                        let child_ix = if this.selected == 0 {
+                            0
+                        } else {
+                            row_to_child.get(this.selected).copied().unwrap_or(this.selected)
+                        };
+                        this.scroll_handle.scroll_to_item(child_ix);
                         cx.notify();
                         cx.stop_propagation();
                     }
@@ -1459,5 +1528,105 @@ mod tests {
             assert!(window.has_active_dialog(cx));
         })
         .expect("window open");
+    }
+
+    #[gpui::test]
+    fn empty_general_query_shows_sectioned_defaults(cx: &mut TestAppContext) {
+        use crate::connection::{RedisServer, get_servers, set_servers_cache};
+        use crate::test_support::hold_the_server_list;
+
+        init_ui(cx);
+        let _list = hold_the_server_list();
+        let before = get_servers().unwrap_or_default();
+        set_servers_cache(vec![RedisServer {
+            id: "srv-default-1".into(),
+            name: "local-dev".into(),
+            host: "127.0.0.1".into(),
+            port: 6379,
+            ..Default::default()
+        }]);
+
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let mut palette = None;
+        let handle = cx.open_window(size(px(640.), px(480.)), |window, cx| {
+            let page_focus = cx.focus_handle();
+            let view = cx.new(|cx| ZedisCommandPalette::new(server_state.clone(), page_focus, window, cx));
+            palette = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let palette = palette.expect("palette built");
+
+        // On Home (not in server context): Connections + Quick actions, no server routes.
+        cx.update(|cx| {
+            let store = cx.global::<ZedisGlobalStore>().clone();
+            store.update(cx, |state, cx| state.clear_selected_server(cx));
+        });
+        palette.update(cx, |palette, cx| {
+            let items = palette.build_items(Scope::General, "", cx);
+            assert!(items.iter().any(
+                |it| it.section == Some(PaletteSection::Servers) && matches!(it.command, PaletteCommand::Server(_))
+            ));
+            assert!(items.iter().any(|it| {
+                it.section == Some(PaletteSection::QuickActions) && matches!(it.command, PaletteCommand::OpenSettings)
+            }));
+            assert!(
+                !items
+                    .iter()
+                    .any(|it| matches!(it.command, PaletteCommand::Route(Route::Server { .. })))
+            );
+        });
+
+        // In server context: Recent keys + Quick actions (excluding active Editor) + Connections.
+        cx.update(|cx| {
+            let store = cx.global::<ZedisGlobalStore>().clone();
+            store.update(cx, |state, cx| state.connect_server("srv-default-1".into(), 0, cx));
+        });
+        palette.update(cx, |palette, cx| {
+            palette.recent_keys = vec!["session:42".into(), "user:7".into()];
+            let items = palette.build_items(Scope::General, "", cx);
+            assert_eq!(
+                items
+                    .iter()
+                    .filter(|it| it.section == Some(PaletteSection::RecentKeys))
+                    .map(|it| it.label.as_ref())
+                    .collect::<Vec<_>>(),
+                vec!["session:42", "user:7"]
+            );
+            assert!(items.iter().any(|it| {
+                it.section == Some(PaletteSection::QuickActions)
+                    && matches!(
+                        it.command,
+                        PaletteCommand::Route(Route::Server {
+                            view: ServerView::Metrics,
+                            ..
+                        })
+                    )
+            }));
+            assert!(!items.iter().any(|it| {
+                matches!(
+                    it.command,
+                    PaletteCommand::Route(Route::Server {
+                        view: ServerView::Editor,
+                        ..
+                    })
+                )
+            }));
+            assert!(items.iter().any(|it| {
+                it.section == Some(PaletteSection::QuickActions) && matches!(it.command, PaletteCommand::PubsubMode)
+            }));
+            assert!(items.iter().any(
+                |it| it.section == Some(PaletteSection::Servers) && matches!(it.command, PaletteCommand::Server(_))
+            ));
+            palette.open = true;
+            palette.items_signature = None;
+            cx.notify();
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(("zedis-palette-section", 0usize)).is_some());
+        })
+        .expect("window open");
+
+        set_servers_cache(before);
     }
 }

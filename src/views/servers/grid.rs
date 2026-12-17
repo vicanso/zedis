@@ -15,16 +15,19 @@
 //! Toolbar, group sections, and connection cards for `ZedisServers`.
 
 use super::*;
+use crate::states::get_metrics_cache;
 use gpui::rems;
 
 /// Width of the toolbar search input in `rems` so it scales with UI font size.
-const SEARCH_INPUT_WIDTH_REMS: f32 = 13.0;
+const SEARCH_INPUT_WIDTH_REMS: f32 = 17.5;
 
 /// What every card on the page is drawn with, worked out once a render.
 pub(super) struct PageLook {
     /// Whether this account may change an entry: a read-only bridge
     /// account may not.
     pub(super) may_change: bool,
+    /// Hide the section header when every visible server is in a single ungrouped bucket.
+    pub(super) hide_ungrouped_header: bool,
     pub(super) sort: ServerSort,
     pub(super) cols: u16,
     pub(super) bg: Hsla,
@@ -79,16 +82,22 @@ impl ZedisServers {
             .child(
                 Input::new(&self.search_state)
                     .w(rems(SEARCH_INPUT_WIDTH_REMS))
+                    .min_w(rems(11.0))
+                    .flex_shrink(1.0)
                     .prefix(Icon::new(IconName::Search).text_color(muted_fg)),
             )
             // Order selector — sorts the cards inside each group. Sits with the
             // search box because both narrow/arrange the same list.
-            .child(
+            .child({
+                let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+                let sort_mode = i18n_servers(cx, sort.i18n_key());
+                let sort_label: SharedString =
+                    t!("servers.sort_button", mode = sort_mode.as_ref(), locale = &locale).into();
                 Button::new("servers-toolbar-sort")
                     .outline()
                     .icon(IconName::SortAscending)
                     .tooltip(i18n_servers(cx, "sort_tooltip"))
-                    .label(i18n_servers(cx, sort.i18n_key()))
+                    .label(sort_label)
                     .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _window, _cx| {
                         let mut menu = menu;
                         for option in ServerSort::ALL {
@@ -101,8 +110,8 @@ impl ZedisServers {
                             );
                         }
                         menu
-                    }),
-            )
+                    })
+            })
             // Spacer pushes the action buttons to the right edge while the
             // search box keeps a consistent rem-scaled width.
             .child(div().flex_1())
@@ -164,6 +173,7 @@ pub(super) fn group_section(
 ) -> AnyElement {
     let &PageLook {
         cols,
+        hide_ungrouped_header,
         ref ungrouped_label,
         ..
     } = look;
@@ -173,10 +183,12 @@ pub(super) fn group_section(
     };
     let group_count = SharedString::from(group_servers.len().to_string());
     let group_key = group_label.as_deref().unwrap_or("__none__").to_string();
-    let is_collapsed = cx
-        .global::<ZedisGlobalStore>()
-        .read(cx)
-        .is_server_group_collapsed(&group_key);
+    let show_header = !(hide_ungrouped_header && group_label.is_none());
+    let is_collapsed = show_header
+        && cx
+            .global::<ZedisGlobalStore>()
+            .read(cx)
+            .is_server_group_collapsed(&group_key);
     let toggle_key = group_key.clone();
     let section_id = SharedString::from(format!("servers-group-{group_key}"));
     // Skip building the (listener-heavy) cards entirely when the group is
@@ -201,45 +213,47 @@ pub(super) fn group_section(
         .id(section_id)
         .gap_2()
         .w_full()
-        .child(
-            // Group header lines up flush with the grid's left edge.
-            // Whole header row toggles collapse on click / Enter / Space.
-            focus_button(
-                SharedString::from(format!("group-header-{group_key}")),
-                group_name.clone(),
-                window,
-                cx,
+        .when(show_header, |this| {
+            this.child(
+                // Group header lines up flush with the grid's left edge.
+                // Whole header row toggles collapse on click / Enter / Space.
+                focus_button(
+                    SharedString::from(format!("group-header-{group_key}")),
+                    group_name.clone(),
+                    window,
+                    cx,
+                )
+                .aria_expanded(!is_collapsed)
+                .w_full()
+                .justify_start()
+                .gap_2()
+                .h(rems(1.5))
+                .rounded(radius)
+                .hover(move |s| s.bg(hover_bg))
+                .child(Icon::new(chevron).text_color(cx.theme().muted_foreground))
+                .child(Label::new(group_name).text_sm().text_color(cx.theme().muted_foreground))
+                // Count as a theme-colored pill badge —
+                // same chip language as the sidebar tag
+                // chips, adapts to light/dark via theme
+                // tokens.
+                .child(
+                    Tag::secondary().small().rounded_full().px_1p5().py_0().child(
+                        Label::new(group_count)
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    ),
+                )
+                // Divider line trailing the group label out to the
+                // right edge (design).
+                .child(Separator::horizontal().flex_1())
+                .on_click(cx.listener(move |_this, _, _window, cx| {
+                    let key = toggle_key.clone();
+                    update_app_state_and_save(cx, "toggle_server_group_collapsed", move |state, _| {
+                        state.toggle_server_group_collapsed(&key);
+                    });
+                })),
             )
-            .aria_expanded(!is_collapsed)
-            .w_full()
-            .justify_start()
-            .gap_2()
-            .h(rems(1.5))
-            .rounded(radius)
-            .hover(move |s| s.bg(hover_bg))
-            .child(Icon::new(chevron).text_color(cx.theme().muted_foreground))
-            .child(Label::new(group_name).text_sm().text_color(cx.theme().muted_foreground))
-            // Count as a theme-colored pill badge —
-            // same chip language as the sidebar tag
-            // chips, adapts to light/dark via theme
-            // tokens.
-            .child(
-                Tag::secondary().small().rounded_full().px_1p5().py_0().child(
-                    Label::new(group_count)
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                ),
-            )
-            // Divider line trailing the group label out to the
-            // right edge (design).
-            .child(Separator::horizontal().flex_1())
-            .on_click(cx.listener(move |_this, _, _window, cx| {
-                let key = toggle_key.clone();
-                update_app_state_and_save(cx, "toggle_server_group_collapsed", move |state, _| {
-                    state.toggle_server_group_collapsed(&key);
-                });
-            })),
-        )
+        })
         .when(!is_collapsed, |this| {
             this.child(div().grid().grid_cols(cols).gap_2().w_full().children(cards))
         })
@@ -354,22 +368,65 @@ fn server_card(
 
     let (meta, card_actions) = {
         let muted = cx.theme().muted_foreground;
-        let (relative, tip) = match last_used_at {
-            Some(at) => (
+        let green = cx.theme().green;
+        let live_metrics = get_metrics_cache().latest_metrics(&server.id);
+        let time_part: Option<(SharedString, SharedString)> = match last_used_at {
+            Some(at) => Some((
                 SharedString::from(format_last_used(at, locale)),
                 SharedString::from(format_unix_secs(at).unwrap_or_default()),
-            ),
-            None => (updated_relative.clone().into(), updated_label.clone().into()),
+            )),
+            None if !updated_at.is_empty() => Some((updated_relative.clone().into(), updated_label.clone().into())),
+            None if live_metrics.is_none() => Some((i18n_servers(cx, "never_connected"), SharedString::default())),
+            None => None,
         };
-        let has_time = last_used_at.is_some() || !updated_at.is_empty();
+
+        let mut flags: Vec<SharedString> = Vec::new();
+        if server.tls.unwrap_or(false) {
+            flags.push(i18n_common(cx, "tls"));
+        }
+        if server.is_ssh_tunnel() {
+            flags.push(SharedString::from("SSH"));
+        }
+        if server.readonly.unwrap_or(false) {
+            flags.push(i18n_servers(cx, "writes_readonly"));
+        }
+
         let edit_server = update_server.clone();
         let more_id = more_server_id.clone();
-        let meta = has_time.then(|| {
-            div()
+
+        let mut meta_row = h_flex().items_center().gap_1p5();
+        let mut has_leading = false;
+        if let Some(metrics) = live_metrics {
+            meta_row = meta_row
+                .child(div().size(px(6.)).rounded_full().bg(green).flex_none())
+                .child(
+                    Label::new(format!("{}ms", metrics.latency_ms))
+                        .text_xs()
+                        .font_family(subtitle_font.clone())
+                        .text_color(muted),
+                );
+            has_leading = true;
+        }
+        for flag in flags {
+            if has_leading {
+                meta_row = meta_row.child(Label::new("·").text_xs().text_color(muted));
+            }
+            meta_row = meta_row.child(Label::new(flag).text_xs().text_color(muted));
+            has_leading = true;
+        }
+        if let Some((relative, tip)) = time_part {
+            if has_leading {
+                meta_row = meta_row.child(Label::new("·").text_xs().text_color(muted));
+            }
+            let updated_node = div()
                 .id(SharedString::from(format!("servers-card-updated-{server_key}")))
-                .child(Label::new(relative.clone()).text_xs().text_color(muted))
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-        });
+                .child(Label::new(relative).text_xs().text_color(muted))
+                .when(!tip.is_empty(), |this| {
+                    this.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                });
+            meta_row = meta_row.child(updated_node);
+        }
+        let meta = Some(meta_row.into_any_element());
         (
             meta,
             h_flex()

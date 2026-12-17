@@ -27,8 +27,8 @@ use crate::connection::{
 use crate::error::Error;
 use crate::helpers::{get_mono_font_family, now_datetime, pacing};
 use crate::states::{
-    ReportFinding, ServerView, ZedisGlobalStore, ZedisServerState, back_to_editor_tooltip, i18n_common, i18n_hotkeys,
-    i18n_monitor, i18n_slowlog_editor, i18n_troubleshoot,
+    ReportFinding, ServerView, ZedisGlobalStore, ZedisServerState, i18n_common, i18n_hotkeys, i18n_monitor,
+    i18n_slowlog_editor, i18n_troubleshoot,
 };
 use crate::views::panel_poll::{PanelPoll, summary_chip};
 use crate::views::{open_key_in_editor, unavailable_chip};
@@ -597,18 +597,7 @@ impl Render for ZedisHotkeys {
             .child(
                 panel_header()
                     .gap_2()
-                    .child(
-                        Button::new("hotkeys-back")
-                            .ghost()
-                            .small()
-                            .icon(IconName::ArrowLeft)
-                            .tooltip(back_to_editor_tooltip(cx))
-                            .on_click(|_, _w, cx| {
-                                cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                                    store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-                                });
-                            }),
-                    )
+                    .child(Icon::new(IconName::Flame))
                     .child(Label::new(i18n_hotkeys(cx, "title")).font_semibold())
                     .child(div().flex_1())
                     .map(|this| {

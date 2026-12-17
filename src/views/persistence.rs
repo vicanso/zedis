@@ -28,7 +28,7 @@ use crate::connection::{Capability, ServerDb, config_get_named, floors, get_serv
 use crate::helpers::{format_duration, format_unix_secs, get_mono_font_family, unix_ts};
 use crate::states::{
     PersistenceNodeSnapshot, RedisMetrics, ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState,
-    back_to_editor_tooltip, dialog_button_props, escalate_dangerous_body, i18n_common, i18n_persistence,
+    dialog_button_props, escalate_dangerous_body, i18n_common, i18n_persistence,
 };
 use crate::views::unavailable_chip;
 use gpui::{Entity, SharedString, Subscription, Task, Window, div, prelude::*, px, rems};
@@ -282,18 +282,6 @@ impl ZedisPersistence {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(
-                        Button::new("persistence-back")
-                            .ghost()
-                            .small()
-                            .icon(IconName::ArrowLeft)
-                            .tooltip(back_to_editor_tooltip(cx))
-                            .on_click(|_, _w, cx| {
-                                cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                                    store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-                                });
-                            }),
-                    )
                     .child(Label::new(i18n_persistence(cx, "title")).font_semibold())
                     .child(Label::new(self.title.clone()).text_color(theme.muted_foreground)),
             )

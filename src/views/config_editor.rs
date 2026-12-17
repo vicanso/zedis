@@ -24,8 +24,8 @@ use crate::{
     error::Error,
     helpers::{ConfigEditAction, card_background, get_mono_font_family, humanize_keystroke},
     states::{
-        ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, back_to_editor_tooltip, dialog_button_props,
-        escalate_dangerous_body, i18n_common, i18n_config_editor,
+        ServerEvent, ZedisGlobalStore, ZedisServerState, dialog_button_props, escalate_dangerous_body, i18n_common,
+        i18n_config_editor,
     },
     views::{CopyDialogPurpose, ZedisCopyKeyDialog, config_doc::load_config_docs, confirm_dangerous_command},
 };
@@ -890,7 +890,6 @@ impl ZedisConfigEditor {
         let muted = cx.theme().muted_foreground;
         let fg = cx.theme().foreground;
         let primary = cx.theme().primary;
-        let green = cx.theme().green;
         // Shared card surface, matching the server cards (Home).
         let card_bg = card_background(cx);
         let hover_bg = cx.theme().table_hover;
@@ -1071,12 +1070,22 @@ impl ZedisConfigEditor {
                     .to_string()
                     .into()
             });
+            let mut raw_tooltip: Option<SharedString> = None;
             let value_el = if matches!(kind, ConfigKind::Bool) {
                 let on = value.as_ref() == "yes";
+                let indicator = if on {
+                    div().size_1p5().rounded_full().bg(fg.opacity(0.65))
+                } else {
+                    div()
+                        .size_1p5()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(muted.opacity(0.55))
+                };
                 h_flex()
                     .items_center()
                     .gap_1p5()
-                    .child(div().size_2().rounded_full().bg(if on { green } else { muted }))
+                    .child(indicator)
                     .child(
                         Label::new(value.clone())
                             .text_sm()
@@ -1085,18 +1094,28 @@ impl ZedisConfigEditor {
                     )
                     .into_any_element()
             } else {
-                Label::new(value.clone())
+                let unlimited_label = i18n_config_editor(cx, "unlimited");
+                let shown: SharedString =
+                    if let Some(formatted) = format_config_display_value(&key, &value, &unlimited_label) {
+                        raw_tooltip = Some(value.clone());
+                        formatted.into()
+                    } else {
+                        value.clone()
+                    };
+                Label::new(shown)
                     .text_sm()
                     .text_ellipsis()
                     .text_color(fg)
                     .font_family(font_family.clone())
                     .into_any_element()
             };
+            let row_group = SharedString::from(format!("config-row-grp-{key}"));
             // One row per parameter: its name, its value, and the help and
             // edit buttons at the end. As a card it was 64px tall, and a
             // screen held some twenty of the few hundred there are.
             h_flex()
                 .id(SharedString::from(format!("config-row-{key}")))
+                .group(row_group.clone())
                 .w_full()
                 .min_w_0()
                 .h(px(CONFIG_ROW_HEIGHT))
@@ -1124,21 +1143,32 @@ impl ZedisConfigEditor {
                                 .font_family(font_family.clone()),
                         ),
                 )
-                .child(div().flex_1().min_w_0().overflow_hidden().child(value_el))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("config-val-{key}")))
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .when_some(raw_tooltip, |this, raw| {
+                            this.tooltip(move |window, cx| Tooltip::new(raw.clone()).build(window, cx))
+                        })
+                        .child(value_el),
+                )
                 .child(
                     h_flex()
                         .flex_none()
                         .items_center()
                         .gap_1()
-                        // Per-parameter help: a `?` that opens a
-                        // scrollable popover with the full official
-                        // redis.conf description; shown only when one
-                        // exists for this key.
+                        // Per-parameter help: a `?` revealed on row hover that
+                        // opens a scrollable popover with the official
+                        // redis.conf description; shown only when docs exist.
                         .when_some(doc, |this, doc| {
-                            this.child(help_popover(
-                                SharedString::from(format!("config-help-{key}")),
-                                i18n_common(cx, "help_tooltip"),
-                                doc,
+                            this.child(div().opacity(0.0).group_hover(row_group, |s| s.opacity(1.0)).child(
+                                help_popover(
+                                    SharedString::from(format!("config-help-{key}")),
+                                    i18n_common(cx, "help_tooltip"),
+                                    doc,
+                                ),
                             ))
                         })
                         .when(can_write, |this| {
@@ -1182,6 +1212,65 @@ impl ZedisConfigEditor {
     }
 }
 
+/// Byte-valued configuration keys whose numeric strings are formatted with
+/// binary IEC/JEDEC units (KB, MB, GB, TB) when rendered read-only.
+const BYTE_SIZE_CONFIG_KEYS: &[&str] = &[
+    "maxmemory",
+    "auto-aof-rewrite-min-size",
+    "client-query-buffer-limit",
+    "proto-max-bulk-len",
+    "repl-backlog-size",
+    "hll-sparse-max-bytes",
+];
+
+/// Formats raw Redis config values (`0` limits, byte sizes, `save` RDB schedules)
+/// into human-readable display strings while preserving the raw string for
+/// tooltips and editing.
+fn format_config_display_value(key: &str, raw: &str, unlimited_label: &str) -> Option<String> {
+    if matches!(key, "maxmemory" | "maxmemory-clients") && raw == "0" {
+        return Some(format!("0 ({unlimited_label})"));
+    }
+    if BYTE_SIZE_CONFIG_KEYS.contains(&key)
+        && let Ok(bytes) = raw.parse::<u64>()
+        && bytes >= 1024
+    {
+        for (unit, scale) in [
+            ("TB", 1024_u64.pow(4)),
+            ("GB", 1024_u64.pow(3)),
+            ("MB", 1024_u64.pow(2)),
+            ("KB", 1024_u64),
+        ] {
+            if bytes >= scale {
+                return Some(if bytes.is_multiple_of(scale) {
+                    format!("{} {unit}", bytes / scale)
+                } else {
+                    format!("{:.1} {unit}", bytes as f64 / scale as f64)
+                });
+            }
+        }
+    }
+    if key == "save" {
+        let parts: Vec<&str> = raw.split_whitespace().collect();
+        if !parts.is_empty() && parts.len().is_multiple_of(2) {
+            let mut rules = Vec::with_capacity(parts.len() / 2);
+            for &[secs_str, changes_str] in parts.as_chunks::<2>().0 {
+                let secs: u64 = secs_str.parse().ok()?;
+                let changes: u64 = changes_str.parse().ok()?;
+                let dur = if secs >= 3600 && secs.is_multiple_of(3600) {
+                    format!("{}h", secs / 3600)
+                } else if secs >= 60 && secs.is_multiple_of(60) {
+                    format!("{}m", secs / 60)
+                } else {
+                    format!("{secs}s")
+                };
+                rules.push(format!("{dur}/{changes}"));
+            }
+            return Some(rules.join(", "));
+        }
+    }
+    None
+}
+
 /// Height of one parameter's row, and the width its name is given — the
 /// longest names ("client-output-buffer-limit") fit, and the values of a
 /// column line up.
@@ -1192,6 +1281,7 @@ const CONFIG_NAME_WIDTH: f32 = 230.;
 mod tests {
     use super::{
         ConfigKind, GroupedConfigs, build_config_diff_files, config_enum_options, config_group_index, config_kind,
+        format_config_display_value,
     };
     use gpui::SharedString;
     use std::collections::HashMap;
@@ -1321,5 +1411,32 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert_eq!((all[0].deletions(), all[0].additions()), (3, 3));
         assert!(all[0].source_lines().any(|(_, text)| text.as_ref() == "save = 3600 1"));
+    }
+
+    #[test]
+    fn format_config_display_value_humanizes_bytes_unlimited_and_save_rules() {
+        assert_eq!(
+            format_config_display_value("maxmemory", "0", "unlimited").as_deref(),
+            Some("0 (unlimited)")
+        );
+        assert_eq!(
+            format_config_display_value("maxmemory-clients", "0", "unlimited").as_deref(),
+            Some("0 (unlimited)")
+        );
+        assert_eq!(
+            format_config_display_value("auto-aof-rewrite-min-size", "67108864", "unlimited").as_deref(),
+            Some("64 MB")
+        );
+        assert_eq!(
+            format_config_display_value("client-query-buffer-limit", "1073741824", "unlimited").as_deref(),
+            Some("1 GB")
+        );
+        assert_eq!(
+            format_config_display_value("save", "3600 1 300 100 60 10000", "unlimited").as_deref(),
+            Some("1h/1, 5m/100, 1m/10000")
+        );
+        assert_eq!(format_config_display_value("maxclients", "10000", "unlimited"), None);
+        assert_eq!(format_config_display_value("save", "", "unlimited"), None);
+        assert_eq!(format_config_display_value("save", "3600", "unlimited"), None);
     }
 }

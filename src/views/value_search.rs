@@ -49,8 +49,7 @@ use crate::connection::{
 use crate::helpers::{ValueSearchTypeFilter, saves_files};
 use crate::helpers::{build_csv, get_mono_font_family, group_thousands};
 use crate::states::{
-    KeyType, ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, back_to_editor_tooltip, i18n_common,
-    i18n_value_search,
+    KeyType, ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, i18n_common, i18n_value_search,
 };
 use crate::views::ZedisJsonTree;
 use crate::views::export_to_file;
@@ -1204,18 +1203,6 @@ impl Render for ZedisValueSearch {
             .child(
                 panel_header()
                     .gap_2()
-                    .child(
-                        Button::new("vs-back")
-                            .ghost()
-                            .small()
-                            .icon(IconName::ArrowLeft)
-                            .tooltip(back_to_editor_tooltip(cx))
-                            .on_click(|_, _w, cx| {
-                                cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                                    store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-                                });
-                            }),
-                    )
                     .child(Label::new(i18n_value_search(cx, "title")).font_semibold()),
             )
             .child(

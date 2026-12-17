@@ -118,6 +118,9 @@ pub(super) struct KeyScan {
     /// Query mode (All/Prefix/Exact) for key filtering
     pub(super) query_mode: QueryMode,
 
+    /// Adaptive per-round `SCAN COUNT` pacer for this server.
+    pub(super) adaptive_count: AdaptiveScanCount,
+
     /// Search history
     pub(super) search_history: Vec<SharedString>,
 }
@@ -142,6 +145,7 @@ impl KeyScan {
         // change triggers and must preserve the just-set filter).
         self.type_filter = None;
         self.regex_keyword = false;
+        self.adaptive_count = AdaptiveScanCount::default();
     }
 
     /// A new scan session — see [`ZedisServerState::reset_scan`] and

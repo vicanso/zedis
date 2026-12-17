@@ -55,10 +55,10 @@ use crate::helpers::{
     topology_master_color,
 };
 use crate::states::{
-    ClusterMasterRanges, ClusterNodeLoad, HINT_TOPOLOGY, RebalanceLeg, ReplicaInfo, ServerEvent, ServerView,
-    ZedisGlobalStore, ZedisServerState, back_to_editor_tooltip, dialog_button_props, escalate_dangerous_body,
-    fetch_cluster_node_loads, fetch_slot_migrations, i18n_common, i18n_hints, i18n_topology,
-    plan_cluster_rebalance_moves, plan_cluster_reshard, source_owners_for_slots, update_app_state_and_save_quiet,
+    ClusterMasterRanges, ClusterNodeLoad, HINT_TOPOLOGY, RebalanceLeg, ReplicaInfo, ServerEvent, ZedisGlobalStore,
+    ZedisServerState, dialog_button_props, escalate_dangerous_body, fetch_cluster_node_loads, fetch_slot_migrations,
+    i18n_common, i18n_hints, i18n_topology, plan_cluster_rebalance_moves, plan_cluster_reshard,
+    source_owners_for_slots, update_app_state_and_save_quiet,
 };
 #[cfg(not(target_family = "wasm"))]
 use crate::views::{ZedisSentinelMonitorDialog, ZedisSentinelSetDialog};
@@ -476,24 +476,7 @@ impl Render for ZedisTopology {
         // gets a refresh so the mode can flip once CLUSTER INFO arrives.
         let header = panel_header()
             .justify_between()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        Button::new("topology-back")
-                            .ghost()
-                            .small()
-                            .icon(IconName::ArrowLeft)
-                            .tooltip(back_to_editor_tooltip(cx))
-                            .on_click(|_, _w, cx| {
-                                cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                                    store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-                                });
-                            }),
-                    )
-                    .child(Label::new(title).font_semibold()),
-            )
+            .child(h_flex().gap_2().items_center().child(Label::new(title).font_semibold()))
             .when(
                 matches!(self.mode, TopologyMode::Standalone | TopologyMode::Unknown),
                 |this| {

@@ -31,8 +31,8 @@ use crate::error::Error;
 use crate::helpers::channel;
 use crate::helpers::{build_csv, get_mono_font_family, now_clock, saves_files};
 use crate::states::{
-    ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, back_to_editor_tooltip, content_area_width,
-    dialog_button_props, i18n_common, i18n_keyspace_notifications,
+    ServerEvent, ZedisGlobalStore, ZedisServerState, content_area_width, dialog_button_props, i18n_common,
+    i18n_keyspace_notifications,
 };
 use crate::views::unavailable_chip;
 use crate::views::{
@@ -679,18 +679,7 @@ impl ZedisKeyspaceNotifications {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(
-                        Button::new("ksn-back")
-                            .ghost()
-                            .small()
-                            .icon(IconName::ArrowLeft)
-                            .tooltip(back_to_editor_tooltip(cx))
-                            .on_click(|_, _w, cx| {
-                                cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                                    store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-                                });
-                            }),
-                    )
+                    .child(Icon::new(IconName::Bell))
                     .child(Label::new(i18n_keyspace_notifications(cx, "title")).font_semibold())
                     .child(help_popover(
                         "keyspace-notifications-help",
@@ -1122,7 +1111,6 @@ impl ZedisKeyspaceNotifications {
             .child(fitted_table(
                 &self.table_state,
                 DataTable::new(&self.table_state)
-                    .stripe(true)
                     .bordered(false)
                     .scrollbar_visible(true, true),
             ))

@@ -108,33 +108,57 @@ impl ZedisMemoryAnalysis {
             // ─── User interaction operation area ───
             .child(
                 h_flex()
-                    .gap_3() // Input box and button are closely related, spacing is smaller
+                    .gap_2()
                     .items_center()
-                    // Scan Count input
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Label::new(i18n_memory_analysis(cx, "scan_count"))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .text_sm(),
+                    // Advanced sampling parameters inside a popover so Start Analysis
+                    // stays prominent and the main toolbar stays compact.
+                    .child({
+                        let has_dbsize = self.dbsize.is_some();
+                        let scan_count_input = self.scan_count_input_state.clone();
+                        let ratio_input = self.ratio_input_state.clone();
+                        Popover::new("memory-analysis-options-popover")
+                            .anchor(Anchor::TopRight)
+                            .trigger(
+                                Button::new("memory-analysis-options")
+                                    .outline()
+                                    .icon(IconName::Settings2)
+                                    .label(i18n_memory_analysis(cx, "options_button"))
+                                    .disabled(is_running),
                             )
-                            .child(Input::new(&self.scan_count_input_state).w(px(70.)).disabled(is_running)),
-                    )
-                    // Sample Ratio input
-                    .when_some(self.dbsize, |this, _| {
-                        this.child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    Label::new(i18n_memory_analysis(cx, "sample_ratio"))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .text_sm(),
-                                )
-                                .child(Input::new(&self.ratio_input_state).w(px(70.)).disabled(is_running)),
-                        )
+                            .content(move |_state, _window, cx| {
+                                let muted = cx.theme().muted_foreground;
+                                v_flex()
+                                    .w(rems(16.))
+                                    .gap_3()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                Label::new(i18n_memory_analysis(cx, "scan_count"))
+                                                    .text_sm()
+                                                    .text_color(muted),
+                                            )
+                                            .child(Input::new(&scan_count_input).w(rems(6.)).disabled(is_running)),
+                                    )
+                                    .when(has_dbsize, |this| {
+                                        this.child(
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    Label::new(i18n_memory_analysis(cx, "sample_ratio"))
+                                                        .text_sm()
+                                                        .text_color(muted),
+                                                )
+                                                .child(Input::new(&ratio_input).w(rems(6.)).disabled(is_running)),
+                                        )
+                                    })
+                            })
                     })
                     // Start / Stop Button
                     .child(if is_running {
@@ -145,11 +169,8 @@ impl ZedisMemoryAnalysis {
                                 this.stop_analysis(cx);
                             }))
                     } else {
-                        // Outline, like every command that is not a form's
-                        // submit: with a filled primary on each tool page the
-                        // primary stopped meaning "this is the default".
                         Button::new("start-analysis")
-                            .outline()
+                            .primary()
                             .disabled(self.dbsize.is_none() || self.live_scan_block(cx).is_some())
                             .label(i18n_memory_analysis(cx, "start"))
                             .on_click(cx.listener(|this, _, _window, cx| {
@@ -475,19 +496,12 @@ impl gpui::Render for ZedisMemoryAnalysis {
         let nav = h_flex()
             .gap_2()
             .items_center()
-            .child(
-                Button::new("memory-analysis-back")
-                    .ghost()
-                    .icon(IconName::ArrowLeft)
-                    .tooltip(back_to_editor_tooltip(cx))
-                    .on_click(|_, _w, cx| {
-                        cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                            store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-                        });
-                    }),
-            )
             .child(Icon::new(IconName::MemoryStick))
-            .child(Label::new(i18n_memory_analysis(cx, "title")).text_color(cx.theme().foreground))
+            .child(
+                Label::new(i18n_memory_analysis(cx, "title"))
+                    .font_semibold()
+                    .text_color(cx.theme().foreground),
+            )
             .child(help_popover(
                 "memory-analysis-help",
                 i18n_common(cx, "help_tooltip"),
@@ -627,7 +641,6 @@ impl gpui::Render for ZedisMemoryAnalysis {
                     let table = fitted_table(
                         &self.prefix_table,
                         DataTable::new(&self.prefix_table)
-                            .stripe(true)
                             .bordered(true)
                             .scrollbar_visible(false, false),
                     );
@@ -649,7 +662,6 @@ impl gpui::Render for ZedisMemoryAnalysis {
                     let table = fitted_table(
                         &self.single_table,
                         DataTable::new(&self.single_table)
-                            .stripe(true)
                             .bordered(true)
                             .scrollbar_visible(false, false),
                     );

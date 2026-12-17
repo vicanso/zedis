@@ -24,8 +24,8 @@ struct ConfigGroupSection<'a> {
 }
 
 impl ZedisConfigEditor {
-    /// Renders a single configuration group header (accent bar, title, description,
-    /// count) over a responsive grid of parameter cards.
+    /// Renders a single configuration group header (title, description, count)
+    /// over a responsive grid of parameter rows.
     fn render_group(&self, group: ConfigGroupSection<'_>, cx: &mut Context<Self>) -> gpui::AnyElement {
         let ConfigGroupSection {
             label,
@@ -38,9 +38,6 @@ impl ZedisConfigEditor {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let fg = cx.theme().foreground;
-        // The theme's primary, same accent the sidebar and key tree use for their
-        // selection bars — so a named theme restyles all three together.
-        let accent_bar = cx.theme().primary;
 
         let mut cards: Vec<gpui::AnyElement> = Vec::with_capacity(configs.len());
         for (k, v) in configs {
@@ -59,7 +56,6 @@ impl ZedisConfigEditor {
                     .pb_2()
                     .border_b_1()
                     .border_color(border)
-                    .child(div().w(px(3.)).h(px(15.)).rounded_sm().bg(accent_bar))
                     .child(
                         Label::new(label)
                             .font_family(font_family.clone())
@@ -129,17 +125,7 @@ impl Render for ZedisConfigEditor {
             .child(
                 panel_header()
                     .gap_2()
-                    .child(
-                        Button::new("config-back")
-                            .ghost()
-                            .icon(IconName::ArrowLeft)
-                            .tooltip(back_to_editor_tooltip(cx))
-                            .on_click(|_, _w, cx| {
-                                cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                                    store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-                                });
-                            }),
-                    )
+                    .child(Icon::new(IconName::Settings2))
                     .child(
                         Label::new(i18n_config_editor(cx, "title"))
                             .font_semibold()

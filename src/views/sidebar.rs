@@ -334,11 +334,13 @@ impl ZedisSidebar {
             }
         }
 
+        let hide_single_ungrouped = self.state.sections.len() == 1 && self.state.sections[0].group.is_none();
         for (section_idx, section) in self.state.sections.iter().enumerate() {
-            let is_collapsed = collapsed_keys.contains(&section.key);
-            if !sidebar_collapsed {
+            let show_header = !sidebar_collapsed && !hide_single_ungrouped;
+            let is_collapsed = show_header && collapsed_keys.contains(&section.key);
+            if show_header {
                 rows.push(group_header(section, is_collapsed, &ungrouped_label, look, window, cx));
-            } else if section_idx > 0 {
+            } else if sidebar_collapsed && section_idx > 0 {
                 rows.push(
                     Separator::horizontal()
                         .mx_2()
@@ -348,7 +350,7 @@ impl ZedisSidebar {
                 );
             }
 
-            if is_collapsed && !sidebar_collapsed {
+            if is_collapsed {
                 continue;
             }
 
@@ -1272,6 +1274,41 @@ mod tests {
             }
         })
         .expect("the window is open");
+    }
+
+    #[gpui::test]
+    fn single_ungrouped_section_hides_header_and_shows_row(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, sidebar, _) = open_sidebar(cx);
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.state.sections = vec![SidebarSection {
+                key: "__none__".into(),
+                group: None,
+                servers: vec![entry("solo", "", None)],
+            }];
+            cx.notify();
+        });
+        cx.update(|cx| {
+            cx.global::<ZedisGlobalStore>().clone().update(cx, |state, _| {
+                if !state.is_server_group_collapsed("__none__") {
+                    state.toggle_server_group_collapsed("__none__");
+                }
+            });
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("sidebar-grp-h-__none__").is_none());
+            assert!(window.try_find("sidebar-srv-solo").is_some());
+        })
+        .expect("the window is open");
+        cx.update(|cx| {
+            cx.global::<ZedisGlobalStore>().clone().update(cx, |state, _| {
+                if state.is_server_group_collapsed("__none__") {
+                    state.toggle_server_group_collapsed("__none__");
+                }
+            });
+        });
     }
 
     #[gpui::test]

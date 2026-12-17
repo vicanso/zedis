@@ -49,18 +49,6 @@ impl gpui::Render for ZedisAclManager {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(
-                        Button::new("acl-back")
-                            .ghost()
-                            .small()
-                            .icon(IconName::ArrowLeft)
-                            .tooltip(back_to_editor_tooltip(cx))
-                            .on_click(|_, _w, cx| {
-                                cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                                    store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-                                });
-                            }),
-                    )
                     .child(Icon::new(IconName::CircleUser))
                     .child(Label::new(title).text_color(cx.theme().foreground))
                     .when(!self.unsupported, |this| {
@@ -218,7 +206,6 @@ impl gpui::Render for ZedisAclManager {
                     .child(fitted_table(
                         &self.log_table,
                         DataTable::new(&self.log_table)
-                            .stripe(true)
                             .bordered(false)
                             .scrollbar_visible(true, true),
                     ))

@@ -299,6 +299,8 @@ pub enum GlobalEvent {
     RouteChanged(Route),
     /// Row density preference changed in Settings.
     RowDensityChanged(RowDensity),
+    /// Slow-log "show this app's own commands" filter changed.
+    SlowlogShowOwnChanged(bool),
     /// Update availability changed (a newer release was found, or the prompt was
     /// cleared). The status bar re-reads `available_update` from the store.
     UpdateAvailable,
@@ -475,6 +477,14 @@ pub struct ZedisAppState {
     /// among everyone else's. Defaults to `false`: on a quiet server they
     /// were most of the feed (#241).
     monitor_show_own_commands: Option<bool>,
+    /// When `true`, the Performance Slow Log includes commands sent by
+    /// Zedis's own connections (`zedis:v…`). Defaults to `false`.
+    #[serde(default)]
+    slowlog_show_own_commands: Option<bool>,
+    /// When `true`, the Clients panel includes Zedis's own connections
+    /// (`zedis:v…`). Defaults to `false`.
+    #[serde(default)]
+    clients_show_own: Option<bool>,
     /// When `true`, clicking a server in the sidebar opens it in a workspace
     /// tab (reveal-or-open) instead of switching the current tab in place.
     /// ⌘/Ctrl+click inverts this per click; ⌘⇧+click always duplicates.
@@ -494,6 +504,10 @@ pub struct ZedisAppState {
     /// Whether the navigation sidebar is collapsed to an icon-only rail.
     #[serde(default)]
     sidebar_collapsed: Option<bool>,
+    /// Transient auto-collapse driven by narrow window widths (< `SIDEBAR_AUTO_COLLAPSE_WIDTH`)
+    /// when `sidebar_collapsed` has not been explicitly pinned by the user.
+    #[serde(skip)]
+    sidebar_auto_collapsed: bool,
     /// Preferred expanded width of the navigation sidebar (`None` = default `SIDEBAR_WIDTH`).
     #[serde(default)]
     sidebar_width: Option<Pixels>,
@@ -1157,7 +1171,13 @@ impl ZedisAppState {
     }
     /// Whether the navigation sidebar is collapsed to an icon-only rail.
     pub fn sidebar_collapsed(&self) -> bool {
-        self.sidebar_collapsed.unwrap_or(false)
+        self.sidebar_collapsed.unwrap_or(self.sidebar_auto_collapsed)
+    }
+    pub fn sidebar_auto_collapsed(&self) -> bool {
+        self.sidebar_auto_collapsed
+    }
+    pub fn set_sidebar_auto_collapsed(&mut self, collapsed: bool) {
+        self.sidebar_auto_collapsed = collapsed;
     }
     pub fn set_sidebar_collapsed(&mut self, collapsed: bool) {
         self.sidebar_collapsed = Some(collapsed);

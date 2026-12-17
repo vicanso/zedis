@@ -20,7 +20,7 @@ use crate::connection::{
     AccessMode, Capability, CommandStatus, DEFAULT_KEY_SCAN_COUNT, MAX_KEY_SCAN_COUNT, MIN_KEY_SCAN_COUNT, PauseMode,
     RedisClientDescription, ServerCommand, ServerDb, ServerFeatures, ServerSummary, SlowLogEntry, WRITE_UNLOCK_SECS,
     client_unpause, forget_client, get_server, get_server_features, get_servers, invalidate_server_features,
-    lock_writes, note_server_command_error, probe_server_features, server_summary, unlock_writes,
+    is_zedis_client_name, lock_writes, note_server_command_error, probe_server_features, server_summary, unlock_writes,
 };
 use crate::db::get_search_history_manager;
 use crate::error::{ConnectionErrorKind, Error};
@@ -55,6 +55,7 @@ use uuid::Uuid;
 use value::{KeyType, RedisValue, RedisValueData};
 use web_time::Instant;
 use write_lock::WriteLock;
+use zedis_core::AdaptiveScanCount;
 use zedis_core::alerts::{AlertEvaluator, AlertRule, AlertSample, TriggeredAlert};
 use zedis_core::change_log::ChangeEntry;
 use zedis_core::report::Section;
@@ -1183,6 +1184,11 @@ impl ZedisServerState {
     pub fn last_slow_log_count(&self) -> usize {
         self.readings.last_slow_log_count()
     }
+    /// Returns `(new_count, total_count)` from the latest slow-log sample,
+    /// excluding Zedis's own connections unless `include_own` is true.
+    pub fn slow_log_counts(&self, include_own: bool) -> (usize, usize) {
+        self.readings.slow_log_counts(include_own)
+    }
 
     /// Get cluster node counts (master, replica)
     pub fn nodes(&self) -> (usize, usize) {
@@ -1387,6 +1393,20 @@ impl ZedisServerState {
         let rows = keys.iter().map(|(k, ty)| ((*k).into(), (*ty).into(), -1)).collect();
         self.extend_keys(rows);
         cx.emit(ServerEvent::KeyTreeUpdated);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_scan_progress_for_test(
+        &mut self,
+        dbsize: Option<u64>,
+        scan_completed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(size) = dbsize {
+            self.readings.set_dbsize(size);
+        }
+        self.scan.scan_completed = scan_completed;
+        cx.notify();
     }
 
     /// Get the in-memory value history for `key` (newest first), if any.

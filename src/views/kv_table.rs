@@ -42,7 +42,7 @@ use gpui::{
 use gpui_kit::TestSupportExt;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::alert::Alert;
-use gpui_kit::component::menu::DropdownMenu;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable, WindowExt,
@@ -85,6 +85,7 @@ use layout::{TABLE_MIN_WIDTH, entry_panel_split, width_probe};
 pub const FOOTER_HEIGHT: f32 = 40.0;
 
 type ZedisKvTableActionButtonFactory = Box<dyn Fn(&mut Window, &mut App) -> Vec<Button>>;
+pub type ZedisKvTableMoreMenuFactory = Rc<dyn Fn(&mut Window, &mut App) -> Vec<PopupMenuItem>>;
 
 /// A generic table view for displaying Redis key-value data.
 ///
@@ -211,6 +212,8 @@ pub struct ZedisKvTable<T: ZedisKvFetcher> {
     /// Set by the owner of this table (e.g. ZedisStreamEditor) so button logic
     /// can reference the owner's entity context.
     action_button_factory: Option<ZedisKvTableActionButtonFactory>,
+    /// Factory that produces secondary items for the footer's overflow menu (`...`).
+    more_menu_factory: Option<ZedisKvTableMoreMenuFactory>,
     /// Event subscriptions for server state and input changes
     _subscriptions: Vec<Subscription>,
 }
@@ -517,6 +520,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
             columns,
             editor_form: None,
             action_button_factory: None,
+            more_menu_factory: None,
             list_push_mode_state: cx.new(|_cx| 0),
             _subscriptions: subscriptions,
         }
@@ -527,6 +531,11 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
     /// to inject custom buttons whose click handlers reference the owner's entity context.
     pub fn set_action_button_factory(&mut self, factory: ZedisKvTableActionButtonFactory) {
         self.action_button_factory = Some(factory);
+    }
+
+    /// Sets a factory closure that produces secondary overflow menu items (`...`) for the footer.
+    pub fn set_more_menu_factory(&mut self, factory: ZedisKvTableMoreMenuFactory) {
+        self.more_menu_factory = Some(factory);
     }
 
     /// Sets the keyword search input to `keyword` and runs the filter immediately.
@@ -863,7 +872,6 @@ impl<T: ZedisKvFetcher> Render for ZedisKvTable<T> {
                                 |this| this.xsmall(),
                                 |this| this.small(),
                             )
-                            .stripe(true) // Alternating row colors for better readability
                             .bordered(false) // Table borders
                             .scrollbar_visible(true, true), // Show both scrollbars
                     )
@@ -2304,11 +2312,15 @@ mod tests {
                 kw_bounds.center().y,
                 add_bounds.center().y
             );
+            assert!(
+                window.try_find("kv-table-export-btn").is_none(),
+                "export button should live inside the overflow menu"
+            );
             for id in [
                 "add-value-btn",
                 "kv-table-test-action",
-                "kv-table-export-btn",
                 "kv-table-multi-select-toggle",
+                "kv-table-more-btn",
             ] {
                 let b = window.find(id).bounds();
                 let h = b.size.height.as_f32();

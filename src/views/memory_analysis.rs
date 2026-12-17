@@ -20,13 +20,15 @@ use crate::connection::{
 use crate::error::Error;
 #[cfg(not(target_family = "wasm"))]
 use crate::helpers::{AiEndpoint, analyze_report};
-use crate::helpers::{MemoryAnalysisAction, build_csv, format_duration, group_thousands, unix_ts_millis};
+use crate::helpers::{
+    MemoryAnalysisAction, build_csv, format_duration, get_mono_font_family, group_thousands, unix_ts_millis,
+};
 use crate::states::{
     HINT_MEMORY_ANALYSIS, ReportFinding, ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState,
-    back_to_editor_tooltip, content_area_width, get_metrics_cache, i18n_common, i18n_hints, i18n_memory_analysis,
-    i18n_troubleshoot, update_app_state_and_save_quiet,
+    content_area_width, get_metrics_cache, i18n_common, i18n_hints, i18n_memory_analysis, i18n_troubleshoot,
+    update_app_state_and_save_quiet,
 };
-use crate::views::{ChartParams, ValueLabel, format_timestamp_ms, make_bar_chart, make_line_chart};
+use crate::views::{ChartParams, ValueLabel, make_bar_chart, make_sparkline};
 /// Redis Memory Analysis viewer.
 ///
 /// Samples keys from the database, groups by prefix and displays two tables:
@@ -35,7 +37,9 @@ use crate::views::{ChartParams, ValueLabel, format_timestamp_ms, make_bar_chart,
 use crate::views::{export_to_file, open_key_in_editor, search_keys_in_tree};
 #[cfg(target_family = "wasm")]
 use crate::{helpers::PickFailure, views::open_file};
-use gpui::{ClipboardItem, Entity, Pixels, SharedString, Subscription, Task, Window, div, prelude::*, px, rems};
+use gpui::{
+    Anchor, ClipboardItem, Entity, Pixels, SharedString, Subscription, Task, Window, div, prelude::*, px, rems,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::ButtonVariants;
@@ -50,6 +54,7 @@ use gpui_kit::component::{
     empty::{Empty, EmptyHeader, EmptyTitle},
     h_flex,
     label::Label,
+    popover::Popover,
     select::{Select, SelectEvent, SelectItem, SelectState},
     table::{DataTable, TableState},
     v_flex,
@@ -311,7 +316,6 @@ struct FragSeries {
     /// only grows at its end, so an unchanged newest sample is an unchanged
     /// history.
     source: (String, i64),
-    dates: Arc<Vec<SharedString>>,
     values: Arc<Vec<f64>>,
     latest_frag_bytes: i64,
 }
@@ -902,5 +906,47 @@ mod tests {
         let md = dict.to_markdown("prod-redis (db 0)");
         assert!(md.contains("`user:{id}:profile`"));
         assert!(md.contains("uid: integer"));
+    }
+
+    #[gpui::test]
+    fn toolbar_options_popover_opens_and_back_button_is_absent(cx: &mut gpui::TestAppContext) {
+        use super::{ZedisMemoryAnalysis, ZedisServerState};
+        use crate::helpers::DEFAULT_UI_FONT_SIZE;
+        use crate::test_support::init_ui;
+        use gpui::{AppContext, px, size};
+        use gpui_kit::component::{Root, Theme};
+        use gpui_kit::test::TestWindowExt;
+
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::new_for_test("mem-toolbar-test"));
+        let mut view_slot = None;
+        let handle = cx.open_window(size(px(1100.), px(720.)), |window, cx| {
+            let view = cx.new(|cx| ZedisMemoryAnalysis::new(server_state.clone(), window, cx));
+            view_slot = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let view = view_slot.expect("memory analysis view created");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("memory-analysis-back").is_none());
+            assert!(window.find("start-analysis").visible());
+            assert!(window.find("memory-analysis-options").visible());
+            let scan_input_id = ("input", view.read(cx).scan_count_input_state.entity_id());
+            assert!(window.try_find(scan_input_id).is_none());
+
+            window.click("memory-analysis-options", cx);
+        })
+        .expect("memory analysis window open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let scan_input_id = ("input", view.read(cx).scan_count_input_state.entity_id());
+            assert!(window.find(scan_input_id).visible());
+        })
+        .expect("options popover opened");
     }
 }

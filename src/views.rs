@@ -155,7 +155,8 @@ pub use troubleshoot_report::open_troubleshoot_report;
 // The charts every diagnostic panel draws, one module so the axes and the
 // tooltip read the same in all of them.
 pub(crate) use charts::{
-    ChartParams, ChartSeries, ValueLabel, make_bar_chart, make_line_chart, make_series_chart, value_range,
+    ChartParams, ChartSeries, ValueLabel, make_bar_chart, make_line_chart, make_series_chart, make_sparkline,
+    value_range,
 };
 pub use compare_window::open_compare;
 #[cfg(not(target_family = "wasm"))]

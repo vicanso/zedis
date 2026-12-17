@@ -40,6 +40,7 @@ use gpui_kit::component::{
     label::Label,
     notification::Notification,
     table::{Column, ColumnSort, DataTable, TableDelegate, TableState},
+    tag::Tag,
 };
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -155,6 +156,8 @@ pub struct CellStyle {
     /// Drawn before the text — or instead of it with `icon_only`.
     pub icon: Option<Icon>,
     pub icon_only: bool,
+    /// Optional quiet neutral badge rendered after the text (e.g. `"This app"`).
+    pub badge: Option<SharedString>,
 }
 
 /// `(column index, the row's cells, the app)` → the cell's style. The app
@@ -726,6 +729,7 @@ impl TableDelegate for ZedisTextTable {
         if let Some(color) = style.color {
             label = label.text_color(color);
         }
+        let badge_text_color = cx.theme().foreground.opacity(0.75);
         // The fill under the hover buttons: the hovered row's own colour,
         // made opaque so the text they sit on does not show through.
         let actions_bg = cx.theme().background.blend(cx.theme().table_hover);
@@ -737,7 +741,28 @@ impl TableDelegate for ZedisTextTable {
             .group(group_name.clone())
             .overflow_hidden()
             .when_some(style.icon, |this, icon| this.child(icon))
-            .when(!style.icon_only, |this| this.child(label.flex_1().min_w_0()))
+            .when(!style.icon_only, |this| {
+                if let Some(badge) = style.badge {
+                    this.child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(label.whitespace_nowrap().min_w_0())
+                            .child(
+                                Tag::secondary()
+                                    .small()
+                                    .flex_none()
+                                    .px_1()
+                                    .py_0()
+                                    .child(Label::new(badge).text_xs().text_color(badge_text_color)),
+                            ),
+                    )
+                } else {
+                    this.child(label.flex_1().min_w_0())
+                }
+            })
             .when(style.icon_only, |this| this.child(h_flex().flex_1()))
             .child(
                 // Hover-only buttons: copy, plus the panel's own action. A

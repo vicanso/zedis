@@ -499,34 +499,16 @@ impl ZedisEditor {
                         // Inject the Table/Map toggle into the table footer, beside
                         // the keyword filter. Self-gates on the GEO probe so it only
                         // appears for geospatial sorted sets.
-                        let weak = cx.weak_entity();
+                        let weak_actions = cx.weak_entity();
+                        let weak_more = cx.weak_entity();
                         editor.update(cx, |ze, cx| {
                             ze.set_action_button_factory(
                                 Box::new(move |_window, cx| {
-                                    let Some(ed) = weak.upgrade() else {
+                                    let Some(ed) = weak_actions.upgrade() else {
                                         return vec![];
                                     };
                                     let mut buttons = Vec::new();
-                                    // Score order: the chevron shows the
-                                    // current walk (ZRANGE up, ZREVRANGE
-                                    // down), a click flips it.
                                     let server_state = ed.read(cx).server_state.clone();
-                                    let zmpop_eligible = {
-                                        let s = server_state.read(cx);
-                                        s.supports(floors::ZMPOP) && s.can(Capability::MutateContainer)
-                                    };
-                                    if zmpop_eligible {
-                                        let state_for_zmpop = server_state.clone();
-                                        buttons.push(
-                                            Button::new("zset-zmpop-btn")
-                                                .ghost()
-                                                .icon(IconName::ArrowRight)
-                                                .tooltip(i18n_zset_editor(cx, "zmpop_button"))
-                                                .on_click(move |_, window, cx| {
-                                                    open_zmpop_dialog(state_for_zmpop.clone(), window, cx);
-                                                }),
-                                        );
-                                    }
                                     if let Some(order) = server_state.read(cx).zset_sort_order() {
                                         let (icon, tooltip) = match order {
                                             SortOrder::Asc => {
@@ -538,8 +520,9 @@ impl ZedisEditor {
                                         };
                                         buttons.push(
                                             Button::new("zset-sort-order")
-                                                .ghost()
+                                                .outline()
                                                 .icon(icon)
+                                                .label(i18n_zset_editor(cx, "sort_label"))
                                                 .tooltip(tooltip)
                                                 .on_click(move |_, _, cx| {
                                                     server_state.update(cx, |state, cx| {
@@ -549,13 +532,12 @@ impl ZedisEditor {
                                         );
                                     }
                                     if ed.read(cx).zset_is_geo == Some(true) {
-                                        let w_map = weak.clone();
-                                        // Icon-only button matching the footer's
-                                        // Add/Bulk style; opens the GEO map view.
+                                        let w_map = weak_actions.clone();
                                         buttons.push(
                                             Button::new("zset-view-map")
-                                                .ghost()
+                                                .outline()
                                                 .icon(IconName::Map)
+                                                .label(i18n_geo_map(cx, "map"))
                                                 .tooltip(i18n_geo_map(cx, "map"))
                                                 .on_click(move |_, _, cx| {
                                                     let _ = w_map.update(cx, |e, cx| {
@@ -568,6 +550,30 @@ impl ZedisEditor {
                                         );
                                     }
                                     buttons
+                                }),
+                                cx,
+                            );
+                            ze.set_more_menu_factory(
+                                Rc::new(move |_window, cx| {
+                                    let Some(ed) = weak_more.upgrade() else {
+                                        return Vec::new();
+                                    };
+                                    let server_state = ed.read(cx).server_state.clone();
+                                    let zmpop_eligible = {
+                                        let s = server_state.read(cx);
+                                        s.supports(floors::ZMPOP) && s.can(Capability::MutateContainer)
+                                    };
+                                    if !zmpop_eligible {
+                                        return Vec::new();
+                                    }
+                                    let state_for_zmpop = server_state.clone();
+                                    vec![
+                                        PopupMenuItem::new(i18n_zset_editor(cx, "zmpop_button"))
+                                            .icon(IconName::ArrowRight)
+                                            .on_click(move |_, window, cx| {
+                                                open_zmpop_dialog(state_for_zmpop.clone(), window, cx);
+                                            }),
+                                    ]
                                 }),
                                 cx,
                             );

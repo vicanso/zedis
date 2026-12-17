@@ -38,8 +38,8 @@ use crate::{
     error::Error,
     helpers::{format_duration, format_unix_secs, get_mono_font_family, humanize_keystroke},
     states::{
-        ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, back_to_editor_tooltip, content_area_width,
-        dialog_button_props, escalate_dangerous_body, i18n_acl, i18n_common,
+        ServerEvent, ZedisGlobalStore, ZedisServerState, content_area_width, dialog_button_props,
+        escalate_dangerous_body, i18n_acl, i18n_common,
     },
 };
 use gpui::{Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};

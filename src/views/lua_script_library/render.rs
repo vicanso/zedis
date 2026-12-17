@@ -16,9 +16,7 @@ use super::{TEMPLATES, ZedisLuaScriptLibrary};
 use crate::connection::{Capability, KillTarget, floors, max_keys_index, script_sha1};
 use crate::db::{LuaScript, LuaScriptManager};
 use crate::helpers::{get_mono_font_family, kills_runaway_scripts, parse_lines, reads_clipboard_on_demand};
-use crate::states::{
-    ServerView, ZedisGlobalStore, account_is_read_only, back_to_editor_tooltip, i18n_common, i18n_lua_scripts,
-};
+use crate::states::{account_is_read_only, i18n_common, i18n_lua_scripts};
 use crate::views::unavailable_chip;
 use gpui::{AnyElement, ClipboardItem, Context, Render, SharedString, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
@@ -163,18 +161,6 @@ impl ZedisLuaScriptLibrary {
                 h_flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        Button::new("lua-back")
-                            .ghost()
-                            .small()
-                            .icon(IconName::ArrowLeft)
-                            .tooltip(back_to_editor_tooltip(cx))
-                            .on_click(|_, _w, cx| {
-                                cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                                    store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-                                });
-                            }),
-                    )
                     .child(Icon::new(IconName::SquareTerminal))
                     // The library itself is local; only running needs EVAL.
                     .when_some(

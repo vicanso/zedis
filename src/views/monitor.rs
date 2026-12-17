@@ -28,8 +28,8 @@ use crate::helpers::channel;
 use crate::helpers::{MonitorAction, format_clock, get_mono_font_family, group_thousands, pacing, saves_files};
 use crate::states::{
     ConnectionErrorKind, GlobalEvent, NotificationAction, ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState,
-    back_to_editor_tooltip, content_area_width, escalate_dangerous_body, i18n_common, i18n_hotkeys, i18n_monitor,
-    i18n_slowlog_editor, i18n_status_bar, update_app_state_and_save,
+    content_area_width, escalate_dangerous_body, i18n_common, i18n_hotkeys, i18n_monitor, i18n_slowlog_editor,
+    i18n_status_bar, update_app_state_and_save,
 };
 use crate::views::{BridgeMonitor, bridge_monitor, confirm_dangerous_command, open_key_in_editor};
 use gpui::{App, Entity, Render, SharedString, Subscription, Task, Window, div, prelude::*, px};
@@ -58,7 +58,10 @@ use summary::{SampleCap, SampleResult, Sampling};
 use tracing::error;
 use web_time::Instant;
 use zedis_core::tally::MonitorTally;
-use zedis_ui::{CellAction, CellActionProvider, TextColumn, ZedisDialog, ZedisTextTable, fitted_table, panel_header};
+use zedis_ui::{
+    CellAction, CellActionProvider, CellStyle, CellStyleProvider, TextColumn, ZedisDialog, ZedisTextTable,
+    fitted_table, panel_header,
+};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -99,6 +102,8 @@ struct MonitorEntry {
     /// Unmodified wire line (kept in hidden cell [`RAW_LINE_CELL`] so replay
     /// preserves timestamps and `sdscatrepr` quoted arguments).
     raw_line: SharedString,
+    /// True when the line came from one of Zedis's own connections.
+    is_own: bool,
 }
 
 /// Inline-backed quoted-token buffer so `MONITOR` commands with <=8 tokens avoid
@@ -320,6 +325,7 @@ fn parse_monitor_line(line: &str, node_label: impl Into<SharedString>) -> Option
         args,
         key,
         raw_line,
+        is_own: false,
     })
 }
 
@@ -334,6 +340,10 @@ const COL_ARGS: &str = "args";
 pub(super) const COLUMN_KEYS: [&str; 6] = [COL_TIMESTAMP, COL_NODE, COL_DB, COL_CLIENT, COL_COMMAND, COL_ARGS];
 /// Hidden payload cell index storing the raw captured MONITOR line for replay.
 pub(super) const RAW_LINE_CELL: usize = COLUMN_KEYS.len();
+/// Hidden payload cell index storing `"1"` when the line came from Zedis itself.
+pub(super) const IS_OWN_CELL: usize = RAW_LINE_CELL + 1;
+/// Index of the client column in [`COLUMN_KEYS`].
+const CLIENT_COLUMN: usize = 3;
 /// Index of the args column in [`COLUMN_KEYS`] — the cell with the
 /// open-first-arg-as-key jump.
 const ARGS_COLUMN: usize = 5;
@@ -348,6 +358,11 @@ impl MonitorEntry {
             self.command.clone(),
             self.args.clone(),
             self.raw_line.clone(),
+            if self.is_own {
+                "1".into()
+            } else {
+                SharedString::default()
+            },
         ]
     }
 }
@@ -409,11 +424,24 @@ fn build_table(server_state: Entity<ZedisServerState>, window: &mut Window, cx: 
         action().into_iter().collect()
     });
 
+    let this_app_label = i18n_common(cx, "this_app");
+    let style: CellStyleProvider = Rc::new(move |col_ix, cells, _cx| {
+        if col_ix == CLIENT_COLUMN && cells.get(IS_OWN_CELL).is_some_and(|v| v.as_ref() == "1") {
+            CellStyle {
+                badge: Some(this_app_label.clone()),
+                ..Default::default()
+            }
+        } else {
+            CellStyle::default()
+        }
+    });
+
     ZedisTextTable::new(columns, i18n_common(cx, "copied_to_clipboard"))
         .copy_tooltip(i18n_common(cx, "copy_cell_tooltip"))
         .max_rows(MAX_RECORDS)
         // The timestamp is never what someone searches for.
         .filter_columns(&[COL_NODE, COL_DB, COL_CLIENT, COL_COMMAND, COL_ARGS])
+        .cell_style(style)
         .cell_action(jump)
         .fitted_to(content_width)
 }
@@ -835,6 +863,10 @@ impl ZedisMonitor {
                     let n = batch.len();
                     if !this.show_own {
                         batch.retain(|entry| !this.is_own(entry));
+                    } else {
+                        for entry in &mut batch {
+                            entry.is_own = this.is_own(entry);
+                        }
                     }
                     let mut sample_reached_cap = false;
                     if let Some(sampling) = this.sampling.as_mut() {
@@ -1028,17 +1060,6 @@ impl Render for ZedisMonitor {
                             .flex_none()
                             .gap_2()
                             .items_center()
-                            .child(
-                                Button::new("monitor-back")
-                                    .ghost()
-                                    .icon(IconName::ArrowLeft)
-                                    .tooltip(back_to_editor_tooltip(cx))
-                                    .on_click(|_, _w, cx| {
-                                        cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                                            store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-                                        });
-                                    }),
-                            )
                             .child(Icon::new(IconName::Activity))
                             .child(Label::new(i18n_monitor(cx, "title")).text_color(cx.theme().foreground))
                             .child(
@@ -1314,7 +1335,6 @@ impl Render for ZedisMonitor {
                         this.child(fitted_table(
                             &self.table_state,
                             DataTable::new(&self.table_state)
-                                .stripe(true)
                                 .bordered(false)
                                 .scrollbar_visible(true, true),
                         ))
@@ -1338,7 +1358,7 @@ impl Render for ZedisMonitor {
 mod tests {
     use super::replay::MonitorReplayDialog;
     use super::summary::{SampleResult, build_summary_csv, build_summary_json, format_csv_export};
-    use super::{MonitorTally, RAW_LINE_CELL, ZedisMonitor, parse_monitor_line};
+    use super::{IS_OWN_CELL, MonitorTally, RAW_LINE_CELL, ZedisMonitor, parse_monitor_line};
     use crate::connection::{RedisServer, get_servers, partition_replay_entries, set_servers_cache};
     use crate::helpers::DEFAULT_UI_FONT_SIZE;
     use crate::states::ZedisServerState;
@@ -1412,7 +1432,7 @@ mod tests {
         let raw = r#"1700000001.250 [0 127.0.0.1:5000] "get" "user key" """#;
         let entry = parse_monitor_line(raw, "primary").expect("valid monitor line");
         let cells = entry.cells();
-        assert_eq!(cells.len(), RAW_LINE_CELL + 1);
+        assert_eq!(cells.len(), IS_OWN_CELL + 1);
         assert_eq!(cells[RAW_LINE_CELL].as_ref(), raw);
 
         let (entries, skipped) = partition_replay_entries(&[cells[RAW_LINE_CELL].to_string()]);
@@ -1481,13 +1501,8 @@ mod tests {
             window.render_frame(cx);
             let kw_id = ("input", panel.read(cx).keyword_state.entity_id());
             assert_eq!(window.find(kw_id).bounds().size.height, px(28.));
-            for id in [
-                "monitor-back",
-                "start-monitor",
-                "sample-monitor",
-                "monitor-replay-btn",
-                "clear-monitor",
-            ] {
+            assert!(window.try_find("monitor-back").is_none());
+            for id in ["start-monitor", "sample-monitor", "monitor-replay-btn", "clear-monitor"] {
                 assert_eq!(window.find(id).bounds().size.height, px(28.), "{id}");
             }
         })

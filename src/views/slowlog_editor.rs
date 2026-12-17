@@ -23,7 +23,7 @@ use crate::connection::ServerCommand;
 /// behind a log-kind switch; the Duration column reads Size there.
 use crate::connection::{
     CommandLogKind, LatencyEvent, LatencySample, ServerDb, SlowLogEntry, SlowLogSettings, command_log_reset,
-    command_logs, config_set, floors, get_server, is_subcommand, latency_history, latency_latest,
+    command_logs, config_set, floors, get_server, is_subcommand, is_zedis_client_name, latency_history, latency_latest,
     latency_monitor_threshold, latency_reset, script_show, slowlog_settings,
 };
 use crate::error::Error;
@@ -32,13 +32,15 @@ use crate::helpers::{
     SlowlogAction, build_csv, djb2_hash, format_unix_secs, get_mono_font_family, humanize_keystroke, pacing,
 };
 use crate::states::{
-    ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, back_to_editor_tooltip, content_area_width,
-    dialog_button_props, escalate_dangerous_body, i18n_common, i18n_hotkeys, i18n_monitor, i18n_slowlog_editor,
+    ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, content_area_width, dialog_button_props,
+    escalate_dangerous_body, i18n_common, i18n_hotkeys, i18n_monitor, i18n_slowlog_editor, update_app_state_and_save,
 };
 use crate::views::{ChartParams, ValueLabel, format_timestamp_ms, make_line_chart};
 use crate::views::{ServerReport, export_to_file, open_server_report_dialog};
 use ahash::AHashMap;
-use gpui::{AnyElement, Edges, Entity, SharedString, Subscription, Task, WeakEntity, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, Edges, Entity, SharedString, Subscription, Task, WeakEntity, Window, div, prelude::*, px, rems,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
@@ -47,7 +49,8 @@ use gpui_kit::component::{
     ActiveTheme, Icon, Selectable, Sizable, StyledExt, WindowExt,
     alert::Alert,
     button::{Button, ButtonGroup, ButtonVariants},
-    empty::{Empty, EmptyContent, EmptyHeader, EmptyTitle},
+    checkbox::Checkbox,
+    empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle},
     h_flex,
     label::Label,
     menu::DropdownMenu,
@@ -62,8 +65,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use zedis_core::tally::totals_by_command;
 use zedis_ui::{
-    CellAction, CellActionProvider, CellRenderer, TextColumn, ZedisDialog, ZedisTextTable, fitted_table, panel_header,
-    panel_subbar,
+    CellAction, CellActionProvider, CellRenderer, CellStyle, CellStyleProvider, TextColumn, ZedisDialog,
+    ZedisTextTable, fitted_table, panel_header, panel_subbar,
 };
 
 // One file per tab / subsystem that has a life of its own.
@@ -134,6 +137,9 @@ pub struct ZedisSlowlogEditor {
     /// command, its arguments and the client. Empty means no filter.
     keyword: String,
     keyword_state: Entity<InputState>,
+    /// Show slow-log entries originating from Zedis's own connections (`zedis:v…`).
+    /// Off by default so periodic `SCAN` / `INFO` traffic doesn't bury real queries.
+    show_own: bool,
 
     // --- Latency tab state (LATENCY LATEST / HISTORY / GRAPH / RESET) ---
     current_tab: PerformanceTab,
@@ -208,10 +214,11 @@ impl ZedisSlowlogEditor {
         // by the first `fetch_latency` call when the user enters the
         // Latency tab. Initial rows therefore have no correlation chips,
         // which is correct (we have nothing to correlate against yet).
+        let show_own = cx.global::<ZedisGlobalStore>().read(cx).slowlog_show_own_commands();
         let all_rows = Self::build_all_rows(server_state.read(cx).slow_logs(), CommandLogKind::Slow, &[]);
         let shown_slow_logs = Some(server_state.read(cx).slow_logs_generation());
         let available_commands = Self::extract_commands(&all_rows);
-        let filtered = all_rows.clone();
+        let filtered: Vec<SlowLogRow> = all_rows.iter().filter(|row| show_own || !row.is_own).cloned().collect();
         let row_count = filtered.len();
         let editor_weak = cx.entity().downgrade();
         // Read by the table's cell actions, which have no context of their
@@ -236,7 +243,7 @@ impl ZedisSlowlogEditor {
                 .set_rows(filtered.iter().map(SlowLogRow::cells).collect());
         });
 
-        let duration_input_state = cx.new(|cx| InputState::new(window, cx));
+        let duration_input_state = cx.new(|cx| InputState::new(window, cx).clean_on_escape().placeholder("0"));
 
         subscriptions.push(
             cx.subscribe_in(&duration_input_state, window, |this, state, event, _window, cx| {
@@ -320,6 +327,7 @@ impl ZedisSlowlogEditor {
             duration_input_state,
             keyword: String::new(),
             keyword_state,
+            show_own,
             current_tab: PerformanceTab::SlowLog,
             latency_events: Vec::new(),
             latency_threshold_ms: 0,
@@ -439,6 +447,82 @@ impl ZedisSlowlogEditor {
         }
     }
 
+    /// Toggles whether slow-log entries from Zedis's own connections are shown.
+    pub(super) fn set_show_own(&mut self, show: bool, cx: &mut gpui::Context<Self>) {
+        self.show_own = show;
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |state, cx| state.apply_slowlog_show_own_commands(show, cx));
+        update_app_state_and_save(cx, "slowlog_show_own_commands", move |state, _| {
+            state.set_slowlog_show_own_commands(show);
+        });
+        self.apply_filters(cx);
+    }
+
+    pub(super) fn render_empty_state(&self, cx: &mut gpui::Context<Self>) -> AnyElement {
+        let empty_message = self.empty_message(cx);
+        let muted = cx.theme().muted_foreground;
+        let own_hidden_count = if self.show_own {
+            0
+        } else {
+            self.all_rows.iter().filter(|row| row.is_own).count()
+        };
+        let other_filters_active = !self.selected_commands.is_empty()
+            || self.min_amount > 0
+            || !self.keyword.is_empty()
+            || self.window_filter.is_some();
+
+        let mut header = EmptyHeader::new().title(EmptyTitle::new().child(Label::new(empty_message).text_color(muted)));
+        let mut empty = Empty::new().size_full();
+
+        if !self.all_rows.is_empty() && !other_filters_active && own_hidden_count > 0 {
+            let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+            let desc = rust_i18n::t!(
+                "slowlog_editor.only_own_hidden",
+                count = own_hidden_count,
+                locale = locale
+            )
+            .to_string();
+            header = header.description(EmptyDescription::new().child(Label::new(desc).text_sm().text_color(muted)));
+            empty = empty.header(header).content(
+                EmptyContent::new().child(
+                    Button::new("slowlog-empty-show-own")
+                        .outline()
+                        .small()
+                        .label(i18n_slowlog_editor(cx, "show_own"))
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.set_show_own(true, cx);
+                        })),
+                ),
+            );
+            return empty.into_any_element();
+        }
+
+        empty = empty.header(header);
+        if !self.all_rows.is_empty() && other_filters_active {
+            empty = empty.content(
+                EmptyContent::new().child(
+                    Button::new("slowlog-empty-clear-filters")
+                        .outline()
+                        .small()
+                        .label(i18n_common(cx, "clear"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.selected_commands.clear();
+                            this.min_amount = 0;
+                            this.duration_input_state
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.keyword.clear();
+                            this.keyword_state.update(cx, |s, cx| s.set_value("", window, cx));
+                            this.window_filter = None;
+                            this.window_filter_label = None;
+                            this.apply_filters(cx);
+                        })),
+                ),
+            );
+        }
+        empty.into_any_element()
+    }
+
     /// Single entry point for switching the active sub-tab. Centralises
     /// the side-effect of starting/stopping the Latency auto-poll loop
     /// so we don't have to remember to start the timer at every site
@@ -464,8 +548,9 @@ impl gpui::Render for ZedisSlowlogEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let is_empty = self.row_count == 0;
         let total_count = self.all_rows.len();
-        let has_filter = !self.selected_commands.is_empty() || self.min_amount > 0 || !self.keyword.is_empty();
-        let empty_message = self.empty_message(cx);
+        let own_hidden = !self.show_own && self.all_rows.iter().any(|row| row.is_own);
+        let has_filter =
+            !self.selected_commands.is_empty() || self.min_amount > 0 || !self.keyword.is_empty() || own_hidden;
 
         // Count label: show "filtered/total" when filters are active
         let count_label = if has_filter {
@@ -488,18 +573,6 @@ impl gpui::Render for ZedisSlowlogEditor {
                             .flex_none()
                             .gap_2()
                             .items_center()
-                            .child(
-                                Button::new("slowlog-back")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::ArrowLeft)
-                                    .tooltip(back_to_editor_tooltip(cx))
-                                    .on_click(|_, _w, cx| {
-                                        cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                                            store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-                                        });
-                                    }),
-                            )
                             .child(Icon::new(IconName::Snail))
                             .child(
                                 Label::new(i18n_slowlog_editor(cx, "panel_title"))
@@ -560,42 +633,11 @@ impl gpui::Render for ZedisSlowlogEditor {
                             .when_some(window_pill, |this, label| {
                                 this.child(self.render_window_pill(label, cx))
                             })
-                            .when(is_empty, |this| {
-                                let can_clear = !self.all_rows.is_empty();
-                                let mut empty =
-                                    Empty::new()
-                                        .size_full()
-                                        .header(EmptyHeader::new().title(EmptyTitle::new().child(
-                                            Label::new(empty_message.clone()).text_color(cx.theme().muted_foreground),
-                                        )));
-                                if can_clear {
-                                    empty = empty.content(
-                                        EmptyContent::new().child(
-                                            Button::new("slowlog-empty-clear-filters")
-                                                .outline()
-                                                .small()
-                                                .label(i18n_common(cx, "clear"))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.selected_commands.clear();
-                                                    this.min_amount = 0;
-                                                    this.duration_input_state
-                                                        .update(cx, |s, cx| s.set_value("", window, cx));
-                                                    this.keyword.clear();
-                                                    this.keyword_state.update(cx, |s, cx| s.set_value("", window, cx));
-                                                    this.window_filter = None;
-                                                    this.window_filter_label = None;
-                                                    this.apply_filters(cx);
-                                                })),
-                                        ),
-                                    );
-                                }
-                                this.child(empty)
-                            })
+                            .when(is_empty, |this| this.child(self.render_empty_state(cx)))
                             .when(!is_empty, |this| {
                                 this.child(fitted_table(
                                     &self.table_state,
                                     DataTable::new(&self.table_state)
-                                        .stripe(true)
                                         .bordered(false)
                                         .scrollbar_visible(true, true),
                                 ))
@@ -669,6 +711,7 @@ mod tests {
             command: command.to_string().into(),
             args: "".into(),
             client: "".into(),
+            is_own: false,
             correlated_event: None,
         }
     }
@@ -726,5 +769,117 @@ mod tests {
     fn formats_microseconds_as_ms() {
         assert_eq!(format_us_as_ms(12_500), "12.5 ms");
         assert_eq!(format_us_as_ms(400), "0.4 ms");
+    }
+
+    #[gpui::test]
+    fn show_own_defaults_hidden_with_empty_cta_and_badge_and_filters_top_commands(cx: &mut gpui::TestAppContext) {
+        use super::{PerformanceTab, ZedisSlowlogEditor, djb2_hash};
+        use crate::helpers::DEFAULT_UI_FONT_SIZE;
+        use crate::states::ZedisServerState;
+        use crate::test_support::init_ui;
+        use gpui::{AppContext, Role, px, size};
+        use gpui_kit::component::{Root, Theme};
+        use gpui_kit::test::{TestQueryExt, TestWindowExt};
+
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let handle = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| ZedisSlowlogEditor::new(server_state.clone(), window, cx));
+            view.update(cx, |this, cx| {
+                let own_entry = SlowLogEntry {
+                    id: 1,
+                    timestamp: 1_700_000_000,
+                    duration: Duration::from_micros(15_000),
+                    amount: 15_000,
+                    args: vec!["SCAN".into(), "0".into()],
+                    client_addr: Some("127.0.0.1:50000".into()),
+                    client_name: Some("zedis:v0.25.0-conn".into()),
+                };
+                this.all_rows = vec![SlowLogRow::from_entry(&own_entry, CommandLogKind::Slow)];
+                this.apply_filters(cx);
+            });
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+
+        // Initially hidden in SlowLog tab, with the helpful "Show this app" CTA.
+        cx.update_window(handle.into(), |root, window, cx| {
+            window.render_frame(cx);
+            let view = root
+                .downcast::<Root>()
+                .expect("root")
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<ZedisSlowlogEditor>()
+                .expect("slowlog editor");
+            assert!(!view.read(cx).show_own);
+            assert_eq!(view.read(cx).row_count, 0);
+            assert!(window.find("slowlog-empty-show-own").visible());
+            window.click("perf-tab-top-commands", cx);
+        })
+        .expect("slowlog empty cta");
+        cx.run_until_parked();
+
+        // Top Commands also hides own-app entries until toggled on via CTA.
+        cx.update_window(handle.into(), |root, window, cx| {
+            window.render_frame(cx);
+            let view = root
+                .downcast::<Root>()
+                .expect("root")
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<ZedisSlowlogEditor>()
+                .expect("slowlog editor");
+            assert_eq!(view.read(cx).current_tab, PerformanceTab::TopCommands);
+            assert!(window.try_find(("agg-view-rows", djb2_hash("SCAN"))).is_none());
+            assert!(window.find("slowlog-empty-show-own").visible());
+            window.click("slowlog-empty-show-own", cx);
+        })
+        .expect("top commands empty cta");
+        cx.run_until_parked();
+
+        // Clicking CTA reveals Top Commands aggregation and SlowLog row with "This app" badge.
+        cx.update_window(handle.into(), |root, window, cx| {
+            window.render_frame(cx);
+            let view = root
+                .downcast::<Root>()
+                .expect("root")
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<ZedisSlowlogEditor>()
+                .expect("slowlog editor");
+            assert!(view.read(cx).show_own);
+            assert!(window.find(("agg-view-rows", djb2_hash("SCAN"))).visible());
+            window.click("perf-tab-slowlog", cx);
+        })
+        .expect("top commands revealed");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |root, window, cx| {
+            window.render_frame(cx);
+            let view = root
+                .downcast::<Root>()
+                .expect("root")
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<ZedisSlowlogEditor>()
+                .expect("slowlog editor");
+            assert_eq!(view.read(cx).row_count, 1);
+            let labels: Vec<String> = window
+                .find_all_by_role(Role::Label)
+                .into_iter()
+                .filter_map(|l| l.value().map(str::to_string))
+                .collect();
+            assert!(
+                labels.iter().any(|l| l == "This app"),
+                "expected 'This app' badge label in {labels:?}"
+            );
+        })
+        .expect("slowlog row and badge visible");
     }
 }

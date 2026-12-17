@@ -32,10 +32,8 @@ use crate::{
 };
 use gpui::{App, Entity, SharedString, Window, prelude::*};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{
-    Selectable,
-    button::{Button, ButtonVariants},
-};
+use gpui_kit::component::{Selectable, button::Button, menu::PopupMenuItem};
+use std::rc::Rc;
 use std::time::Duration;
 use zedis_ui::ZedisFormFieldType;
 
@@ -430,28 +428,45 @@ impl ZedisHashEditor {
         let columns = hash_columns(supports_field_ttl, cx);
 
         let filter_server_state = server_state.clone();
+        let more_server_state = server_state.clone();
         let table_state = cx.new(|cx| {
             let mut table = ZedisKvTable::<ZedisHashValues>::new(columns, server_state, window, cx);
             table.set_action_button_factory(Box::new(move |_window, cx| {
-                let sample_state = filter_server_state.clone();
-                let mut buttons = vec![
-                    Button::new("hash-sample-btn")
-                        .ghost()
+                if supports_field_ttl && filter_server_state.read(cx).hash_expiring_only() {
+                    let state_for_click = filter_server_state.clone();
+                    vec![
+                        Button::new("hash-expiring-filter-chip")
+                            .outline()
+                            .selected(true)
+                            .icon(IconName::X)
+                            .label(i18n_hash_editor(cx, "expiring_filter_active"))
+                            .tooltip(i18n_hash_editor(cx, "expiring_filter_tooltip"))
+                            .on_click(move |_, _window, cx| {
+                                state_for_click.update(cx, |state, cx| {
+                                    state.toggle_hash_expiring_only(cx);
+                                });
+                            }),
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }));
+            table.set_more_menu_factory(Rc::new(move |_window, cx| {
+                let sample_state = more_server_state.clone();
+                let mut items = vec![
+                    PopupMenuItem::new(i18n_hash_editor(cx, "sample_fields_tooltip"))
                         .icon(IconName::SwatchBook)
-                        .tooltip(i18n_hash_editor(cx, "sample_fields_tooltip"))
                         .on_click(move |_, window, cx| {
                             open_hash_sample_dialog(sample_state.clone(), window, cx);
                         }),
                 ];
                 if supports_field_ttl {
-                    let active = filter_server_state.read(cx).hash_expiring_only();
-                    let state_for_click = filter_server_state.clone();
-                    buttons.push(
-                        Button::new("hash-expiring-filter-btn")
-                            .ghost()
-                            .selected(active)
+                    let active = more_server_state.read(cx).hash_expiring_only();
+                    let state_for_click = more_server_state.clone();
+                    items.push(
+                        PopupMenuItem::new(i18n_hash_editor(cx, "expiring_filter_tooltip"))
                             .icon(IconName::Clock3)
-                            .tooltip(i18n_hash_editor(cx, "expiring_filter_tooltip"))
+                            .checked(active)
                             .on_click(move |_, _window, cx| {
                                 state_for_click.update(cx, |state, cx| {
                                     state.toggle_hash_expiring_only(cx);
@@ -459,7 +474,7 @@ impl ZedisHashEditor {
                             }),
                     );
                 }
-                buttons
+                items
             }));
             table
         });
@@ -556,13 +571,13 @@ mod tests {
         let value_width_without_ttl = cx
             .update_window(handle.into(), |_, window, cx| {
                 window.render_frame(cx);
-                for id in [
-                    "add-value-btn",
-                    "hash-sample-btn",
-                    "hash-expiring-filter-btn",
-                    "kv-table-export-btn",
-                    "kv-table-multi-select-toggle",
-                ] {
+                for id in ["hash-sample-btn", "hash-expiring-filter-btn", "kv-table-export-btn"] {
+                    assert!(
+                        window.try_find(id).is_none(),
+                        "{id} should live inside kv-table-more-btn"
+                    );
+                }
+                for id in ["add-value-btn", "kv-table-multi-select-toggle", "kv-table-more-btn"] {
                     let h = window.find(id).bounds().size.height.as_f32();
                     assert!((h - 28.0).abs() < 1.0, "{id} should render at Medium (~28px), got {h}");
                 }

@@ -258,7 +258,6 @@ impl ZedisAccount {
         let table = fitted_table(
             &self.admin.table,
             DataTable::new(&self.admin.table)
-                .stripe(true)
                 .bordered(true)
                 .scrollbar_visible(true, false),
         );

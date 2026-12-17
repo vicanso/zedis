@@ -40,9 +40,17 @@ pub(super) struct Readings {
 
     last_slow_logs_checked_at: i64,
 
+    last_slow_logs_since: i64,
+
     last_slow_log_count: usize,
 
     slow_logs: Vec<SlowLogEntry>,
+
+    /// Server's `slowlog-log-slower-than` threshold in microseconds (probed once
+    /// per connection on a best-effort basis to pace `SCAN COUNT`).
+    slowlog_slower_than_us: Option<i64>,
+
+    slowlog_threshold_probed: bool,
 
     /// Bumped whenever `slow_logs` is replaced or cleared, so the panel can
     /// tell a new log from a heartbeat that brought none without building
@@ -73,8 +81,11 @@ impl Readings {
         self.dbsize_refresh_inflight = false;
         self.dbsize_refresh_again = false;
         self.last_slow_logs_checked_at = 0;
+        self.last_slow_logs_since = 0;
         self.last_slow_log_count = 0;
         self.slow_logs.clear();
+        self.slowlog_slower_than_us = None;
+        self.slowlog_threshold_probed = false;
         self.slow_logs_generation += 1;
         self.alert_evaluator.reset();
         self.recent_alerts.clear();
@@ -156,10 +167,39 @@ impl Readings {
     /// A slow-log sample: the entries, how many arrived since `since`, and
     /// a new generation of the log.
     pub(super) fn note_slow_logs(&mut self, slow_logs: Vec<SlowLogEntry>, since: i64) {
+        self.last_slow_logs_since = since;
         self.last_slow_log_count = slow_logs.iter().filter(|item| item.timestamp >= since).count();
         self.slow_logs = slow_logs;
         self.slow_logs_generation += 1;
         self.last_slow_logs_checked_at = unix_ts();
+    }
+
+    pub(super) fn slow_log_counts(&self, include_own: bool) -> (usize, usize) {
+        let mut new_count = 0usize;
+        let mut total_count = 0usize;
+        for item in &self.slow_logs {
+            if !include_own && item.client_name.as_deref().is_some_and(is_zedis_client_name) {
+                continue;
+            }
+            total_count += 1;
+            if item.timestamp >= self.last_slow_logs_since {
+                new_count += 1;
+            }
+        }
+        (new_count, total_count)
+    }
+
+    pub(super) fn slowlog_slower_than_us(&self) -> Option<i64> {
+        self.slowlog_slower_than_us
+    }
+
+    pub(super) fn slowlog_threshold_probed(&self) -> bool {
+        self.slowlog_threshold_probed
+    }
+
+    pub(super) fn set_slowlog_threshold(&mut self, slower_than_us: Option<i64>) {
+        self.slowlog_threshold_probed = true;
+        self.slowlog_slower_than_us = slower_than_us;
     }
 
     pub(super) fn slow_logs(&self) -> &Vec<SlowLogEntry> {

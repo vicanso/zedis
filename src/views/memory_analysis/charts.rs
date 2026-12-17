@@ -49,7 +49,7 @@ impl ZedisMemoryAnalysis {
         if self.frag_series.as_ref().is_none_or(|series| series.source != source) {
             let history = get_metrics_cache().list_metrics(&source.0);
             // Filter out zero ratios — INFO emits 0 before sampling finishes.
-            let samples: Vec<(i64, f64, i64)> = history
+            let samples: Vec<(f64, i64)> = history
                 .iter()
                 .filter(|m| m.mem_fragmentation_ratio > 0.0)
                 .map(|m| {
@@ -57,14 +57,13 @@ impl ZedisMemoryAnalysis {
                     // because in rare cases RSS can momentarily be
                     // smaller than used (RSS lags by one sampling tick).
                     let frag_bytes = (m.used_memory_rss as i64).saturating_sub(m.used_memory as i64);
-                    (m.timestamp_ms, m.mem_fragmentation_ratio, frag_bytes)
+                    (m.mem_fragmentation_ratio, frag_bytes)
                 })
                 .collect();
             self.frag_series = Some(FragSeries {
                 source,
-                dates: Arc::new(samples.iter().map(|(ts, _, _)| format_timestamp_ms(*ts)).collect()),
-                values: Arc::new(samples.iter().map(|(_, v, _)| *v).collect()),
-                latest_frag_bytes: samples.last().map(|(_, _, b)| *b).unwrap_or(0),
+                values: Arc::new(samples.iter().map(|(v, _)| *v).collect()),
+                latest_frag_bytes: samples.last().map(|(_, b)| *b).unwrap_or(0),
             });
         }
         let series = self.frag_series.as_ref()?;
@@ -74,11 +73,6 @@ impl ZedisMemoryAnalysis {
         let values = &series.values;
         let latest_ratio = *values.last().unwrap_or(&1.0);
         let latest_frag_bytes = series.latest_frag_bytes;
-        // Pad y_max slightly above the peak so the line doesn't touch
-        // the top edge; clamp the floor at 2.0 so a flat-healthy chart
-        // still has room for a future spike.
-        let raw_max = values.iter().cloned().fold(f64::MIN, f64::max);
-        let y_max = (raw_max * 1.1).max(2.0);
 
         let theme = cx.theme();
         // Severity needs BOTH a bad ratio AND a meaningful absolute
@@ -103,50 +97,52 @@ impl ZedisMemoryAnalysis {
         } else {
             "0 B".to_string()
         };
-        let label_text = format!(
-            "{} · {}: {:.2}× ({} {})",
-            i18n_memory_analysis(cx, "fragmentation_chart_title"),
-            i18n_memory_analysis(cx, "fragmentation_chart_latest"),
-            latest_ratio,
-            waste_str,
-            i18n_memory_analysis(cx, "fragmentation_chart_waste"),
-        );
-
-        // Aim for at most ~5 X-axis labels. Lower than the metrics
-        // view's ~10 because this chart sits in a body that's the
-        // user's full content width *but* can shrink with the window.
-        // On a 600px-wide window with 100+ samples, 8 labels still
-        // produced <5px gaps between adjacent HH:MM:SS strings — the
-        // first label's right edge overlapped the second's left edge.
-        // 5 labels gives comfortable spacing even at narrow widths.
-        const TARGET_X_LABELS: usize = 5;
-        let tick_margin = values.len().div_ceil(TARGET_X_LABELS).max(1);
-        let params = ChartParams {
-            id: "memory-fragmentation".into(),
-            y_min: 0.0,
-            dates: series.dates.clone(),
-            y_max,
-            y_label: ValueLabel::decimals(2),
-            tick_margin,
-        };
-        let chart = make_line_chart(params, series.values.clone(), stroke);
 
         Some(
-            v_flex()
-                // `w_full` is critical — without it the card collapses
-                // to the label's natural width (~200px) and the chart
-                // inherits that, jamming HH:MM:SS x-axis labels on top
-                // of each other. `flex_none` prevents vertical squeeze
-                // when the body has many siblings.
+            h_flex()
                 .w_full()
                 .flex_none()
-                .h(px(180.0))
+                .items_center()
+                .justify_between()
+                .gap_3()
                 .border_1()
                 .border_color(theme.border)
                 .rounded(theme.radius_lg)
-                .p_3()
-                .child(div().font_semibold().child(label_text).mb_2())
-                .child(chart)
+                .px_3()
+                .py_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(div().size_2().rounded_full().bg(stroke).flex_none())
+                        .child(
+                            Label::new(i18n_memory_analysis(cx, "fragmentation_chart_title"))
+                                .text_sm()
+                                .font_semibold(),
+                        )
+                        .child(
+                            Label::new(format!("{latest_ratio:.2}×"))
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .font_family(get_mono_font_family()),
+                        )
+                        .child(
+                            Label::new(format!(
+                                "({waste_str} {})",
+                                i18n_memory_analysis(cx, "fragmentation_chart_waste")
+                            ))
+                            .text_xs()
+                            .text_color(theme.muted_foreground),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(160.))
+                        .h(px(24.))
+                        .flex_none()
+                        .child(make_sparkline(series.values.clone(), stroke)),
+                )
                 .into_any_element(),
         )
     }

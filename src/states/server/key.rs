@@ -36,6 +36,7 @@ use gpui::{SharedString, prelude::*};
 use regex::Regex;
 use std::sync::Arc;
 use tracing::{debug, warn};
+use web_time::Instant;
 
 /// What a value's `expire_at` reads after `EXPIRE` (`Some` seconds from
 /// `now`) or `PERSIST` (`None`): the instant, or the load path's `-1` for no
@@ -150,7 +151,7 @@ const SCAN_RESULT_MAX_CAP: usize = 100_000;
 /// Max SCAN pages a single prefix-scan batch runs before pausing for a
 /// "Load more" click. Keeps a sparse prefix (few matches per page) from
 /// scanning the whole keyspace in one go.
-const SCAN_PREFIX_MAX_PAGES: usize = 5;
+const SCAN_PREFIX_MAX_PAGES: usize = 15;
 
 /// A prefix-scan batch stops early once it has matched at least this percent
 /// of `key_scan_count` keys — enough to fill the view — instead of running the
@@ -237,6 +238,11 @@ impl ZedisServerState {
         let processing_server = server_id.clone();
         let processing_keyword = keyword.clone();
         let key_scan_count = self.key_scan_count();
+        self.scan.adaptive_count.set_max_count(key_scan_count as u64);
+        self.scan
+            .adaptive_count
+            .set_slowlog_threshold_us(self.readings.slowlog_slower_than_us());
+        let batch_count = self.scan.adaptive_count.count();
         let with_ttl = self.show_key_tree_ttl();
         // First-page load follows the user's "Per Scan" setting: one batch of
         // `key_scan_count` keys per cluster master (each master returns ~that
@@ -259,9 +265,9 @@ impl ZedisServerState {
             keyword
         };
         let scan_arg = if keyword.is_empty() {
-            format!("count={key_scan_count} offset={offset}")
+            format!("count={batch_count} offset={offset}")
         } else {
-            format!("match=*{keyword}* count={key_scan_count} offset={offset}")
+            format!("match=*{keyword}* count={batch_count} offset={offset}")
         };
         let type_arg = self.scan.type_filter.and_then(|t| t.scan_type_name());
         // The scan session this page belongs to: a type filter, a refresh or
@@ -273,11 +279,18 @@ impl ZedisServerState {
             scan_arg,
             move || async move {
                 let pattern = Self::keyword_scan_pattern(&keyword, false, false);
-                // COUNT hint = the user's "Per Scan" setting for both browse
-                // and keyword search; the accumulation target (`max`) stops the
-                // auto-paging loop after roughly one batch per master.
-                let count = key_scan_count as u64;
-                Ok(scan_page(&at, cursors, &pattern, count, with_ttl, type_arg, name_filter.as_ref()).await?)
+                let started = Instant::now();
+                let page = scan_page(
+                    &at,
+                    cursors,
+                    &pattern,
+                    batch_count,
+                    with_ttl,
+                    type_arg,
+                    name_filter.as_ref(),
+                )
+                .await?;
+                Ok((page, started.elapsed()))
             },
             move |this, result, cx| {
                 // Abandon a page from another scan session — a stale page
@@ -294,7 +307,8 @@ impl ZedisServerState {
                 let mut should_select_processing_key = false;
                 let mut finished = false;
                 match result {
-                    Ok((cursors, keys)) => {
+                    Ok(((cursors, keys), elapsed)) => {
+                        this.scan.adaptive_count.record_round(elapsed);
                         should_select_processing_key = keys.iter().any(|(k, _, _)| k == &processing_keyword);
                         debug!("cursors: {cursors:?}, keys count: {}", keys.len());
                         // Check if scan is complete (all cursors returned to 0)
@@ -531,15 +545,21 @@ impl ZedisServerState {
         // is a sample: new keys still appear, and removals wait for a round
         // that covers the keyspace (`plan_auto_refresh`).
         let key_scan_count = self.key_scan_count();
+        self.scan.adaptive_count.set_max_count(key_scan_count as u64);
+        self.scan
+            .adaptive_count
+            .set_slowlog_threshold_us(self.readings.slowlog_slower_than_us());
+        let adaptive_cap = self.scan.adaptive_count.count() as usize;
         let with_ttl = self.show_key_tree_ttl();
         let masters = self.facts.nodes().0.max(1);
-        let count = (self.scan.keys.len().max(key_scan_count) / masters).clamp(1, key_scan_count.max(1));
+        let count = (self.scan.keys.len().max(key_scan_count) / masters).clamp(1, adaptive_cap.max(1));
         let type_arg = self.scan.type_filter.and_then(|t| t.scan_type_name());
         self.spawn_with_arg(
             ServerTask::AutoRefresh,
             pattern.clone(),
             move || async move {
-                Ok(scan_page(
+                let started = Instant::now();
+                let page = scan_page(
                     &at,
                     None,
                     &pattern,
@@ -548,7 +568,8 @@ impl ZedisServerState {
                     type_arg,
                     name_filter.as_ref(),
                 )
-                .await?)
+                .await?;
+                Ok((page, started.elapsed()))
             },
             move |this, result, cx| {
                 // This refresh diffs against the live key set and *removes*
@@ -569,7 +590,8 @@ impl ZedisServerState {
                 if this.scan.keys_superseded_by_next_batch {
                     return;
                 }
-                if let Ok((cursors, keys)) = result {
+                if let Ok(((cursors, keys), elapsed)) = result {
+                    this.scan.adaptive_count.record_round(elapsed);
                     // Whether this round walked the whole keyspace: every
                     // master's cursor back at 0, the same test `scan_keys`
                     // uses. Only then is "absent from the result" the same
@@ -802,6 +824,11 @@ impl ZedisServerState {
         // into the prefix box, is a character of the key, not a wildcard.
         let pattern = format!("{}*", escape_glob(&prefix));
         let key_scan_count = self.key_scan_count() as u64;
+        self.scan.adaptive_count.set_max_count(key_scan_count);
+        self.scan
+            .adaptive_count
+            .set_slowlog_threshold_us(self.readings.slowlog_slower_than_us());
+        let batch_count = self.scan.adaptive_count.count();
         let with_ttl = self.show_key_tree_ttl();
         // Stop this batch once accumulated matches reach ~80% of key_scan_count.
         let threshold = key_scan_count as usize * SCAN_PREFIX_FILL_PERCENT / 100;
@@ -814,18 +841,19 @@ impl ZedisServerState {
             ServerTask::ScanPrefix,
             prefix.clone(),
             move || async move {
+                let started = Instant::now();
                 let (new_cursor, keys) = scan_page(
                     &task_at,
                     cursors,
                     &pattern,
-                    key_scan_count,
+                    batch_count,
                     with_ttl,
                     type_arg,
                     name_filter.as_ref(),
                 )
                 .await?;
                 let done = new_cursor.iter().sum::<u64>() == 0;
-                Ok((keys, new_cursor, done))
+                Ok((keys, new_cursor, done, started.elapsed()))
             },
             move |this, result, cx| {
                 // Stale page from a previous scan session: the user re-ran the
@@ -841,7 +869,8 @@ impl ZedisServerState {
                     return;
                 }
                 let mut finished = true;
-                if let Ok((keys, new_cursor, done)) = result {
+                if let Ok((keys, new_cursor, done, elapsed)) = result {
+                    this.scan.adaptive_count.record_round(elapsed);
                     let batch_loaded = loaded + keys.len();
                     let will_continue = !done && batch_loaded < threshold && iteration + 1 < SCAN_PREFIX_MAX_PAGES;
                     debug!(

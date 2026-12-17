@@ -35,16 +35,16 @@ use tracing::{debug, warn};
 type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Keys matched per `SCAN` round when an operation walks a whole prefix.
-const PREFIX_SCAN_COUNT: u64 = 10_000;
+const PREFIX_SCAN_COUNT: u64 = 1_000;
 /// Rounds a prefix walk makes before it stops: it bounds one click, and what
 /// is left is reached by clicking again.
-const PREFIX_SCAN_ROUNDS: usize = 20;
+const PREFIX_SCAN_ROUNDS: usize = 100;
 /// The same bound for a delete — and for the count that precedes it, which
 /// has to make the same walk or the confirmation would show one number and
 /// the click remove another. Wider than the TTL walk's: a delete is the
 /// operation people run on a whole prefix, and a click that leaves most of
 /// it standing is the surprise the confirmation exists to prevent.
-const DELETE_SCAN_ROUNDS: usize = 50;
+const DELETE_SCAN_ROUNDS: usize = 200;
 /// Keys `MEMORY USAGE` is asked about when a prefix is sized before it is
 /// deleted: enough for an average, few enough that the question costs
 /// nothing next to the walk.

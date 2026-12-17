@@ -48,6 +48,7 @@ pub mod monogram;
 pub mod rdb;
 pub mod replication;
 pub mod report;
+pub mod scan_pace;
 pub mod schema;
 pub mod search_params;
 pub mod ssh_config;
@@ -58,6 +59,7 @@ pub mod ttl_cache;
 pub mod validate;
 
 pub use duration::{DurationParseError, format_human_duration, parse_human_duration};
+pub use scan_pace::{ADAPTIVE_SCAN_INITIAL_COUNT, ADAPTIVE_SCAN_MIN_COUNT, AdaptiveScanCount};
 
 /// Auto-load cap for whole-payload value types (String / RedisJSON) and
 /// persisted key timeline snapshots.

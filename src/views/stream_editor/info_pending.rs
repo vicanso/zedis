@@ -522,7 +522,7 @@ impl ZedisStreamEditor {
                         .border_color(border)
                         .rounded_lg()
                         .overflow_hidden()
-                        .child(DataTable::new(t).stripe(true).bordered(false)),
+                        .child(DataTable::new(t).bordered(false)),
                 );
         }
 

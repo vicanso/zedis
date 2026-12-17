@@ -165,10 +165,8 @@ impl ZedisStatusBar {
     }
 
     /// Render the server status.
-    pub(super) fn render_server_status(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let nodes_unit = self
-            .shows_units(window, cx)
-            .then(|| (i18n_status_bar(cx, "unit_nodes"), cx.theme().muted_foreground));
+    pub(super) fn render_server_status(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let nodes_unit = (i18n_status_bar(cx, "unit_nodes"), cx.theme().muted_foreground);
         let current_db = self.server_state.read(cx).db();
         let server_state = &self.state.server_state;
         let is_completed = server_state.scan_finished;
@@ -418,20 +416,20 @@ impl ZedisStatusBar {
                             .tooltip(move |window, cx| Tooltip::new(key_count_tooltip.clone()).build(window, cx))
                             .child(Self::key_count_label(server_state.size.clone(), status_text))
                     })
-                    .child(
-                        div()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .child(Icon::new(IconName::Network).text_color(status_text).mr_1())
-                                    .child(Self::nodes_count_label(server_state.nodes.clone(), status_text))
-                                    .when_some(nodes_unit, |this, (unit, color)| {
-                                        this.child(Self::nodes_unit_label(unit, color))
-                                    }),
-                            )
-                            .id("zedis-servers")
-                            .tooltip(move |window, cx| Tooltip::new(nodes_description.clone()).build(window, cx)),
-                    ),
+                    .when(server_state.show_nodes, |this| {
+                        this.child(
+                            div()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .child(Icon::new(IconName::Network).text_color(status_text).mr_1())
+                                        .child(Self::nodes_count_label(server_state.nodes.clone(), status_text))
+                                        .child(Self::nodes_unit_label(nodes_unit.0, nodes_unit.1)),
+                                )
+                                .id("zedis-servers")
+                                .tooltip(move |window, cx| Tooltip::new(nodes_description.clone()).build(window, cx)),
+                        )
+                    }),
             )
     }
 }

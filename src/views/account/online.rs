@@ -152,7 +152,6 @@ impl ZedisAccount {
         let table = fitted_table(
             &form.table,
             DataTable::new(&form.table)
-                .stripe(true)
                 .bordered(true)
                 .scrollbar_visible(true, false),
         );

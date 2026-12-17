@@ -18,8 +18,24 @@
 
 use super::bar_menus::{FilterMenu, TreeMoreMenu};
 use super::*;
-use gpui::{AnyElement, ClickEvent};
+use gpui::{AnyElement, ClickEvent, rems};
 use gpui_kit::TestSupportExt;
+use gpui_kit::component::progress::Progress;
+
+/// Compute a 0..=99 scan percentage while a scan is incomplete, or `None`
+/// when total database size is unknown or zero. Never returns `100` because the
+/// progress strip disappears once `scan_completed()` becomes true.
+fn scan_progress_percent(loaded: u64, total: Option<u64>) -> Option<u64> {
+    let total = total.filter(|&n| n > 0)?;
+    if loaded == 0 {
+        return Some(0);
+    }
+    if loaded >= total {
+        return Some(99);
+    }
+    let pct = ((loaded as f64 / total as f64) * 100.0).round() as u64;
+    Some(pct.clamp(1, 99))
+}
 
 impl ZedisKeyTree {
     pub(super) fn get_tree_status_view(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -316,6 +332,7 @@ impl ZedisKeyTree {
                     .items_center()
                     .gap_1()
                     .font_family(get_mono_font_family())
+                    .when_else(compact, |this| this.text_xs(), |this| this.text_sm())
                     .bg(sticky_bg)
                     .border_b_1()
                     .border_color(border_color)
@@ -345,6 +362,7 @@ impl ZedisKeyTree {
                             }))
                             .child(
                                 Label::new(label.clone())
+                                    .when_else(compact, |this| this.text_xs(), |this| this.text_sm())
                                     .text_color(label_color)
                                     .when(is_last, |l| l.text_ellipsis())
                                     .whitespace_nowrap(),
@@ -530,6 +548,7 @@ impl ZedisKeyTree {
                     .flex_wrap()
                     .children(active_filters)
             }))
+            .children(self.render_scan_progress_bar(cx))
             .children(regex_error.map(|message| {
                 div()
                     .w_full()
@@ -537,6 +556,105 @@ impl ZedisKeyTree {
                     .pb_1()
                     .child(Label::new(message).text_xs().text_color(danger).whitespace_normal())
             }))
+    }
+
+    /// Compact partial-scan progress strip anchored at the top of the key tree,
+    /// replacing per-folder trailing `+` suffixes with a single scan indicator.
+    fn render_scan_progress_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (loaded, total, scanning) = {
+            let server_state = self.server_state.read(cx);
+            if server_state.scan_completed()
+                || server_state.keys().is_empty()
+                || server_state.keyword_query_mode() == QueryMode::Exact
+                || server_state.command_block(ServerCommand::Scan).is_some()
+            {
+                return None;
+            }
+            (
+                server_state.keys().len() as u64,
+                server_state.dbsize(),
+                server_state.scanning(),
+            )
+        };
+        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+        let loaded_text = group_thousands(loaded);
+        let pct = scan_progress_percent(loaded, total);
+        let (label, tooltip): (SharedString, SharedString) = match (pct, total) {
+            (Some(percent), Some(total_keys)) if total_keys > 0 => (
+                t!("key_tree.scanned_percent", percent = percent, locale = &locale)
+                    .to_string()
+                    .into(),
+                t!(
+                    "key_tree.load_more_keys",
+                    loaded = &loaded_text,
+                    total = group_thousands(total_keys),
+                    locale = &locale
+                )
+                .to_string()
+                .into(),
+            ),
+            _ => (
+                t!("key_tree.scanned_partial", count = &loaded_text, locale = &locale)
+                    .to_string()
+                    .into(),
+                t!(
+                    "key_tree.load_more_keys_unknown_total",
+                    loaded = &loaded_text,
+                    locale = &locale
+                )
+                .to_string()
+                .into(),
+            ),
+        };
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let bg = cx.theme().sidebar;
+
+        Some(
+            h_flex()
+                .id("key-tree-scan-progress")
+                .test_support()
+                .w_full()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .border_t_1()
+                .border_color(border.opacity(0.6))
+                .bg(bg)
+                .child(
+                    div()
+                        .id("key-tree-scan-progress-label")
+                        .flex_none()
+                        .child(Label::new(label).text_xs().text_color(muted).whitespace_nowrap())
+                        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx)),
+                )
+                .when_some(pct, |this, percent| {
+                    this.child(
+                        div().flex_1().min_w(rems(2.0)).child(
+                            Progress::new("key-tree-scan-progress-bar")
+                                .small()
+                                .value(percent as f32),
+                        ),
+                    )
+                })
+                .when(pct.is_none(), |this| this.child(div().flex_1()))
+                .child(
+                    Button::new("key-tree-scan-load-more")
+                        .ghost()
+                        .xsmall()
+                        .px_1p5()
+                        .flex_none()
+                        .label(i18n_key_tree(cx, "load_more"))
+                        .disabled(scanning)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.server_state.update(cx, |state, cx| {
+                                state.scan_next(cx);
+                            });
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_multi_select_bar(
@@ -1342,5 +1460,53 @@ mod tests {
             assert!(more.right() <= px(330.), "20px rem: more={more:?} overflows 330px");
         })
         .expect("window open at 20px rem");
+    }
+
+    #[test]
+    fn scan_progress_percent_bounds_values_until_complete() {
+        assert_eq!(scan_progress_percent(10, None), None);
+        assert_eq!(scan_progress_percent(10, Some(0)), None);
+        assert_eq!(scan_progress_percent(0, Some(100)), Some(0));
+        assert_eq!(scan_progress_percent(1, Some(10_000)), Some(1));
+        assert_eq!(scan_progress_percent(10_011, Some(100_032)), Some(10));
+        assert_eq!(scan_progress_percent(100_000, Some(100_032)), Some(99));
+        assert_eq!(scan_progress_percent(150, Some(100)), Some(99));
+    }
+
+    #[gpui::test]
+    fn partial_scan_shows_progress_strip_and_hides_when_complete(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, _tree, server_state, _) = open_tree(cx);
+
+        // No keys yet: progress strip stays hidden.
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("key-tree-scan-progress").is_none());
+        })
+        .expect("window open");
+
+        // Seed partial keys with dbsize = 100 while scan_completed = false.
+        server_state.update(cx, |state, cx| {
+            state.seed_keys_for_test(&[("user:1", "string"), ("user:2", "string"), ("user:3", "hash")], cx);
+            state.set_scan_progress_for_test(Some(100), false, cx);
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("key-tree-scan-progress").is_some());
+            assert!(window.try_find("key-tree-scan-load-more").is_some());
+        })
+        .expect("window open");
+
+        // Mark scan complete: progress strip disappears.
+        server_state.update(cx, |state, cx| {
+            state.set_scan_progress_for_test(Some(100), true, cx);
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("key-tree-scan-progress").is_none());
+        })
+        .expect("window open");
     }
 }

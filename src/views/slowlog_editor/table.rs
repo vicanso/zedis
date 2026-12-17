@@ -42,6 +42,7 @@ pub(super) struct SlowLogRow {
     /// The arguments following the command (args[1..]), space-joined.
     pub(super) args: SharedString,
     pub(super) client: SharedString,
+    pub(super) is_own: bool,
     /// Latency event whose timestamp falls within
     /// [`CORRELATION_WINDOW_SECS`] of this slow-log entry, if any.
     /// Populated by `build_all_rows` so the table delegate can render
@@ -108,6 +109,7 @@ impl SlowLogRow {
         // Format client as "addr (name)" when a connection name is set, otherwise just "addr".
         let addr = entry.client_addr.as_deref().unwrap_or("");
         let name = entry.client_name.as_deref().unwrap_or("");
+        let is_own = is_zedis_client_name(name);
         let client = if !name.is_empty() {
             format!("{addr} ({name})")
         } else {
@@ -123,6 +125,7 @@ impl SlowLogRow {
             command: command.into(),
             args: args.into(),
             client: client.into(),
+            is_own,
             correlated_event: None,
         }
     }
@@ -142,6 +145,11 @@ impl SlowLogRow {
             self.amount.to_string().into(),
             event,
             delta,
+            if self.is_own {
+                "1".into()
+            } else {
+                SharedString::default()
+            },
         ]
     }
 }
@@ -219,12 +227,15 @@ const SLOWLOG_COLUMNS: [&str; 6] = [
 /// Index of the correlation column, drawn as a chip rather than text.
 const COMMAND_COLUMN: usize = 2;
 const ARGS_COLUMN: usize = 3;
+const CLIENT_COLUMN: usize = 4;
 const CORRELATED_COLUMN: usize = 5;
 /// Payload cells after the six columns: the raw duration the duration
-/// column sorts by, and the correlated latency event's name and delta.
+/// column sorts by, the correlated latency event's name and delta, and
+/// whether this row came from Zedis itself.
 const CELL_DURATION_MS: usize = 6;
 const CELL_EVENT: usize = 7;
 const CELL_EVENT_DELTA: usize = 8;
+const CELL_IS_OWN: usize = 9;
 
 /// The slow-log grid. Column widths come from the viewport: the "args"
 /// column takes all remaining space after the fixed-width columns.
@@ -309,8 +320,20 @@ pub(super) fn build_table(
             on_click: Rc::new(move |window, cx| open_script_source(editor.clone(), sha.clone(), window, cx)),
         }]
     });
+    let this_app_label = i18n_common(cx, "this_app");
+    let cell_style: CellStyleProvider = Rc::new(move |col_ix, cells, _cx| {
+        if col_ix == CLIENT_COLUMN && cells.get(CELL_IS_OWN).is_some_and(|flag| flag.as_ref() == "1") {
+            CellStyle {
+                badge: Some(this_app_label.clone()),
+                ..Default::default()
+            }
+        } else {
+            CellStyle::default()
+        }
+    });
     ZedisTextTable::new(columns, i18n_common(cx, "copied_to_clipboard"))
         .copy_tooltip(i18n_common(cx, "copy_cell_tooltip"))
+        .cell_style(cell_style)
         .cell_render(chip)
         .cell_action(show_script)
         .fitted_to(content_width)
@@ -608,6 +631,9 @@ impl ZedisSlowlogEditor {
         self.all_rows
             .iter()
             .filter(|row| {
+                if !self.show_own && row.is_own {
+                    return false;
+                }
                 if !self.selected_commands.is_empty() && !self.selected_commands.contains(&row.command) {
                     return false;
                 }

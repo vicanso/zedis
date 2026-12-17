@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use crate::connection::{
-    ReplicationInfo, ServerDb, dbsize, forget_client, get_server, heartbeat_probe, master_infos, slow_logs,
+    ReplicationInfo, ServerCommand, ServerDb, dbsize, forget_client, get_server, heartbeat_probe, master_infos,
+    slow_logs, slowlog_settings,
 };
 use crate::db::get_alert_rules_manager;
 use crate::helpers::{pacing, unix_ts, unix_ts_millis};
@@ -939,6 +940,8 @@ impl ZedisServerState {
         if last_slow_logs_checked_at == 0 {
             last_slow_logs_checked_at = unix_ts() - slow_logs_check_interval;
         }
+        let probe_slowlog_threshold =
+            !self.readings.slowlog_threshold_probed() && self.command_block(ServerCommand::ConfigGet).is_none();
 
         let server_id = self.server_id.clone();
         let db = self.db;
@@ -964,6 +967,16 @@ impl ZedisServerState {
                         Vec::new()
                     });
                     Some(slow_logs)
+                } else {
+                    None
+                };
+                let probed_slowlog_threshold = if probe_slowlog_threshold && slow_logs.is_some() {
+                    Some(
+                        slowlog_settings(&at)
+                            .await
+                            .ok()
+                            .and_then(|settings| settings.slower_than_us),
+                    )
                 } else {
                     None
                 };
@@ -1029,7 +1042,7 @@ impl ZedisServerState {
                 info.node_zones = node_zones;
                 info.metrics.timestamp_ms = unix_ts_millis();
                 info.metrics.latency_ms = latency.as_millis() as u64;
-                Ok((info, has_info, slow_logs, dbsize))
+                Ok((info, has_info, slow_logs, probed_slowlog_threshold, dbsize))
             },
             move |this, result, cx| {
                 this.link.heartbeat_in_flight = false;
@@ -1042,7 +1055,7 @@ impl ZedisServerState {
                     return;
                 }
                 match result {
-                    Ok((info, has_info, slow_logs, dbsize)) => {
+                    Ok((info, has_info, slow_logs, probed_slowlog_threshold, dbsize)) => {
                         let loading = info.metrics.loading;
                         // Sentinel: the node we resolved as master now reports
                         // itself a replica — a failover happened underneath us.
@@ -1069,6 +1082,10 @@ impl ZedisServerState {
                         this.readings.set_redis_info(info);
                         if let Some(slow_logs) = slow_logs {
                             this.readings.note_slow_logs(slow_logs, last_slow_logs_checked_at);
+                        }
+                        if let Some(threshold_us) = probed_slowlog_threshold {
+                            this.readings.set_slowlog_threshold(threshold_us);
+                            this.scan.adaptive_count.set_slowlog_threshold_us(threshold_us);
                         }
                         this.evaluate_server_alerts(has_info, false, cx);
                         cx.emit(ServerEvent::ServerRedisInfoUpdated);

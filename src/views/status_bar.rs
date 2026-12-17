@@ -21,15 +21,15 @@ use crate::{
     },
     constants::STATUS_BAR_HEIGHT,
     helpers::{
-        DEFAULT_UI_FONT_SIZE, client_counts, format_lag_bytes, get_mono_font_family, group_thousands, healthy_color,
+        DEFAULT_UI_FONT_SIZE, format_lag_bytes, get_mono_font_family, group_thousands, healthy_color,
         kills_runaway_scripts, pacing, resolve_tag_chip, saves_files, with_hot_key,
     },
     states::{
-        ConnectionErrorKind, ConnectionHealth, ErrorMessage, ReplicaInfo, ServerEvent, ServerToolsAction, ServerView,
-        ZedisGlobalStore, ZedisServerState, content_area_width, i18n_acl, i18n_clients_manager, i18n_common,
-        i18n_config_editor, i18n_functions, i18n_hotkeys, i18n_key_tree, i18n_keyspace_notifications, i18n_lua_scripts,
-        i18n_memory_analysis, i18n_metrics, i18n_monitor, i18n_persistence, i18n_search, i18n_sidebar,
-        i18n_slowlog_editor, i18n_status_bar, i18n_timeseries, i18n_topology, i18n_value_search,
+        ConnectionErrorKind, ConnectionHealth, ErrorMessage, GlobalEvent, ReplicaInfo, ServerEvent, ServerToolsAction,
+        ServerView, ZedisGlobalStore, ZedisServerState, content_area_width, i18n_acl, i18n_clients_manager,
+        i18n_common, i18n_config_editor, i18n_functions, i18n_hotkeys, i18n_key_tree, i18n_keyspace_notifications,
+        i18n_lua_scripts, i18n_memory_analysis, i18n_metrics, i18n_monitor, i18n_persistence, i18n_search,
+        i18n_sidebar, i18n_slowlog_editor, i18n_status_bar, i18n_timeseries, i18n_topology, i18n_value_search,
     },
     views::{confirm_dangerous_command, open_connection_diagnostics},
 };
@@ -75,41 +75,65 @@ fn format_size(dbsize: Option<u64>, listed: usize) -> SharedString {
     .into()
 }
 
+/// Formats connected / blocked clients for the compact status bar chip.
+/// Omits `/ 0` when zero clients are blocked, and returns `true` when blocked
+/// clients are nonzero so the caller can highlight the readout.
+#[inline]
+pub(super) fn format_status_clients(connected: u64, blocked: u64) -> (SharedString, bool) {
+    if connected == 0 {
+        ("--".into(), false)
+    } else if blocked == 0 {
+        (group_thousands(connected).into(), false)
+    } else {
+        (
+            format!("{} / {}", group_thousands(connected), group_thousands(blocked)).into(),
+            true,
+        )
+    }
+}
+
+/// Formats new slow-log entries for the status bar (`+N` when nonzero, `0`
+/// when idle) and returns whether new entries arrived.
+#[inline]
+pub(super) fn format_status_slow(new_count: usize) -> (SharedString, bool) {
+    if new_count > 0 {
+        (format!("+{}", group_thousands(new_count as u64)).into(), true)
+    } else {
+        ("0".into(), false)
+    }
+}
+
 // --- Local State ---
 
-/// The content width (at `DEFAULT_UI_FONT_SIZE`) from which the bar names its
-/// counts ("0 / 2 clients" rather than "0 / 2" beside an icon).
-const UNITS_MIN_WIDTH: f32 = 900.;
 /// The content width (at `DEFAULT_UI_FONT_SIZE`) from which the link chip says
 /// "Connected" beside its icon.
-const LINK_LABEL_MIN_WIDTH: f32 = 820.;
-/// Below this effective content width (e.g. minimum 960px window with large UI
-/// font or expanded sidebar), drop secondary telemetry chips (clients / slowlog)
-/// so nothing is clipped at the window edge.
-const ALL_METRICS_MIN_WIDTH: f32 = 760.;
+const LINK_LABEL_MIN_WIDTH: f32 = 860.;
+/// Below this effective content width (e.g. minimum 960px window = 780px content),
+/// keep all telemetry chips with their units and drop the "Connected" word.
+const ALL_METRICS_MIN_WIDTH: f32 = 720.;
+/// Below this effective content width (e.g. enlarged 20px font at 1200px), drop
+/// the secondary `slow` chip whole while keeping `clients` with its unit.
+const CLIENTS_MIN_WIDTH: f32 = 620.;
 
-/// What the bar has room for, from the most to the least. A bar that has to
-/// stay one line gives things up in this order, and whole: first the words
-/// beside its counts, then the link chip lets its word go and keeps its icon,
-/// then secondary telemetry chips yield — never half of something cut by the
-/// window's edge.
+/// What the bar has room for, from the most to the least. Secondary chips are
+/// dropped whole by priority so visible numeric chips always keep their units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum BarFit {
     Full,
-    NoUnits,
     LinkIconOnly,
+    DropSlow,
     CompactTelemetry,
 }
 
 impl BarFit {
     fn for_width(width: f32, rem_px: f32) -> Self {
         let effective_width = width * (DEFAULT_UI_FONT_SIZE / rem_px.max(12.0));
-        if effective_width >= UNITS_MIN_WIDTH {
+        if effective_width >= LINK_LABEL_MIN_WIDTH {
             BarFit::Full
-        } else if effective_width >= LINK_LABEL_MIN_WIDTH {
-            BarFit::NoUnits
         } else if effective_width >= ALL_METRICS_MIN_WIDTH {
             BarFit::LinkIconOnly
+        } else if effective_width >= CLIENTS_MIN_WIDTH {
+            BarFit::DropSlow
         } else {
             BarFit::CompactTelemetry
         }
@@ -129,10 +153,15 @@ struct StatusBarServerState {
     last_connection_error: ConnectionErrorKind,
     used_memory: SharedString,
     clients: SharedString,
+    has_blocked_clients: bool,
     nodes: SharedString,
+    show_nodes: bool,
     scan_finished: bool,
     nodes_description: SharedString,
     slow_log_tips: SharedString,
+    slow_new_count: usize,
+    slow_total_count: usize,
+    has_new_slow_logs: bool,
     tag: SharedString,
     /// Stored tag color *preset key* (e.g. `magenta`), resolved to
     /// mode-aware chip colors at render time.
@@ -250,6 +279,15 @@ impl ZedisStatusBar {
             cx.notify();
         }));
 
+        if let Some(global_state) = cx.try_global::<ZedisGlobalStore>().map(ZedisGlobalStore::state) {
+            subscriptions.push(cx.subscribe(&global_state, |this, _store, event, cx| {
+                if let GlobalEvent::SlowlogShowOwnChanged(_) = event {
+                    this.refresh_slow_log_summary(cx);
+                    cx.notify();
+                }
+            }));
+        }
+
         let (readonly, databases, databases_known, is_cluster) = {
             let s = server_state.read(cx);
             (s.readonly(), s.databases(), s.databases_known(), s.is_cluster())
@@ -297,11 +335,8 @@ impl ZedisStatusBar {
         let Some(redis_info) = state.redis_info() else {
             return;
         };
-        let clients = if redis_info.metrics.connected_clients == 0 {
-            "--".to_string()
-        } else {
-            client_counts(redis_info.metrics.connected_clients, redis_info.metrics.blocked_clients)
-        };
+        let (clients, has_blocked_clients) =
+            format_status_clients(redis_info.metrics.connected_clients, redis_info.metrics.blocked_clients);
         let used_memory = if redis_info.metrics.used_memory == 0 {
             "--".to_string()
         } else {
@@ -311,12 +346,22 @@ impl ZedisStatusBar {
             )
         };
 
-        let slow_log_tips = format!(
-            "{} / {}",
-            group_thousands(state.last_slow_log_count() as u64),
-            group_thousands(state.slow_logs().len() as u64)
-        )
-        .into();
+        let show_own = cx
+            .try_global::<ZedisGlobalStore>()
+            .is_some_and(|store| store.read(cx).slowlog_show_own_commands());
+        let (slow_new_count, slow_total_count) = state.slow_log_counts(show_own);
+        let (slow_log_tips, has_new_slow_logs) = format_status_slow(slow_new_count);
+        let (masters, discovered_replicas) = state.nodes();
+        let replica_count = if discovered_replicas == 0 {
+            redis_info.replicas.len()
+        } else {
+            discovered_replicas
+        };
+        let show_nodes = state.is_cluster()
+            || masters > 1
+            || discovered_replicas > 1
+            || !redis_info.replicas.is_empty()
+            || redis_info.meta.role == "slave";
         let tag = self.state.server_state.tag.clone();
         let tag_color_key = self.state.server_state.tag_color_key.clone();
         let is_high_risk = self.state.server_state.is_high_risk;
@@ -331,22 +376,15 @@ impl ZedisStatusBar {
             health: state.connection_health(),
             last_connection_error: state.last_connection_error(),
             used_memory: used_memory.into(),
-            clients: clients.into(),
-            nodes: {
-                // Node discovery only lists replicas for Cluster; on plain
-                // master-replica (and Sentinel) splice in the count the
-                // heartbeat's `INFO replication` reports, so the chip
-                // agrees with the tooltip's replica lines.
-                let (masters, discovered_replicas) = state.nodes();
-                let replica_count = if discovered_replicas == 0 {
-                    redis_info.replicas.len()
-                } else {
-                    discovered_replicas
-                };
-                format_nodes((masters, replica_count))
-            },
+            clients,
+            has_blocked_clients,
+            nodes: format_nodes((masters, replica_count)),
+            show_nodes,
             scan_finished: state.scan_completed(),
             slow_log_tips,
+            slow_new_count,
+            slow_total_count,
+            has_new_slow_logs,
             nodes_description: {
                 // The server-status tooltip also names what the probe found
                 // unusable — the quiet place for it (the Tools menu has the
@@ -405,12 +443,16 @@ impl ZedisStatusBar {
         }));
     }
 
-    /// Whether the bar is wide enough to say what its counts are. Three
-    /// bare "n / m" pairs beside three icons were only readable to someone
-    /// who already knew them; the words go away again where they would push
-    /// the rest of the bar out of the window.
-    fn shows_units(&self, window: &Window, cx: &App) -> bool {
-        self.bar_fit(window, cx) == BarFit::Full
+    fn refresh_slow_log_summary(&mut self, cx: &App) {
+        let show_own = cx
+            .try_global::<ZedisGlobalStore>()
+            .is_some_and(|store| store.read(cx).slowlog_show_own_commands());
+        let (slow_new_count, slow_total_count) = self.server_state.read(cx).slow_log_counts(show_own);
+        let (slow_log_tips, has_new_slow_logs) = format_status_slow(slow_new_count);
+        self.state.server_state.slow_new_count = slow_new_count;
+        self.state.server_state.slow_total_count = slow_total_count;
+        self.state.server_state.slow_log_tips = slow_log_tips;
+        self.state.server_state.has_new_slow_logs = has_new_slow_logs;
     }
 
     /// What the bar has room for at the content's current width.
@@ -776,24 +818,35 @@ mod tests {
     fn the_bar_gives_things_up_in_order_as_it_narrows() {
         let fit = |width: f32| BarFit::for_width(width, DEFAULT_UI_FONT_SIZE);
         assert_eq!(fit(1020.), BarFit::Full);
-        assert_eq!(fit(850.), BarFit::NoUnits);
+        assert_eq!(fit(850.), BarFit::LinkIconOnly);
         // Minimum 960px window (780px content after 180px sidebar) drops "Connected"
-        // so all four telemetry pills fit without clipping.
+        // while keeping all four telemetry chips with their units intact.
         assert_eq!(fit(780.), BarFit::LinkIconOnly);
-        assert_eq!(fit(720.), BarFit::CompactTelemetry);
-        // Enlarged 18px UI font scales effective width down so 1200px (969px
-        // content) and 960px (729px content) fold secondary telemetry cleanly.
+        assert_eq!(fit(680.), BarFit::DropSlow);
+        assert_eq!(fit(580.), BarFit::CompactTelemetry);
+        // Enlarged 18px / 20px UI font folds secondary telemetry whole instead of stripping units.
         assert_eq!(BarFit::for_width(1020., 18.0), BarFit::LinkIconOnly);
-        assert_eq!(BarFit::for_width(969., 18.0), BarFit::CompactTelemetry);
+        assert_eq!(BarFit::for_width(969., 18.0), BarFit::LinkIconOnly);
         assert_eq!(BarFit::for_width(729., 18.0), BarFit::CompactTelemetry);
-        assert_eq!(BarFit::for_width(1200., 20.0), BarFit::NoUnits);
+        assert_eq!(BarFit::for_width(1200., 20.0), BarFit::LinkIconOnly);
+        assert_eq!(BarFit::for_width(969., 20.0), BarFit::DropSlow);
         // Narrower never shows more.
         let mut last = BarFit::Full;
-        for width in (600..1500).rev().step_by(10) {
+        for width in (500..1500).rev().step_by(10) {
             let step = fit(width as f32);
             assert!(step >= last, "{width}");
             last = step;
         }
+    }
+
+    #[test]
+    fn status_bar_formats_clients_and_slowlog_concisely() {
+        assert_eq!(format_status_clients(0, 0), ("--".into(), false));
+        assert_eq!(format_status_clients(4, 0), ("4".into(), false));
+        assert_eq!(format_status_clients(4, 2), ("4 / 2".into(), true));
+
+        assert_eq!(format_status_slow(0), ("0".into(), false));
+        assert_eq!(format_status_slow(3), ("+3".into(), true));
     }
 
     #[gpui::test]
@@ -857,9 +910,14 @@ mod tests {
             bar.state.server_state.latency = ("12ms".into(), healthy_color(false));
             bar.state.server_state.used_memory = "12 MiB".into();
             bar.state.server_state.clients = "4 / 1".into();
-            bar.state.server_state.slow_log_tips = "0 / 3".into();
+            bar.state.server_state.has_blocked_clients = true;
+            bar.state.server_state.slow_log_tips = "+3".into();
+            bar.state.server_state.slow_new_count = 3;
+            bar.state.server_state.slow_total_count = 12;
+            bar.state.server_state.has_new_slow_logs = true;
             bar.state.server_state.size = "100/500".into();
             bar.state.server_state.nodes = "1 / 2".into();
+            bar.state.server_state.show_nodes = true;
             cx.notify();
         });
         server_state.update(cx, |_, cx| {
@@ -954,7 +1012,7 @@ mod tests {
                     Some("12 MiB")
                 );
                 assert_eq!(window.find("zedis-status-bar-clients").label(), Some("4 / 1"));
-                assert_eq!(window.find("zedis-status-bar-server-slow-logs").label(), Some("0 / 3"));
+                assert_eq!(window.find("zedis-status-bar-server-slow-logs").label(), Some("+3"));
                 assert_eq!(
                     window.find("zedis-status-bar-error").label(),
                     Some("WRONGTYPE Operation")
@@ -1010,6 +1068,32 @@ mod tests {
             window.set_rem_size(px(DEFAULT_UI_FONT_SIZE));
         })
         .expect("the window is open");
+
+        // Standalone single-node hides zedis-servers, while multi-node shows it;
+        // at 780px (960px min window) all visible chips keep their units.
+        bar.update(cx, |bar, cx| {
+            bar.state.server_state.show_nodes = false;
+            bar.state.server_state.clients = "4".into();
+            bar.state.server_state.has_blocked_clients = false;
+            bar.state.server_state.slow_log_tips = "0".into();
+            bar.state.server_state.has_new_slow_logs = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.resize(size(px(780.), px(200.)));
+            window.set_rem_size(px(DEFAULT_UI_FONT_SIZE));
+            window.render_frame(cx);
+            assert!(window.try_find("zedis-servers").is_none());
+            let rendered: Vec<String> = texts(window).into_iter().map(|t| t.text().to_string()).collect();
+            for expected in ["clients", "slow"] {
+                assert!(
+                    rendered.iter().any(|text| text.contains(expected)),
+                    "unit {expected:?} must stay visible at 780px: {rendered:?}"
+                );
+            }
+        })
+        .expect("standalone 780px render");
     }
 
     #[gpui::test]

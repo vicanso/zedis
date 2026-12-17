@@ -91,6 +91,7 @@ pub(super) const CLIENT_COLUMNS: [&str; 13] = [
 ];
 pub(super) const ID_COLUMN: usize = 0;
 pub(super) const ADDR_COLUMN: usize = 1;
+pub(super) const NAME_COLUMN: usize = 2;
 pub(super) const FLAGS_COLUMN: usize = 7;
 pub(super) const CMD_COLUMN: usize = 8;
 pub(super) const QBUF_COLUMN: usize = 10;
@@ -111,6 +112,8 @@ pub(super) const CELL_TOT_MEM: usize = 18;
 /// every node numbers its own clients, so on a cluster the same id is a
 /// different connection on each master.
 pub(super) const CELL_NODE: usize = 19;
+/// `"1"` when the connection's `CLIENT LIST` name belongs to Zedis (`zedis:v…`).
+pub(super) const CELL_IS_OWN: usize = 20;
 
 /// Callback type for killing a client: (id, addr, node).
 pub(super) type KillCallback = Arc<dyn Fn(SharedString, SharedString, RedisServer) + Send + Sync + 'static>;
@@ -149,6 +152,8 @@ pub(super) struct ClientRow {
     pub(super) tot_mem_display: SharedString,
     /// The node this client is connected to (for targeted CLIENT KILL).
     pub(super) node: RedisServer,
+    /// Whether this client name identifies a connection owned by Zedis.
+    pub(super) is_own: bool,
 }
 
 impl ClientRow {
@@ -174,6 +179,11 @@ impl ClientRow {
             self.omem.to_string().into(),
             self.tot_mem.to_string().into(),
             node_key(&self.node).into(),
+            if self.is_own {
+                "1".into()
+            } else {
+                SharedString::default()
+            },
         ]
     }
 }
@@ -260,6 +270,7 @@ pub(super) fn parse_client_list(raw: &str, node: &RedisServer) -> Vec<ClientRow>
             }
 
             let lib = format!("{lib_name} {lib_ver}").trim().to_string();
+            let is_own = is_zedis_client_name(&name);
             Some(ClientRow {
                 id: id.into(),
                 addr: addr.into(),
@@ -280,6 +291,7 @@ pub(super) fn parse_client_list(raw: &str, node: &RedisServer) -> Vec<ClientRow>
                 tot_mem,
                 tot_mem_display: format_bytes(tot_mem),
                 node: node.clone(),
+                is_own,
             })
         })
         .collect()

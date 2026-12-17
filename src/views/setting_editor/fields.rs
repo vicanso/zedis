@@ -17,9 +17,91 @@
 
 use super::*;
 
+use crate::helpers::apply_default_ui_font_size;
+use crate::states::i18n_sidebar;
+use crate::window_setup::{apply_named_theme, restore_default_themes, theme_mode_for_appearance};
 use gpui::SharedString;
+use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ThemeChoice {
+    System,
+    Light,
+    Dark,
+    Named(String),
+}
+
+fn build_theme_options(cx: &App) -> (Vec<String>, Vec<ThemeChoice>, Option<usize>) {
+    let mut labels = vec![
+        i18n_sidebar(cx, "system").to_string(),
+        i18n_sidebar(cx, "light").to_string(),
+        i18n_sidebar(cx, "dark").to_string(),
+    ];
+    let mut choices = vec![ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark];
+
+    let registry = ThemeRegistry::global(cx);
+    let default_light = registry.default_light_theme().name.clone();
+    let default_dark = registry.default_dark_theme().name.clone();
+    for config in registry.sorted_themes() {
+        let name = config.name.clone();
+        if name == default_light || name == default_dark {
+            continue;
+        }
+        labels.push(name.to_string());
+        choices.push(ThemeChoice::Named(name.to_string()));
+    }
+
+    let store = cx.global::<ZedisGlobalStore>().read(cx);
+    let selected = if let Some(theme_name) = store.theme_name()
+        && let Some(pos) = choices
+            .iter()
+            .position(|choice| matches!(choice, ThemeChoice::Named(name) if name == &theme_name))
+    {
+        pos
+    } else {
+        match store.theme() {
+            Some(ThemeMode::Light) => 1,
+            Some(ThemeMode::Dark) => 2,
+            None => 0,
+        }
+    };
+
+    (labels, choices, Some(selected))
+}
+
+fn apply_and_save_theme_choice(choice: &ThemeChoice, cx: &mut Context<ZedisSettingEditor>) {
+    match choice {
+        ThemeChoice::System | ThemeChoice::Light | ThemeChoice::Dark => {
+            let mode = match choice {
+                ThemeChoice::Light => Some(ThemeMode::Light),
+                ThemeChoice::Dark => Some(ThemeMode::Dark),
+                ThemeChoice::System => None,
+                ThemeChoice::Named(_) => return,
+            };
+            let render_mode = mode.unwrap_or_else(|| theme_mode_for_appearance(cx.window_appearance()));
+            restore_default_themes(cx);
+            Theme::change(render_mode, None, cx);
+            apply_default_ui_font_size(cx);
+            cx.refresh_windows();
+            update_app_state_and_save(cx, "save_theme", move |state, _cx| {
+                state.set_theme(mode);
+            });
+        }
+        ThemeChoice::Named(name) => {
+            let name = name.clone();
+            if apply_named_theme(&name, cx) {
+                cx.refresh_windows();
+                update_app_state_and_save(cx, "save_theme_name", move |state, _cx| {
+                    state.set_theme_name(Some(name));
+                });
+            }
+        }
+    }
+}
 
 pub(super) struct AppearanceFields {
+    pub(super) theme_select: Entity<ZedisSelect>,
+    pub(super) theme_choices: Vec<ThemeChoice>,
     pub(super) font_size_state: Entity<InputState>,
     pub(super) editor_font_size_state: Entity<InputState>,
     pub(super) row_density_select: Entity<ZedisSelect>,
@@ -135,6 +217,15 @@ impl ZedisSettingEditor {
         let ui_font = store.ui_font_family();
         let mono_font = store.mono_font_family();
         let locale = store.locale().to_string();
+
+        let (theme_labels, theme_choices, theme_index) = build_theme_options(cx);
+        let theme_select = cx.new(|cx| ZedisSelect::new_searchable(theme_labels, theme_index, window, cx));
+        subscriptions.push(cx.subscribe(&theme_select, |this, _sel, event: &ZedisSelectEvent, cx| {
+            let ZedisSelectEvent::Change(index) = event;
+            if let Some(choice) = this.theme_choices.get(*index).cloned() {
+                apply_and_save_theme_choice(&choice, cx);
+            }
+        }));
 
         let font_size_state = font_size_input(
             FontSizeInputSpec {
@@ -263,6 +354,8 @@ impl ZedisSettingEditor {
             }),
         );
         AppearanceFields {
+            theme_select,
+            theme_choices,
             font_size_state,
             editor_font_size_state,
             row_density_select,

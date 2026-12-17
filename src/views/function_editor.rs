@@ -29,10 +29,7 @@ use crate::{
     },
     error::Error,
     helpers::{djb2_hash, get_mono_font_family, parse_lines},
-    states::{
-        ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, back_to_editor_tooltip, escalate_dangerous_body,
-        i18n_common, i18n_functions,
-    },
+    states::{ServerEvent, ZedisServerState, escalate_dangerous_body, i18n_common, i18n_functions},
 };
 use ahash::{AHashMap, AHashSet};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};

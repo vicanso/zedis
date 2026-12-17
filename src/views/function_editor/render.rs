@@ -33,18 +33,6 @@ impl ZedisFunctionEditor {
                 h_flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        Button::new("functions-back")
-                            .ghost()
-                            .small()
-                            .icon(IconName::ArrowLeft)
-                            .tooltip(back_to_editor_tooltip(cx))
-                            .on_click(|_, _w, cx| {
-                                cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                                    store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-                                });
-                            }),
-                    )
                     .child(Icon::new(IconName::Asterisk))
                     .child(
                         Label::new(i18n_functions(cx, "title"))

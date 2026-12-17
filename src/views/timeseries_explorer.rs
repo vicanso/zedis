@@ -28,10 +28,7 @@
 use crate::connection::{ServerDb, TS_AGGREGATORS, TsMRange, TsSeries, has_positive_matcher, ts_mrange};
 use crate::error::Error;
 use crate::helpers::unix_ts_millis;
-use crate::states::{
-    ServerView, ZedisGlobalStore, ZedisServerState, back_to_editor_tooltip, content_area_width, i18n_common,
-    i18n_timeseries,
-};
+use crate::states::{ZedisServerState, content_area_width, i18n_common, i18n_timeseries};
 use crate::views::{ChartParams, ChartSeries, ValueLabel, format_timestamp_ms, make_series_chart, value_range};
 use gpui::{Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
@@ -416,17 +413,6 @@ impl Render for ZedisTimeSeriesExplorer {
             .gap_2()
             // The way back and the page's name, as on every other tool page:
             // without them this one opened straight onto a filter box.
-            .child(
-                Button::new("ts-explorer-back")
-                    .ghost()
-                    .icon(IconName::ArrowLeft)
-                    .tooltip(back_to_editor_tooltip(cx))
-                    .on_click(|_, _w, cx| {
-                        cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                            store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-                        });
-                    }),
-            )
             .child(
                 Label::new(i18n_timeseries(cx, "explorer_title"))
                     .font_semibold()

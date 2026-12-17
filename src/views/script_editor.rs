@@ -795,7 +795,6 @@ impl ZedisScriptEditor {
                 div().flex_1().w_full().relative().child(
                     div().absolute().inset_0().size_full().overflow_hidden().child(
                         DataTable::new(&self.table_state)
-                            .stripe(true)
                             .bordered(true)
                             .scrollbar_visible(true, true),
                     ),

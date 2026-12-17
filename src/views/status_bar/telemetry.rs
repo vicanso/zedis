@@ -71,10 +71,9 @@ impl ZedisStatusBar {
     /// metric chips — latency / memory / clients / slow log.
     pub(super) fn render_telemetry(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let server_state = &self.state.server_state;
-        let shows_units = self.shows_units(window, cx);
         let ui_font = cx.theme().font_family.clone();
         let unit_color = cx.theme().muted_foreground;
-        let unit = |key: &str| shows_units.then(|| (i18n_status_bar(cx, key), unit_color));
+        let unit = |key: &str| Some((i18n_status_bar(cx, key), unit_color));
         // Health icon + label. A chain link (connected) vs a broken one (link
         // down) carries the state in the *shape*, not just the color — a bare
         // colored dot was too easy to miss. Colors mirror the latency palette so
@@ -116,7 +115,12 @@ impl ZedisStatusBar {
             let reason = i18n_status_bar(cx, server_state.last_connection_error.reason_key());
             format!("{reason} · {hint}").into()
         } else if is_connected {
-            format!("{} · {}", health_label, i18n_status_bar(cx, "conn_menu_hint")).into()
+            let base = format!("{} · {}", health_label, i18n_status_bar(cx, "conn_menu_hint"));
+            if !server_state.show_nodes && !server_state.nodes_description.is_empty() {
+                format!("{base}\n\n{}", server_state.nodes_description).into()
+            } else {
+                base.into()
+            }
         } else {
             health_label.clone()
         };
@@ -162,7 +166,8 @@ impl ZedisStatusBar {
         let status_text = cx.theme().muted_foreground;
         let fit = self.bar_fit(window, cx);
         let link_label = fit < BarFit::LinkIconOnly;
-        let compact_telemetry = fit >= BarFit::CompactTelemetry;
+        let show_clients = fit < BarFit::CompactTelemetry;
+        let show_slow = fit < BarFit::DropSlow;
         let server_state_entity = self.server_state.clone();
         let server_id = server_state.server_id.clone();
         let can_diagnose = !server_id.is_empty() && get_server(server_id.as_ref()).is_ok();
@@ -307,7 +312,17 @@ impl ZedisStatusBar {
                         },
                         ui_font.clone(),
                     ))
-                    .when(!compact_telemetry, |this| {
+                    .when(show_clients, |this| {
+                        let clients_color = if server_state.has_blocked_clients {
+                            cx.theme().yellow
+                        } else {
+                            status_text
+                        };
+                        let clients_tooltip = if server_state.has_blocked_clients {
+                            i18n_common(cx, "clients_connected_blocked")
+                        } else {
+                            i18n_status_bar(cx, "clients_connected")
+                        };
                         this.child(Self::metric_chip(
                             MetricChip {
                                 disabled_reason: chip_block(ServerView::Clients),
@@ -315,32 +330,43 @@ impl ZedisStatusBar {
                                 unit: unit("unit_clients"),
                                 icon: IconName::AudioWaveform,
                                 label: server_state.clients.clone(),
-                                label_color: status_text,
+                                label_color: clients_color,
                                 icon_color: status_text,
                                 tooltip: SharedString::from(format!(
                                     "{} · {}",
-                                    // The Metrics page's card says the same: one label.
-                                    info_reason
-                                        .clone()
-                                        .unwrap_or_else(|| i18n_common(cx, "clients_connected_blocked")),
+                                    info_reason.clone().unwrap_or(clients_tooltip),
                                     i18n_status_bar(cx, "toggle_clients_tooltip")
                                 )),
                                 view: ServerView::Clients,
                             },
                             ui_font.clone(),
                         ))
-                        .child(Self::metric_chip(
+                    })
+                    .when(show_slow, |this| {
+                        let slow_color = if server_state.has_new_slow_logs {
+                            cx.theme().yellow
+                        } else {
+                            status_text
+                        };
+                        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+                        let slow_detail = rust_i18n::t!(
+                            "status_bar.slowlog_stat_detail",
+                            new = group_thousands(server_state.slow_new_count as u64),
+                            total = group_thousands(server_state.slow_total_count as u64),
+                            locale = locale
+                        )
+                        .to_string();
+                        this.child(Self::metric_chip(
                             MetricChip {
                                 disabled_reason: chip_block(ServerView::Slowlog),
                                 id: "zedis-status-bar-server-slow-logs",
                                 unit: unit("unit_slow"),
                                 icon: IconName::Snail,
                                 label: server_state.slow_log_tips.clone(),
-                                label_color: status_text,
+                                label_color: slow_color,
                                 icon_color: status_text,
                                 tooltip: SharedString::from(format!(
-                                    "{} · {}",
-                                    i18n_status_bar(cx, "slowlog_stat_tooltip"),
+                                    "{slow_detail} · {}",
                                     i18n_status_bar(cx, "toggle_slowlog_tooltip")
                                 )),
                                 view: ServerView::Slowlog,

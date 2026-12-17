@@ -169,6 +169,31 @@ impl ZedisAppState {
         }
     }
 
+    pub fn slowlog_show_own_commands(&self) -> bool {
+        self.slowlog_show_own_commands.unwrap_or(false)
+    }
+
+    pub fn set_slowlog_show_own_commands(&mut self, enabled: bool) {
+        self.slowlog_show_own_commands = Some(enabled);
+    }
+
+    pub fn apply_slowlog_show_own_commands(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let changed = self.slowlog_show_own_commands() != enabled;
+        self.slowlog_show_own_commands = Some(enabled);
+        if changed {
+            cx.emit(GlobalEvent::SlowlogShowOwnChanged(enabled));
+            cx.notify();
+        }
+    }
+
+    pub fn clients_show_own(&self) -> bool {
+        self.clients_show_own.unwrap_or(false)
+    }
+
+    pub fn set_clients_show_own(&mut self, enabled: bool) {
+        self.clients_show_own = Some(enabled);
+    }
+
     /// Effective pinned sidebar shortcuts, falling back to the default 6 when unset or empty.
     pub fn sidebar_shortcuts(&self) -> Vec<SidebarShortcut> {
         match &self.sidebar_shortcuts {
@@ -393,5 +418,19 @@ mod tests {
         assert!(monitor.open_count >= 1);
         let editor = zedis_db::PanelUsageManager::get("editor").expect("editor recorded");
         assert!(editor.open_count >= 2);
+    }
+
+    #[test]
+    fn show_own_preferences_default_false_and_round_trip() {
+        let mut state: ZedisAppState = toml::from_str("").expect("empty config");
+        assert!(!state.slowlog_show_own_commands());
+        assert!(!state.clients_show_own());
+
+        state.set_slowlog_show_own_commands(true);
+        state.set_clients_show_own(true);
+        let written = toml::to_string(&state).expect("serialize");
+        let reparsed: ZedisAppState = toml::from_str(&written).expect("deserialize");
+        assert!(reparsed.slowlog_show_own_commands());
+        assert!(reparsed.clients_show_own());
     }
 }

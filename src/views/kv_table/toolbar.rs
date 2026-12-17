@@ -17,7 +17,7 @@
 //! actions, and pagination status.
 
 use super::*;
-use gpui::rems;
+use gpui::{Anchor, rems};
 use gpui_kit::TestSupportExt;
 
 /// Width of the keyword search input field in rems
@@ -43,6 +43,13 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
         let score_range = self.server_state.read(cx).zset_score_range();
         let can_add = self.mode.contains(KvTableMode::ADD);
         let can_filter = self.mode.contains(KvTableMode::FILTER);
+        let show_export = saves_files() && self.items_count > 0 && Capability::ExportCsv.allowed(self.readonly);
+        let has_key_ops = !key_ops.is_empty();
+        let more_menu_factory = self.more_menu_factory.clone();
+        let has_extra_more = more_menu_factory
+            .as_ref()
+            .is_some_and(|factory| !factory(window, cx).is_empty());
+        let has_more_menu = has_extra_more || has_key_ops || show_export;
 
         // Search button with loading state
         let search_btn = Button::new("kv-table-search-btn")
@@ -116,22 +123,6 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                     .when_some(self.action_button_factory.as_ref(), |this, factory| {
                         this.children(factory(window, cx))
                     })
-                    // Export loaded rows to CSV — one button on the
-                    // shared table covers every collection type.
-                    .when(
-                        saves_files() && self.items_count > 0 && Capability::ExportCsv.allowed(self.readonly),
-                        |this| {
-                            this.child(
-                                Button::new("kv-table-export-btn")
-                                    .ghost()
-                                    .icon(IconName::Download)
-                                    .tooltip(i18n_common(cx, "export_csv"))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.export_csv(cx);
-                                    })),
-                            )
-                        },
-                    )
                     // A sorted set's own query: members are ordered
                     // by score, so a score window is what the type is
                     // for — the keyword box can only match names.
@@ -142,6 +133,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                                 .outline()
                                 .selected(active)
                                 .icon(IconName::Equal)
+                                .label(i18n_zset_editor(cx, "score_filter_short"))
                                 .tooltip(i18n_zset_editor(cx, "score_filter"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     open_score_filter_dialog(this.server_state.clone(), window, cx);
@@ -171,35 +163,15 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                                 ),
                         )
                     })
-                    // Type-native operations (LTRIM / ZINCRBY / …)
-                    // behind one menu, so the footer keeps its shape
-                    // whether a type has three of them or none.
-                    .when(!key_ops.is_empty(), |this| {
-                        this.child(
-                            Button::new("kv-table-key-ops")
-                                .ghost()
-                                .icon(IconName::Zap)
-                                .tooltip(i18n_key_ops(cx, "menu_tooltip"))
-                                .dropdown_menu(move |menu, _window, _cx| {
-                                    let mut menu = menu;
-                                    for action in key_ops {
-                                        let label_key = key_op_title_key(*action);
-                                        menu = menu.menu_element(Box::new(*action), move |_, cx| {
-                                            Label::new(i18n_key_ops(cx, label_key))
-                                        });
-                                    }
-                                    menu
-                                }),
-                        )
-                    })
                     .when(self.can_batch_select(), |this| {
                         let active = self.multi_select_mode || selected_count > 0;
                         this.child(
                             Button::new("kv-table-multi-select-toggle")
-                                .ghost()
+                                .outline()
                                 .selected(active)
                                 .toggled(active)
                                 .icon(IconName::SquareCheck)
+                                .label(i18n_kv_table(cx, "select"))
                                 .tooltip(i18n_key_tree(cx, "toggle_multi_select_mode"))
                                 .on_click(cx.listener(|this, _, _window, cx| {
                                     this.multi_select_mode = !this.multi_select_mode;
@@ -210,6 +182,59 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                                     this.columns_dirty = true;
                                     cx.notify();
                                 })),
+                        )
+                    })
+                    .when(has_more_menu, |this| {
+                        let weak_table = cx.weak_entity();
+                        let more_menu_factory = more_menu_factory.clone();
+                        this.child(
+                            Button::new("kv-table-more-btn")
+                                .ghost()
+                                .icon(IconName::Ellipsis)
+                                .tooltip(i18n_common(cx, "more"))
+                                .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, window, cx| {
+                                    let mut has_prev = false;
+                                    if let Some(factory) = more_menu_factory.as_ref() {
+                                        let items = factory(window, cx);
+                                        if !items.is_empty() {
+                                            for item in items {
+                                                menu = menu.item(item);
+                                            }
+                                            has_prev = true;
+                                        }
+                                    }
+                                    if !key_ops.is_empty() {
+                                        if has_prev {
+                                            menu = menu.separator();
+                                        }
+                                        menu = menu.item(PopupMenuItem::label(i18n_key_ops(cx, "menu_tooltip")));
+                                        for action in key_ops {
+                                            let label_key = key_op_title_key(*action);
+                                            menu = menu.item(
+                                                PopupMenuItem::new(i18n_key_ops(cx, label_key))
+                                                    .icon(IconName::Zap)
+                                                    .action(Box::new(*action)),
+                                            );
+                                        }
+                                        has_prev = true;
+                                    }
+                                    if show_export {
+                                        if has_prev {
+                                            menu = menu.separator();
+                                        }
+                                        let export_table = weak_table.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(i18n_common(cx, "export_csv"))
+                                                .icon(IconName::Download)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = export_table.update(cx, |this, cx| {
+                                                        this.export_csv(cx);
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                    menu
+                                }),
                         )
                     })
                     // The selection chip only exists while something

@@ -351,6 +351,11 @@ impl ZedisTitleBar {
                 Icon::new(IconName::Info),
                 Box::new(MemuAction::About),
             )
+            .item(
+                PopupMenuItem::new("GitHub")
+                    .icon(IconName::Github)
+                    .on_click(|_, _, cx| cx.open_url("https://github.com/vicanso/zedis")),
+            )
             .separator()
     }
 
@@ -369,6 +374,11 @@ impl ZedisTitleBar {
             i18n_sidebar(cx, "proto_settings"),
             Icon::new(IconName::SwatchBook),
             Box::new(SettingsAction::Protos),
+        )
+        .item(
+            PopupMenuItem::new("GitHub")
+                .icon(IconName::Github)
+                .on_click(|_, _, cx| cx.open_url("https://github.com/vicanso/zedis")),
         )
         .separator()
     }
@@ -613,15 +623,6 @@ impl Render for ZedisTitleBar {
                     .ghost()
                     .dropdown_menu(Self::render_settings_menu)
                     .anchor(Anchor::TopRight),
-            )
-            .child(
-                Button::new("github")
-                    .accessibility_label(i18n_sidebar(cx, "github_tooltip"))
-                    .tooltip(i18n_sidebar(cx, "github_tooltip"))
-                    .icon(IconName::Github)
-                    .small()
-                    .ghost()
-                    .on_click(|_, _, cx| cx.open_url("https://github.com/vicanso/zedis")),
             );
 
         // The left placeholder balances the right actions so `center` stays
@@ -786,5 +787,38 @@ mod tests {
         .expect("the window is open");
 
         set_servers_cache(before);
+    }
+
+    #[gpui::test]
+    fn github_moved_from_title_bar_into_settings_menu(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let handle = cx.open_window(size(px(1100.), px(600.)), |window, cx| {
+            let view = cx.new(|cx| ZedisTitleBar::new(window, cx));
+            Root::new(view, window, cx)
+        });
+        let window_handle: gpui::AnyWindowHandle = handle.into();
+
+        cx.update_window(window_handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("github").is_none());
+            assert!(window.try_find("settings").is_some());
+            window.click("settings", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        cx.update_window(window_handle, |_, window, cx| {
+            window.render_frame(cx);
+            let menu_labels: Vec<String> = window
+                .within("popup-menu")
+                .find_all_by_role(Role::MenuItem)
+                .into_iter()
+                .filter_map(|node| node.label().map(str::to_string))
+                .collect();
+            assert!(
+                menu_labels.iter().any(|label| label == "GitHub"),
+                "expected GitHub item in settings menu, got {menu_labels:?}"
+            );
+        })
+        .expect("the window is open");
     }
 }

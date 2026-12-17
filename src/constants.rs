@@ -40,9 +40,15 @@ pub const SIDEBAR_WIDTH: Pixels = px(180.0);
 pub const SIDEBAR_MIN_WIDTH: Pixels = px(160.0);
 pub const SIDEBAR_MAX_WIDTH: Pixels = px(400.0);
 pub const SIDEBAR_COLLAPSED_WIDTH: Pixels = px(52.0);
+/// Window widths strictly below this auto-collapse the navigation sidebar
+/// into its icon rail unless the user explicitly pinned it expanded/collapsed.
+pub const SIDEBAR_AUTO_COLLAPSE_WIDTH: Pixels = px(1100.0);
 pub const CONTENT_MIN_WIDTH: Pixels = px(600.0);
-pub const KEY_TREE_MIN_WIDTH: Pixels = px(330.0);
+pub const KEY_TREE_MIN_WIDTH: Pixels = px(240.0);
+pub const KEY_TREE_DEFAULT_WIDTH: Pixels = px(330.0);
 pub const KEY_TREE_MAX_WIDTH: Pixels = px(800.0);
+/// Cap on the default (unresized) key-tree width relative to `content_width`.
+pub const KEY_TREE_DEFAULT_MAX_RATIO: f32 = 0.30;
 pub const EDITOR_MIN_WIDTH: Pixels = px(270.0);
 pub const STATUS_BAR_HEIGHT: Pixels = px(35.0);
 pub const EDITOR_KEY_BAR_HEIGHT: Pixels = px(40.0);
@@ -50,9 +56,16 @@ pub const EDITOR_KEY_BAR_HEIGHT: Pixels = px(40.0);
 const BASE_REM_PX: f32 = 14.0;
 
 /// Scales [`KEY_TREE_MIN_WIDTH`] proportionally when UI font size grows beyond 14 px.
-pub fn key_tree_default_width(rem_size: Pixels) -> Pixels {
-    (rem_size * (330.0 / BASE_REM_PX))
+pub fn key_tree_min_width(rem_size: Pixels) -> Pixels {
+    (rem_size * (KEY_TREE_MIN_WIDTH.as_f32() / BASE_REM_PX))
         .clamp(KEY_TREE_MIN_WIDTH, KEY_TREE_MAX_WIDTH)
+        .round()
+}
+
+/// Scales [`KEY_TREE_DEFAULT_WIDTH`] proportionally when UI font size grows beyond 14 px.
+pub fn key_tree_default_width(rem_size: Pixels) -> Pixels {
+    (rem_size * (KEY_TREE_DEFAULT_WIDTH.as_f32() / BASE_REM_PX))
+        .clamp(KEY_TREE_DEFAULT_WIDTH, KEY_TREE_MAX_WIDTH)
         .round()
 }
 

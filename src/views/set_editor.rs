@@ -20,7 +20,8 @@ use crate::{
 };
 use gpui::{App, Entity, SharedString, Window, prelude::*};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::menu::PopupMenuItem;
+use std::rc::Rc;
 use tracing::info;
 use zedis_ui::ZedisFormFieldType;
 
@@ -199,13 +200,11 @@ impl ZedisSetEditor {
                 window,
                 cx,
             );
-            table.set_action_button_factory(Box::new(move |_window, cx| {
+            table.set_more_menu_factory(Rc::new(move |_window, cx| {
                 let state_for_click = action_server_state.clone();
                 vec![
-                    Button::new("set-ismember-btn")
-                        .ghost()
+                    PopupMenuItem::new(i18n_set_editor(cx, "check_members_tooltip"))
                         .icon(IconName::ListCheck)
-                        .tooltip(i18n_set_editor(cx, "check_members_tooltip"))
                         .on_click(move |_, window, cx| {
                             open_set_ismember_dialog(state_for_click.clone(), window, cx);
                         }),

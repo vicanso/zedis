@@ -49,18 +49,6 @@ impl ZedisSearchManager {
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                Button::new("search-back")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::ArrowLeft)
-                                    .tooltip(back_to_editor_tooltip(cx))
-                                    .on_click(|_, _w, cx| {
-                                        cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                                            store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-                                        });
-                                    }),
-                            )
                             .child(Icon::new(IconName::Search))
                             .child(Label::new(title).font_semibold().text_color(cx.theme().foreground))
                             .child(Label::new(index_count_label).text_color(muted).text_sm()),

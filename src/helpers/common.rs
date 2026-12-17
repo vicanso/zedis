@@ -12,21 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::constants::{EDITOR_MIN_WIDTH, KEY_TREE_MAX_WIDTH, KEY_TREE_MIN_WIDTH, key_tree_default_width};
+use crate::constants::{
+    EDITOR_MIN_WIDTH, KEY_TREE_DEFAULT_MAX_RATIO, KEY_TREE_MAX_WIDTH, key_tree_default_width, key_tree_min_width,
+};
 use gpui::Pixels;
 
 /// Effective width, minimum width, and maximum width for the key-tree pane.
 ///
 /// When the user has not dragged the split (`saved_width <= 0`), the default
-/// scales proportionally with `rem_size` so enlarged UI fonts keep readable
-/// labels and top-bar inputs. When `content_width > 0`, the maximum leaves at
-/// least [`EDITOR_MIN_WIDTH`] for the editor pane.
+/// scales with `rem_size` and stays capped at [`KEY_TREE_DEFAULT_MAX_RATIO`]
+/// of `content_width` (floored at `key_tree_min_width(rem_size)`) so narrow
+/// windows leave adequate space for the value editor. When `content_width > 0`,
+/// the maximum leaves at least [`EDITOR_MIN_WIDTH`] for the editor pane.
 pub fn effective_key_tree_width(
     saved_width: Pixels,
     rem_size: Pixels,
     content_width: Pixels,
 ) -> (Pixels, Pixels, Pixels) {
-    let min_width = KEY_TREE_MIN_WIDTH;
+    let min_width = key_tree_min_width(rem_size);
     let max_width = if content_width > Pixels::ZERO {
         KEY_TREE_MAX_WIDTH.min((content_width - EDITOR_MIN_WIDTH).max(min_width))
     } else {
@@ -35,7 +38,13 @@ pub fn effective_key_tree_width(
     let preferred = if saved_width > Pixels::ZERO {
         saved_width.max(min_width)
     } else {
-        key_tree_default_width(rem_size)
+        let rem_default = key_tree_default_width(rem_size);
+        if content_width > Pixels::ZERO {
+            let proportional = (content_width * KEY_TREE_DEFAULT_MAX_RATIO).round().max(min_width);
+            rem_default.min(proportional)
+        } else {
+            rem_default
+        }
     };
     (preferred.min(max_width), min_width, max_width)
 }
@@ -103,5 +112,34 @@ mod tests {
         assert_eq!(djb2_hash(""), 5381);
         assert_eq!(djb2_hash("a"), 5381u32.wrapping_mul(33).wrapping_add(97));
         assert_ne!(djb2_hash("lib-a"), djb2_hash("lib-b"));
+    }
+
+    #[test]
+    fn effective_key_tree_width_scales_proportionally_on_narrow_windows() {
+        use gpui::px;
+
+        let base = px(14.0);
+        // 960px window with collapsed sidebar (52px) -> content_width = 908 -> 30% = 272px.
+        let (w960, min960, _) = effective_key_tree_width(Pixels::ZERO, base, px(908.0));
+        assert_eq!(min960, px(240.0));
+        assert_eq!(w960, px(272.0));
+
+        // 1200px window with expanded sidebar (180px) -> content_width = 1020 -> 30% = 306px.
+        let (w1200, _, _) = effective_key_tree_width(Pixels::ZERO, base, px(1020.0));
+        assert_eq!(w1200, px(306.0));
+
+        // 1440px window -> content_width = 1260 -> capped at 330px default.
+        let (w1440, _, _) = effective_key_tree_width(Pixels::ZERO, base, px(1260.0));
+        assert_eq!(w1440, px(330.0));
+
+        // 20px enlarged UI font -> content_width = 943 -> floored at key_tree_min_width(20) = 343px.
+        let (w20, min20, _) = effective_key_tree_width(Pixels::ZERO, px(20.0), px(943.0));
+        assert_eq!(min20, px(343.0));
+        assert_eq!(w20, px(343.0));
+
+        // Saved explicit user width is respected up to max_width (leaving EDITOR_MIN_WIDTH).
+        let (saved, _, max_saved) = effective_key_tree_width(px(450.0), base, px(908.0));
+        assert_eq!(saved, px(450.0));
+        assert_eq!(max_saved, px(638.0));
     }
 }

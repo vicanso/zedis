@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::{KvTableColumn, KvTableColumnType, select_offset};
+use crate::helpers::get_mono_font_family;
 use crate::states::{
     DataFormat, KeyType, KvElement, RedisValue, RowDensity, ZedisGlobalStore, ZedisServerState, i18n_common,
     i18n_kv_table,
@@ -731,7 +732,13 @@ impl<T: ZedisKvFetcher + 'static> TableDelegate for ZedisKvDelegate<T> {
         if column_type == Some(KvTableColumnType::Index) {
             // Index column: Display row number (1-based)
             return base
-                .child(Label::new((row_ix + 1).to_string()).text_align(column.align).w_full())
+                .child(
+                    Label::new((row_ix + 1).to_string())
+                        .font_family(get_mono_font_family())
+                        .when_else(compact, |this| this.text_xs(), |this| this.text_sm())
+                        .text_align(column.align)
+                        .w_full(),
+                )
                 .into_any_element();
         }
 
@@ -779,6 +786,8 @@ impl<T: ZedisKvFetcher + 'static> TableDelegate for ZedisKvDelegate<T> {
             })
             .child(
                 Label::new(value.clone())
+                    .font_family(get_mono_font_family())
+                    .when_else(compact, |this| this.text_xs(), |this| this.text_sm())
                     .text_align(column.align)
                     .text_ellipsis()
                     .flex_1()

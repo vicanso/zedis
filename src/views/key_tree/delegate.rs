@@ -302,7 +302,7 @@ impl ListDelegate for KeyTreeDelegate {
                 // own padding here.
                 .py_0()
                 .px_0()
-                .when_else(compact, |this| this.mb_0().text_xs(), |this| this.mb_1())
+                .when_else(compact, |this| this.mb_0().text_xs(), |this| this.mb_1().text_sm())
                 .child(
                     div()
                         // Hover group so the inline delete button (below)
@@ -395,7 +395,7 @@ impl ListDelegate for KeyTreeDelegate {
                                     this.child(KeyTypeBadge::new(uniform_type).plain(true))
                                 })
                                 .when(entry.is_folder, |this| {
-                                    this.child(folder_count(ix, entry, menu_open_here, compact, cx))
+                                    this.child(folder_count(ix, entry, menu_open_here, cx))
                                 })
                                 .when(show_inline_delete && !has_ttl_chip, |this| {
                                     this.child(row_hover_delete(
@@ -466,7 +466,11 @@ fn load_more_row(ix: IndexPath, entry: &KeyTreeItem, compact: bool, cx: &App) ->
     let label = entry.label.clone();
     ListItem::new(ix)
         .w_full()
-        .when_else(compact, |this| this.py_0p5().mb_0().text_xs(), |this| this.py_1p5())
+        .when_else(
+            compact,
+            |this| this.py_0p5().mb_0().text_xs(),
+            |this| this.py_1p5().text_sm(),
+        )
         .pl_2()
         .pr(px(ROW_RIGHT_PADDING_PX))
         .child(
@@ -639,7 +643,7 @@ fn leaf_label_col_budget(layout: LeafLabelLayout) -> usize {
     };
     let trailing = if layout.has_checkbox { 1.5 * rem } else { 0.0 } + if layout.has_ttl { 3.2 * rem } else { 0.0 };
     let avail = (layout.pane_width_px - indent_px - outer_and_pad - icon_and_gap - trailing).max(0.0);
-    let char_px = if layout.compact { 0.45 * rem } else { 0.60 * rem };
+    let char_px = if layout.compact { 0.45 * rem } else { 0.53 * rem };
     let cols = (avail / char_px).floor() as usize;
     cols.clamp(MIDDLE_TRUNCATE_MIN_COLS, MIDDLE_TRUNCATE_MAX_COLS)
 }
@@ -711,7 +715,7 @@ fn row_name(
     // without it a long folder name wraps to a second line instead
     // (same pairing as the editor-header key name).
     let row_label = Label::new(display_label)
-        .when(compact, |this| this.text_xs())
+        .when_else(compact, |this| this.text_xs(), |this| this.text_sm())
         .text_color(label_color)
         .text_ellipsis()
         .whitespace_nowrap();
@@ -778,16 +782,13 @@ fn incomplete_folder_count_tooltip(
     })
 }
 
-/// A folder's child count at the row's trailing edge, showing `"{count}+"`
-/// with a hover explanation when `is_incomplete_folder` is true.
-fn folder_count(ix: IndexPath, entry: &KeyTreeItem, menu_open_here: bool, compact: bool, cx: &App) -> impl IntoElement {
+/// A folder's child count at the row's trailing edge, kept visually quiet
+/// (small mono tabular text, softer alpha when partial) without trailing `+`
+/// clutter while keeping the incomplete-scan hover explanation.
+fn folder_count(ix: IndexPath, entry: &KeyTreeItem, menu_open_here: bool, cx: &App) -> impl IntoElement {
     let grouped_count = group_thousands(entry.children_count as u64);
-    let count_text = if entry.is_incomplete_folder {
-        format!("{grouped_count}+")
-    } else {
-        grouped_count.clone()
-    };
     let tooltip_text = incomplete_folder_count_tooltip(entry, &grouped_count, menu_open_here, cx);
+    let alpha = if entry.is_incomplete_folder { 0.55 } else { 0.75 };
     div()
         .id((FOLDER_COUNT_ID, ix.row))
         .test_support()
@@ -796,9 +797,10 @@ fn folder_count(ix: IndexPath, entry: &KeyTreeItem, menu_open_here: bool, compac
             this.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
         })
         .child(
-            Label::new(count_text)
-                .when_else(compact, |this| this.text_xs(), |this| this.text_sm())
-                .text_color(cx.theme().muted_foreground),
+            Label::new(grouped_count)
+                .text_xs()
+                .font_family(get_mono_font_family())
+                .text_color(cx.theme().muted_foreground.opacity(alpha)),
         )
 }
 
@@ -1467,8 +1469,9 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             let visible_texts: Vec<String> = texts(window).into_iter().map(|t| t.text().to_string()).collect();
-            assert!(visible_texts.iter().any(|t| t == "40+"), "{visible_texts:?}");
+            assert!(visible_texts.iter().any(|t| t == "40"), "{visible_texts:?}");
             assert!(visible_texts.iter().any(|t| t == "12"), "{visible_texts:?}");
+            assert!(!visible_texts.iter().any(|t| t == "40+"), "{visible_texts:?}");
             assert!(!visible_texts.iter().any(|t| t == "12+"), "{visible_texts:?}");
             assert_eq!(tooltip_quads(window, cx), 0);
 

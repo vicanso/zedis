@@ -23,13 +23,13 @@ mod table;
 
 use crate::connection::{
     Capability, PauseMode, RedisServer, ServerDb, client_kill_by, client_kill_id, client_list, client_pause,
-    client_unpause, floors,
+    client_unpause, floors, is_zedis_client_name,
 };
 use crate::error::Error;
 use crate::helpers::{channel, format_duration_units, humanize_keystroke};
 use crate::states::{
-    ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, back_to_editor_tooltip, content_area_width,
-    dialog_button_props, escalate_dangerous_body, i18n_clients_manager, i18n_common,
+    ServerEvent, ZedisGlobalStore, ZedisServerState, content_area_width, dialog_button_props, escalate_dangerous_body,
+    i18n_clients_manager, i18n_common, update_app_state_and_save,
 };
 use crate::views::{KillFilterSupport, ZedisClientKillFilterDialog, ZedisClientPauseDialog, unavailable_chip};
 use aggregate::build_agg_table;
@@ -39,7 +39,8 @@ use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IndexPath, Selectable, Sizable, StyledExt, WindowExt,
     alert::Alert,
     button::{Button, ButtonGroup, ButtonVariants},
-    empty::{Empty, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
+    checkbox::Checkbox,
+    empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
@@ -78,6 +79,9 @@ pub struct ZedisClientsManager {
     age_state: Entity<InputState>,
     /// Client-type filter (`CLIENT LIST` flag letter) — see [`FLAG_FILTERS`].
     flag_state: Entity<SelectState<Vec<FlagOption>>>,
+    /// Show Zedis's own pooled connections (`zedis:v…`). Off by default so the
+    /// client list surfaces external callers first.
+    show_own: bool,
     row_count: usize,
     /// How many of the visible rows the batch kill would reach.
     killable_count: usize,
@@ -138,16 +142,8 @@ impl ZedisClientsManager {
                 .clean_on_escape()
                 .placeholder(i18n_common(cx, "keyword_placeholder"))
         });
-        let idle_state = cx.new(|cx| {
-            InputState::new(window, cx)
-                .clean_on_escape()
-                .placeholder(i18n_clients_manager(cx, "idle_placeholder"))
-        });
-        let age_state = cx.new(|cx| {
-            InputState::new(window, cx)
-                .clean_on_escape()
-                .placeholder(i18n_clients_manager(cx, "age_placeholder"))
-        });
+        let idle_state = cx.new(|cx| InputState::new(window, cx).clean_on_escape().placeholder("0"));
+        let age_state = cx.new(|cx| InputState::new(window, cx).clean_on_escape().placeholder("0"));
 
         for state in [&keyword_state, &idle_state, &age_state] {
             subscriptions.push(cx.subscribe(state, |this, input, event, cx| match event {
@@ -173,6 +169,7 @@ impl ZedisClientsManager {
             },
         ));
 
+        let show_own = cx.global::<ZedisGlobalStore>().read(cx).clients_show_own();
         let mut this = Self {
             server_state,
             table_state,
@@ -183,6 +180,7 @@ impl ZedisClientsManager {
             idle_state,
             age_state,
             flag_state,
+            show_own,
             row_count: 0,
             killable_count: 0,
             error: None,
@@ -233,13 +231,30 @@ impl ZedisClientsManager {
     }
 
     fn refresh_agg_table(&mut self, cx: &mut gpui::Context<Self>) {
-        let grouped = aggregate_clients(&self.raw_rows, self.view_mode);
+        let visible_raw: Vec<ClientRow> = self
+            .raw_rows
+            .iter()
+            .filter(|r| self.show_own || !r.is_own)
+            .cloned()
+            .collect();
+        let grouped = aggregate_clients(&visible_raw, self.view_mode);
         let keyword = self.keyword_state.read(cx).value().to_string();
         self.agg_table_state.update(cx, |state, _| {
             let delegate = state.delegate_mut();
             delegate.set_rows(grouped.iter().map(ClientGroupRow::cells).collect());
             delegate.set_filter(&keyword);
         });
+    }
+
+    fn set_show_own(&mut self, show: bool, cx: &mut gpui::Context<Self>) {
+        self.show_own = show;
+        update_app_state_and_save(cx, "clients_show_own", move |state, _| {
+            state.set_clients_show_own(show);
+        });
+        if self.view_mode != ClientViewMode::All {
+            self.refresh_agg_table(cx);
+        }
+        self.handle_filter(cx);
     }
 
     fn sync_counts(&mut self, cx: &App) {
@@ -270,10 +285,11 @@ impl ZedisClientsManager {
 
     fn handle_filter(&mut self, cx: &mut gpui::Context<Self>) {
         let (keyword, min_idle, min_age, flag) = self.filter_params(cx);
+        let show_own = self.show_own;
         self.table_state.update(cx, |state, _| {
             let delegate = state.delegate_mut();
             delegate.set_filter(&keyword);
-            delegate.set_row_filter(row_predicate(min_idle, min_age, flag));
+            delegate.set_row_filter(row_predicate(min_idle, min_age, flag, show_own));
         });
         if self.view_mode != ClientViewMode::All {
             self.agg_table_state.update(cx, |state, _| {
@@ -288,6 +304,7 @@ impl ZedisClientsManager {
         let server_id_for_delegate = self.server_state.read(cx).server_id().to_string();
         let readonly = !self.server_state.read(cx).can(Capability::KillClient);
         let (keyword, min_idle, min_age, flag) = self.filter_params(cx);
+        let show_own = self.show_own;
         {
             let mut kill = self.kill.borrow_mut();
             kill.readonly = readonly;
@@ -298,7 +315,7 @@ impl ZedisClientsManager {
             let delegate = state.delegate_mut();
             delegate.set_rows(rows.iter().map(ClientRow::cells).collect());
             delegate.set_filter(&keyword);
-            delegate.set_row_filter(row_predicate(min_idle, min_age, flag));
+            delegate.set_row_filter(row_predicate(min_idle, min_age, flag, show_own));
         });
         self.raw_rows = rows;
         if self.view_mode != ClientViewMode::All {
@@ -733,18 +750,6 @@ impl gpui::Render for ZedisClientsManager {
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(
-                                Button::new("clients-back")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::ArrowLeft)
-                                    .tooltip(back_to_editor_tooltip(cx))
-                                    .on_click(|_, _w, cx| {
-                                        cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                                            store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-                                        });
-                                    }),
-                            )
                             .child(Icon::new(IconName::AudioWaveform))
                             .child(
                                 Label::new(i18n_clients_manager(cx, "title"))
@@ -847,14 +852,36 @@ impl gpui::Render for ZedisClientsManager {
                             .cleanable(true),
                     )
                     .when(is_all_mode, |this| {
+                        let muted = cx.theme().muted_foreground;
+                        let unit = i18n_clients_manager(cx, "unit_seconds");
                         this.child(
                             div()
                                 .w(rems(FLAG_SELECT_WIDTH_REMS))
                                 .flex_none()
                                 .child(Select::new(&self.flag_state)),
                         )
-                        .child(Input::new(&self.idle_state).w(rems(5.5)).cleanable(true))
-                        .child(Input::new(&self.age_state).w(rems(5.5)).cleanable(true))
+                        .child(
+                            Input::new(&self.idle_state)
+                                .prefix(
+                                    Label::new(i18n_clients_manager(cx, "idle_prefix"))
+                                        .text_xs()
+                                        .text_color(muted),
+                                )
+                                .suffix(Label::new(unit.clone()).text_xs().text_color(muted))
+                                .w(rems(8.5))
+                                .cleanable(true),
+                        )
+                        .child(
+                            Input::new(&self.age_state)
+                                .prefix(
+                                    Label::new(i18n_clients_manager(cx, "age_prefix"))
+                                        .text_xs()
+                                        .text_color(muted),
+                                )
+                                .suffix(Label::new(unit).text_xs().text_color(muted))
+                                .w(rems(8.5))
+                                .cleanable(true),
+                        )
                     })
                     .child(
                         Button::new("filter-clients")
@@ -863,6 +890,15 @@ impl gpui::Render for ZedisClientsManager {
                             .tooltip(i18n_common(cx, "search"))
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.handle_filter(cx);
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("clients-show-own")
+                            .label(i18n_clients_manager(cx, "show_own"))
+                            .tooltip(i18n_clients_manager(cx, "show_own_tooltip"))
+                            .checked(self.show_own)
+                            .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                                this.set_show_own(*checked, cx);
                             })),
                     ),
             )
@@ -875,25 +911,57 @@ impl gpui::Render for ZedisClientsManager {
                         this.child(div().p_4().child(Alert::error("clients-fetch-error", err)))
                     })
                     .when(self.error.is_none() && is_empty, |this| {
-                        this.child(
-                            div().size_full().flex().items_center().justify_center().child(
-                                Empty::new().header(
-                                    EmptyHeader::new()
-                                        .media(
-                                            EmptyMedia::new()
-                                                .with_variant(EmptyMediaVariant::Icon)
-                                                .child(Icon::new(IconName::AudioWaveform)),
-                                        )
-                                        .title(EmptyTitle::new().child(i18n_clients_manager(cx, "no_clients"))),
+                        let own_hidden_count = if self.show_own {
+                            0
+                        } else {
+                            self.raw_rows.iter().filter(|r| r.is_own).count()
+                        };
+                        let (kw, min_idle, min_age, flag) = self.filter_params(cx);
+                        let other_filters_active =
+                            !kw.trim().is_empty() || min_idle.is_some() || min_age.is_some() || flag.is_some();
+                        let only_own_hidden = !self.raw_rows.is_empty()
+                            && !other_filters_active
+                            && own_hidden_count == self.raw_rows.len();
+                        let mut header = EmptyHeader::new()
+                            .media(
+                                EmptyMedia::new()
+                                    .with_variant(EmptyMediaVariant::Icon)
+                                    .child(Icon::new(IconName::AudioWaveform)),
+                            )
+                            .title(EmptyTitle::new().child(i18n_clients_manager(cx, "no_clients")));
+                        let mut empty = Empty::new();
+                        if only_own_hidden {
+                            let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+                            let desc = t!(
+                                "clients_manager.only_own_hidden",
+                                count = own_hidden_count,
+                                locale = locale
+                            )
+                            .to_string();
+                            header = header.description(
+                                EmptyDescription::new()
+                                    .child(Label::new(desc).text_sm().text_color(cx.theme().muted_foreground)),
+                            );
+                            empty = empty.header(header).content(
+                                EmptyContent::new().child(
+                                    Button::new("clients-empty-show-own")
+                                        .outline()
+                                        .small()
+                                        .label(i18n_clients_manager(cx, "show_own"))
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.set_show_own(true, cx);
+                                        })),
                                 ),
-                            ),
-                        )
+                            );
+                        } else {
+                            empty = empty.header(header);
+                        }
+                        this.child(div().size_full().flex().items_center().justify_center().child(empty))
                     })
                     .when(self.error.is_none() && !is_empty, |this| {
                         this.child(fitted_table(
                             active_table,
                             DataTable::new(active_table)
-                                .stripe(true)
                                 .bordered(false)
                                 .scrollbar_visible(true, true),
                         ))
@@ -1005,7 +1073,8 @@ mod tests {
         assert_eq!(cells[CELL_QBUF].as_ref(), "26");
         assert_eq!(cells[CELL_OMEM].as_ref(), "2048000");
         assert_eq!(cells[CELL_TOT_MEM].as_ref(), "2240000");
-        assert_eq!(cells.len(), CELL_NODE + 1);
+        assert_eq!(cells[CELL_IS_OWN].as_ref(), "1");
+        assert_eq!(cells.len(), CELL_IS_OWN + 1);
         let second = &rows[1];
         assert_eq!(
             (second.user.as_ref(), second.lib.as_ref(), second.omem_display.as_ref()),
@@ -1091,7 +1160,8 @@ mod tests {
                 assert_eq!(b.size.height, px(28.));
                 assert!((b.center().y - filter_btn.center().y).abs() < px(1.0));
             }
-            assert_eq!(window.find("clients-back").bounds().size.height, px(21.));
+            assert!(window.try_find("clients-back").is_none());
+            assert_eq!(window.find("refresh-clients").bounds().size.height, px(21.));
             window.click("clients-view-by-ip", cx);
         })
         .expect("window open");
@@ -1125,5 +1195,69 @@ mod tests {
             assert_eq!(view.read(cx).keyword_state.read(cx).value().as_ref(), "10.0.0.9");
         })
         .expect("window open");
+    }
+
+    #[gpui::test]
+    fn show_own_defaults_hidden_with_empty_cta_and_badge(cx: &mut TestAppContext) {
+        use gpui::Role;
+        use gpui_kit::test::TestQueryExt;
+
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let handle = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| ZedisClientsManager::new(server_state.clone(), window, cx));
+            view.update(cx, |this, cx| {
+                let rows = parse_client_list(
+                    "id=1 addr=10.0.0.9:50001 age=10 idle=0 flags=N db=0 name=zedis:v0.25.0 cmd=scan\n",
+                    &RedisServer::default(),
+                );
+                this.apply_fetched_rows(rows, cx);
+            });
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |root, window, cx| {
+            window.render_frame(cx);
+            let view = root
+                .downcast::<Root>()
+                .expect("root")
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<ZedisClientsManager>()
+                .expect("clients manager");
+            assert!(!view.read(cx).show_own);
+            assert_eq!(view.read(cx).row_count, 0);
+            assert!(window.find("clients-empty-show-own").visible());
+            window.click("clients-empty-show-own", cx);
+        })
+        .expect("clients empty cta");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |root, window, cx| {
+            window.render_frame(cx);
+            let view = root
+                .downcast::<Root>()
+                .expect("root")
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<ZedisClientsManager>()
+                .expect("clients manager");
+            assert!(view.read(cx).show_own);
+            assert_eq!(view.read(cx).row_count, 1);
+            let labels: Vec<String> = window
+                .find_all_by_role(Role::Label)
+                .into_iter()
+                .filter_map(|l| l.value().map(str::to_string))
+                .collect();
+            assert!(
+                labels.iter().any(|l| l == "This app"),
+                "expected 'This app' badge label in {labels:?}"
+            );
+        })
+        .expect("clients row and badge visible");
     }
 }

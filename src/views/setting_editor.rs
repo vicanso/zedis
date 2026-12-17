@@ -66,7 +66,7 @@ mod fields;
 
 #[cfg(not(target_family = "wasm"))]
 use fields::{AiFields, RedisFields, SystemFields};
-use fields::{AppearanceFields, DateTimeFields, KeyBehaviorFields};
+use fields::{AppearanceFields, DateTimeFields, KeyBehaviorFields, ThemeChoice};
 
 /// The Settings dialog of the browser build: as wide as the desktop's
 /// window plus the dialog's own padding, as tall as that window when the
@@ -304,6 +304,8 @@ pub struct ZedisSettingEditor {
     /// lists' "default" entry, the time zones' names — so a language
     /// change, made in this very view, builds them again (see `render`).
     built_in: String,
+    theme_select: Entity<ZedisSelect>,
+    theme_choices: Vec<ThemeChoice>,
     ui_font_select: Entity<ZedisSelect>,
     mono_font_select: Entity<ZedisSelect>,
     /// Index → value for each dropdown (index 0 = the "default" entry = `None`).
@@ -402,6 +404,8 @@ impl ZedisSettingEditor {
         let update_prerelease = store.update_prerelease();
         let mut subscriptions = Vec::new();
         let AppearanceFields {
+            theme_select,
+            theme_choices,
             font_size_state,
             editor_font_size_state,
             row_density_select,
@@ -449,6 +453,8 @@ impl ZedisSettingEditor {
             focus_handle: cx.focus_handle(),
             built_in: cx.global::<ZedisGlobalStore>().read(cx).locale().to_string(),
             _subscriptions: subscriptions,
+            theme_select,
+            theme_choices,
             ui_font_select,
             mono_font_select,
             ui_font_values,
@@ -625,6 +631,7 @@ impl Render for ZedisSettingEditor {
         let page = SectionRows::new(self.section)
             // — Appearance —
             .section(cx, SettingsSection::Appearance)
+            .child(Self::render_setting_row(cx, "theme", self.theme_select.clone()))
             .child(Self::render_setting_row(
                 cx,
                 "font_size",
@@ -1471,6 +1478,90 @@ mod tests {
                     assert!(part.bounds().right() <= px(700.));
                 }
                 window.set_rem_size(px(14.));
+            })
+            .expect("settings window open");
+        }
+    }
+
+    #[gpui::test]
+    fn theme_selector_applies_mode_and_persists_selection(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, view) = open_settings(cx);
+        let pick = |cx: &mut TestAppContext, index: usize| {
+            cx.update(|cx| {
+                view.read(cx)
+                    .theme_select
+                    .clone()
+                    .update(cx, |_, cx| cx.emit(ZedisSelectEvent::Change(index)));
+            });
+            cx.run_until_parked();
+        };
+
+        let light_ix = cx
+            .read(|cx| {
+                view.read(cx)
+                    .theme_choices
+                    .iter()
+                    .position(|c| matches!(c, ThemeChoice::Light))
+            })
+            .expect("Light option");
+        let dark_ix = cx
+            .read(|cx| {
+                view.read(cx)
+                    .theme_choices
+                    .iter()
+                    .position(|c| matches!(c, ThemeChoice::Dark))
+            })
+            .expect("Dark option");
+        let system_ix = cx
+            .read(|cx| {
+                view.read(cx)
+                    .theme_choices
+                    .iter()
+                    .position(|c| matches!(c, ThemeChoice::System))
+            })
+            .expect("System option");
+
+        pick(cx, light_ix);
+        assert_eq!(stored(cx, |s| s.theme()), Some(ThemeMode::Light));
+        assert_eq!(stored(cx, |s| s.theme_name()), None);
+        assert!(!cx.read(|cx| Theme::global(cx).mode.is_dark()));
+
+        pick(cx, dark_ix);
+        assert_eq!(stored(cx, |s| s.theme()), Some(ThemeMode::Dark));
+        assert_eq!(stored(cx, |s| s.theme_name()), None);
+        assert!(cx.read(|cx| Theme::global(cx).mode.is_dark()));
+
+        if let Some(named_ix) = cx.read(|cx| {
+            view.read(cx)
+                .theme_choices
+                .iter()
+                .position(|c| matches!(c, ThemeChoice::Named(_)))
+        }) {
+            let expected_name = cx.read(|cx| match &view.read(cx).theme_choices[named_ix] {
+                ThemeChoice::Named(name) => name.clone(),
+                _ => String::new(),
+            });
+            pick(cx, named_ix);
+            assert_eq!(stored(cx, |s| s.theme_name()), Some(expected_name));
+        }
+
+        pick(cx, system_ix);
+        assert_eq!(stored(cx, |s| s.theme()), None);
+        assert_eq!(stored(cx, |s| s.theme_name()), None);
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            cx.update(|cx| Theme::change(mode, None, cx));
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let target_id = ElementId::from("setting-row-theme");
+                let row_parts: Vec<_> = window
+                    .elements()
+                    .into_iter()
+                    .filter(|element| element.path().contains(&target_id))
+                    .collect();
+                assert!(!row_parts.is_empty());
+                assert!(row_parts.iter().all(|part| part.visible()));
             })
             .expect("settings window open");
         }

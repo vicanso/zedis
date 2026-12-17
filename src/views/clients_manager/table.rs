@@ -169,7 +169,14 @@ pub(super) fn build_table(
         columns.push(TextColumn::new(COLUMN_ACTION, i18n_clients_manager(cx, COLUMN_ACTION), action_width).unpadded());
     }
 
-    let style: CellStyleProvider = Rc::new(|col_ix, cells, _cx| {
+    let this_app_label = i18n_common(cx, "this_app");
+    let style: CellStyleProvider = Rc::new(move |col_ix, cells, _cx| {
+        if col_ix == NAME_COLUMN && cells.get(CELL_IS_OWN).is_some_and(|flag| flag.as_ref() == "1") {
+            return CellStyle {
+                badge: Some(this_app_label.clone()),
+                ..Default::default()
+            };
+        }
         if col_ix != FLAGS_COLUMN {
             return CellStyle::default();
         }
@@ -184,7 +191,7 @@ pub(super) fn build_table(
         CellStyle {
             icon_only: icon.is_some(),
             icon,
-            color: None,
+            ..Default::default()
         }
     });
 
@@ -330,14 +337,22 @@ pub(super) fn build_table(
         .fitted_to(content_width)
 }
 
-/// The structured part of the filter — `min_idle` / `min_age` in seconds
-/// and the client-type flag letter (see [`FLAG_FILTERS`]) — as a row
-/// predicate; `None` when none of them is set.
-pub(super) fn row_predicate(min_idle: Option<u64>, min_age: Option<u64>, flag: Option<char>) -> Option<RowPredicate> {
-    if min_idle.is_none() && min_age.is_none() && flag.is_none() {
+/// The structured part of the filter — `min_idle` / `min_age` in seconds,
+/// the client-type flag letter (see [`FLAG_FILTERS`]), and whether Zedis's own
+/// connections are included; `None` when unfiltered.
+pub(super) fn row_predicate(
+    min_idle: Option<u64>,
+    min_age: Option<u64>,
+    flag: Option<char>,
+    show_own: bool,
+) -> Option<RowPredicate> {
+    if min_idle.is_none() && min_age.is_none() && flag.is_none() && show_own {
         return None;
     }
     Some(Rc::new(move |cells: &[SharedString]| {
+        if !show_own && cells.get(CELL_IS_OWN).is_some_and(|v| v.as_ref() == "1") {
+            return false;
+        }
         let secs = |ix: usize| cells.get(ix).and_then(|c| c.parse::<u64>().ok()).unwrap_or(0);
         if let Some(n) = min_idle
             && secs(CELL_IDLE) < n

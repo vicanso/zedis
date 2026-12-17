@@ -29,7 +29,10 @@ use crate::{
     components::KvTableColumn,
     components::ZedisKvFetcher,
     states::{KeyType, KvElement, RedisValue, ZedisServerState, i18n_kv_table},
-    views::{ZedisKvTable, kv_table::define_kv_editor},
+    views::{
+        ZedisKvTable,
+        kv_table::{ZedisKvTableMoreMenuFactory, define_kv_editor},
+    },
 };
 use gpui::{App, Entity, SharedString, Window, prelude::*};
 use gpui_kit::component::button::Button;
@@ -292,6 +295,12 @@ impl ZedisZsetEditor {
     pub fn set_action_button_factory(&self, factory: ActionButtonFactory, cx: &mut Context<Self>) {
         self.table_state
             .update(cx, |table, _| table.set_action_button_factory(factory));
+    }
+
+    /// Inject secondary overflow menu items into the table's footer menu (`...`).
+    pub fn set_more_menu_factory(&self, factory: ZedisKvTableMoreMenuFactory, cx: &mut Context<Self>) {
+        self.table_state
+            .update(cx, |table, _| table.set_more_menu_factory(factory));
     }
 }
 

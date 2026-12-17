@@ -30,7 +30,9 @@ use crate::{
         ZedisUnsupportedPanel, ZedisValueSearch,
     },
 };
-use gpui::{AnyView, App, Entity, FocusHandle, Focusable, Pixels, Role, Subscription, Window, div, prelude::*, rems};
+use gpui::{
+    AnyView, App, Entity, FocusHandle, Focusable, Pixels, Role, Subscription, Window, div, prelude::*, px, rems,
+};
 use gpui_kit::component::{
     resizable::{ResizableState, h_resizable, resizable_panel},
     v_flex,
@@ -84,6 +86,8 @@ pub struct ZedisContent {
     editor_resizable_state: Entity<ResizableState>,
     /// UI rem size that `editor_resizable_state` was initialized for.
     editor_resizable_rem: Pixels,
+    /// Viewport width that `editor_resizable_state` was initialized for.
+    editor_resizable_viewport_width: Pixels,
 
     /// Cached current route to avoid unnecessary updates
     current_route: Route,
@@ -355,6 +359,7 @@ impl ZedisContent {
             key_tree_width,
             editor_resizable_state,
             editor_resizable_rem,
+            editor_resizable_viewport_width: Pixels::ZERO,
             should_focus: false,
             focus_handle,
             active: true,
@@ -567,13 +572,21 @@ impl ZedisContent {
             .clone();
 
         let rem_size = window.rem_size();
+        let viewport_width = window.viewport_size().width;
         let available = content_area_width(window, cx);
         let (key_tree_width, min_width, effective_max) =
             effective_key_tree_width(self.key_tree_width, rem_size, available);
-        if self.key_tree_width <= Pixels::ZERO && (self.editor_resizable_rem.as_f32() - rem_size.as_f32()).abs() >= 0.5
-        {
-            self.editor_resizable_rem = rem_size;
-            self.editor_resizable_state = cx.new(|_| ResizableState::default());
+        if self.key_tree_width <= Pixels::ZERO {
+            let rem_changed = (self.editor_resizable_rem.as_f32() - rem_size.as_f32()).abs() >= 0.5;
+            let viewport_changed = self.editor_resizable_viewport_width > Pixels::ZERO
+                && (self.editor_resizable_viewport_width - viewport_width).abs() >= px(1.0);
+            if rem_changed || viewport_changed {
+                self.editor_resizable_rem = rem_size;
+                self.editor_resizable_viewport_width = viewport_width;
+                self.editor_resizable_state = cx.new(|_| ResizableState::default());
+            } else if self.editor_resizable_viewport_width <= Pixels::ZERO && viewport_width > Pixels::ZERO {
+                self.editor_resizable_viewport_width = viewport_width;
+            }
         }
 
         let right_panel_content = if server_state.read(cx).is_terminal() {

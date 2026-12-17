@@ -17,7 +17,9 @@
 //! input ([`ChartParams`]) so the axes, the ticks and the hover tooltip read
 //! the same in every panel.
 
-use gpui::{Background, ElementId, Hsla, IntoElement, SharedString, transparent_black};
+use gpui::{
+    Background, ElementId, Hsla, IntoElement, PathBuilder, SharedString, Styled, canvas, point, px, transparent_black,
+};
 use gpui_kit::component::chart::{AreaChart, BarChart, LineChart};
 use std::sync::Arc;
 
@@ -237,6 +239,49 @@ pub(crate) fn make_series_chart(params: ChartParams, series: Vec<ChartSeries>, s
         }
     }
     chart
+}
+
+/// Compact borderless sparkline (`gpui::canvas` + `PathBuilder::stroke`), used
+/// inside KPI summary tiles and narrow status strips where axes would dominate.
+pub(crate) fn make_sparkline(values: Arc<Vec<f64>>, stroke: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+            let count = finite.len();
+            if count < 2 {
+                return;
+            }
+            let min_v = finite.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_v = finite.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let span = max_v - min_v;
+
+            let left = bounds.origin.x + px(1.);
+            let top = bounds.origin.y + px(2.);
+            let width = (bounds.size.width - px(2.)).max(px(1.));
+            let height = (bounds.size.height - px(4.)).max(px(1.));
+
+            let mut builder = PathBuilder::stroke(px(1.5));
+            for (idx, val) in finite.iter().enumerate() {
+                let x = left + width * (idx as f32 / (count - 1) as f32);
+                let y = if span <= f64::EPSILON {
+                    top + height * 0.5
+                } else {
+                    let norm = ((val - min_v) / span) as f32;
+                    top + height * (1.0 - norm.clamp(0.0, 1.0))
+                };
+                if idx == 0 {
+                    builder.move_to(point(x, y));
+                } else {
+                    builder.line_to(point(x, y));
+                }
+            }
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, stroke);
+            }
+        },
+    )
+    .size_full()
 }
 
 /// The ticks gpui-kit's bar chart draws on its value axis unless told
