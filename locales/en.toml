@@ -2955,6 +2955,9 @@ search = "Search"
 clear = "Clear"
 matches = "matches"
 search_invalid = "Enter numeric lon, lat and radius (km)"
+lon_invalid = "Enter a longitude between -180 and 180"
+lat_invalid = "Enter a latitude between -85.05112878 and 85.05112878"
+member_required = "Enter a member name"
 measure_hint = "⇧ Shift-click two points to measure"
 
 [update]

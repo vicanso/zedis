@@ -2954,6 +2954,9 @@ search = "搜索"
 clear = "清除"
 matches = "个匹配"
 search_invalid = "请输入数字经度、纬度、半径（km）"
+lon_invalid = "请输入 -180 到 180 之间的有效经度"
+lat_invalid = "请输入 -85.05112878 到 85.05112878 之间的有效纬度"
+member_required = "请输入成员名称"
 measure_hint = "按住 Shift 点选两点测量距离"
 
 [update]

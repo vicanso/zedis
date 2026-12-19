@@ -2952,6 +2952,9 @@ search = "検索"
 clear = "クリア"
 matches = "件一致"
 search_invalid = "数値の経度・緯度・半径（km）を入力"
+lon_invalid = "-180 〜 180 の有効な経度を入力してください"
+lat_invalid = "-85.05112878 〜 85.05112878 の有効な緯度を入力してください"
+member_required = "メンバー名を入力してください"
 measure_hint = "⇧ Shift+クリックで2点間を計測"
 
 [update]

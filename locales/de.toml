@@ -2952,6 +2952,9 @@ search = "Suchen"
 clear = "Löschen"
 matches = "Treffer"
 search_invalid = "Numerische Länge, Breite und Radius (km) eingeben"
+lon_invalid = "Gültigen Längengrad zwischen -180 und 180 eingeben"
+lat_invalid = "Gültigen Breitengrad zwischen -85.05112878 und 85.05112878 eingeben"
+member_required = "Mitgliedsnamen eingeben"
 measure_hint = "⇧ Umschalt+Klick auf zwei Punkte zum Messen"
 
 [update]

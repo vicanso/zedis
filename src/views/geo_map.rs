@@ -69,13 +69,12 @@ const FIT_PADDING: f32 = 28.0;
 /// around a point (pixels).
 const HALO_RADIUS: f32 = NODE_SIZE * 0.9 * 2.2;
 
+mod dialogs;
 mod interaction;
 mod render;
 use interaction::{TooltipEdge, tooltip_placement};
 pub(in crate::views) use render::geo_view_switch;
-use render::{
-    GeoAddForm, GeoDistanceForm, haversine, lat_to_world, lon_to_world, nice_scale, project, project_geo, unproject,
-};
+use render::{haversine, lat_to_world, lon_to_world, nice_scale, project, project_geo, unproject};
 
 /// One geo-encoded member projected to Web Mercator world space.
 #[derive(Clone)]
@@ -696,66 +695,6 @@ impl ZedisGeoMap {
         )
     }
 
-    /// `GEOADD`: longitude, latitude, member name.
-    ///
-    /// Longitude first, which is the opposite of how coordinates are
-    /// usually spoken — both fields are labelled for that reason, and the
-    /// dialog is the only way to put a point in a geo key at all: the
-    /// sorted-set editor would need a geohash score nobody computes by hand.
-    fn add_point_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let lon_state = cx.new(|cx| InputState::new(window, cx).placeholder("0.0"));
-        let lat_state = cx.new(|cx| InputState::new(window, cx).placeholder("0.0"));
-        let member_state = cx.new(|cx| InputState::new(window, cx));
-        let lon_label = i18n_geo_map(cx, "add_lon");
-        let lat_label = i18n_geo_map(cx, "add_lat");
-        let member_label = i18n_geo_map(cx, "add_member");
-        let hint = i18n_geo_map(cx, "add_hint");
-        let body_view = cx.new(|_| GeoAddForm {
-            lon: lon_state.clone(),
-            lat: lat_state.clone(),
-            member: member_state.clone(),
-            lon_label,
-            lat_label,
-            member_label,
-            hint,
-        });
-        let focus_lon = lon_state.clone();
-        let submit = (lon_state, lat_state, member_state);
-        let map = cx.entity().downgrade();
-
-        ZedisDialog::new(i18n_geo_map(cx, "add_title"))
-            .w(px(420.))
-            .ok_text(i18n_common(cx, "confirm"))
-            .cancel_text(i18n_common(cx, "cancel"))
-            .button_props(
-                dialog_button_props(cx)
-                    .ok_text(i18n_common(cx, "confirm"))
-                    .cancel_text(i18n_common(cx, "cancel")),
-            )
-            .child(move || body_view.clone())
-            .on_ok(move |_, _window, cx| {
-                let member = submit.2.read(cx).value().trim().to_string();
-                let (Ok(lon), Ok(lat)) = (
-                    submit.0.read(cx).value().trim().parse::<f64>(),
-                    submit.1.read(cx).value().trim().parse::<f64>(),
-                ) else {
-                    return false;
-                };
-                // The ranges Redis itself enforces; catching them here means
-                // an error about the form rather than about the command.
-                if member.is_empty() || !(-180.0..=180.0).contains(&lon) || !(-85.05112878..=85.05112878).contains(&lat)
-                {
-                    return false;
-                }
-                if let Some(map) = map.upgrade() {
-                    map.update(cx, |this, inner| this.run_geo_add(lon, lat, member, inner));
-                }
-                true
-            })
-            .open(window, cx);
-        focus_lon.update(cx, |state, cx| state.focus(window, cx));
-    }
-
     /// `GEOADD`, then a reload so the new point is on the map.
     fn run_geo_add(&mut self, lon: f64, lat: f64, member: String, cx: &mut Context<Self>) {
         let state = self.server_state.read(cx);
@@ -775,47 +714,6 @@ impl ZedisGeoMap {
                 }
             });
         }));
-    }
-
-    /// `GEODIST`: two member names → metres, reported in the search bar.
-    fn distance_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let from_state = cx.new(|cx| InputState::new(window, cx));
-        let to_state = cx.new(|cx| InputState::new(window, cx));
-        let from_label = i18n_geo_map(cx, "dist_from");
-        let to_label = i18n_geo_map(cx, "dist_to");
-        let body_view = cx.new(|_| GeoDistanceForm {
-            from: from_state.clone(),
-            to: to_state.clone(),
-            from_label,
-            to_label,
-        });
-        let focus_from = from_state.clone();
-        let submit = (from_state, to_state);
-        let map = cx.entity().downgrade();
-
-        ZedisDialog::new(i18n_geo_map(cx, "dist_title"))
-            .w(px(420.))
-            .ok_text(i18n_common(cx, "confirm"))
-            .cancel_text(i18n_common(cx, "cancel"))
-            .button_props(
-                dialog_button_props(cx)
-                    .ok_text(i18n_common(cx, "confirm"))
-                    .cancel_text(i18n_common(cx, "cancel")),
-            )
-            .child(move || body_view.clone())
-            .on_ok(move |_, _window, cx| {
-                let from = submit.0.read(cx).value().trim().to_string();
-                let to = submit.1.read(cx).value().trim().to_string();
-                if from.is_empty() || to.is_empty() {
-                    return false;
-                }
-                if let Some(map) = map.upgrade() {
-                    map.update(cx, |this, inner| this.run_geo_dist(from, to, inner));
-                }
-                true
-            })
-            .open(window, cx);
-        focus_from.update(cx, |state, cx| state.focus(window, cx));
     }
 
     /// `GEODIST`, with the answer (or "one of them is not in the key")

@@ -2952,6 +2952,9 @@ search = "Buscar"
 clear = "Limpar"
 matches = "correspondências"
 search_invalid = "Insira lon, lat e raio (km) numéricos"
+lon_invalid = "Insira uma longitude válida entre -180 e 180"
+lat_invalid = "Insira uma latitude válida entre -85.05112878 e 85.05112878"
+member_required = "Insira um nome de membro"
 measure_hint = "⇧ Shift+clique em dois pontos para medir"
 
 [update]
