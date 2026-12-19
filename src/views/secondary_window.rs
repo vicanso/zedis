@@ -16,10 +16,13 @@ use crate::helpers::{MemuAction, with_app_identity};
 #[cfg(target_os = "macos")]
 use gpui::WindowBounds;
 use gpui::{
-    AnyWindowHandle, App, AppContext, DisplayId, Entity, FocusHandle, Focusable, Global, KeyDownEvent, Pixels,
-    SharedString, Window, WindowOptions, prelude::*, px,
+    AnyWindowHandle, App, AppContext, DisplayId, Entity, FocusHandle, Focusable, Global, KeyDownEvent, SharedString,
+    Window, WindowOptions, prelude::*, rems,
 };
-use gpui_kit::component::{ActiveTheme, Root, StyledExt, h_flex, label::Label, v_flex};
+use gpui_kit::TestSupportExt as _;
+#[cfg(target_os = "macos")]
+use gpui_kit::component::TitleBar;
+use gpui_kit::component::{ActiveTheme, Root, StyledExt, TITLE_BAR_HEIGHT, h_flex, label::Label, v_flex};
 use std::{any::TypeId, collections::HashMap, rc::Rc};
 use tracing::error;
 
@@ -35,24 +38,26 @@ pub fn active_window_display(cx: &mut App) -> Option<DisplayId> {
         .flatten()
 }
 
-/// Height of the title strip a secondary window draws for itself.
-const TITLE_STRIP_HEIGHT: Pixels = px(28.);
+const SECONDARY_TITLE_BAR_ID: &str = "zedis-secondary-window-title-bar";
 
 /// On macOS a secondary window draws its own title strip, in the app
 /// theme's colours: the system's title bar follows the *system* appearance,
 /// so with the app set to Light on a Dark system (or the reverse) Settings
 /// opened with a dark bar over a light page. The native bar is made
 /// transparent — it still drags, and keeps its traffic lights — the window
-/// grows by the strip so the content keeps its size, and the answer says
-/// that [`SecondaryWindow`] is to draw the title.
+/// grows by `TITLE_BAR_HEIGHT` so the content keeps its size, and the answer
+/// says that [`SecondaryWindow`] is to draw the title.
 #[cfg(target_os = "macos")]
 fn own_title_strip(mut options: WindowOptions) -> (WindowOptions, bool) {
     let Some(titlebar) = options.titlebar.as_mut() else {
         return (options, false);
     };
     titlebar.appears_transparent = true;
+    if titlebar.traffic_light_position.is_none() {
+        titlebar.traffic_light_position = TitleBar::title_bar_options().traffic_light_position;
+    }
     if let Some(WindowBounds::Windowed(bounds)) = options.window_bounds.as_mut() {
-        bounds.size.height += TITLE_STRIP_HEIGHT;
+        bounds.size.height += TITLE_BAR_HEIGHT;
     }
     (options, true)
 }
@@ -147,15 +152,18 @@ impl<V: Render + 'static> Render for SecondaryWindow<V> {
         }
         let title_strip = self.draws_title_strip.then(|| {
             h_flex()
+                .id(SECONDARY_TITLE_BAR_ID)
+                .test_support()
                 .flex_none()
                 .w_full()
-                .h(TITLE_STRIP_HEIGHT)
+                .h(TITLE_BAR_HEIGHT)
+                .px(rems(5.5))
                 .items_center()
                 .justify_center()
                 .bg(cx.theme().title_bar)
                 .border_b_1()
                 .border_color(cx.theme().title_bar_border)
-                .child(Label::new(title).text_sm().font_medium())
+                .child(Label::new(title).text_sm().font_medium().truncate())
         });
         v_flex()
             .size_full()
@@ -255,7 +263,7 @@ pub fn open_secondary_window<V, F>(
 mod tests {
     use super::*;
     use crate::test_support::init_ui;
-    use gpui::{TestAppContext, div, size};
+    use gpui::{TestAppContext, div, px, size};
     use gpui_kit::test::TestWindowExt;
     use std::cell::Cell;
 
@@ -299,5 +307,48 @@ mod tests {
             assert_eq!(wrapper.read(cx).system_title, "Einstellungen");
         })
         .expect("the window is open");
+    }
+
+    #[gpui::test]
+    fn secondary_window_title_strip_matches_main_title_bar_height(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let handle = cx.open_window(size(px(600.), px(400.)), |window, cx| {
+            let content = cx.new(|_| Blank);
+            let title: WindowTitle = Rc::new(|_| "Settings".into());
+            let view = cx.new(|cx| SecondaryWindow::new(content, title, true, window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let strip = window.find(SECONDARY_TITLE_BAR_ID).bounds();
+            assert_eq!(strip.size.height, TITLE_BAR_HEIGHT);
+            assert_eq!(strip.top(), px(0.));
+            assert_eq!(strip.size.width, px(600.));
+        })
+        .expect("secondary window open");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn own_title_strip_aligns_traffic_lights_and_adds_title_bar_height() {
+        use gpui::{Bounds, TitlebarOptions, point};
+
+        let orig_bounds = Bounds::new(point(px(100.), px(100.)), size(px(760.), px(580.)));
+        let (opts, draws_strip) = own_title_strip(WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(orig_bounds)),
+            titlebar: Some(TitlebarOptions::default()),
+            ..Default::default()
+        });
+        assert!(draws_strip);
+        let titlebar = opts.titlebar.expect("titlebar preserved");
+        assert!(titlebar.appears_transparent);
+        assert_eq!(
+            titlebar.traffic_light_position,
+            TitleBar::title_bar_options().traffic_light_position
+        );
+        let Some(WindowBounds::Windowed(updated)) = opts.window_bounds else {
+            panic!("expected windowed bounds");
+        };
+        assert_eq!(updated.size.height, orig_bounds.size.height + TITLE_BAR_HEIGHT);
     }
 }
