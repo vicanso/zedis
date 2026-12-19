@@ -9,7 +9,7 @@ By default `zedis-bridge` — the server of the [web version](./WEB.md) — keep
 
 The desktop app is not affected: it keeps its data on your machine. MariaDB, SQLite and other servers that only speak the MySQL or PostgreSQL protocol are not supported.
 
-> **Which image.** The database store comes with the first release after v0.14.0. Until that release is out, use `vicanso/zedis-web:nightly` (built from `main`) wherever the commands below say `:latest`: v0.14.0 does not know `ZEDIS_BRIDGE_STORE`, ignores it, and stops at start with `no accounts are configured`.
+> **Version requirement.** Shared database storage requires `vicanso/zedis-web` **v0.15.0 or newer** (`:latest`). Versions `v0.14.0` and earlier do not recognize `ZEDIS_BRIDGE_STORE`, ignore it, and exit on startup with `no accounts are configured`.
 
 - [Quick start with Docker](#quick-start-with-docker)
 - [The connection URL](#the-connection-url)

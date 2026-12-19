@@ -36,7 +36,7 @@
 | **Unix Socket 与应用代理** | Unix Socket（`host` 栏）；应用自身出站请求支持 HTTP / SOCKS5 代理 | `unverified` | Unix Socket（`Sock`）、HTTP / SOCKS5 代理（`ConnectionProxy`） | `unverified` |
 | **分阶段链路诊断** | `DNS → TCP → SSH → TLS → AUTH → PING` 瀑布排查 | 仅测试连接（`README.md`） | 测试连接（`connection_service.go`） | 连接测试 |
 | **服务端能力探测** | 连接后探测命令支持（`ServerFeatures`），菜单隐藏服务端不支持项、对 ACL 禁用项置灰并说明原因 | `unverified` | `unverified` | `HostingProvider` 识别（`database.entity.ts`） |
-| **连接导入** | URI（`redis://`、`valkey://`）、Zedis JSON / `ZEDIS1.…` 加密口令串、ARDM `.ano`、Tiny RDM `connections.yaml`、Redis Insight | `connections.ano` | 连接导出/导入（`connections.yaml` / zip） | 数据库导入（`database-import/`） |
+| **连接导入** | URI（`redis://`、`valkey://`）、Zedis JSON / `ZEDIS1.…` 加密口令串、ARDM `.ano`、Tiny RDM `connections.yaml`、Redis Insight、AWS ElastiCache / GCP Memorystore / Azure Cache CLI JSON | `connections.ano` | 连接导出/导入（`connections.yaml` / zip） | 数据库导入（`database-import/`） |
 
 ---
 

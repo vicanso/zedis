@@ -65,7 +65,7 @@ When bumping a release, `scripts/bump-version.sh` (`make version-{patch,minor,ma
 Uses the same user-attachments URL as the README:
 
 ```text
-https://github.com/user-attachments/assets/d7007ecf-bbfd-4e68-bbaf-437091f711e7
+https://github.com/user-attachments/assets/01f2a42e-7278-409e-900d-eb1d830a10a5
 ```
 
 If the video fails to load, the hero falls back to a static screenshot.

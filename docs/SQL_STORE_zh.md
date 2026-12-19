@@ -9,7 +9,7 @@
 
 桌面应用不受影响：它的数据保存在本机。不支持 MariaDB、SQLite，也不支持其他只是兼容 MySQL 或 PostgreSQL 协议的服务。
 
-> **用哪个镜像。** 数据库存储从 v0.14.0 之后的第一个正式版本开始提供。在它发布之前，请把下面命令里的 `:latest` 换成 `vicanso/zedis-web:nightly`（由 `main` 构建）：v0.14.0 不认识 `ZEDIS_BRIDGE_STORE`，会忽略它，并在启动时以 `no accounts are configured` 退出。
+> **版本要求。** 共享数据库存储需要 `vicanso/zedis-web` **v0.15.0 及以上版本**（`:latest`）。`v0.14.0` 及更早版本不认识 `ZEDIS_BRIDGE_STORE`，会忽略它并在启动时以 `no accounts are configured` 退出。
 
 - [用 Docker 快速开始](#用-docker-快速开始)
 - [连接 URL](#连接-url)

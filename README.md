@@ -23,7 +23,7 @@
   <a href="https://zedis.net">Website</a>
 </p>
 
-https://github.com/user-attachments/assets/d7007ecf-bbfd-4e68-bbaf-437091f711e7
+https://github.com/user-attachments/assets/01f2a42e-7278-409e-900d-eb1d830a10a5
 
 ---
 
@@ -35,7 +35,7 @@ https://github.com/user-attachments/assets/d7007ecf-bbfd-4e68-bbaf-437091f711e7
 - 🧠 **Reads your data** — peels up to two nested wrapper layers (Base64 and gzip / zlib / zstd / LZ4 / Snappy) and decodes automatically or manually (**View as**) across JSON, Java serialization, PHP `serialize()`, Python pickle, MessagePack, Protobuf (`.proto` schemas and raw wire decode), CBOR, BSON, JWT, compression (gzip, zlib, raw deflate, zstd, LZ4 block/frame, Snappy framed/raw/xerial, Brotli), float32/float64/float16/bfloat16 vectors, timestamps, images, and external custom script decoders.
 - 🔐 **Safe on production** — Prod connections start write-locked (15-minute unlock windows), destructive commands require typing the server name, connection secrets are encrypted per machine, and there is zero telemetry.
 
-Coming from **Another Redis Desktop Manager**, **Tiny RDM**, or **Redis Insight**? Paste your export file or connection URI to bring every connection over at once.
+Coming from **Another Redis Desktop Manager**, **Tiny RDM**, or **Redis Insight** — or exporting instances from **AWS ElastiCache**, **GCP Memorystore**, or **Azure Cache for Redis** CLI? Paste your export file, CLI JSON, or connection URI to bring every connection over at once.
 
 📊 **[Compare Zedis vs ARDM, Tiny RDM & Redis Insight →](./docs/COMPARISON.md)** · 📖 **[Every panel, viewer, and shortcut →](./docs/FEATURES.md)**
 

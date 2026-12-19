@@ -36,7 +36,7 @@
 | **Unix socket & app proxy** | Unix socket (`host` field); HTTP / SOCKS5 proxy for app outbound requests | `unverified` | Unix socket (`Sock`), HTTP / SOCKS5 proxy (`ConnectionProxy`) | `unverified` |
 | **Staged link diagnostics** | `DNS → TCP → SSH → TLS → AUTH → PING` waterfall | Test connection only (`README.md`) | Test connection (`connection_service.go`) | Connection test |
 | **Server capability probing** | Probes commands at connect (`ServerFeatures`), hides unsupported Tools entries and disables ACL-denied actions with reason | `unverified` | `unverified` | `HostingProvider` detection (`database.entity.ts`) |
-| **Connection import** | URI (`redis://`, `valkey://`), Zedis JSON / `ZEDIS1.…` encrypted token, ARDM `.ano`, Tiny RDM `connections.yaml`, Redis Insight | `connections.ano` | Connection export/import (`connections.yaml` / zip) | Database import (`database-import/`) |
+| **Connection import** | URI (`redis://`, `valkey://`), Zedis JSON / `ZEDIS1.…` encrypted token, ARDM `.ano`, Tiny RDM `connections.yaml`, Redis Insight, AWS ElastiCache / GCP Memorystore / Azure Cache CLI JSON | `connections.ano` | Connection export/import (`connections.yaml` / zip) | Database import (`database-import/`) |
 
 ---
 

@@ -23,7 +23,7 @@
   <a href="https://zedis.net/zh/">官网</a>
 </p>
 
-https://github.com/user-attachments/assets/d7007ecf-bbfd-4e68-bbaf-437091f711e7
+https://github.com/user-attachments/assets/01f2a42e-7278-409e-900d-eb1d830a10a5
 
 ---
 
@@ -35,7 +35,7 @@ https://github.com/user-attachments/assets/d7007ecf-bbfd-4e68-bbaf-437091f711e7
 - 🧠 **看得懂你的数据** —— 自动剥离最多两层嵌套包装（Base64 与 gzip / zlib / zstd / LZ4 / Snappy），支持自动检测或手动选择（**View as**）解码 JSON、Java 序列化、PHP `serialize()`、Python pickle、MessagePack、Protobuf（`.proto` schema 与无 schema 原始线格式）、CBOR、BSON、JWT、压缩格式（gzip、zlib、raw deflate、zstd、LZ4 block/frame、Snappy framed/raw/xerial、Brotli）、float32/float64/float16/bfloat16 向量、时间戳、图片及外部自定义脚本解码器。
 - 🔐 **生产环境更安全** —— Prod 连接默认锁写（每次解锁 15 分钟），危险命令需输入服务器名确认，连接凭据按机器加密存储，且零遥测。
 
-正在使用 **Another Redis Desktop Manager**、**Tiny RDM** 或 **Redis Insight**？直接粘贴导出文件或连接 URI，即可一次性迁入全部连接。
+正在使用 **Another Redis Desktop Manager**、**Tiny RDM**、**Redis Insight**，或从 **AWS ElastiCache** / **GCP Memorystore** / **Azure Cache for Redis** 导出实例列表？直接粘贴导出文件、CLI JSON 输出或连接 URI，即可一次性迁入全部连接。
 
 📊 **[功能对比：Zedis vs ARDM / Tiny RDM / Redis Insight →](./docs/COMPARISON_zh.md)** · 📖 **[每个面板、查看器和快捷键 →](./docs/FEATURES_zh.md)**
 
