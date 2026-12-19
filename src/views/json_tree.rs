@@ -160,6 +160,36 @@ impl ZedisJsonTree {
         (self.doc.is_some(), self.rows.len())
     }
 
+    #[cfg(test)]
+    pub(crate) fn expanded_count(&self) -> usize {
+        self.expanded.len()
+    }
+
+    /// Whether the parsed document contains nested object/array containers that
+    /// can be folded or unfolded below the root node.
+    pub(in crate::views) fn can_fold(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|(id, row)| id.as_ref() != "$" && matches!(row.kind, Some(JsonNodeKind::Object | JsonNodeKind::Array)))
+    }
+
+    /// Expand every nested object/array container in the JSON tree.
+    pub(in crate::views) fn expand_all(&mut self, cx: &mut Context<Self>) {
+        self.expanded.clear();
+        for (id, row) in self.rows.iter() {
+            if id.as_ref() != "$" && matches!(row.kind, Some(JsonNodeKind::Object | JsonNodeKind::Array)) {
+                self.expanded.insert(id.clone());
+            }
+        }
+        self.rebuild(cx);
+    }
+
+    /// Collapse every nested object/array container back to the root level.
+    pub(in crate::views) fn collapse_all(&mut self, cx: &mut Context<Self>) {
+        self.expanded.clear();
+        self.rebuild(cx);
+    }
+
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
         let mut rows = HashMap::new();

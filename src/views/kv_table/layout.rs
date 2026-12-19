@@ -117,7 +117,7 @@ pub(super) fn width_probe<V: 'static>(
 /// showing the tick box, the row number, a 200px Field and 16px of the value
 /// (#182, reopened), and a window resized after the key was opened kept the
 /// widths of the old one — the field TTL column out of view to the right.
-pub(super) fn fit_columns(mut columns: Vec<KvTableColumn>, table_width: f32) -> Vec<KvTableColumn> {
+pub(crate) fn fit_columns(mut columns: Vec<KvTableColumn>, table_width: f32) -> Vec<KvTableColumn> {
     let is_data = |column: &KvTableColumn| column.column_type == KvTableColumnType::Value;
     // The tick box and the row number are as narrow as they go: the room
     // is what they leave.
@@ -144,9 +144,17 @@ pub(super) fn fit_columns(mut columns: Vec<KvTableColumn>, table_width: f32) -> 
         column.width = Some(width);
         remaining -= width;
     }
-    let share = (remaining / sharing as f32 - SHARED_COLUMN_GAP).max(DATA_COLUMN_MIN_WIDTH);
+    let total_weight: f32 = columns
+        .iter()
+        .filter(|column| column.width.is_none())
+        .map(|column| column.weight.unwrap_or(1.0).max(0.1))
+        .sum();
+    let distributable = (remaining - sharing as f32 * SHARED_COLUMN_GAP).max(0.0);
     for column in columns.iter_mut() {
-        column.width.get_or_insert(share);
+        if column.width.is_none() {
+            let w = column.weight.unwrap_or(1.0).max(0.1);
+            column.width = Some((distributable * w / total_weight).max(DATA_COLUMN_MIN_WIDTH));
+        }
     }
     columns
 }

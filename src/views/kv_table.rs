@@ -79,7 +79,9 @@ use entry_panel::{
     build_kv_add_batches, element_json_document, opening_preview, preview_modes, row_holds, tree_editable,
 };
 #[cfg(test)]
-use layout::{DATA_COLUMN_MIN_WIDTH, ENTRY_PANEL_MIN_WIDTH, PanelSplit, fit_columns};
+pub(crate) use layout::fit_columns;
+#[cfg(test)]
+use layout::{DATA_COLUMN_MIN_WIDTH, ENTRY_PANEL_MIN_WIDTH, PanelSplit};
 use layout::{TABLE_MIN_WIDTH, entry_panel_split, width_probe};
 
 pub const FOOTER_HEIGHT: f32 = 40.0;

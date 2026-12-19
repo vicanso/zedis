@@ -64,6 +64,9 @@ pub struct KvTableColumn {
     pub name: SharedString,
     /// Optional fixed width in pixels
     pub width: Option<f32>,
+    /// Optional relative share weight when distributing remaining table width
+    /// across unsized columns (defaults to `1.0`).
+    pub weight: Option<f32>,
     /// Text alignment (left, center, right)
     pub align: Option<TextAlign>,
     /// Whether the column is auto-created
@@ -105,6 +108,12 @@ impl KvTableColumn {
     /// table instead — see `ZedisKvTable::new_columns`).
     pub fn width(mut self, width: f32) -> Self {
         self.width = Some(width);
+        self
+    }
+    /// Set a relative share weight when distributing remaining table width
+    /// across unsized columns.
+    pub fn weight(mut self, weight: f32) -> Self {
+        self.weight = Some(weight.max(0.1));
         self
     }
     pub fn field_type(mut self, field_type: ZedisFormFieldType) -> Self {

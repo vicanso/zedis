@@ -284,4 +284,26 @@ mod tests {
         assert_eq!(dark, overlay_backdrop_color_for_mode(true));
         assert!(dark.a > light.a);
     }
+
+    #[gpui::test]
+    fn card_background_has_distinct_hover_separation_in_light_and_dark(cx: &mut gpui::TestAppContext) {
+        use crate::test_support::init_ui;
+        use gpui_kit::component::{Theme, ThemeMode};
+        use zedis_ui::card_hover_colors;
+
+        init_ui(cx);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            cx.update(|cx| Theme::change(mode, None, cx));
+            cx.read(|cx| {
+                let bg = card_background(cx);
+                let hover = card_hover_colors(cx.theme(), Some(bg));
+                assert!(
+                    (hover.background.l - bg.l).abs() >= 0.04,
+                    "card hover must contrast with card_background in {mode:?}: bg={bg:?}, hover={:?}",
+                    hover.background
+                );
+                assert_ne!(hover.border, cx.theme().border);
+            });
+        }
+    }
 }

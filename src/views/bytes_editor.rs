@@ -2093,4 +2093,83 @@ mod tests {
         })
         .expect("escape closes search and jsonpath bars cleanly");
     }
+
+    #[gpui::test]
+    fn json_tree_mode_declutters_toolbar_and_folds_and_unfolds_tree(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| cx.bind_keys(new_hot_keys(cx)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| state.select_key("doc:tree".into(), cx));
+        cx.run_until_parked();
+        server_state.update(cx, |state, cx| {
+            state.show_value_for_test(json_value(
+                r#"{"user":{"profile":{"name":"zedis"}},"items":[{"id":1}]}"#,
+            ));
+            cx.emit(ServerEvent::ValueLoaded);
+        });
+
+        let mut view = None;
+        let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+            let editor = cx.new(|cx| ZedisBytesEditor::new(server_state.clone(), window, cx));
+            view = Some(editor.clone());
+            Root::new(editor, window, cx)
+        });
+        let handle = handle.into();
+        let editor = view.expect("editor created");
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("bytes-soft-wrap").is_some());
+            assert!(window.try_find("bytes-viewer-auto").is_some());
+            window.click("json-view-tree", cx);
+        })
+        .expect("switch to tree");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("bytes-soft-wrap").is_none(),
+                "Tree mode must hide text-only Soft wrap"
+            );
+            assert!(
+                window.try_find("bytes-viewer-auto").is_none(),
+                "Tree mode must hide raw/plain viewer switch"
+            );
+            assert!(
+                window.try_find("bytes-viewer-plain").is_none(),
+                "Tree mode must hide plain viewer option"
+            );
+            assert!(window.try_find("json-view-text").is_some());
+            assert!(window.try_find("json-view-tree").is_some());
+            assert!(window.try_find("json-view-hex").is_some());
+            assert!(window.try_find("bytes-fold-all").is_some());
+            assert!(window.try_find("bytes-unfold-all").is_some());
+            window.click("bytes-unfold-all", cx);
+        })
+        .expect("unfold tree");
+        cx.run_until_parked();
+
+        editor.read_with(cx, |editor, cx| {
+            assert!(
+                editor.json_tree.read(cx).expanded_count() >= 3,
+                "Unfold all should expand nested containers in ZedisJsonTree"
+            );
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("bytes-fold-all", cx);
+        })
+        .expect("fold tree");
+        cx.run_until_parked();
+
+        editor.read_with(cx, |editor, cx| {
+            assert_eq!(
+                editor.json_tree.read(cx).expanded_count(),
+                0,
+                "Fold all should collapse nested containers in ZedisJsonTree"
+            );
+        });
+    }
 }

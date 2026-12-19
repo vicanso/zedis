@@ -45,18 +45,19 @@ use info_pending::matches_pending_filter;
 use std::rc::Rc;
 use zedis_ui::ZedisFormFieldType;
 
-/// Width of the Entry Id column: a whole id ("1722990000000-12", a
-/// millisecond stamp and a two-digit sequence at the table's 14px) beside
-/// the cell's paddings and its hover copy button. It was 170 while the table
-/// drew 12px text, and cut the last digits once it no longer did.
-const ENTRY_ID_WIDTH: f32 = 196.;
+/// Width of the Entry Id column: capped so a millisecond stamp and sequence
+/// (`1722990000000-12`) stay readable while leaving generous space for
+/// trailing JSON / payload columns.
+const ENTRY_ID_WIDTH: f32 = 176.;
+/// Relative share weight for the trailing payload column in multi-field streams.
+const STREAM_TRAILING_PAYLOAD_WEIGHT: f32 = 2.5;
 
 /// The table's columns for a stream's fields: the entry id, then one column
-/// per field name. The id is fixed and wide enough to read whole — it is the
-/// entry's key, what XACK / XDEL / XRANGE take, and an even share of the
-/// width cut it to six digits; the fields share what is left.
+/// per field name. The id is fixed and compact so trailing payload fields
+/// (typically JSON blobs) keep generous reading width instead of being crushed.
 fn stream_columns(fields: &[SharedString], cx: &App) -> Vec<KvTableColumn> {
     let entry_id = i18n_kv_table(cx, "entry_id");
+    let last_ix = fields.len().saturating_sub(1);
     fields
         .iter()
         .enumerate()
@@ -64,9 +65,14 @@ fn stream_columns(fields: &[SharedString], cx: &App) -> Vec<KvTableColumn> {
             if index == 0 {
                 KvTableColumn::new_auto_created(entry_id.as_ref()).width(ENTRY_ID_WIDTH)
             } else {
-                KvTableColumn::new(field.as_str(), None)
+                let col = KvTableColumn::new(field.as_str(), None)
                     .field_type(ZedisFormFieldType::Editor)
-                    .verbatim()
+                    .verbatim();
+                if index == last_ix && fields.len() > 2 {
+                    col.weight(STREAM_TRAILING_PAYLOAD_WEIGHT)
+                } else {
+                    col
+                }
             }
         })
         .collect()
@@ -635,5 +641,40 @@ mod tests {
         assert!(!matches_pending_filter(
             "orders", "1700-0", "worker-1", None, "worker-2"
         ));
+    }
+
+    #[gpui::test]
+    fn stream_columns_cap_entry_id_and_prioritize_trailing_payload(cx: &mut gpui::TestAppContext) {
+        use crate::components::with_leading_columns;
+        use crate::test_support::init_ui;
+        use crate::views::kv_table::fit_columns;
+
+        init_ui(cx);
+        let cols = cx.read(|cx| {
+            stream_columns(
+                &[
+                    SharedString::from("id"),
+                    SharedString::from("type"),
+                    SharedString::from("raw"),
+                ],
+                cx,
+            )
+        });
+        assert_eq!(cols[0].width, Some(ENTRY_ID_WIDTH));
+        const {
+            assert!(ENTRY_ID_WIDTH <= 185.0);
+        }
+        assert_eq!(cols[1].weight, None);
+        assert_eq!(cols[2].weight, Some(STREAM_TRAILING_PAYLOAD_WEIGHT));
+
+        let fitted = fit_columns(with_leading_columns(cols, true), 760.0);
+        let entry_id_w = fitted[2].width.expect("entry id width");
+        let type_w = fitted[3].width.expect("type width");
+        let raw_w = fitted[4].width.expect("raw width");
+        assert_eq!(entry_id_w, ENTRY_ID_WIDTH);
+        assert!(
+            raw_w > entry_id_w && raw_w > type_w * 2.0,
+            "trailing payload width ({raw_w}) must exceed Entry ID ({entry_id_w}) and >2x type ({type_w})"
+        );
     }
 }

@@ -15,9 +15,31 @@
 use gpui::{AnyElement, App, ClickEvent, ElementId, Fill, Hsla, SharedString, Window, div, prelude::*, px, rems};
 use gpui_kit::TestSupportExt;
 use gpui_kit::component::{
-    ActiveTheme, Icon, Sizable, StyledExt, button::Button, h_flex, label::Label, list::ListItem, tooltip::Tooltip,
+    ActiveTheme, Colorize, Icon, Sizable, StyledExt, Theme, button::Button, h_flex, label::Label, tooltip::Tooltip,
     v_flex,
 };
+
+/// Hover/pressed fill and border tokens derived from the active theme for [`ZedisCard`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CardHoverColors {
+    pub background: Hsla,
+    pub active_background: Hsla,
+    pub border: Hsla,
+}
+
+/// Compute hover/pressed background and border colors from the active theme tokens.
+///
+/// Mixes toward `foreground` so dark cards lift cleanly above `card_background`
+/// and light cards tint perceptibly below it, paired with a crisper border.
+pub fn card_hover_colors(theme: &Theme, base_bg: Option<Hsla>) -> CardHoverColors {
+    let base = base_bg.unwrap_or(theme.background);
+    let (hover_mix, active_mix) = if theme.is_dark() { (0.08, 0.12) } else { (0.055, 0.09) };
+    CardHoverColors {
+        background: base.mix(theme.foreground, hover_mix),
+        active_background: base.mix(theme.foreground, active_mix),
+        border: theme.border.mix(theme.foreground, 0.22),
+    }
+}
 
 /// Type alias for the click handler closure.
 type ZedisCardOnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -68,6 +90,8 @@ pub struct ZedisCard {
     trailing: Option<AnyElement>,
     /// Custom background fill.
     bg: Option<Fill>,
+    /// Disables card click and hover feedback when true.
+    disabled: bool,
 }
 impl ZedisCard {
     /// Creates a new `Card` with the given element ID.
@@ -86,6 +110,7 @@ impl ZedisCard {
             meta: None,
             trailing: None,
             bg: None,
+            disabled: false,
         }
     }
 
@@ -170,6 +195,12 @@ impl ZedisCard {
     /// Overrides the default background color/fill.
     pub fn bg(mut self, bg: impl Into<Fill>) -> Self {
         self.bg = Some(bg.into());
+        self
+    }
+
+    /// Disables click interaction and hover feedback on this card.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
         self
     }
 }
@@ -307,13 +338,33 @@ impl RenderOnce for ZedisCard {
                 row.child(Label::new("\u{a0}").text_xs())
             });
 
-        let card = ListItem::new(self.id)
+        let theme = cx.theme();
+        let interactive = !self.disabled && self.on_click.is_some();
+        let base_hsla = self
+            .bg
+            .as_ref()
+            .and_then(|fill| fill.color())
+            .and_then(|bg| bg.as_solid());
+        let hover_colors = card_hover_colors(theme, base_hsla);
+
+        let card = h_flex()
+            .id(self.id)
+            .test_support()
+            .relative()
+            .w_full()
+            .items_center()
+            .justify_between()
             .border(px(1.))
-            .border_color(cx.theme().border)
+            .border_color(theme.border)
             .p_2p5()
-            .rounded(cx.theme().radius)
+            .rounded(theme.radius)
+            .text_color(if self.disabled { muted } else { theme.foreground })
             .when_some(self.bg, |this, bg| this.bg(bg))
-            .when_some(self.on_click, |this, handler| {
+            .when(interactive, |this| {
+                this.hover(move |s| s.bg(hover_colors.background).border_color(hover_colors.border))
+                    .active(move |s| s.bg(hover_colors.active_background).border_color(hover_colors.border))
+            })
+            .when_some(self.on_click.filter(|_| !self.disabled), |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
             })
             .child(
@@ -483,5 +534,41 @@ mod tests {
             }
         })
         .expect("the window is open");
+    }
+
+    #[gpui::test]
+    fn card_hover_colors_separate_cleanly_in_light_and_dark_themes(cx: &mut TestAppContext) {
+        use gpui_kit::component::ThemeMode;
+
+        cx.update(gpui_kit::component::init);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            cx.update(|cx| Theme::change(mode, None, cx));
+            cx.read(|cx| {
+                let theme = cx.theme();
+                let base = if theme.is_dark() {
+                    theme.background.lighten(1.0)
+                } else {
+                    theme.background.darken(0.02)
+                };
+                let hover = card_hover_colors(theme, Some(base));
+                let delta_l = (hover.background.l - base.l).abs();
+                assert!(
+                    delta_l >= 0.04,
+                    "hover background must lift clearly from card base in {mode:?}: base={base:?}, hover={:?}",
+                    hover.background
+                );
+                let active_delta = (hover.active_background.l - base.l).abs();
+                assert!(
+                    active_delta > delta_l,
+                    "pressed state must exceed hover wash in {mode:?}: hover={delta_l}, active={active_delta}"
+                );
+                assert!(
+                    (hover.border.l - theme.border.l).abs() >= 0.10,
+                    "hover border must separate clearly from rest border in {mode:?}: rest={:?}, hover={:?}",
+                    theme.border,
+                    hover.border
+                );
+            });
+        }
     }
 }

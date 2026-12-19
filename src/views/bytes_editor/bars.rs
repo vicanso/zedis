@@ -27,7 +27,8 @@ impl ZedisBytesEditor {
     /// Unified single-row value controls shown above every bytes/string value.
     pub(super) fn render_value_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let show_wrap = !matches!(self.data, ByteEditorData::Image(_) | ByteEditorData::Hex(_));
+        let tree_view = self.is_json_value && self.json_tree_mode && !self.hex_mode;
+        let show_wrap = !tree_view && !matches!(self.data, ByteEditorData::Image(_) | ByteEditorData::Hex(_));
         let format_tooltip = i18n_status_bar(cx, "data_format_tooltip");
 
         let mut left = h_flex().items_center().flex_wrap().gap_2().flex_none();
@@ -45,33 +46,36 @@ impl ZedisBytesEditor {
             );
         }
 
-        let viewer_tooltip = i18n_status_bar(cx, "viewer");
-        let viewer_switch = VIEWER_MODES
-            .into_iter()
-            .fold(
-                ButtonGroup::new("bytes-viewer-switch").compact().small().outline(),
-                |group, mode| {
-                    let (id, label) = match mode {
-                        ViewMode::Auto => ("bytes-viewer-auto", i18n_editor(cx, "view_mode_auto")),
-                        ViewMode::Plain => ("bytes-viewer-plain", i18n_editor(cx, "view_mode_plain")),
-                        ViewMode::Hex => ("bytes-viewer-hex", i18n_editor(cx, "view_mode_hex")),
-                    };
-                    group.child(
-                        Button::new(id)
-                            .label(label)
-                            .selected(self.view_mode == mode)
-                            .tooltip(viewer_tooltip.clone()),
-                    )
-                },
-            )
-            .on_click(cx.listener(|this, clicks: &Vec<usize>, _window, cx| {
-                if let Some(&ix) = clicks.first()
-                    && let Some(mode) = VIEWER_MODES.get(ix)
-                {
-                    this.set_view_mode(mode.clone(), cx);
-                }
-            }));
-        left = left.child(viewer_switch).child(render_view_as_picker(
+        if !tree_view {
+            let viewer_tooltip = i18n_status_bar(cx, "viewer");
+            let viewer_switch = VIEWER_MODES
+                .into_iter()
+                .fold(
+                    ButtonGroup::new("bytes-viewer-switch").compact().small().outline(),
+                    |group, mode| {
+                        let (id, label) = match mode {
+                            ViewMode::Auto => ("bytes-viewer-auto", i18n_editor(cx, "view_mode_auto")),
+                            ViewMode::Plain => ("bytes-viewer-plain", i18n_editor(cx, "view_mode_plain")),
+                            ViewMode::Hex => ("bytes-viewer-hex", i18n_editor(cx, "view_mode_hex")),
+                        };
+                        group.child(
+                            Button::new(id)
+                                .label(label)
+                                .selected(self.view_mode == mode)
+                                .tooltip(viewer_tooltip.clone()),
+                        )
+                    },
+                )
+                .on_click(cx.listener(|this, clicks: &Vec<usize>, _window, cx| {
+                    if let Some(&ix) = clicks.first()
+                        && let Some(mode) = VIEWER_MODES.get(ix)
+                    {
+                        this.set_view_mode(mode.clone(), cx);
+                    }
+                }));
+            left = left.child(viewer_switch);
+        }
+        left = left.child(render_view_as_picker(
             "bytes-view-as-select",
             &self.view_as_select,
             false,
@@ -106,7 +110,10 @@ impl ZedisBytesEditor {
         }
 
         let mut right = h_flex().items_center().gap_1p5().flex_none();
-        if !self.hex_mode && !self.json_tree_mode && !self.editor.read(cx).fold_candidates().is_empty() {
+        let can_fold_text =
+            !self.hex_mode && !self.json_tree_mode && !self.editor.read(cx).fold_candidates().is_empty();
+        let can_fold_tree = tree_view && self.json_tree.read(cx).can_fold();
+        if can_fold_text || can_fold_tree {
             right = right
                 .child(
                     Button::new("bytes-fold-all")
@@ -116,8 +123,12 @@ impl ZedisBytesEditor {
                         .icon(IconName::FoldVertical)
                         .accessibility_label(i18n_editor(cx, "fold_all"))
                         .tooltip(i18n_editor(cx, "fold_all"))
-                        .on_click(cx.listener(|this, _, _w, cx| {
-                            this.editor.update(cx, |state, cx| state.fold_all(cx));
+                        .on_click(cx.listener(move |this, _, _w, cx| {
+                            if tree_view {
+                                this.json_tree.update(cx, |tree, cx| tree.collapse_all(cx));
+                            } else {
+                                this.editor.update(cx, |state, cx| state.fold_all(cx));
+                            }
                         })),
                 )
                 .child(
@@ -128,8 +139,12 @@ impl ZedisBytesEditor {
                         .icon(IconName::UnfoldVertical)
                         .accessibility_label(i18n_editor(cx, "unfold_all"))
                         .tooltip(i18n_editor(cx, "unfold_all"))
-                        .on_click(cx.listener(|this, _, _w, cx| {
-                            this.editor.update(cx, |state, cx| state.unfold_all(cx));
+                        .on_click(cx.listener(move |this, _, _w, cx| {
+                            if tree_view {
+                                this.json_tree.update(cx, |tree, cx| tree.expand_all(cx));
+                            } else {
+                                this.editor.update(cx, |state, cx| state.unfold_all(cx));
+                            }
                         })),
                 );
         }
@@ -262,9 +277,20 @@ impl ZedisBytesEditor {
                     .label(i18n_editor(cx, "json_view_tree"))
                     .selected(tree_mode),
             )
+            .when(tree_mode, |group| {
+                group.child(
+                    Button::new("json-view-hex")
+                        .label(i18n_editor(cx, "view_mode_hex"))
+                        .selected(false),
+                )
+            })
             .on_click(cx.listener(|this, clicks: &Vec<usize>, _window, cx| {
-                if let Some(ix) = clicks.first() {
-                    this.set_json_tree_mode(*ix == 1, cx);
+                if let Some(&ix) = clicks.first() {
+                    if ix == 2 {
+                        this.set_view_mode(ViewMode::Hex, cx);
+                    } else {
+                        this.set_json_tree_mode(ix == 1, cx);
+                    }
                 }
             }))
     }
