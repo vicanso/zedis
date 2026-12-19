@@ -198,4 +198,66 @@ mod tests {
             }
         }
     }
+
+    #[gpui::test]
+    fn global_overlays_animate_entrance_and_survive_rapid_switching(cx: &mut TestAppContext) {
+        use crate::helpers::{MOTION_FAST, overlay_backdrop_color};
+        use gpui_kit::component::{Theme, ThemeMode};
+
+        init_ui(cx);
+        let (handle, root) = open_root(cx);
+        cx.update(|cx| {
+            Theme::change(ThemeMode::Dark, None, cx);
+            cx.set_reduce_motion(false);
+        });
+        cx.run_until_parked();
+
+        // Rapidly open -> switch across all 4 overlays -> close -> reopen without panicking.
+        for (_, open_fn) in TOGGLES {
+            root.update(cx, open_fn);
+            cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                .expect("animated switch frame");
+        }
+        // Close currently open (Shortcuts), reopen CommandPalette, advance past MOTION_FAST.
+        root.update(cx, Zedis::toggle_shortcuts);
+        root.update(cx, Zedis::toggle_command_palette);
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("initial palette frame");
+        cx.background_executor.advance_clock(MOTION_FAST);
+        cx.run_until_parked();
+
+        let dark_scrim = cx.read(overlay_backdrop_color);
+        let expected_bg: gpui::Background = dark_scrim.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(root.read(cx).open_overlays(cx), vec![Overlay::CommandPalette]);
+            let scrim_quad = window
+                .painted_quads()
+                .into_iter()
+                .any(|quad| quad.background == expected_bg);
+            assert!(
+                scrim_quad,
+                "expected settled dark scrim {dark_scrim:?} among painted quads"
+            );
+        })
+        .expect("settled animated frame");
+
+        // Reopening with reduce_motion = true jumps to full scrim opacity on the very first frame.
+        cx.update(|cx| cx.set_reduce_motion(true));
+        root.update(cx, Zedis::toggle_command_palette);
+        root.update(cx, Zedis::toggle_multi_search);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(root.read(cx).open_overlays(cx), vec![Overlay::MultiSearch]);
+            let scrim_quad = window
+                .painted_quads()
+                .into_iter()
+                .any(|quad| quad.background == expected_bg);
+            assert!(
+                scrim_quad,
+                "expected immediate reduced-motion dark scrim {dark_scrim:?}"
+            );
+        })
+        .expect("reduced motion immediate frame");
+    }
 }

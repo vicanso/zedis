@@ -18,13 +18,14 @@
 //! to close). Data comes from [`shortcut_reference`]; keystrokes render
 //! through [`humanize_keystroke`] for per-platform symbols.
 
-use crate::helpers::{humanize_keystroke, overlay_backdrop_color, shortcut_reference};
+use crate::helpers::{humanize_keystroke, shortcut_reference};
 use crate::states::i18n_shortcuts;
 use crate::views::OverlayLayout;
-use crate::views::overlay_handoff::{HeldFocus, OverlayHandoff};
+use crate::views::overlay_handoff::{
+    HeldFocus, OverlayEntrance, OverlayHandoff, finish_overlay_backdrop, overlay_backdrop, style_overlay_panel,
+};
 use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Window, div, prelude::*};
 use gpui_kit::TestSupportExt;
-use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, StyledExt, h_flex, kbd::Kbd, label::Label, v_flex};
 
@@ -102,6 +103,7 @@ impl ZedisShortcutsOverlay {
     /// is deferred to the next render via `pending_focus`.
     pub fn toggle(&mut self, cx: &mut Context<Self>) {
         self.open = !self.open;
+        self.handoff.sync_open(self.open);
         if self.open {
             self.pending_focus = true;
             // The ScrollHandle keeps its offset across open/close; reset
@@ -115,6 +117,7 @@ impl ZedisShortcutsOverlay {
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open = false;
+        self.handoff.sync_open(false);
         self.hand_focus_back(window, cx);
         cx.notify();
     }
@@ -141,12 +144,14 @@ impl Focusable for ZedisShortcutsOverlay {
 impl Render for ZedisShortcutsOverlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.open {
+            self.handoff.sync_open(false);
             if std::mem::take(&mut self.pending_restore) {
                 self.hand_focus_back(window, cx);
             }
             // Zero-footprint when closed.
             return div().into_any_element();
         }
+        let entrance_epoch = self.handoff.sync_open(true);
 
         // Deferred from `toggle` (global action handler has no Window):
         // focus the backdrop so it captures Esc on the first render.
@@ -157,13 +162,12 @@ impl Render for ZedisShortcutsOverlay {
         }
 
         let theme = cx.theme();
-        let panel_bg = theme.background;
         let border = theme.border;
         let muted = theme.muted_foreground;
         let fg = theme.foreground;
-        let radius_lg = theme.radius_lg;
 
         let layout = OverlayLayout::for_viewport(window, 35.0, 46.0);
+        let entrance = OverlayEntrance::sample("shortcuts-overlay-entrance", entrance_epoch, window, cx);
 
         // Grouped list: a muted section heading, then a row per binding
         // (description on the left, keystroke chip on the right).
@@ -208,23 +212,7 @@ impl Render for ZedisShortcutsOverlay {
             list = list.child(section);
         }
 
-        div()
-            .id(SHORTCUTS_BACKDROP_ID)
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .justify_center()
-            // Top-align so the panel stays content-sized rather than
-            // stretching to its max height (mirrors the palette).
-            .items_start()
-            .bg(overlay_backdrop_color())
-            // The page under the dim layer must not see the wheel. `occlude`
-            // keeps the hit on this overlay, so the shortcut list scrolls.
-            .occlude()
-            .track_focus(&self.focus_handle)
-            .focus_trap("shortcuts-overlay-focus-trap", &self.focus_handle)
+        let backdrop = overlay_backdrop(SHORTCUTS_BACKDROP_ID, &self.focus_handle, entrance)
             // A click (down and up) on the dim backdrop closes; the panel
             // swallows its own mouse-downs, so a drag out of it is not one.
             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
@@ -233,49 +221,32 @@ impl Render for ZedisShortcutsOverlay {
                     this.close(window, cx);
                     cx.stop_propagation();
                 }
-            }))
+            }));
+        let panel = style_overlay_panel(v_flex().id(SHORTCUTS_PANEL_ID).test_support(), layout, entrance, cx)
+            .overflow_hidden()
             .child(
-                v_flex()
-                    .id(SHORTCUTS_PANEL_ID)
-                    .test_support()
-                    .mt(layout.top_margin)
-                    .w(layout.width)
-                    .max_h(layout.max_height)
-                    .bg(panel_bg)
-                    .border_1()
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
                     .border_color(border)
-                    .rounded(radius_lg)
-                    .shadow_lg()
-                    .overflow_hidden()
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx: &mut gpui::App| {
-                        // Clicks inside the panel must not bubble to the
-                        // backdrop close handler.
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .border_b_1()
-                            .border_color(border)
-                            .child(Label::new(i18n_shortcuts(cx, "title")).font_semibold()),
-                    )
-                    .child(
-                        // Relative wrapper so the absolutely-positioned
-                        // scrollbar overlays the list and stays a sibling
-                        // of the scroller (doesn't scroll with content).
-                        div().relative().child(list).child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .right_0()
-                                .bottom_0()
-                                .child(Scrollbar::vertical(&self.scroll_handle).mode(ScrollbarMode::Always)),
-                        ),
-                    ),
+                    .child(Label::new(i18n_shortcuts(cx, "title")).font_semibold()),
             )
-            .into_any_element()
+            .child(
+                // Relative wrapper so the absolutely-positioned
+                // scrollbar overlays the list and stays a sibling
+                // of the scroller (doesn't scroll with content).
+                div().relative().child(list).child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .child(Scrollbar::vertical(&self.scroll_handle).mode(ScrollbarMode::Always)),
+                ),
+            );
+        finish_overlay_backdrop(backdrop, "shortcuts-overlay-focus-trap", &self.focus_handle, panel)
     }
 }
 

@@ -19,10 +19,7 @@
 
 use super::key_tree::db_select::{open_switch_db_dialog, selectable_db_indices, should_show_db_switcher};
 use crate::db::{get_favorites_manager, get_recent_keys_manager, recent_keys_scope};
-use crate::helpers::{
-    ShortcutsAction, fuzzy_score_prepared, get_mono_font_family, overlay_backdrop_color, prepare_fuzzy_query,
-    saves_files,
-};
+use crate::helpers::{ShortcutsAction, fuzzy_score_prepared, get_mono_font_family, prepare_fuzzy_query, saves_files};
 use crate::states::{
     LoadedKeys, MetricsTab, RedisKeySpaceStats, Route, ServerToolsAction, ServerView, SettingsAction, ZedisGlobalStore,
     ZedisServerState, command_status_label, i18n_command_palette, i18n_features, i18n_shortcuts,
@@ -31,7 +28,9 @@ use crate::states::{i18n_status_bar, i18n_trash, i18n_troubleshoot};
 // The application's own chores: About is a window and the rest are about an
 // installed program, none of which a page has (#240).
 use crate::views::OverlayLayout;
-use crate::views::overlay_handoff::{HeldFocus, OverlayHandoff};
+use crate::views::overlay_handoff::{
+    HeldFocus, OverlayEntrance, OverlayHandoff, finish_overlay_backdrop, overlay_backdrop, style_overlay_panel,
+};
 use crate::views::placeholders::Placeholders;
 #[cfg(not(target_family = "wasm"))]
 use crate::{
@@ -40,7 +39,6 @@ use crate::{
 };
 use gpui::{App, Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, SharedString, Window, div, prelude::*};
 use gpui_kit::TestSupportExt;
-use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, StyledExt, kbd::Kbd, label::Label, v_flex};
 use rust_i18n::t;
@@ -370,6 +368,7 @@ impl ZedisCommandPalette {
     /// `Window`.
     pub fn toggle(&mut self, cx: &mut Context<Self>) {
         self.open = !self.open;
+        self.handoff.sync_open(self.open);
         if self.open {
             self.selected = 0;
             self.pending_focus = true;
@@ -446,6 +445,7 @@ impl ZedisCommandPalette {
     /// pass, which — unlike `toggle` — has a `Window`.
     fn dismiss(&mut self, cx: &mut Context<Self>) {
         self.open = false;
+        self.handoff.sync_open(false);
         self.pending_restore = true;
         cx.notify();
     }
@@ -933,6 +933,7 @@ impl Focusable for ZedisCommandPalette {
 impl Render for ZedisCommandPalette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.open {
+            self.handoff.sync_open(false);
             // Zero-footprint when closed; hand back (or on) the focus the
             // palette took, deferred here from the window-less close paths.
             if take(&mut self.pending_restore) {
@@ -940,6 +941,7 @@ impl Render for ZedisCommandPalette {
             }
             return div().into_any_element();
         }
+        let entrance_epoch = self.handoff.sync_open(true);
 
         // Long-lived (the root keeps it), so the placeholder follows a
         // language change made since it was built (#222).
@@ -990,15 +992,14 @@ impl Render for ZedisCommandPalette {
         let selected = if count == 0 { 0 } else { self.selected.min(count - 1) };
 
         let theme = cx.theme();
-        let panel_bg = theme.background;
         let border = theme.border;
         let active = theme.list_active;
         let hover = theme.list_hover;
         let muted = theme.muted_foreground;
         let radius = theme.radius;
-        let radius_lg = theme.radius_lg;
 
         let layout = OverlayLayout::for_viewport(window, 40.0, 31.5);
+        let entrance = OverlayEntrance::sample("command-palette-entrance", entrance_epoch, window, cx);
 
         // Rows are direct children of this tracked, scrollable
         // container so `scroll_handle.scroll_to_item(ix)` lines up with
@@ -1101,24 +1102,8 @@ impl Render for ZedisCommandPalette {
         // doesn't need to re-rank inside the listener.
         let chosen: Option<PaletteCommand> = order.get(selected).map(|&i| items[i].command.clone());
 
-        div()
-            .id(COMMAND_PALETTE_BACKDROP_ID)
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .justify_center()
-            // The backdrop is a flex row; its default cross-axis
-            // align is `stretch`, which would stretch the panel to
-            // its `max_h` and leave Home looking half-empty. Align to
-            // the top so the panel stays content-sized (adaptive).
-            .items_start()
-            .bg(overlay_backdrop_color())
+        let backdrop = overlay_backdrop(COMMAND_PALETTE_BACKDROP_ID, &self.focus_handle, entrance)
             // Wheel events stay on the palette instead of scrolling the page.
-            .occlude()
-            .track_focus(&self.focus_handle)
-            .focus_trap("command-palette-focus-trap", &self.focus_handle)
             // A click (down and up) on the dim backdrop closes. The panel
             // swallows its own mouse-downs, so a drag that starts inside
             // the panel and ends out here is not a click.
@@ -1163,86 +1148,71 @@ impl Render for ZedisCommandPalette {
                     // Everything else (typing) falls through to the input.
                     _ => {}
                 }
-            }))
+            }));
+        let panel = style_overlay_panel(v_flex(), layout, entrance, cx)
+            .overflow_hidden()
             .child(
-                v_flex()
-                    .mt(layout.top_margin)
-                    .w(layout.width)
-                    .max_h(layout.max_height)
-                    .bg(panel_bg)
-                    .border_1()
+                div()
+                    .p_2()
+                    .border_b_1()
                     .border_color(border)
-                    .rounded(radius_lg)
-                    .shadow_lg()
-                    .overflow_hidden()
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx: &mut gpui::App| {
-                        // Clicks inside the panel must not bubble to the
-                        // backdrop close handler.
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        div()
-                            .p_2()
-                            .border_b_1()
-                            .border_color(border)
-                            .child(gpui_kit::component::input::Input::new(&self.query)),
-                    )
-                    .child(
-                        // Relative wrapper so the absolutely-positioned
-                        // scrollbar overlays the list (not the window),
-                        // and stays a sibling of the scroller so it
-                        // doesn't scroll with the content.
-                        div().relative().child(list).child(
-                            // `ScrollbarMode::Always`: the theme
-                            // default is `Scrolling`, which only
-                            // shows the bar for a brief fade after
-                            // the offset *changes* — and keyboard
-                            // nav only changes the offset once
-                            // selection is pushed past the viewport
-                            // (near the bottom), so the bar appeared
-                            // to show "only at the bottom". Always
-                            // keeps it visible the whole time the
-                            // list overflows; it still auto-hides
-                            // when the list fits (scrollbar.rs:574).
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .right_0()
-                                .bottom_0()
-                                .child(Scrollbar::vertical(&self.scroll_handle).mode(ScrollbarMode::Always)),
-                        ),
-                    )
-                    .when(scope == Scope::General, |this| {
-                        // Footer: the `>` / `*` scope legend, plus (while typing)
-                        // a note that ⌘K key results are the *loaded* subset and
-                        // ⌘F searches the whole database — drawing the ⌘K/⌘F line.
-                        this.child(
-                            v_flex()
-                                .w_full()
-                                .border_t_1()
-                                .border_color(border)
-                                .child(
-                                    gpui_kit::component::h_flex()
-                                        .gap_4()
-                                        .px_3()
-                                        .py_1p5()
-                                        .child(scope_hint(">", i18n_command_palette(cx, "scope_commands"), muted))
-                                        .child(scope_hint("*", i18n_command_palette(cx, "scope_favorites"), muted)),
-                                )
-                                .when(!query_str.is_empty(), |this| {
-                                    this.child(
-                                        Label::new(i18n_command_palette(cx, "keys_hint"))
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .px_3()
-                                            .pb_1p5(),
-                                    )
-                                }),
-                        )
-                    }),
+                    .child(gpui_kit::component::input::Input::new(&self.query)),
             )
-            .into_any_element()
+            .child(
+                // Relative wrapper so the absolutely-positioned
+                // scrollbar overlays the list (not the window),
+                // and stays a sibling of the scroller so it
+                // doesn't scroll with the content.
+                div().relative().child(list).child(
+                    // `ScrollbarMode::Always`: the theme
+                    // default is `Scrolling`, which only
+                    // shows the bar for a brief fade after
+                    // the offset *changes* — and keyboard
+                    // nav only changes the offset once
+                    // selection is pushed past the viewport
+                    // (near the bottom), so the bar appeared
+                    // to show "only at the bottom". Always
+                    // keeps it visible the whole time the
+                    // list overflows; it still auto-hides
+                    // when the list fits (scrollbar.rs:574).
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .child(Scrollbar::vertical(&self.scroll_handle).mode(ScrollbarMode::Always)),
+                ),
+            )
+            .when(scope == Scope::General, |this| {
+                // Footer: the `>` / `*` scope legend, plus (while typing)
+                // a note that ⌘K key results are the *loaded* subset and
+                // ⌘F searches the whole database — drawing the ⌘K/⌘F line.
+                this.child(
+                    v_flex()
+                        .w_full()
+                        .border_t_1()
+                        .border_color(border)
+                        .child(
+                            gpui_kit::component::h_flex()
+                                .gap_4()
+                                .px_3()
+                                .py_1p5()
+                                .child(scope_hint(">", i18n_command_palette(cx, "scope_commands"), muted))
+                                .child(scope_hint("*", i18n_command_palette(cx, "scope_favorites"), muted)),
+                        )
+                        .when(!query_str.is_empty(), |this| {
+                            this.child(
+                                Label::new(i18n_command_palette(cx, "keys_hint"))
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .px_3()
+                                    .pb_1p5(),
+                            )
+                        }),
+                )
+            });
+        finish_overlay_backdrop(backdrop, "command-palette-focus-trap", &self.focus_handle, panel)
     }
 }
 

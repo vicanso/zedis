@@ -112,9 +112,22 @@ pub fn hex_address_color(dark: bool) -> Hsla {
     }
 }
 
-/// Standard modal / palette backdrop scrim.
-pub fn overlay_backdrop_color() -> Hsla {
-    hsla(0., 0., 0., 0.4)
+/// Theme-aware modal / palette backdrop scrim for a given polarity.
+///
+/// Light mode keeps a crisp neutral tint (`0.40`), while dark mode deepens the
+/// scrim (`0.65`) so bright syntax-highlighted content behind floating palettes
+/// visibly recedes for clear focal separation.
+pub fn overlay_backdrop_color_for_mode(dark: bool) -> Hsla {
+    if dark {
+        hsla(0., 0., 0., 0.65)
+    } else {
+        hsla(0., 0., 0., 0.40)
+    }
+}
+
+/// Standard modal / palette backdrop scrim, tuned for the active theme's polarity.
+pub fn overlay_backdrop_color(cx: &App) -> Hsla {
+    overlay_backdrop_color_for_mode(cx.theme().is_dark())
 }
 
 /// Canvas surface fill for pixel-grid bitmap and geo plots.
@@ -245,5 +258,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn overlay_backdrop_color_deepens_in_dark_mode() {
+        let light = overlay_backdrop_color_for_mode(false);
+        let dark = overlay_backdrop_color_for_mode(true);
+        assert!((light.a - 0.40).abs() < 0.01, "light scrim alpha: {}", light.a);
+        assert!((dark.a - 0.65).abs() < 0.01, "dark scrim alpha: {}", dark.a);
+        assert!(dark.a > light.a);
+    }
+
+    #[gpui::test]
+    fn overlay_backdrop_color_follows_active_theme(cx: &mut gpui::TestAppContext) {
+        use crate::test_support::init_ui;
+        use gpui_kit::component::{Theme, ThemeMode};
+
+        init_ui(cx);
+        cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+        let light = cx.read(overlay_backdrop_color);
+        cx.update(|cx| Theme::change(ThemeMode::Dark, None, cx));
+        let dark = cx.read(overlay_backdrop_color);
+
+        assert_eq!(light, overlay_backdrop_color_for_mode(false));
+        assert_eq!(dark, overlay_backdrop_color_for_mode(true));
+        assert!(dark.a > light.a);
     }
 }

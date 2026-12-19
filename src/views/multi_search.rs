@@ -34,20 +34,21 @@ use crate::components::KeyTypeBadge;
 use crate::connection::{
     MultiSearchServerResult, get_server, get_server_groups, get_servers, multi_search_exact, multi_search_scan,
 };
-use crate::helpers::{build_csv, overlay_backdrop_color, saves_files};
+use crate::helpers::{build_csv, saves_files};
 use crate::states::{
     KeyType, MultiSearchScope, ZedisGlobalStore, i18n_common, i18n_multi_search, update_app_state_and_save_quiet,
 };
 use crate::views::OverlayLayout;
 use crate::views::export_to_file_global;
-use crate::views::overlay_handoff::{HeldFocus, OverlayHandoff};
+use crate::views::overlay_handoff::{
+    HeldFocus, OverlayEntrance, OverlayHandoff, finish_overlay_backdrop, overlay_backdrop, style_overlay_panel,
+};
 use crate::views::placeholders::Placeholders;
 use gpui::{
     ClipboardItem, Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent, ScrollStrategy, SharedString,
     Subscription, Task, UniformListScrollHandle, Window, div, prelude::*, px, rems, uniform_list,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Selectable, Sizable, StyledExt, WindowExt,
     alert::Alert,
@@ -205,6 +206,7 @@ impl ZedisMultiSearch {
     /// search (Enter) still clears everything via `start_search`.
     pub fn toggle(&mut self, cx: &mut Context<Self>) {
         self.open = !self.open;
+        self.handoff.sync_open(self.open);
         if self.open {
             self.pending_focus = true;
             self.servers = get_servers()
@@ -262,6 +264,7 @@ impl ZedisMultiSearch {
     /// Dismiss (Esc / backdrop) and give the focus back.
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open = false;
+        self.handoff.sync_open(false);
         self.hand_focus_on(window, cx);
         cx.notify();
     }
@@ -560,6 +563,7 @@ impl ZedisMultiSearch {
         // Not a dismissal: the focus goes on to the page the hit is on,
         // which is the active one only by the next render.
         self.open = false;
+        self.handoff.sync_open(false);
         self.prev_focus = None;
         self.pending_restore = true;
         cx.notify();
@@ -880,11 +884,13 @@ impl ZedisMultiSearch {
 impl Render for ZedisMultiSearch {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.open {
+            self.handoff.sync_open(false);
             if std::mem::take(&mut self.pending_restore) {
                 self.hand_focus_on(window, cx);
             }
             return div().into_any_element();
         }
+        let entrance_epoch = self.handoff.sync_open(true);
 
         // Long-lived (the root keeps it), so the placeholder follows a
         // language change made since it was built (#222).
@@ -908,10 +914,8 @@ impl Render for ZedisMultiSearch {
         }
 
         let theme = cx.theme();
-        let panel_bg = theme.background;
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let radius_lg = theme.radius_lg;
 
         // Stays visible *through* the scan (loading spinner + disabled)
         // so clicking it doesn't just make it vanish with no feedback;
@@ -920,21 +924,10 @@ impl Render for ZedisMultiSearch {
         let has_footer_notes = self.truncated || !self.errors.is_empty();
 
         let layout = OverlayLayout::for_viewport(window, 40.0, 42.0);
-        let panel = v_flex()
-            // Slightly narrower than before: the old 680px row left a dead
-            // middle between key and server; denser rows + 40rem keep the
-            // eye on the list while scaling with UI font and viewport.
-            .w(layout.width)
-            .max_h(layout.max_height)
-            .mt(layout.top_margin)
-            .rounded(radius_lg)
-            .border_1()
-            .border_color(border)
-            .bg(panel_bg)
-            .shadow_lg()
+        let entrance = OverlayEntrance::sample("multi-search-entrance", entrance_epoch, window, cx);
+        let panel = style_overlay_panel(v_flex(), layout, entrance, cx)
             .p_3()
             .gap_2()
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             // Title row — names the palette and surfaces Esc (the dim
             // backdrop also closes, but a label helps discoverability).
             .child(
@@ -1027,21 +1020,7 @@ impl Render for ZedisMultiSearch {
                     }),
             );
 
-        div()
-            .id(MULTI_SEARCH_BACKDROP_ID)
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .justify_center()
-            // Top-align so the panel stays content-sized (default stretch
-            // would pull it to half the window — same gotcha as the ⌘K palette).
-            .items_start()
-            .bg(overlay_backdrop_color())
-            .occlude()
-            .track_focus(&self.focus_handle)
-            .focus_trap("multi-search-focus-trap", &self.focus_handle)
+        let backdrop = overlay_backdrop(MULTI_SEARCH_BACKDROP_ID, &self.focus_handle, entrance)
             // A click (down and up) on the dim backdrop closes; the panel
             // swallows its own mouse-downs, so a drag out of it is not one.
             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
@@ -1086,9 +1065,8 @@ impl Render for ZedisMultiSearch {
                     }
                     _ => {}
                 },
-            ))
-            .child(panel)
-            .into_any_element()
+            ));
+        finish_overlay_backdrop(backdrop, "multi-search-focus-trap", &self.focus_handle, panel)
     }
 }
 

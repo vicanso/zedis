@@ -18,13 +18,14 @@
 //! ↑↓/Enter navigation — but only lists recent keys.
 
 use crate::db::{get_recent_keys_manager, recent_keys_scope};
-use crate::helpers::{fuzzy_score, get_mono_font_family, overlay_backdrop_color};
+use crate::helpers::{fuzzy_score, get_mono_font_family};
 use crate::states::{Route, ServerView, ZedisGlobalStore, ZedisServerState, i18n_recent_keys_palette};
 use crate::views::OverlayLayout;
-use crate::views::overlay_handoff::{HeldFocus, OverlayHandoff};
+use crate::views::overlay_handoff::{
+    HeldFocus, OverlayEntrance, OverlayHandoff, finish_overlay_backdrop, overlay_backdrop, style_overlay_panel,
+};
 use crate::views::placeholders::Placeholders;
 use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Window, div, prelude::*};
-use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, label::Label, v_flex};
 use std::mem::take;
@@ -127,6 +128,7 @@ impl ZedisRecentKeysPalette {
     /// `render` because the global action handler has no `Window`.
     pub fn toggle(&mut self, cx: &mut Context<Self>) {
         self.open = !self.open;
+        self.handoff.sync_open(self.open);
         if self.open {
             self.selected = 0;
             self.pending_focus = true;
@@ -183,6 +185,7 @@ impl ZedisRecentKeysPalette {
     /// pass, which — unlike `toggle` — has a `Window`.
     fn dismiss(&mut self, cx: &mut Context<Self>) {
         self.open = false;
+        self.handoff.sync_open(false);
         self.pending_restore = true;
         cx.notify();
     }
@@ -218,11 +221,13 @@ impl Focusable for ZedisRecentKeysPalette {
 impl Render for ZedisRecentKeysPalette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.open {
+            self.handoff.sync_open(false);
             if take(&mut self.pending_restore) {
                 self.hand_focus_on(window, cx);
             }
             return div().into_any_element();
         }
+        let entrance_epoch = self.handoff.sync_open(true);
 
         // Long-lived (the root keeps it), so the placeholder follows a
         // language change made since it was built (#222).
@@ -244,13 +249,11 @@ impl Render for ZedisRecentKeysPalette {
         let selected = if count == 0 { 0 } else { self.selected.min(count - 1) };
 
         let theme = cx.theme();
-        let panel_bg = theme.background;
         let border = theme.border;
         let active = theme.list_active;
         let hover = theme.list_hover;
         let muted = theme.muted_foreground;
         let radius = theme.radius;
-        let radius_lg = theme.radius_lg;
 
         let empty_label = if !self.in_server_context {
             i18n_recent_keys_palette(cx, "no_connection")
@@ -310,21 +313,10 @@ impl Render for ZedisRecentKeysPalette {
         }
 
         let chosen: Option<gpui::SharedString> = order.get(selected).map(|&i| self.recent[i].clone());
+        let entrance = OverlayEntrance::sample("recent-keys-entrance", entrance_epoch, window, cx);
 
-        div()
-            .id(RECENT_KEYS_BACKDROP_ID)
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .justify_center()
-            .items_start()
-            .bg(overlay_backdrop_color())
+        let backdrop = overlay_backdrop(RECENT_KEYS_BACKDROP_ID, &self.focus_handle, entrance)
             // Wheel events stay on the palette instead of scrolling the page.
-            .occlude()
-            .track_focus(&self.focus_handle)
-            .focus_trap("recent-keys-palette-focus-trap", &self.focus_handle)
             // A click (down and up) on the dim backdrop closes; the panel
             // swallows its own mouse-downs, so a drag out of it is not one.
             .on_click(cx.listener(|this, _, _window, cx| this.dismiss(cx)))
@@ -356,46 +348,33 @@ impl Render for ZedisRecentKeysPalette {
                     }
                     _ => {}
                 }
-            }))
+            }));
+        let panel = style_overlay_panel(v_flex(), layout, entrance, cx)
+            .overflow_hidden()
             .child(
-                v_flex()
-                    .mt(layout.top_margin)
-                    .w(layout.width)
-                    .max_h(layout.max_height)
-                    .bg(panel_bg)
-                    .border_1()
+                div()
+                    .p_2()
+                    .border_b_1()
                     .border_color(border)
-                    .rounded(radius_lg)
-                    .shadow_lg()
-                    .overflow_hidden()
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx: &mut gpui::App| {
-                        cx.stop_propagation();
-                    })
                     .child(
-                        div()
-                            .p_2()
-                            .border_b_1()
-                            .border_color(border)
-                            .child(
-                                Label::new(i18n_recent_keys_palette(cx, "title"))
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .mb_1(),
-                            )
-                            .child(gpui_kit::component::input::Input::new(&self.query)),
+                        Label::new(i18n_recent_keys_palette(cx, "title"))
+                            .text_xs()
+                            .text_color(muted)
+                            .mb_1(),
                     )
-                    .child(
-                        div().relative().child(list).child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .right_0()
-                                .bottom_0()
-                                .child(Scrollbar::vertical(&self.scroll_handle).mode(ScrollbarMode::Always)),
-                        ),
-                    ),
+                    .child(gpui_kit::component::input::Input::new(&self.query)),
             )
-            .into_any_element()
+            .child(
+                div().relative().child(list).child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .child(Scrollbar::vertical(&self.scroll_handle).mode(ScrollbarMode::Always)),
+                ),
+            );
+        finish_overlay_backdrop(backdrop, "recent-keys-palette-focus-trap", &self.focus_handle, panel)
     }
 }
