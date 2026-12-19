@@ -22,7 +22,7 @@ use gpui::{
     AnyElement, App, ElementId, Entity, FontWeight, Render, SharedString, Subscription, Window, div, prelude::*, rems,
 };
 use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::form::{Field, field, v_form};
 use gpui_kit::component::highlighter::Language;
@@ -36,7 +36,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::v_flex;
-use gpui_kit::component::{ActiveTheme, Disableable, StyledExt, h_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Selectable, Sizable, StyledExt, h_flex};
 use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::mem::take;
@@ -276,7 +276,7 @@ impl ZedisForm {
                     let state = cx.new(|_cx| default_value);
                     field_states.push((field.clone(), ZedisFormFieldState::Checkbox(state)));
                 }
-                ZedisFormFieldType::RadioGroup => {
+                ZedisFormFieldType::RadioGroup | ZedisFormFieldType::ButtonGroup => {
                     let default_value = field
                         .default_value
                         .as_ref()
@@ -890,29 +890,76 @@ impl Render for ZedisForm {
                     let state = state.clone();
                     let selected = *state.read(cx);
                     let form_entity = cx.entity().clone();
-                    let radio_name = field.name.clone();
-                    items.push(FormItem::field(
-                        new_field(field).child(
-                            if field.stacked {
-                                RadioGroup::vertical(id)
-                            } else {
-                                RadioGroup::horizontal(id)
-                            }
-                            .children(field.options.clone().unwrap_or_default())
-                            .selected_index(Some(selected))
-                            .disabled(field_disabled || self.read_only)
-                            .on_click(move |index, window, cx| {
-                                state.update(cx, |state, _| {
-                                    *state = *index;
+                    let field_name = field.name.clone();
+                    let options = field.options.clone().unwrap_or_default();
+                    let disabled = field_disabled || self.read_only;
+                    if field.field_type == ZedisFormFieldType::ButtonGroup {
+                        let id = ElementId::NamedChild(parent_id.clone(), format!("field-{}", field.name).into());
+                        let parent_id_arc: std::sync::Arc<ElementId> = id.clone().into();
+                        let mut rows = v_flex().w_full().gap_1p5();
+                        let mut base = 0usize;
+                        for (row_ix, chunk) in options.chunks(6).enumerate() {
+                            let row_id = ElementId::NamedChild(parent_id_arc.clone(), format!("row-{row_ix}").into());
+                            let row_state = state.clone();
+                            let row_form = form_entity.clone();
+                            let row_name = field_name.clone();
+                            let group = ButtonGroup::new(row_id)
+                                .compact()
+                                .small()
+                                .outline()
+                                .disabled(disabled)
+                                .children(chunk.iter().enumerate().map(|(offset, label)| {
+                                    let idx = base + offset;
+                                    let btn_id = ElementId::NamedChild(
+                                        parent_id_arc.clone(),
+                                        format!("opt-{}", label.to_lowercase()).into(),
+                                    );
+                                    Button::new(btn_id)
+                                        .label(label.clone())
+                                        .selected(selected == idx)
+                                        .aria_selected(selected == idx)
+                                }))
+                                .on_click(move |clicks: &Vec<usize>, window, cx| {
+                                    if let Some(&offset) = clicks.first() {
+                                        let next = base + offset;
+                                        row_state.update(cx, |s, _| {
+                                            *s = next;
+                                        });
+                                        let row_name = row_name.clone();
+                                        row_form.update(cx, |this, cx| {
+                                            this.sync_add_fields_for_radio(row_name.as_ref(), window, cx);
+                                            cx.notify();
+                                        });
+                                    }
                                 });
-                                let radio_name = radio_name.clone();
-                                form_entity.update(cx, |this, cx| {
-                                    this.sync_add_fields_for_radio(radio_name.as_ref(), window, cx);
-                                    cx.notify();
-                                });
-                            }),
-                        ),
-                    ));
+                            rows = rows.child(group);
+                            base += chunk.len();
+                        }
+                        items.push(FormItem::field(new_field(field).child(rows)));
+                    } else {
+                        items.push(FormItem::field(
+                            new_field(field).child(
+                                if field.stacked {
+                                    RadioGroup::vertical(id)
+                                } else {
+                                    RadioGroup::horizontal(id)
+                                }
+                                .children(options)
+                                .selected_index(Some(selected))
+                                .disabled(disabled)
+                                .on_click(move |index, window, cx| {
+                                    state.update(cx, |state, _| {
+                                        *state = *index;
+                                    });
+                                    let radio_name = field_name.clone();
+                                    form_entity.update(cx, |this, cx| {
+                                        this.sync_add_fields_for_radio(radio_name.as_ref(), window, cx);
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
+                        ));
+                    }
                 }
             }
         }

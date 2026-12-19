@@ -49,6 +49,7 @@ pub enum ZedisFormFieldType {
     Input,
     InputNumber,
     RadioGroup,
+    ButtonGroup,
     Checkbox,
     /// Auto-growing text area with `(min_rows, max_rows)`.
     AutoGrow(usize, usize),

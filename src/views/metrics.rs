@@ -28,7 +28,8 @@ use crate::states::{
 use crate::views::{ServerReport, export_to_file, open_server_report_dialog};
 use alerts_dialog::open_server_alerts_dialog;
 use command_stats::ZedisServerLoad;
-use gpui::{App, Entity, Pixels, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui::{App, Entity, Pixels, ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui_kit::TestSupportExt;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::plot::label::{TEXT_SIZE, measure_text_width};
 use gpui_kit::component::h_flex;
@@ -36,7 +37,7 @@ use gpui_kit::component::{
     Icon, Selectable, Sizable, StyledExt,
     button::{Button, ButtonGroup, ButtonVariants},
     label::Label,
-    scroll::ScrollableElement,
+    scroll::{Scrollbar, ScrollbarMode},
     v_flex,
 };
 #[cfg(test)]
@@ -171,6 +172,7 @@ pub struct ZedisMetrics {
     /// Label every how-many-th sample on a chart's x axis. Worked out in
     /// `render`, where the width of a chart is known ([`tick_margin_for`]).
     tick_margin: usize,
+    overview_scroll: ScrollHandle,
     heartbeat_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -433,6 +435,7 @@ impl ZedisMetrics {
             latest_metrics,
             metrics_chart_data,
             tick_margin: 1,
+            overview_scroll: ScrollHandle::new(),
             heartbeat_task: None,
             _subscriptions: subscriptions,
         };
@@ -754,33 +757,57 @@ impl Render for ZedisMetrics {
                         .text(i18n_common(cx, "loading"))
                         .into_any_element()
                 } else {
-                    div()
+                    v_flex()
+                        .id("metrics-overview-viewport")
+                        .test_support()
+                        .relative()
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .overflow_y_scrollbar()
                         .child(
                             div()
+                                .id("metrics-overview-scroll")
+                                .test_support()
+                                .flex_1()
+                                .min_h_0()
                                 .w_full()
-                                .min_w_0()
-                                .p_3()
-                                .grid()
-                                .gap_2()
-                                .grid_cols(columns)
-                                .items_start()
-                                .justify_start()
-                                .child(self.render_stat_cards(window, cx))
-                                .when(has_chart_data, |this| {
-                                    this.child(self.render_cpu_usage_chart(cx))
-                                        .child(self.render_memory_usage_chart(cx))
-                                        .child(self.render_fragmentation_chart(cx))
-                                        .child(self.render_latency_chart(cx))
-                                        .child(self.render_connected_clients_chart(cx))
-                                        .child(self.render_net_kbps_chart(cx))
-                                        .child(self.render_total_commands_processed_chart(cx))
-                                        .child(self.render_key_hit_rate_chart(cx))
-                                        .child(self.render_evicted_keys_chart(cx))
-                                }),
+                                .overflow_y_scroll()
+                                .track_scroll(&self.overview_scroll)
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .p_3()
+                                        .pr_4()
+                                        .grid()
+                                        .gap_2()
+                                        .grid_cols(columns)
+                                        .items_start()
+                                        .justify_start()
+                                        .child(self.render_stat_cards(window, cx))
+                                        .when(has_chart_data, |this| {
+                                            this.child(self.render_cpu_usage_chart(cx))
+                                                .child(self.render_memory_usage_chart(cx))
+                                                .child(self.render_fragmentation_chart(cx))
+                                                .child(self.render_latency_chart(cx))
+                                                .child(self.render_connected_clients_chart(cx))
+                                                .child(self.render_net_kbps_chart(cx))
+                                                .child(self.render_total_commands_processed_chart(cx))
+                                                .child(self.render_key_hit_rate_chart(cx))
+                                                .child(self.render_evicted_keys_chart(cx))
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("metrics-overview-scrollbar")
+                                .test_support()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .child(Scrollbar::vertical(&self.overview_scroll).mode(ScrollbarMode::Always)),
                         )
                         .into_any_element()
                 }
@@ -1188,6 +1215,57 @@ mod tests {
             assert_eq!(user_labels, vec!["User"]);
         })
         .expect("metrics overview window open");
+
+        cache.remove_server(server_id);
+    }
+
+    #[gpui::test]
+    fn overview_scroll_container_exposes_overflow_and_scrollbar(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let server_id = "metrics-overview-scroll-test";
+        let cache = get_metrics_cache();
+        cache.remove_server(server_id);
+        for (idx, ts) in [1_700_000_000_000_i64, 1_700_000_002_000_i64].into_iter().enumerate() {
+            cache.add_metrics(
+                server_id,
+                RedisMetrics {
+                    timestamp_ms: ts,
+                    used_memory: 1024 * 1024 * (10 + idx as u64),
+                    connected_clients: 4 + idx as u64,
+                    latency_ms: 2 + idx as u64,
+                    used_cpu_sys: 1.5 + idx as f64,
+                    used_cpu_user: 2.5 + idx as f64,
+                    mem_fragmentation_ratio: 1.05,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let server_state = cx.new(|_| ZedisServerState::new_for_test(server_id));
+        let mut metrics_view = None;
+        let handle = cx.open_window(size(px(960.), px(520.)), |window, cx| {
+            let view = cx.new(|cx| ZedisMetrics::new(server_state.clone(), window, cx));
+            metrics_view = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let metrics = metrics_view.expect("metrics view created");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let viewport_bounds = window.find("metrics-overview-viewport").bounds();
+            let scroll_bounds = window.find("metrics-overview-scroll").bounds();
+            assert!(
+                scroll_bounds.size.height <= px(520.) && scroll_bounds.size.height <= viewport_bounds.size.height,
+                "scroll viewport must stay constrained inside overview height: {scroll_bounds:?} vs {viewport_bounds:?}"
+            );
+            assert!(
+                metrics.read(cx).overview_scroll.max_offset().y > px(0.),
+                "overview charts must overflow vertically so the scrollbar can scroll"
+            );
+            assert!(window.find("metrics-overview-scrollbar").visible());
+        })
+        .expect("metrics scroll window open");
 
         cache.remove_server(server_id);
     }

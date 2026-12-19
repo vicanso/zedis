@@ -96,7 +96,7 @@ fn build_add_key_form_options(
 
     let mut fields = vec![
         ZedisFormField::new("category", i18n_key_tree(cx, "category"))
-            .field_type(ZedisFormFieldType::RadioGroup)
+            .field_type(ZedisFormFieldType::ButtonGroup)
             .options(category_list.iter().map(|s| (*s).into()).collect()),
         ZedisFormField::new("key", i18n_common(cx, "key"))
             .placeholder(i18n_common(cx, "key_placeholder"))
@@ -781,5 +781,53 @@ mod tests {
                 bucket_size: Some(4),
             }))
         );
+    }
+
+    #[gpui::test]
+    fn add_key_category_uses_segmented_button_group_for_all_six_types(cx: &mut TestAppContext) {
+        use gpui::{AppContext, ElementId, px, size};
+        use gpui_kit::component::Root;
+        use gpui_kit::test::TestWindowExt;
+
+        test_support::init_ui(cx);
+        let support = AddKeyServerSupport::default();
+        let categories = build_add_key_categories(support);
+        let mut form_entity = None;
+        let handle = cx.open_window(size(px(620.), px(560.)), |window, cx| {
+            let opts = build_add_key_form_options(None, support, &categories, cx);
+            let form = cx.new(|cx| ZedisForm::new("test-add-key-segmented", opts, window, cx));
+            form_entity = Some(form.clone());
+            Root::new(form, window, cx)
+        });
+        let form = form_entity.expect("add key form created");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let field_id = ElementId::NamedChild(
+                ElementId::Name("test-add-key-segmented".into()).into(),
+                "field-category".into(),
+            );
+            for (expected_ix, name) in ["string", "list", "set", "zset", "hash", "stream"]
+                .into_iter()
+                .enumerate()
+            {
+                let btn_id = ElementId::NamedChild(field_id.clone().into(), format!("opt-{name}").into());
+                assert!(window.find(btn_id.clone()).visible(), "missing segmented button {name}");
+                window.click(btn_id.clone(), cx);
+                window.render_frame(cx);
+                assert_eq!(
+                    form.read(cx).get_field_value("category", cx).as_ref(),
+                    expected_ix.to_string().as_str(),
+                    "clicking {name} must select category index {expected_ix}"
+                );
+                assert_eq!(
+                    window.find(btn_id).selected(),
+                    Some(true),
+                    "clicked segment {name} should show selected state"
+                );
+            }
+        })
+        .expect("window open");
     }
 }

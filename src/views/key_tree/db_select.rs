@@ -23,17 +23,20 @@ use crate::states::{
     i18n_key_tree,
 };
 use gpui::{
-    App, AppContext, Context, DismissEvent, Entity, MouseButton, Pixels, SharedString, Subscription, Task, Window, div,
-    prelude::*, rems,
+    Anchor, App, AppContext, Context, Entity, FocusHandle, KeyDownEvent, Pixels, ScrollHandle, SharedString,
+    Subscription, Task, Window, div, prelude::*, px, rems,
 };
 use gpui_kit::TestSupportExt;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, IndexPath, Sizable, WindowExt, h_flex,
+    ActiveTheme, Icon, Selectable, Sizable, WindowExt,
+    button::Button,
+    h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
-    select::{Select, SelectEvent, SelectItem, SelectState},
+    popover::Popover,
+    scroll::{Scrollbar, ScrollbarMode},
     spinner::Spinner,
-    tooltip::Tooltip,
     v_flex,
 };
 use rust_i18n::t;
@@ -43,9 +46,20 @@ use std::rc::Rc;
 use zedis_ui::ZedisDialog;
 
 pub(crate) const KEY_TREE_DB_SELECT_ID: &str = "zedis-key-tree-db-select";
+const KEY_TREE_DB_TRIGGER_ID: &str = "zedis-key-tree-db-trigger";
+#[cfg(test)]
+pub(super) const KEY_TREE_DB_MENU_ID: &str = "zedis-db-select-menu";
+#[cfg(not(test))]
+const KEY_TREE_DB_MENU_ID: &str = "zedis-db-select-menu";
+#[cfg(test)]
+pub(super) const KEY_TREE_DB_SCROLLBAR_ID: &str = "zedis-db-select-scrollbar";
+#[cfg(not(test))]
+const KEY_TREE_DB_SCROLLBAR_ID: &str = "zedis-db-select-scrollbar";
 const DB_LABEL_COL_REMS: f32 = 3.5;
 const DB_MENU_CHAR_REMS: f32 = 0.56;
 const DB_OTHER_MIN_REMS: f32 = 13.5;
+const DB_MENU_MAX_HEIGHT: f32 = 220.0;
+const DB_MENU_ROW_HEIGHT: f32 = 26.0;
 
 /// Selected value in the key-tree database dropdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,52 +68,12 @@ pub(in crate::views) enum DbOptionValue {
     Other,
 }
 
-/// A row rendered inside the database switcher `Select`.
+/// A row rendered inside the database switcher popover.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::views) struct DbSelectItem {
     pub label: SharedString,
     pub value: DbOptionValue,
     pub keys: Option<u64>,
-}
-
-impl SelectItem for DbSelectItem {
-    type Value = DbOptionValue;
-
-    fn title(&self) -> SharedString {
-        self.label.clone()
-    }
-
-    fn value(&self) -> &Self::Value {
-        &self.value
-    }
-
-    fn render(&self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        match self.value {
-            DbOptionValue::Db(_) => {
-                let keys = self.keys.unwrap_or(0);
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(div().min_w(rems(DB_LABEL_COL_REMS)).child(self.label.clone()))
-                    .when(keys > 0, |this| {
-                        this.child(
-                            Label::new(group_thousands(keys))
-                                .text_xs()
-                                .font_family(get_mono_font_family())
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                    })
-                    .into_any_element()
-            }
-            DbOptionValue::Other => h_flex()
-                .w_full()
-                .items_center()
-                .child(self.label.clone())
-                .into_any_element(),
-        }
-    }
 }
 
 /// Parse `"db0"` → `Some(0)`, ignoring anything that isn't a non-negative `dbN` line.
@@ -192,22 +166,6 @@ pub(in crate::views) fn build_db_select_items(
         });
     }
     items
-}
-
-/// Synchronize the select control to show `db` as its active item.
-///
-/// Only updates when the committed choice differs so periodic 2-second key-count
-/// refreshes never yank the user's highlighted cursor inside an open menu.
-pub(in crate::views) fn commit_selected_db(
-    state: &mut SelectState<Vec<DbSelectItem>>,
-    db: usize,
-    window: &mut Window,
-    cx: &mut Context<SelectState<Vec<DbSelectItem>>>,
-) {
-    let target = DbOptionValue::Db(db);
-    if state.selected_value() != Some(&target) {
-        state.set_selected_value(&target, window, cx);
-    }
 }
 
 /// Font-scaled width for the DB dropdown popup so key counts and `"Other database…"` fit.
@@ -405,12 +363,15 @@ pub(super) struct TestDbOverride {
     pub keyspace: HashMap<String, RedisKeySpaceStats>,
 }
 
-/// Compact header database `Select` rendered at the leading edge of the key-tree toolbar.
+/// Compact header database popover rendered at the leading edge of the key-tree toolbar.
 pub(super) struct KeyTreeDbSelect {
     server_state: Entity<ZedisServerState>,
-    select_state: Entity<SelectState<Vec<DbSelectItem>>>,
+    items: Vec<DbSelectItem>,
     synced: Option<SyncedDbSnapshot>,
     menu_open: bool,
+    highlighted_index: Option<usize>,
+    menu_scroll: ScrollHandle,
+    menu_focus_handle: FocusHandle,
     needs_sync: bool,
     #[cfg(test)]
     test_override: Option<TestDbOverride>,
@@ -419,8 +380,7 @@ pub(super) struct KeyTreeDbSelect {
 
 impl KeyTreeDbSelect {
     pub(super) fn new(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let select_state = cx.new(|cx| SelectState::new(vec![], Some(IndexPath::new(0)), window, cx));
-        let mut subscriptions = Vec::with_capacity(3);
+        let mut subscriptions = Vec::with_capacity(1);
 
         subscriptions.push(cx.subscribe(&server_state, |this, _, event, cx| {
             if matches!(
@@ -432,44 +392,14 @@ impl KeyTreeDbSelect {
             }
         }));
 
-        subscriptions.push(cx.subscribe_in(
-            &select_state,
-            window,
-            |this, state, event: &SelectEvent<Vec<DbSelectItem>>, window, cx| {
-                this.menu_open = false;
-                let SelectEvent::Confirm(value) = event;
-                match value {
-                    Some(DbOptionValue::Db(target_db)) => {
-                        let (server_id, current_db) = this.current_server_and_db(cx);
-                        if !server_id.is_empty() && *target_db != current_db {
-                            let store = cx.global::<ZedisGlobalStore>().state();
-                            store.update(cx, |store, cx| {
-                                store.set_selected_server((server_id.to_string(), *target_db), cx);
-                            });
-                        }
-                    }
-                    Some(DbOptionValue::Other) => {
-                        let (_, current_db) = this.current_server_and_db(cx);
-                        state.update(cx, |select, cx| commit_selected_db(select, current_db, window, cx));
-                        open_switch_db_dialog(this.server_state.clone(), window, cx);
-                    }
-                    None => {}
-                }
-            },
-        ));
-
-        subscriptions.push(cx.subscribe(&select_state, |this, _, _: &DismissEvent, cx| {
-            if this.menu_open {
-                this.menu_open = false;
-                cx.notify();
-            }
-        }));
-
         let mut this = Self {
             server_state,
-            select_state,
+            items: Vec::new(),
             synced: None,
             menu_open: false,
+            highlighted_index: None,
+            menu_scroll: ScrollHandle::new(),
+            menu_focus_handle: cx.focus_handle(),
             needs_sync: true,
             #[cfg(test)]
             test_override: None,
@@ -482,6 +412,103 @@ impl KeyTreeDbSelect {
     pub(super) fn should_show(&self, cx: &App) -> bool {
         let (_, _, databases, databases_known, is_cluster) = self.read_server_dims(cx);
         should_show_db_switcher(databases, databases_known, is_cluster)
+    }
+
+    #[cfg(test)]
+    pub(super) fn selected_db(&self, cx: &App) -> usize {
+        self.read_server_dims(cx).1
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_menu_open(&self) -> bool {
+        self.menu_open
+    }
+
+    fn set_menu_open(&mut self, open: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu_open == open {
+            return;
+        }
+        self.menu_open = open;
+        if open {
+            let current_db = self.read_server_dims(cx).1;
+            let active_ix = self
+                .items
+                .iter()
+                .position(|item| item.value == DbOptionValue::Db(current_db))
+                .or_else(|| (!self.items.is_empty()).then_some(0));
+            self.highlighted_index = active_ix;
+            if let Some(ix) = active_ix {
+                self.menu_scroll.scroll_to_item(ix);
+            }
+        }
+        cx.notify();
+    }
+
+    fn select_item(&mut self, item: &DbSelectItem, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu_open = false;
+        match item.value {
+            DbOptionValue::Db(target_db) => {
+                let (server_id, current_db) = self.current_server_and_db(cx);
+                if !server_id.is_empty() && target_db != current_db {
+                    let store = cx.global::<ZedisGlobalStore>().state();
+                    store.update(cx, |store, cx| {
+                        store.set_selected_server((server_id.to_string(), target_db), cx);
+                    });
+                }
+            }
+            DbOptionValue::Other => {
+                open_switch_db_dialog(self.server_state.clone(), window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_menu_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.menu_open || self.items.is_empty() {
+            return;
+        }
+        let len = self.items.len();
+        let current = self.highlighted_index.unwrap_or(0).min(len.saturating_sub(1));
+        match event.keystroke.key.as_str() {
+            "down" => {
+                let next = (current + 1) % len;
+                self.highlighted_index = Some(next);
+                self.menu_scroll.scroll_to_item(next);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "up" => {
+                let prev = if current == 0 { len - 1 } else { current - 1 };
+                self.highlighted_index = Some(prev);
+                self.menu_scroll.scroll_to_item(prev);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "home" => {
+                self.highlighted_index = Some(0);
+                self.menu_scroll.scroll_to_item(0);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "end" => {
+                let last = len - 1;
+                self.highlighted_index = Some(last);
+                self.menu_scroll.scroll_to_item(last);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "enter" | "space" => {
+                if let Some(item) = self.items.get(current).cloned() {
+                    cx.stop_propagation();
+                    self.select_item(&item, window, cx);
+                }
+            }
+            "escape" => {
+                cx.stop_propagation();
+                self.set_menu_open(false, window, cx);
+            }
+            _ => {}
+        }
     }
 
     #[cfg(test)]
@@ -523,7 +550,7 @@ impl KeyTreeDbSelect {
         )
     }
 
-    fn sync_items(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_items(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.needs_sync = false;
         let (server_id, db, databases, databases_known, is_cluster) = self.read_server_dims(cx);
 
@@ -553,13 +580,10 @@ impl KeyTreeDbSelect {
         self.synced = Some(snapshot);
 
         if !should_show_db_switcher(databases, databases_known, is_cluster) {
+            self.items.clear();
             return;
         }
-        let items = build_db_select_items(databases, databases_known, db, keyspace, true, cx);
-        self.select_state.update(cx, |state, cx| {
-            state.set_items(items, window, cx);
-            commit_selected_db(state, db, window, cx);
-        });
+        self.items = build_db_select_items(databases, databases_known, db, keyspace, true, cx);
     }
 }
 
@@ -571,7 +595,7 @@ impl Render for KeyTreeDbSelect {
         if !self.should_show(cx) {
             return div().into_any_element();
         }
-        let (_, _, databases, databases_known, _) = self.read_server_dims(cx);
+        let (_, current_db, databases, databases_known, _) = self.read_server_dims(cx);
         let max_keys = self
             .synced
             .as_ref()
@@ -580,25 +604,136 @@ impl Render for KeyTreeDbSelect {
         let has_other = !databases_known && databases > 0;
         let tooltip = i18n_key_tree(cx, "db_select_tooltip");
         let menu_open = self.menu_open;
+        let menu_width = db_menu_width(window, max_keys, has_other);
+        let items = self.items.clone();
+        let highlighted = self.highlighted_index;
+        let menu_scroll = self.menu_scroll.clone();
+        let entity = cx.entity();
+
+        let trigger = Button::new(KEY_TREE_DB_TRIGGER_ID)
+            .outline()
+            .compact()
+            .px_1()
+            .min_w_0()
+            .selected(menu_open)
+            .aria_selected(menu_open)
+            .aria_expanded(menu_open)
+            .accessibility_label(tooltip.clone())
+            .when(!menu_open, |this| this.tooltip(tooltip.clone()))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_0p5()
+                    .child(Label::new(format_db_label(current_db)))
+                    .child(Icon::new(IconName::ChevronDown).xsmall().text_color(if menu_open {
+                        cx.theme().foreground
+                    } else {
+                        cx.theme().muted_foreground
+                    })),
+            );
+
         div()
             .id(KEY_TREE_DB_SELECT_ID)
             .test_support()
             .flex_shrink_0()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.menu_open = true;
-                    cx.notify();
-                }),
-            )
-            .when(!menu_open, |this| {
-                this.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-            })
             .child(
-                Select::new(&self.select_state)
-                    .px_1()
-                    .accessibility_label(i18n_key_tree(cx, "db_select_tooltip"))
-                    .menu_width(db_menu_width(window, max_keys, has_other)),
+                Popover::new("zedis-key-tree-db-popover")
+                    .anchor(Anchor::TopLeft)
+                    .open(menu_open)
+                    .track_focus(&self.menu_focus_handle)
+                    .on_open_change(cx.listener(|this, open: &bool, window, cx| {
+                        this.set_menu_open(*open, window, cx);
+                    }))
+                    .p_1()
+                    .w(menu_width)
+                    .trigger(trigger)
+                    .content(move |_state, _window, cx| {
+                        let list_active = cx.theme().list_active;
+                        let list_hover = cx.theme().list_hover;
+                        let muted = cx.theme().muted_foreground;
+                        let radius = cx.theme().radius;
+                        let mono_font = get_mono_font_family();
+
+                        div()
+                            .id(KEY_TREE_DB_MENU_ID)
+                            .test_support()
+                            .relative()
+                            .w_full()
+                            .on_key_down({
+                                let entity = entity.clone();
+                                move |event, window, cx| {
+                                    entity.update(cx, |this, cx| this.handle_menu_key_down(event, window, cx));
+                                }
+                            })
+                            .child(
+                                div()
+                                    .id("zedis-db-select-list")
+                                    .w_full()
+                                    .max_h(px(DB_MENU_MAX_HEIGHT))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&menu_scroll)
+                                    .pr_1p5()
+                                    .child(v_flex().w_full().gap_0p5().children(items.iter().enumerate().map(
+                                        |(ix, item)| {
+                                            let is_current = item.value == DbOptionValue::Db(current_db);
+                                            let is_highlighted = highlighted == Some(ix);
+                                            let item_clone = item.clone();
+                                            let entity = entity.clone();
+                                            h_flex()
+                                                .id(("zedis-db-option", ix))
+                                                .test_support()
+                                                .w_full()
+                                                .h(px(DB_MENU_ROW_HEIGHT))
+                                                .px_2()
+                                                .rounded(radius)
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .when(is_current, |this| this.bg(list_active))
+                                                .when(!is_current && is_highlighted, |this| this.bg(list_hover))
+                                                .hover(move |this| this.bg(list_hover))
+                                                .on_click(move |_, window, cx| {
+                                                    entity.update(cx, |this, cx| {
+                                                        this.select_item(&item_clone, window, cx);
+                                                    });
+                                                })
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(if is_current {
+                                                            Icon::new(IconName::Check)
+                                                                .xsmall()
+                                                                .text_color(cx.theme().foreground)
+                                                                .into_any_element()
+                                                        } else {
+                                                            div().w(rems(0.875)).flex_none().into_any_element()
+                                                        })
+                                                        .child(Label::new(item.label.clone()).text_sm()),
+                                                )
+                                                .when_some(item.keys.filter(|k| *k > 0), |this, keys| {
+                                                    this.child(
+                                                        Label::new(group_thousands(keys))
+                                                            .text_xs()
+                                                            .font_family(mono_font.clone())
+                                                            .text_color(muted),
+                                                    )
+                                                })
+                                        },
+                                    ))),
+                            )
+                            .child(
+                                div()
+                                    .id(KEY_TREE_DB_SCROLLBAR_ID)
+                                    .test_support()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .child(Scrollbar::vertical(&menu_scroll).mode(ScrollbarMode::Always)),
+                            )
+                    }),
             )
             .into_any_element()
     }
@@ -694,10 +829,7 @@ mod tests {
                     .any(|el| el.value() == Some("db0")),
                 "active db label should expose db0 as accessible value"
             );
-            assert_eq!(
-                tree.read(cx).db_select.read(cx).select_state.read(cx).selected_value(),
-                Some(&DbOptionValue::Db(0))
-            );
+            assert_eq!(tree.read(cx).db_select.read(cx).selected_db(cx), 0);
         })
         .expect("window open");
 
@@ -887,40 +1019,61 @@ mod tests {
         assert_eq!(selectable_db_indices(1, false, 4, Some(&ks)), vec![0, 3, 4]);
     }
 
-    fn db_rows(count: usize) -> Vec<DbSelectItem> {
-        (0..count)
-            .map(|db| DbSelectItem {
-                label: format!("db{db}").into(),
-                value: DbOptionValue::Db(db),
-                keys: Some(0),
-            })
-            .collect()
-    }
-
-    /// The order the key-tree header builds its database select in: created
-    /// empty, told which database is open before the rows arrive, then given
-    /// them. Esc puts the list's cursor back on the committed choice, so an
-    /// empty one blanked the trigger.
     #[gpui::test]
-    fn the_open_database_is_committed_once_the_rows_arrive(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::component::init);
-        let window = cx.add_empty_window();
-        window.update(|window, cx| {
-            let select = cx.new(|cx| SelectState::new(Vec::<DbSelectItem>::new(), Some(IndexPath::new(0)), window, cx));
-            select.update(cx, |state, cx| {
-                state.set_selected_index(Some(IndexPath::new(2)), window, cx);
-                state.set_items(db_rows(4), window, cx);
-                assert_eq!(state.selected_value(), None, "set_items commits nothing by itself");
-
-                commit_selected_db(state, 2, window, cx);
-                assert_eq!(state.selected_value(), Some(&DbOptionValue::Db(2)));
-                assert_eq!(state.selected_index(cx), Some(IndexPath::new(2)));
-
-                // New key counts rebuild the rows; the choice stands.
-                state.set_items(db_rows(4), window, cx);
-                commit_selected_db(state, 2, window, cx);
-                assert_eq!(state.selected_value(), Some(&DbOptionValue::Db(2)));
+    fn db_switcher_popover_marks_open_trigger_selected_and_shows_scrollbar_on_overflow(cx: &mut TestAppContext) {
+        let (handle, tree) = open_tree_with_db(cx);
+        cx.update_window(handle, |_, window, cx| {
+            let db_select = tree.read(cx).db_select.clone();
+            db_select.update(cx, |db, cx| {
+                db.seed_for_test(
+                    TestDbOverride {
+                        server_id: "srv-16".into(),
+                        db: 0,
+                        databases: 16,
+                        databases_known: true,
+                        is_cluster: false,
+                        keyspace: HashMap::from([(
+                            "db0".into(),
+                            RedisKeySpaceStats {
+                                keys: 42,
+                                ..Default::default()
+                            },
+                        )]),
+                    },
+                    window,
+                    cx,
+                );
             });
-        });
+            window.render_frame(cx);
+            assert!(!tree.read(cx).db_select.read(cx).is_menu_open());
+            assert!(window.try_find(KEY_TREE_DB_MENU_ID).is_none());
+
+            window.click(KEY_TREE_DB_TRIGGER_ID, cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(tree.read(cx).db_select.read(cx).is_menu_open());
+            assert_eq!(window.find(KEY_TREE_DB_TRIGGER_ID).selected(), Some(true));
+            assert!(window.find(KEY_TREE_DB_MENU_ID).visible());
+            assert!(window.find(KEY_TREE_DB_SCROLLBAR_ID).visible());
+            assert!(
+                tree.read(cx).db_select.read(cx).menu_scroll.max_offset().y > px(0.),
+                "16 DBs should overflow max height and provide scrollable range"
+            );
+
+            window.click(("zedis-db-option", 3usize), cx);
+        })
+        .expect("popover open checks");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(!tree.read(cx).db_select.read(cx).is_menu_open());
+            assert_eq!(window.find(KEY_TREE_DB_TRIGGER_ID).selected(), Some(false));
+        })
+        .expect("popover closes after option click");
     }
 }

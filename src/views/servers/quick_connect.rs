@@ -312,9 +312,15 @@ impl ZedisServers {
                         .id(SERVERS_EMPTY_STEPS_ID)
                         .test_support()
                         .w_full()
-                        .max_w(rems(34.))
+                        .max_w(rems(32.))
                         .mt_2()
-                        .gap_1()
+                        .px_4()
+                        .py_3()
+                        .gap_1p5()
+                        .rounded(cx.theme().radius_lg)
+                        .bg(card_background(cx))
+                        .border_1()
+                        .border_color(cx.theme().border)
                         .children(steps.into_iter().enumerate().map(|(idx, step)| {
                             Label::new(step)
                                 .id(SharedString::from(format!("servers-empty-step-{idx}")))
@@ -394,10 +400,15 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.find(SERVERS_QUICK_CONNECT_INPUT_ID).visible());
-            assert!(window.find(SERVERS_QUICK_CONNECT_BTN_ID).visible());
+            let input_bounds = window.find(SERVERS_QUICK_CONNECT_INPUT_ID).bounds();
+            let btn_bounds = window.find(SERVERS_QUICK_CONNECT_BTN_ID).bounds();
             assert!(window.find(SERVERS_EMPTY_ADD_ID).visible());
-            assert!(window.find(SERVERS_EMPTY_STEPS_ID).visible());
+            let steps_bounds = window.find(SERVERS_EMPTY_STEPS_ID).bounds();
+            let quick_row_center_x = (input_bounds.left() + btn_bounds.right()) * 0.5;
+            assert!(
+                (steps_bounds.center().x - quick_row_center_x).abs() < px(2.),
+                "steps frame ({steps_bounds:?}) should share the quick-connect center axis ({quick_row_center_x:?})"
+            );
             assert!(window.try_find(SERVERS_QUICK_CONNECT_ERR_ID).is_none());
         })
         .expect("the window is open");
