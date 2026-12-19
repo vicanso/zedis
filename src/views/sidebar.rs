@@ -20,7 +20,7 @@ pub(crate) use menu::open_new_group_dialog;
 use crate::{
     assets::Assets,
     connection::get_servers,
-    constants::{STATUS_BAR_HEIGHT, editor_key_bar_height, sidebar_collapsed_width},
+    constants::{editor_key_bar_height, sidebar_collapsed_width, status_bar_height},
     helpers::{
         get_mono_font_family, healthy_color, humanize_keystroke, is_quiet_tag, resolve_tag_chip, resolve_tag_color,
         sidebar_accent_color, unique_monograms,
@@ -1046,25 +1046,30 @@ fn collapse_toggle(sidebar_collapsed: bool, window: &Window, cx: &App) -> impl I
     } else {
         i18n_sidebar(cx, "collapse")
     };
-    h_flex().flex_none().w_full().h(STATUS_BAR_HEIGHT).items_center().child(
-        h_flex()
-            .flex_none()
-            .w(sidebar_collapsed_width(window.rem_size()))
-            .justify_center()
-            .child(
-                Button::new(SIDEBAR_RAIL_TOGGLE_ID)
-                    .ghost()
-                    .small()
-                    .aria_expanded(!sidebar_collapsed)
-                    .icon(if sidebar_collapsed {
-                        IconName::ChevronRight
-                    } else {
-                        IconName::ChevronLeft
-                    })
-                    .tooltip(tooltip)
-                    .on_click(move |_, _window, cx| toggle_sidebar_collapsed(cx)),
-            ),
-    )
+    h_flex()
+        .flex_none()
+        .w_full()
+        .h(status_bar_height(window.rem_size()))
+        .items_center()
+        .child(
+            h_flex()
+                .flex_none()
+                .w(sidebar_collapsed_width(window.rem_size()))
+                .justify_center()
+                .child(
+                    Button::new(SIDEBAR_RAIL_TOGGLE_ID)
+                        .ghost()
+                        .small()
+                        .aria_expanded(!sidebar_collapsed)
+                        .icon(if sidebar_collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronLeft
+                        })
+                        .tooltip(tooltip)
+                        .on_click(move |_, _window, cx| toggle_sidebar_collapsed(cx)),
+                ),
+        )
 }
 
 #[cfg(test)]

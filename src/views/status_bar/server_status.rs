@@ -165,7 +165,8 @@ impl ZedisStatusBar {
     }
 
     /// Render the server status.
-    pub(super) fn render_server_status(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_server_status(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let show_nodes_unit = self.bar_fit(window, cx) < BarFit::CompactUnits;
         let nodes_unit = (i18n_status_bar(cx, "unit_nodes"), cx.theme().muted_foreground);
         let current_db = self.server_state.read(cx).db();
         let server_state = &self.state.server_state;
@@ -424,7 +425,9 @@ impl ZedisStatusBar {
                                         .items_center()
                                         .child(Icon::new(IconName::Network).text_color(status_text).mr_1())
                                         .child(Self::nodes_count_label(server_state.nodes.clone(), status_text))
-                                        .child(Self::nodes_unit_label(nodes_unit.0, nodes_unit.1)),
+                                        .when(show_nodes_unit, |row| {
+                                            row.child(Self::nodes_unit_label(nodes_unit.0, nodes_unit.1))
+                                        }),
                                 )
                                 .id("zedis-servers")
                                 .tooltip(move |window, cx| Tooltip::new(nodes_description.clone()).build(window, cx)),

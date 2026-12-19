@@ -44,7 +44,7 @@ pub const SIDEBAR_COLLAPSED_WIDTH: Pixels = px(52.0);
 /// into its icon rail unless the user explicitly pinned it expanded/collapsed.
 pub const SIDEBAR_AUTO_COLLAPSE_WIDTH: Pixels = px(1100.0);
 pub const CONTENT_MIN_WIDTH: Pixels = px(600.0);
-pub const KEY_TREE_MIN_WIDTH: Pixels = px(240.0);
+pub const KEY_TREE_MIN_WIDTH: Pixels = px(280.0);
 pub const KEY_TREE_DEFAULT_WIDTH: Pixels = px(330.0);
 pub const KEY_TREE_MAX_WIDTH: Pixels = px(800.0);
 /// Cap on the default (unresized) key-tree width relative to `content_width`.
@@ -54,6 +54,13 @@ pub const STATUS_BAR_HEIGHT: Pixels = px(35.0);
 pub const EDITOR_KEY_BAR_HEIGHT: Pixels = px(40.0);
 
 const BASE_REM_PX: f32 = 14.0;
+
+/// Scales [`STATUS_BAR_HEIGHT`] proportionally when UI font size grows beyond 14 px.
+pub fn status_bar_height(rem_size: Pixels) -> Pixels {
+    (rem_size * (STATUS_BAR_HEIGHT.as_f32() / BASE_REM_PX))
+        .max(STATUS_BAR_HEIGHT)
+        .round()
+}
 
 /// Scales [`KEY_TREE_MIN_WIDTH`] proportionally when UI font size grows beyond 14 px.
 pub fn key_tree_min_width(rem_size: Pixels) -> Pixels {

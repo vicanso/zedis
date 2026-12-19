@@ -169,7 +169,7 @@ pub(crate) use metrics::format_timestamp_ms;
 pub use migration_window::{open_migration_copy_window, open_migration_export_window, open_migration_import_window};
 pub use monitor::ZedisMonitor;
 pub use multi_search::ZedisMultiSearch;
-pub(crate) use overlay_handoff::HeldFocus;
+pub(crate) use overlay_handoff::{HeldFocus, OverlayLayout};
 pub use persistence::ZedisPersistence;
 pub use probabilistic_editor::ZedisProbabilisticEditor;
 pub use proto_editor::ZedisProtoEditor;

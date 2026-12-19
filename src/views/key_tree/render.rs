@@ -446,7 +446,8 @@ impl ZedisKeyTree {
         let query_mode_dropdown = Button::new("key-tree-query-mode-btn")
             .ghost()
             .small()
-            .px_1p5()
+            .compact()
+            .px_1()
             .tooltip(i18n_key_tree(cx, "filter_menu_tooltip"))
             .child(
                 h_flex()
@@ -465,6 +466,7 @@ impl ZedisKeyTree {
         let search_btn = Button::new("key-tree-search-btn")
             .ghost()
             .small()
+            .compact()
             .loading(scanning)
             .disabled(same_keyword_in_flight)
             .tooltip(with_hot_key("search", &i18n_common(cx, "search")))
@@ -1508,5 +1510,86 @@ mod tests {
             assert!(window.try_find("key-tree-scan-progress").is_none());
         })
         .expect("window open");
+    }
+
+    #[gpui::test]
+    fn key_tree_filter_input_keeps_usable_width_at_narrow_window_and_20px_font(cx: &mut TestAppContext) {
+        use super::super::db_select::TestDbOverride;
+        use crate::helpers::effective_key_tree_width;
+        use gpui::Pixels;
+        use gpui_kit::component::Theme;
+
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(14.)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| state.select("scratch-filter-width".into(), 0, cx));
+        cx.run_until_parked();
+
+        // 960x600 window (collapsed sidebar 52px -> content 908px) at 14px rem.
+        let (width_14, _, _) = effective_key_tree_width(Pixels::ZERO, px(14.), px(908.));
+        let mut tree_slot = None;
+        let window_handle = cx.open_window(size(width_14, px(600.)), |window, cx| {
+            let view = cx.new(|cx| ZedisKeyTree::new(server_state.clone(), window, cx));
+            tree_slot = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let handle: AnyWindowHandle = window_handle.into();
+        let tree = tree_slot.expect("tree built");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            let db_select = tree.read(cx).db_select.clone();
+            db_select.update(cx, |db, cx| {
+                db.seed_for_test(
+                    TestDbOverride {
+                        server_id: "scratch-filter-width".into(),
+                        db: 0,
+                        databases: 16,
+                        databases_known: true,
+                        is_cluster: false,
+                        keyspace: HashMap::new(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            let kw = window.find(("input", tree.read(cx).keyword_state.entity_id())).bounds();
+            let qm = window.find("key-tree-query-mode-btn").bounds();
+            let search = window.find("key-tree-search-btn").bounds();
+            let more = window.find("key-tree-more-dropdown").bounds();
+            let text_span = search.left() - qm.right();
+            assert!(kw.size.width >= px(140.), "14px narrow filter input too tight: {kw:?}");
+            assert!(
+                text_span >= px(90.),
+                "14px narrow filter text slot too tight: {text_span:?}"
+            );
+            assert!(more.right() <= width_14, "more overflows {width_14:?}: {more:?}");
+        })
+        .expect("14px narrow frame");
+
+        // 20px enlarged UI font at 960x600 (collapsed sidebar 74px -> content 886px).
+        let (width_20, _, _) = effective_key_tree_width(Pixels::ZERO, px(20.), px(886.));
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(20.)));
+        cx.simulate_window_resize(handle, size(width_20, px(600.)));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let kw = window.find(("input", tree.read(cx).keyword_state.entity_id())).bounds();
+            let qm = window.find("key-tree-query-mode-btn").bounds();
+            let search = window.find("key-tree-search-btn").bounds();
+            let more = window.find("key-tree-more-dropdown").bounds();
+            let text_span = search.left() - qm.right();
+            assert!(
+                kw.size.width >= px(200.),
+                "20px filter input too tight at {width_20:?}: {kw:?}"
+            );
+            assert!(
+                text_span >= px(130.),
+                "20px filter text slot too tight at {width_20:?}: {text_span:?}"
+            );
+            assert!(more.right() <= width_20, "more overflows {width_20:?}: {more:?}");
+        })
+        .expect("20px narrow frame");
     }
 }

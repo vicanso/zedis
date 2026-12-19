@@ -14,13 +14,13 @@
 
 //! Window placement and theme application at launch and on change.
 
-use crate::constants::STATUS_BAR_HEIGHT;
+use crate::constants::status_bar_height;
 use crate::helpers::{apply_default_ui_font_size, reapply_fonts};
 use crate::states::ZedisAppState;
 use gpui::{Anchor, App, Bounds, Pixels, Size, WindowAppearance, px, size};
 // Only the custom-drawn title bar path uses this (Linux/FreeBSD keep
 // server-side decorations — see the cfg at the open_window call).
-use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
+use gpui_kit::component::{ActiveTheme, Theme, ThemeMode, ThemeRegistry};
 use std::rc::Rc;
 use tracing::info;
 
@@ -43,9 +43,10 @@ pub(crate) fn default_window_bounds(cx: &mut App) -> Bounds<Pixels> {
 /// setting lives on the theme global and survives a theme change, so once at
 /// startup is enough.
 pub(crate) fn place_notifications(cx: &mut App) {
+    let font_size = cx.theme().font_size;
     let settings = &mut Theme::global_mut(cx).notification;
     settings.placement = Anchor::BottomRight;
-    settings.margins.bottom = STATUS_BAR_HEIGHT + px(8.);
+    settings.margins.bottom = status_bar_height(font_size) + px(8.);
 }
 
 /// The smallest the main window goes. The sidebar and the key tree do not

@@ -166,8 +166,8 @@ impl ZedisStatusBar {
         let status_text = cx.theme().muted_foreground;
         let fit = self.bar_fit(window, cx);
         let link_label = fit < BarFit::LinkIconOnly;
-        let show_clients = fit < BarFit::CompactTelemetry;
-        let show_slow = fit < BarFit::DropSlow;
+        let show_clients_unit = fit < BarFit::CompactUnits;
+        let show_slow_unit = fit < BarFit::TightTelemetry;
         let server_state_entity = self.server_state.clone();
         let server_id = server_state.server_id.clone();
         let can_diagnose = !server_id.is_empty() && get_server(server_id.as_ref()).is_ok();
@@ -312,7 +312,7 @@ impl ZedisStatusBar {
                         },
                         ui_font.clone(),
                     ))
-                    .when(show_clients, |this| {
+                    .child({
                         let clients_color = if server_state.has_blocked_clients {
                             cx.theme().yellow
                         } else {
@@ -323,11 +323,11 @@ impl ZedisStatusBar {
                         } else {
                             i18n_status_bar(cx, "clients_connected")
                         };
-                        this.child(Self::metric_chip(
+                        Self::metric_chip(
                             MetricChip {
                                 disabled_reason: chip_block(ServerView::Clients),
                                 id: "zedis-status-bar-clients",
-                                unit: unit("unit_clients"),
+                                unit: show_clients_unit.then(|| unit("unit_clients")).flatten(),
                                 icon: IconName::AudioWaveform,
                                 label: server_state.clients.clone(),
                                 label_color: clients_color,
@@ -340,9 +340,9 @@ impl ZedisStatusBar {
                                 view: ServerView::Clients,
                             },
                             ui_font.clone(),
-                        ))
+                        )
                     })
-                    .when(show_slow, |this| {
+                    .child({
                         let slow_color = if server_state.has_new_slow_logs {
                             cx.theme().yellow
                         } else {
@@ -356,11 +356,11 @@ impl ZedisStatusBar {
                             locale = locale
                         )
                         .to_string();
-                        this.child(Self::metric_chip(
+                        Self::metric_chip(
                             MetricChip {
                                 disabled_reason: chip_block(ServerView::Slowlog),
                                 id: "zedis-status-bar-server-slow-logs",
-                                unit: unit("unit_slow"),
+                                unit: show_slow_unit.then(|| unit("unit_slow")).flatten(),
                                 icon: IconName::Snail,
                                 label: server_state.slow_log_tips.clone(),
                                 label_color: slow_color,
@@ -372,7 +372,7 @@ impl ZedisStatusBar {
                                 view: ServerView::Slowlog,
                             },
                             ui_font.clone(),
-                        ))
+                        )
                     }),
             )
     }

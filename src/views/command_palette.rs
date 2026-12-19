@@ -30,6 +30,7 @@ use crate::states::{
 use crate::states::{i18n_status_bar, i18n_trash, i18n_troubleshoot};
 // The application's own chores: About is a window and the rest are about an
 // installed program, none of which a page has (#240).
+use crate::views::OverlayLayout;
 use crate::views::overlay_handoff::{HeldFocus, OverlayHandoff};
 use crate::views::placeholders::Placeholders;
 #[cfg(not(target_family = "wasm"))]
@@ -37,9 +38,7 @@ use crate::{
     helpers::{DiagnosticsAction, MemuAction, UpdateAction, is_app_store_build},
     states::i18n_sidebar,
 };
-use gpui::{
-    App, Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, SharedString, Window, div, prelude::*, px,
-};
+use gpui::{App, Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, SharedString, Window, div, prelude::*};
 use gpui_kit::TestSupportExt;
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
@@ -999,6 +998,8 @@ impl Render for ZedisCommandPalette {
         let radius = theme.radius;
         let radius_lg = theme.radius_lg;
 
+        let layout = OverlayLayout::for_viewport(window, 40.0, 31.5);
+
         // Rows are direct children of this tracked, scrollable
         // container so `scroll_handle.scroll_to_item(ix)` lines up with
         // the row index. `max_h` caps the list and triggers scrolling;
@@ -1011,7 +1012,7 @@ impl Render for ZedisCommandPalette {
             .w_full()
             .gap_0p5()
             .p_1()
-            .max_h(px(360.))
+            .max_h(layout.list_max_h(6.0))
             .overflow_y_scroll()
             .track_scroll(&self.scroll_handle);
         let mut row_to_child: Vec<usize> = Vec::with_capacity(count);
@@ -1165,9 +1166,9 @@ impl Render for ZedisCommandPalette {
             }))
             .child(
                 v_flex()
-                    .mt(px(96.))
-                    .w(px(560.))
-                    .max_h(px(440.))
+                    .mt(layout.top_margin)
+                    .w(layout.width)
+                    .max_h(layout.max_height)
                     .bg(panel_bg)
                     .border_1()
                     .border_color(border)
@@ -1249,7 +1250,7 @@ impl Render for ZedisCommandPalette {
 mod tests {
     use super::*;
     use crate::test_support::init_ui;
-    use gpui::{AppContext, TestAppContext, size};
+    use gpui::{AppContext, TestAppContext, px, size};
     use gpui_kit::component::Root;
     use gpui_kit::test::TestWindowExt;
 

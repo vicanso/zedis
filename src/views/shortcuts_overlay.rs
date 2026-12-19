@@ -20,14 +20,18 @@
 
 use crate::helpers::{humanize_keystroke, overlay_backdrop_color, shortcut_reference};
 use crate::states::i18n_shortcuts;
+use crate::views::OverlayLayout;
 use crate::views::overlay_handoff::{HeldFocus, OverlayHandoff};
-use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Window, div, prelude::*, px};
+use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Window, div, prelude::*};
+use gpui_kit::TestSupportExt;
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, StyledExt, h_flex, kbd::Kbd, label::Label, v_flex};
 
 /// The dim layer behind the panel; a click on it closes the overlay.
 const SHORTCUTS_BACKDROP_ID: &str = "shortcuts-overlay-backdrop";
+const SHORTCUTS_PANEL_ID: &str = "shortcuts-overlay-panel";
+const SHORTCUTS_LIST_ID: &str = "zedis-shortcuts-list";
 
 pub struct ZedisShortcutsOverlay {
     open: bool,
@@ -159,17 +163,20 @@ impl Render for ZedisShortcutsOverlay {
         let fg = theme.foreground;
         let radius_lg = theme.radius_lg;
 
+        let layout = OverlayLayout::for_viewport(window, 35.0, 46.0);
+
         // Grouped list: a muted section heading, then a row per binding
         // (description on the left, keystroke chip on the right).
         let mut list = v_flex()
-            .id("zedis-shortcuts-list")
+            .id(SHORTCUTS_LIST_ID)
+            .test_support()
             .w_full()
             .gap_3()
             .p_3()
             // Clear of the scrollbar laid over the list's right edge (its
             // track is 16px): at `p_3` the key chips sat under it.
             .pr_6()
-            .h(px(420.))
+            .max_h(layout.list_max_h(3.2))
             .overflow_y_scroll()
             .track_scroll(&self.scroll_handle);
         for (g_ix, group) in shortcut_reference().into_iter().enumerate() {
@@ -187,8 +194,15 @@ impl Render for ZedisShortcutsOverlay {
                         .justify_between()
                         .gap_4()
                         .py_0p5()
-                        .child(Label::new(i18n_shortcuts(cx, desc_key)).text_sm().text_color(fg))
-                        .child(Kbd::label(humanize_keystroke(&keystroke)).outline()),
+                        .child(
+                            Label::new(i18n_shortcuts(cx, desc_key))
+                                .text_sm()
+                                .text_color(fg)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate(),
+                        )
+                        .child(Kbd::label(humanize_keystroke(&keystroke)).outline().flex_none()),
                 );
             }
             list = list.child(section);
@@ -222,9 +236,11 @@ impl Render for ZedisShortcutsOverlay {
             }))
             .child(
                 v_flex()
-                    .mt(px(96.))
-                    .w(px(480.))
-                    .max_h(px(520.))
+                    .id(SHORTCUTS_PANEL_ID)
+                    .test_support()
+                    .mt(layout.top_margin)
+                    .w(layout.width)
+                    .max_h(layout.max_height)
                     .bg(panel_bg)
                     .border_1()
                     .border_color(border)
@@ -260,5 +276,62 @@ impl Render for ZedisShortcutsOverlay {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::init_ui;
+    use gpui::{Role, TestAppContext, px, size};
+    use gpui_kit::component::{Root, Theme};
+    use gpui_kit::test::{TestQueryExt, TestWindowExt};
+
+    #[gpui::test]
+    fn shortcuts_overlay_scales_with_large_font_and_fits_narrow_viewport(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(14.)));
+        let mut overlay = None;
+        let window_handle = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
+            let page_focus = cx.focus_handle();
+            let view = cx.new(|cx| ZedisShortcutsOverlay::new(page_focus, cx));
+            overlay = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let handle: gpui::AnyWindowHandle = window_handle.into();
+        let overlay = overlay.expect("overlay built");
+        overlay.update(cx, |o, cx| o.toggle(cx));
+        cx.run_until_parked();
+
+        // At 14px rem on 1280x800: panel fits inside viewport and keeps all labels inside list bounds.
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let panel_14 = window.find(SHORTCUTS_PANEL_ID).bounds();
+            let list_14 = window.find(SHORTCUTS_LIST_ID).bounds();
+            assert_eq!(panel_14.size.width, px(490.));
+            assert!(panel_14.bottom() <= px(800.));
+            assert!(list_14.bottom() <= panel_14.bottom());
+        })
+        .expect("14px frame");
+
+        // At 20px rem on 960x600: panel scales width, clamps inside 960x600, and clips nothing outside.
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(20.)));
+        cx.simulate_window_resize(handle, size(px(960.), px(600.)));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let panel_20 = window.find(SHORTCUTS_PANEL_ID).bounds();
+            let list_20 = window.find(SHORTCUTS_LIST_ID).bounds();
+            assert_eq!(panel_20.size.width, px(700.));
+            assert!(panel_20.right() <= px(960.), "panel overflows width: {panel_20:?}");
+            assert!(panel_20.bottom() <= px(600.), "panel overflows height: {panel_20:?}");
+            assert!(list_20.bottom() <= panel_20.bottom());
+            // Visible labels within the list stay strictly inside the panel's right edge.
+            for label in window.find_all_by_role(Role::Label) {
+                let b = label.bounds();
+                assert!(b.right() <= panel_20.right(), "label {label:?} overflows panel");
+            }
+        })
+        .expect("20px 960x600 frame");
     }
 }

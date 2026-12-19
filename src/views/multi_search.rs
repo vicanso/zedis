@@ -38,12 +38,13 @@ use crate::helpers::{build_csv, overlay_backdrop_color, saves_files};
 use crate::states::{
     KeyType, MultiSearchScope, ZedisGlobalStore, i18n_common, i18n_multi_search, update_app_state_and_save_quiet,
 };
+use crate::views::OverlayLayout;
 use crate::views::export_to_file_global;
 use crate::views::overlay_handoff::{HeldFocus, OverlayHandoff};
 use crate::views::placeholders::Placeholders;
 use gpui::{
     ClipboardItem, Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent, ScrollStrategy, SharedString,
-    Subscription, Task, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    Subscription, Task, UniformListScrollHandle, Window, div, prelude::*, px, rems, uniform_list,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement;
@@ -720,6 +721,7 @@ impl ZedisMultiSearch {
         let hover = cx.theme().list_hover;
         let active = cx.theme().list_active;
         let radius = cx.theme().radius;
+        let font_size = cx.theme().font_size;
         let selected_global = self.selected;
         // Same recipe as the key tree's leaf zebra (`key_tree/delegate.rs`):
         // faint white-on-dark / black-on-light on odd indices so dense
@@ -730,9 +732,10 @@ impl ZedisMultiSearch {
         } else {
             Hsla::black().alpha(0.03)
         };
-        // Two-line hit rows; definite `h` only (never `max_h` — CLAUDE.md).
-        const ROW_H: f32 = 40.;
-        let list_height = px((hits.len() as f32 * ROW_H).min(ROW_H * 8.));
+        // Two-line hit rows; definite `h` only (never `max_h` — CLAUDE.md),
+        // scaled with rem_size so 20px UI font never clips the second line.
+        let row_h = (font_size * (40.0 / 14.0)).max(px(40.)).round();
+        let list_height = px((hits.len() as f32 * row_h.as_f32()).min(row_h.as_f32() * 6.));
         let hits: Arc<Vec<HitRow>> = Arc::new(hits);
         let entity = cx.entity();
         // Bake the section into the ElementId strings — `(&str, &str)` is not
@@ -758,7 +761,7 @@ impl ZedisMultiSearch {
                     h_flex()
                         .id(row_id)
                         .w_full()
-                        .h(px(ROW_H))
+                        .h(row_h)
                         .items_center()
                         .gap_2()
                         .px_1()
@@ -916,12 +919,14 @@ impl Render for ZedisMultiSearch {
         let show_scan_button = self.has_exact && !self.scan_ran;
         let has_footer_notes = self.truncated || !self.errors.is_empty();
 
+        let layout = OverlayLayout::for_viewport(window, 40.0, 42.0);
         let panel = v_flex()
             // Slightly narrower than before: the old 680px row left a dead
-            // middle between key and server; denser rows + 560px keep the
-            // eye on the list.
-            .w(px(560.))
-            .mt_16()
+            // middle between key and server; denser rows + 40rem keep the
+            // eye on the list while scaling with UI font and viewport.
+            .w(layout.width)
+            .max_h(layout.max_height)
+            .mt(layout.top_margin)
             .rounded(radius_lg)
             .border_1()
             .border_color(border)
@@ -947,7 +952,14 @@ impl Render for ZedisMultiSearch {
             .when(self.scope_kind == ScopeKind::Servers, |this| {
                 this.child(self.render_server_picker(cx))
             })
-            .child(self.render_results(cx))
+            .child(
+                div()
+                    .id("multi-search-results-scroll")
+                    .w_full()
+                    .max_h(layout.list_max_h(12.0))
+                    .overflow_y_scroll()
+                    .child(self.render_results(cx)),
+            )
             .when(has_footer_notes, |this| {
                 this.child(
                     v_flex()
@@ -982,7 +994,7 @@ impl Render for ZedisMultiSearch {
                             .text_xs()
                             .text_color(muted),
                     )
-                    .child(div().w(px(72.)).child(Input::new(&self.scan_count_input)))
+                    .child(div().w(rems(5.2)).child(Input::new(&self.scan_count_input)))
                     .child(div().flex_1())
                     .when(saves_files() && !self.rows.is_empty(), |this| {
                         this.child(

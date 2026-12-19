@@ -119,10 +119,11 @@ mod tests {
         use gpui::px;
 
         let base = px(14.0);
-        // 960px window with collapsed sidebar (52px) -> content_width = 908 -> 30% = 272px.
+        // 960px window with collapsed sidebar (52px) -> content_width = 908 -> 30% = 272px,
+        // floored at KEY_TREE_MIN_WIDTH (280px) so the filter input stays readable.
         let (w960, min960, _) = effective_key_tree_width(Pixels::ZERO, base, px(908.0));
-        assert_eq!(min960, px(240.0));
-        assert_eq!(w960, px(272.0));
+        assert_eq!(min960, px(280.0));
+        assert_eq!(w960, px(280.0));
 
         // 1200px window with expanded sidebar (180px) -> content_width = 1020 -> 30% = 306px.
         let (w1200, _, _) = effective_key_tree_width(Pixels::ZERO, base, px(1020.0));
@@ -132,10 +133,10 @@ mod tests {
         let (w1440, _, _) = effective_key_tree_width(Pixels::ZERO, base, px(1260.0));
         assert_eq!(w1440, px(330.0));
 
-        // 20px enlarged UI font -> content_width = 943 -> floored at key_tree_min_width(20) = 343px.
+        // 20px enlarged UI font -> content_width = 943 -> floored at key_tree_min_width(20) = 400px.
         let (w20, min20, _) = effective_key_tree_width(Pixels::ZERO, px(20.0), px(943.0));
-        assert_eq!(min20, px(343.0));
-        assert_eq!(w20, px(343.0));
+        assert_eq!(min20, px(400.0));
+        assert_eq!(w20, px(400.0));
 
         // Saved explicit user width is respected up to max_width (leaving EDITOR_MIN_WIDTH).
         let (saved, _, max_saved) = effective_key_tree_width(px(450.0), base, px(908.0));

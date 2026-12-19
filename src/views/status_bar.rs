@@ -19,7 +19,7 @@ use crate::{
         CommandStatus, DangerKind, KillTarget, RedisClientDescription, ServerCommand, ServerFeatures, ServerFlavor,
         WRITE_UNLOCK_SECS, get_server,
     },
-    constants::STATUS_BAR_HEIGHT,
+    constants::status_bar_height,
     helpers::{
         DEFAULT_UI_FONT_SIZE, format_lag_bytes, get_mono_font_family, group_thousands, healthy_color,
         kills_runaway_scripts, pacing, resolve_tag_chip, saves_files, with_hot_key,
@@ -107,22 +107,23 @@ pub(super) fn format_status_slow(new_count: usize) -> (SharedString, bool) {
 
 /// The content width (at `DEFAULT_UI_FONT_SIZE`) from which the link chip says
 /// "Connected" beside its icon.
-const LINK_LABEL_MIN_WIDTH: f32 = 860.;
+const LINK_LABEL_MIN_WIDTH: f32 = 900.;
 /// Below this effective content width (e.g. minimum 960px window = 780px content),
 /// keep all telemetry chips with their units and drop the "Connected" word.
-const ALL_METRICS_MIN_WIDTH: f32 = 720.;
-/// Below this effective content width (e.g. enlarged 20px font at 1200px), drop
-/// the secondary `slow` chip whole while keeping `clients` with its unit.
-const CLIENTS_MIN_WIDTH: f32 = 620.;
+const ALL_METRICS_MIN_WIDTH: f32 = 760.;
+/// Below this effective content width (e.g. enlarged 20px font at 1280px = 716
+/// effective, or 960px collapsed = 620 effective), fold secondary "nodes" and
+/// "clients" units while keeping `0 slow` and all metric chips visible.
+const COMPACT_UNITS_MIN_WIDTH: f32 = 560.;
 
-/// What the bar has room for, from the most to the least. Secondary chips are
-/// dropped whole by priority so visible numeric chips always keep their units.
+/// What the bar has room for, from the most to the least. Secondary unit
+/// labels fold before any metric chip, keeping `clients` and `slow` visible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum BarFit {
     Full,
     LinkIconOnly,
-    DropSlow,
-    CompactTelemetry,
+    CompactUnits,
+    TightTelemetry,
 }
 
 impl BarFit {
@@ -132,10 +133,10 @@ impl BarFit {
             BarFit::Full
         } else if effective_width >= ALL_METRICS_MIN_WIDTH {
             BarFit::LinkIconOnly
-        } else if effective_width >= CLIENTS_MIN_WIDTH {
-            BarFit::DropSlow
+        } else if effective_width >= COMPACT_UNITS_MIN_WIDTH {
+            BarFit::CompactUnits
         } else {
-            BarFit::CompactTelemetry
+            BarFit::TightTelemetry
         }
     }
 }
@@ -588,24 +589,31 @@ impl ZedisStatusBar {
         let health_live = self.live_health_announcement(cx);
         let error_live = self.live_error_announcement();
         let status_text = cx.theme().muted_foreground;
+        let fit = self.bar_fit(window, cx);
         h_flex()
             .relative()
             .items_center()
             .w_full()
-            .h(STATUS_BAR_HEIGHT)
+            .h(status_bar_height(window.rem_size()))
             .text_sm()
-            .px_3()
+            .when(fit < BarFit::CompactUnits, |this| this.px_3())
+            .when(fit >= BarFit::CompactUnits, |this| this.px_2())
             .gap_2()
             .border_t_1()
             .border_color(cx.theme().border)
             .text_color(status_text)
             // Left: connection context (env tag · DB · readonly · tools | keyspace).
-            .child(self.render_server_status(window, cx))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_shrink(1.0)
+                    .child(self.render_server_status(window, cx)),
+            )
             // Middle: flexible spacer; also right-aligns any error text and
             // pushes the telemetry cluster to the far right (matches the design).
             .child(self.render_errors(window, cx))
-            // Right: telemetry (Connected · metrics).
-            .child(self.render_telemetry(window, cx))
+            // Right: telemetry (Connected · metrics), kept flex-none so `0 slow` never clips.
+            .child(div().flex_none().child(self.render_telemetry(window, cx)))
             .child(
                 LiveRegion::new("zedis-status-bar-live-health", health_live)
                     .absolute()
@@ -822,14 +830,15 @@ mod tests {
         // Minimum 960px window (780px content after 180px sidebar) drops "Connected"
         // while keeping all four telemetry chips with their units intact.
         assert_eq!(fit(780.), BarFit::LinkIconOnly);
-        assert_eq!(fit(680.), BarFit::DropSlow);
-        assert_eq!(fit(580.), BarFit::CompactTelemetry);
-        // Enlarged 18px / 20px UI font folds secondary telemetry whole instead of stripping units.
+        assert_eq!(fit(680.), BarFit::CompactUnits);
+        assert_eq!(fit(500.), BarFit::TightTelemetry);
+        // Enlarged 18px / 20px UI font folds secondary units so `0 slow` stays inside window bounds.
         assert_eq!(BarFit::for_width(1020., 18.0), BarFit::LinkIconOnly);
-        assert_eq!(BarFit::for_width(969., 18.0), BarFit::LinkIconOnly);
-        assert_eq!(BarFit::for_width(729., 18.0), BarFit::CompactTelemetry);
-        assert_eq!(BarFit::for_width(1200., 20.0), BarFit::LinkIconOnly);
-        assert_eq!(BarFit::for_width(969., 20.0), BarFit::DropSlow);
+        assert_eq!(BarFit::for_width(969., 18.0), BarFit::CompactUnits);
+        assert_eq!(BarFit::for_width(700., 18.0), BarFit::TightTelemetry);
+        assert_eq!(BarFit::for_width(1280., 20.0), BarFit::LinkIconOnly);
+        assert_eq!(BarFit::for_width(1023., 20.0), BarFit::CompactUnits);
+        assert_eq!(BarFit::for_width(886., 20.0), BarFit::CompactUnits);
         // Narrower never shows more.
         let mut last = BarFit::Full;
         for width in (500..1500).rev().step_by(10) {
@@ -1229,5 +1238,90 @@ mod tests {
     fn format_size_groups_both_counts() {
         assert_eq!(format_size(Some(500_000), 10_535).as_ref(), "10,535/500,000");
         assert_eq!(format_size(None, 10_535).as_ref(), "--");
+    }
+
+    #[gpui::test]
+    fn status_bar_scales_height_and_keeps_slowlog_visible_at_20px_font(cx: &mut TestAppContext) {
+        use crate::constants::sidebar_collapsed_width;
+
+        struct ShellWithCollapsedSidebar {
+            bar: Entity<ZedisStatusBar>,
+        }
+        impl Render for ShellWithCollapsedSidebar {
+            fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                h_flex()
+                    .w_full()
+                    .child(div().w(sidebar_collapsed_width(window.rem_size())).flex_none())
+                    .child(div().flex_1().min_w_0().child(self.bar.clone()))
+            }
+        }
+
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let mut bar_entity = None;
+        let window_width = px(960.);
+        let window_handle = cx.open_window(size(window_width, px(200.)), |window, cx| {
+            let bar = cx.new(|cx| ZedisStatusBar::new(server_state.clone(), window, cx));
+            bar_entity = Some(bar.clone());
+            let shell = cx.new(|_| ShellWithCollapsedSidebar { bar });
+            Root::new(shell, window, cx)
+        });
+        let handle: AnyWindowHandle = window_handle.into();
+        cx.run_until_parked();
+        server_state.update(cx, |state, cx| state.select("scratch".into(), 0, cx));
+        cx.run_until_parked();
+        let bar = bar_entity.expect("bar built");
+        bar.update(cx, |bar, cx| {
+            bar.databases = 16;
+            bar.databases_known = true;
+            bar.state.server_state.health = ConnectionHealth::Connected;
+            bar.state.server_state.latency = ("1ms".into(), healthy_color(false));
+            bar.state.server_state.used_memory = "1.2 MiB".into();
+            bar.state.server_state.clients = "4".into();
+            bar.state.server_state.slow_log_tips = "0".into();
+            bar.state.server_state.size = "100,032/100,032".into();
+            bar.state.server_state.nodes = "1 / 0".into();
+            bar.state.server_state.show_nodes = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // 20px font at 960px window (collapsed sidebar 74px -> 886px status bar width).
+        cx.update(|cx| {
+            Theme::update(cx, |theme| theme.font_size = px(20.));
+            cx.global::<ZedisGlobalStore>().clone().update(cx, |state, cx| {
+                state.set_sidebar_collapsed(true);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+
+            let content_w = content_area_width(window, cx);
+            assert_eq!(content_w, px(886.));
+            let slow = window.find("zedis-status-bar-server-slow-logs").bounds();
+            let clients = window.find("zedis-status-bar-clients").bounds();
+            assert!(
+                slow.size.height >= px(28.) && slow.bottom() <= px(200.),
+                "20px slow chip height/bounds unexpected: {slow:?}"
+            );
+            assert!(
+                slow.right() <= window_width,
+                "0 slow clips past {window_width:?} (bar {content_w:?}) at 20px font: {slow:?}"
+            );
+            assert!(
+                clients.right() <= slow.left(),
+                "clients {clients:?} overlaps slow {slow:?}"
+            );
+            let bar_height = status_bar_height(window.rem_size());
+            assert_eq!(bar_height, px(50.));
+            let rendered: Vec<String> = texts(window).into_iter().map(|t| t.text().to_string()).collect();
+            assert!(
+                rendered.iter().any(|text| text.contains("slow")),
+                "expected `slow` label to remain visible at 886px / 20px: {rendered:?}"
+            );
+        })
+        .expect("20px narrow bar frame");
     }
 }

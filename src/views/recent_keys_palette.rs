@@ -20,9 +20,10 @@
 use crate::db::{get_recent_keys_manager, recent_keys_scope};
 use crate::helpers::{fuzzy_score, get_mono_font_family, overlay_backdrop_color};
 use crate::states::{Route, ServerView, ZedisGlobalStore, ZedisServerState, i18n_recent_keys_palette};
+use crate::views::OverlayLayout;
 use crate::views::overlay_handoff::{HeldFocus, OverlayHandoff};
 use crate::views::placeholders::Placeholders;
-use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Window, div, prelude::*, px};
+use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Window, div, prelude::*};
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, label::Label, v_flex};
@@ -259,12 +260,14 @@ impl Render for ZedisRecentKeysPalette {
             i18n_recent_keys_palette(cx, "no_matches")
         };
 
+        let layout = OverlayLayout::for_viewport(window, 40.0, 31.5);
+
         let mut list = v_flex()
             .id("zedis-recent-keys-list")
             .w_full()
             .gap_0p5()
             .p_1()
-            .max_h(px(360.))
+            .max_h(layout.list_max_h(7.0))
             .overflow_y_scroll()
             .track_scroll(&self.scroll_handle);
 
@@ -356,9 +359,9 @@ impl Render for ZedisRecentKeysPalette {
             }))
             .child(
                 v_flex()
-                    .mt(px(96.))
-                    .w(px(560.))
-                    .max_h(px(440.))
+                    .mt(layout.top_margin)
+                    .w(layout.width)
+                    .max_h(layout.max_height)
                     .bg(panel_bg)
                     .border_1()
                     .border_color(border)

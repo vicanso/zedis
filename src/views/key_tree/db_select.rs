@@ -596,7 +596,7 @@ impl Render for KeyTreeDbSelect {
             })
             .child(
                 Select::new(&self.select_state)
-                    .px_1p5()
+                    .px_1()
                     .accessibility_label(i18n_key_tree(cx, "db_select_tooltip"))
                     .menu_width(db_menu_width(window, max_keys, has_other)),
             )
