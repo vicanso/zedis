@@ -39,6 +39,7 @@ use crate::states::{
     KeyType, MultiSearchScope, ZedisGlobalStore, i18n_common, i18n_multi_search, update_app_state_and_save_quiet,
 };
 use crate::views::export_to_file_global;
+use crate::views::overlay_handoff::{HeldFocus, OverlayHandoff};
 use crate::views::placeholders::Placeholders;
 use gpui::{
     ClipboardItem, Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent, ScrollStrategy, SharedString,
@@ -58,6 +59,9 @@ use gpui_kit::component::{
 };
 use std::collections::HashSet;
 use std::sync::Arc;
+
+/// The dim layer behind the panel; a click on it closes the palette.
+const MULTI_SEARCH_BACKDROP_ID: &str = "multi-search-backdrop";
 use zedis_ui::{ZedisSelect, ZedisSelectEvent};
 
 /// UI mirror of [`MultiSearchScope`]'s discriminant.
@@ -117,6 +121,9 @@ pub struct ZedisMultiSearch {
     /// without a `Window` (⌘⇧F again), or a jump, whose page has to be
     /// the one on screen by then.
     pending_restore: bool,
+    /// The focus another overlay held for its opener when it yielded to
+    /// this one ([`OverlayHandoff`]).
+    handoff: OverlayHandoff,
     /// The query's placeholder, worded again after a language change.
     placeholders: Placeholders,
     /// Keyboard-highlighted row index in `[exact..., scan...]` order.
@@ -177,6 +184,7 @@ impl ZedisMultiSearch {
             prev_focus: None,
             page_focus,
             pending_restore: false,
+            handoff: OverlayHandoff::default(),
             placeholders,
             selected: None,
             last_query: SharedString::default(),
@@ -226,6 +234,28 @@ impl ZedisMultiSearch {
     /// Follow the active tab: its page is where a close leaves the focus.
     pub fn bind_to_page(&mut self, page_focus: FocusHandle) {
         self.page_focus = page_focus;
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Close without handing the focus back, because another overlay is
+    /// opening in its place ([`OverlayHandoff`]).
+    pub fn yield_focus(&mut self, cx: &mut Context<Self>) -> HeldFocus {
+        if !self.open {
+            return None;
+        }
+        self.open = false;
+        self.pending_restore = false;
+        cx.notify();
+        self.handoff
+            .yield_held(std::mem::take(&mut self.pending_focus), &mut self.prev_focus)
+    }
+
+    /// Hand back what a yielding overlay held, instead of the live focus.
+    pub fn inherit_focus(&mut self, held: HeldFocus) {
+        self.handoff.inherit(held);
     }
 
     /// Dismiss (Esc / backdrop) and give the focus back.
@@ -737,6 +767,9 @@ impl ZedisMultiSearch {
                         .when(is_selected, |this| this.bg(active))
                         .when(!is_selected && is_stripe, |this| this.bg(stripe_bg))
                         .when(!is_selected, |this| this.hover(move |s| s.bg(hover)))
+                        // Pressed shows on mouse-down; the jump happens on
+                        // the click (down and up on this row).
+                        .active(move |s| s.bg(active))
                         .on_click(move |_, _, cx| {
                             let row = row_for_click.clone();
                             entity.update(cx, |this, cx| this.execute(&row, cx));
@@ -856,7 +889,7 @@ impl Render for ZedisMultiSearch {
 
         if self.pending_focus {
             self.pending_focus = false;
-            self.prev_focus = window.focused(cx);
+            self.prev_focus = self.handoff.opener_focus(|| window.focused(cx));
             self.query.update(cx, |state, cx| {
                 // Keep the previous query (its results are still listed
                 // below) but select it whole, so typing immediately starts
@@ -983,6 +1016,7 @@ impl Render for ZedisMultiSearch {
             );
 
         div()
+            .id(MULTI_SEARCH_BACKDROP_ID)
             .absolute()
             .top_0()
             .left_0()
@@ -996,10 +1030,9 @@ impl Render for ZedisMultiSearch {
             .occlude()
             .track_focus(&self.focus_handle)
             .focus_trap("multi-search-focus-trap", &self.focus_handle)
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close(window, cx)),
-            )
+            // A click (down and up) on the dim backdrop closes; the panel
+            // swallows its own mouse-downs, so a drag out of it is not one.
+            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
             .capture_key_down(cx.listener(
                 |this, event: &KeyDownEvent, window, cx| match event.keystroke.key.as_str() {
                     "escape" => {

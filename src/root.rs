@@ -89,6 +89,7 @@ use tracing::{error, info};
 #[cfg(not(target_family = "wasm"))]
 mod desktop;
 mod handlers;
+mod overlays;
 mod sidebar_resize;
 mod tabs;
 
@@ -490,33 +491,6 @@ impl Zedis {
         if !content.read(cx).contains_focused(window, cx) {
             content.update(cx, |content, cx| content.reclaim_focus(window, cx));
         }
-    }
-
-    /// Toggle the command palette. Driven by a global (focus-
-    /// independent) `PaletteAction` handler so `⌘K` works even when
-    /// nothing is focused (e.g. right after the palette closed on ESC).
-    pub fn toggle_command_palette(&mut self, cx: &mut Context<Self>) {
-        self.command_palette.update(cx, |palette, cx| palette.toggle(cx));
-    }
-
-    /// Toggle the recent-keys Quick Open palette (⌘P). Global handler so
-    /// it works regardless of focus, matching the command palette.
-    /// Toggle the multi-database search palette (⌘⇧F). Global handler so
-    /// it works regardless of focus, matching the command palette.
-    pub fn toggle_multi_search(&mut self, cx: &mut Context<Self>) {
-        self.multi_search.update(cx, |palette, cx| palette.toggle(cx));
-    }
-
-    pub fn toggle_recent_keys_palette(&mut self, cx: &mut Context<Self>) {
-        self.recent_keys_palette.update(cx, |palette, cx| palette.toggle(cx));
-    }
-
-    /// Toggle the keyboard-shortcuts overlay. Like the command palette
-    /// it is driven by a global (focus-independent) `ShortcutsAction`
-    /// handler so `⌘/` works regardless of focus, and so the command
-    /// palette can hand off to it via a dispatched action.
-    pub fn toggle_shortcuts(&mut self, cx: &mut Context<Self>) {
-        self.shortcuts_overlay.update(cx, |overlay, cx| overlay.toggle(cx));
     }
 
     fn render_titlebar(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {

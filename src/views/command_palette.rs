@@ -30,6 +30,7 @@ use crate::states::{
 use crate::states::{i18n_status_bar, i18n_trash, i18n_troubleshoot};
 // The application's own chores: About is a window and the rest are about an
 // installed program, none of which a page has (#240).
+use crate::views::overlay_handoff::{HeldFocus, OverlayHandoff};
 use crate::views::placeholders::Placeholders;
 #[cfg(not(target_family = "wasm"))]
 use crate::{
@@ -60,6 +61,8 @@ const KEY_RESULT_CAP: usize = 50;
 /// neither, the palette searches servers + the active connection's loaded keys.
 const CMD_SIGIL: char = '>';
 const FAV_SIGIL: char = '*';
+/// The dim layer behind the panel; a click on it closes the palette.
+pub(crate) const COMMAND_PALETTE_BACKDROP_ID: &str = "command-palette-backdrop";
 
 /// Orders candidate keys in `BinaryHeap` so the *worst* entry sits at the
 /// root (lowest fuzzy score first, or lexicographically largest key on a tie),
@@ -240,6 +243,9 @@ pub struct ZedisCommandPalette {
     /// hands on to the page when there is none ([`Self::hand_focus_on`]).
     /// Deferred because `toggle` has no `Window`.
     pending_restore: bool,
+    /// The focus another overlay held for its opener when it yielded to
+    /// this one ([`OverlayHandoff`]).
+    handoff: OverlayHandoff,
     /// Scroll handle for the results list. The list overflows the
     /// fixed-height panel, so keyboard navigation calls
     /// `scroll_to_item` to keep the selected row in view — otherwise
@@ -320,6 +326,7 @@ impl ZedisCommandPalette {
             prev_focus: None,
             page_focus,
             pending_restore: false,
+            handoff: OverlayHandoff::default(),
             scroll_handle: ScrollHandle::new(),
             cached_items: Vec::new(),
             cached_order: Vec::new(),
@@ -334,6 +341,28 @@ impl ZedisCommandPalette {
     pub fn bind_to_tab(&mut self, server_state: gpui::Entity<ZedisServerState>, page_focus: FocusHandle) {
         self.server_state = server_state;
         self.page_focus = page_focus;
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Close without handing the focus back, because another overlay is
+    /// opening in its place ([`OverlayHandoff`]).
+    pub fn yield_focus(&mut self, cx: &mut Context<Self>) -> HeldFocus {
+        if !self.open {
+            return None;
+        }
+        self.open = false;
+        self.pending_restore = false;
+        cx.notify();
+        self.handoff
+            .yield_held(take(&mut self.pending_focus), &mut self.prev_focus)
+    }
+
+    /// Hand back what a yielding overlay held, instead of the live focus.
+    pub fn inherit_focus(&mut self, held: HeldFocus) {
+        self.handoff.inherit(held);
     }
 
     /// Open the palette (or close it if already open). `render`
@@ -922,7 +951,7 @@ impl Render for ZedisCommandPalette {
         if self.pending_focus {
             self.pending_focus = false;
             // Remember the pre-open focus so a dismissal can hand it back.
-            self.prev_focus = window.focused(cx);
+            self.prev_focus = self.handoff.opener_focus(|| window.focused(cx));
             self.query.update(cx, |state, cx| {
                 state.set_value(gpui::SharedString::default(), window, cx);
                 state.focus(window, cx);
@@ -1028,6 +1057,7 @@ impl Render for ZedisCommandPalette {
                 let is_key = matches!(it.command, PaletteCommand::Key(_));
                 let mut r = gpui_kit::component::h_flex()
                     .id(("zedis-palette-row", row))
+                    .test_support()
                     .w_full()
                     .items_center()
                     .gap_2()
@@ -1050,16 +1080,15 @@ impl Render for ZedisCommandPalette {
                                 .child(Label::new(it.hint.clone()).text_xs().text_color(muted)),
                         )
                     })
-                    // Rows are stateful interactive divs so a click runs
-                    // the command directly. stop_propagation keeps the
-                    // click from bubbling to the backdrop close handler.
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.execute(&cmd, window, cx);
-                            cx.stop_propagation();
-                        }),
-                    );
+                    // Pressed shows on mouse-down; the command runs on a
+                    // click (down and up on this row), so dragging off
+                    // cancels. stop_propagation keeps the click from
+                    // reaching the backdrop's close handler.
+                    .active(move |this| this.bg(active))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.execute(&cmd, window, cx);
+                        cx.stop_propagation();
+                    }));
                 if is_sel {
                     r = r.bg(active);
                 }
@@ -1072,6 +1101,7 @@ impl Render for ZedisCommandPalette {
         let chosen: Option<PaletteCommand> = order.get(selected).map(|&i| items[i].command.clone());
 
         div()
+            .id(COMMAND_PALETTE_BACKDROP_ID)
             .absolute()
             .top_0()
             .left_0()
@@ -1088,13 +1118,10 @@ impl Render for ZedisCommandPalette {
             .occlude()
             .track_focus(&self.focus_handle)
             .focus_trap("command-palette-focus-trap", &self.focus_handle)
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _, _window, cx| {
-                    // Click on the dim backdrop closes.
-                    this.dismiss(cx);
-                }),
-            )
+            // A click (down and up) on the dim backdrop closes. The panel
+            // swallows its own mouse-downs, so a drag that starts inside
+            // the panel and ends out here is not a click.
+            .on_click(cx.listener(|this, _, _window, cx| this.dismiss(cx)))
             .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "escape" => {
@@ -1225,6 +1252,109 @@ mod tests {
     use gpui::{AppContext, TestAppContext, size};
     use gpui_kit::component::Root;
     use gpui_kit::test::TestWindowExt;
+
+    /// A row runs on a click — down and up on the row — not on the press:
+    /// pressing and dragging off cancels, a drag from the panel out to the
+    /// backdrop does not close it, and only a whole click on the backdrop does.
+    #[gpui::test]
+    fn rows_and_backdrop_commit_on_click_not_on_mouse_down(cx: &mut TestAppContext) {
+        use gpui::{ElementId, MouseButton, point};
+        use gpui_kit::test::TestEventExt;
+
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let mut palette = None;
+        let handle: gpui::AnyWindowHandle = cx
+            .open_window(size(px(600.), px(400.)), |window, cx| {
+                let page_focus = cx.focus_handle();
+                let view = cx.new(|cx| ZedisCommandPalette::new(server_state.clone(), page_focus, window, cx));
+                palette = Some(view.clone());
+                Root::new(view, window, cx)
+            })
+            .into();
+        let palette = palette.expect("the window built the palette");
+        let row: ElementId = ("zedis-palette-row", 0_usize).into();
+        let open = |cx: &mut TestAppContext| {
+            palette.update(cx, |palette, cx| {
+                if !palette.is_open() {
+                    palette.toggle(cx);
+                }
+            });
+            cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                .expect("the window is open");
+            cx.run_until_parked();
+            // A benign command to run: it only changes the route.
+            cx.update_window(handle, |_, window, cx| {
+                let query = palette.read(cx).query.clone();
+                query.update(cx, |state, cx| state.set_value("settings", window, cx));
+                window.render_frame(cx);
+            })
+            .expect("the window is open");
+            cx.run_until_parked();
+        };
+        let is_open = |cx: &mut TestAppContext| palette.read_with(cx, |palette, _| palette.is_open());
+        let backdrop = point(px(6.), px(390.));
+
+        // Pressed but not released: nothing runs.
+        open(cx);
+        let row_center = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let center = window.find(row.clone()).bounds().center();
+                window.pointer_move(center, None, cx);
+                window.pointer_down(center, MouseButton::Left, cx);
+                center
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+        assert!(is_open(cx), "a press alone must not run the row");
+
+        // Dragged off the row (still inside the panel) and released: cancelled.
+        cx.update_window(handle, |_, window, cx| {
+            let off = point(row_center.x, row_center.y - px(36.));
+            window.pointer_move(off, Some(MouseButton::Left), cx);
+            window.pointer_up(off, MouseButton::Left, cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        assert!(is_open(cx), "releasing off the row must not run it");
+
+        // Pressed in the panel, released on the backdrop: not a backdrop click.
+        cx.update_window(handle, |_, window, cx| {
+            window.pointer_move(row_center, None, cx);
+            window.pointer_down(row_center, MouseButton::Left, cx);
+            window.pointer_move(backdrop, Some(MouseButton::Left), cx);
+            window.pointer_up(backdrop, MouseButton::Left, cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        assert!(is_open(cx), "a drag out of the panel must not close it");
+
+        // A whole click on the row runs it, and running closes the palette.
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(row.clone(), cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        assert!(!is_open(cx), "a click runs the row");
+
+        // A press on the backdrop alone keeps it open; the release closes it.
+        open(cx);
+        cx.update_window(handle, |_, window, cx| {
+            window.pointer_move(backdrop, None, cx);
+            window.pointer_down(backdrop, MouseButton::Left, cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        assert!(is_open(cx), "a press on the backdrop alone must not close it");
+        cx.update_window(handle, |_, window, cx| {
+            window.pointer_up(backdrop, MouseButton::Left, cx)
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        assert!(!is_open(cx), "a whole click on the backdrop closes it");
+    }
 
     /// The Tools menu's dialogs are commands too, and the recycle bin is
     /// found by the names the issue looked for it by — "trash" and

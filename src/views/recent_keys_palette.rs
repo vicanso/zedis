@@ -20,12 +20,16 @@
 use crate::db::{get_recent_keys_manager, recent_keys_scope};
 use crate::helpers::{fuzzy_score, get_mono_font_family, overlay_backdrop_color};
 use crate::states::{Route, ServerView, ZedisGlobalStore, ZedisServerState, i18n_recent_keys_palette};
+use crate::views::overlay_handoff::{HeldFocus, OverlayHandoff};
 use crate::views::placeholders::Placeholders;
 use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Window, div, prelude::*, px};
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, label::Label, v_flex};
 use std::mem::take;
+
+/// The dim layer behind the panel; a click on it closes the palette.
+const RECENT_KEYS_BACKDROP_ID: &str = "recent-keys-palette-backdrop";
 
 pub struct ZedisRecentKeysPalette {
     server_state: gpui::Entity<ZedisServerState>,
@@ -47,6 +51,9 @@ pub struct ZedisRecentKeysPalette {
     /// hands on to the page when there is none ([`Self::hand_focus_on`]).
     /// Deferred because `toggle` has no `Window`.
     pending_restore: bool,
+    /// The focus another overlay held for its opener when it yielded to
+    /// this one ([`OverlayHandoff`]).
+    handoff: OverlayHandoff,
     scroll_handle: ScrollHandle,
     /// The search field's placeholder, worded again after a language change.
     placeholders: Placeholders,
@@ -79,6 +86,7 @@ impl ZedisRecentKeysPalette {
             prev_focus: None,
             page_focus,
             pending_restore: false,
+            handoff: OverlayHandoff::default(),
             scroll_handle: ScrollHandle::new(),
             placeholders,
         }
@@ -90,6 +98,28 @@ impl ZedisRecentKeysPalette {
     pub fn bind_to_tab(&mut self, server_state: gpui::Entity<ZedisServerState>, page_focus: FocusHandle) {
         self.server_state = server_state;
         self.page_focus = page_focus;
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Close without handing the focus back, because another overlay is
+    /// opening in its place ([`OverlayHandoff`]).
+    pub fn yield_focus(&mut self, cx: &mut Context<Self>) -> HeldFocus {
+        if !self.open {
+            return None;
+        }
+        self.open = false;
+        self.pending_restore = false;
+        cx.notify();
+        self.handoff
+            .yield_held(take(&mut self.pending_focus), &mut self.prev_focus)
+    }
+
+    /// Hand back what a yielding overlay held, instead of the live focus.
+    pub fn inherit_focus(&mut self, held: HeldFocus) {
+        self.handoff.inherit(held);
     }
 
     /// Open (or close if already open). Input reset/focus is deferred to
@@ -200,7 +230,7 @@ impl Render for ZedisRecentKeysPalette {
         if self.pending_focus {
             self.pending_focus = false;
             // Remember the pre-open focus so a dismissal can hand it back.
-            self.prev_focus = window.focused(cx);
+            self.prev_focus = self.handoff.opener_focus(|| window.focused(cx));
             self.query.update(cx, |state, cx| {
                 state.set_value(gpui::SharedString::default(), window, cx);
                 state.focus(window, cx);
@@ -261,13 +291,14 @@ impl Render for ZedisRecentKeysPalette {
                             .overflow_hidden()
                             .child(Label::new(key).text_sm().font_family(get_mono_font_family()).truncate()),
                     )
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(move |this, _, _window, cx| {
-                            this.execute(&key_for_click, cx);
-                            cx.stop_propagation();
-                        }),
-                    );
+                    // Pressed shows on mouse-down; the jump happens on a
+                    // click (down and up on this row), so dragging off
+                    // cancels.
+                    .active(move |this| this.bg(active))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.execute(&key_for_click, cx);
+                        cx.stop_propagation();
+                    }));
                 if is_sel {
                     r = r.bg(active);
                 }
@@ -278,6 +309,7 @@ impl Render for ZedisRecentKeysPalette {
         let chosen: Option<gpui::SharedString> = order.get(selected).map(|&i| self.recent[i].clone());
 
         div()
+            .id(RECENT_KEYS_BACKDROP_ID)
             .absolute()
             .top_0()
             .left_0()
@@ -290,12 +322,9 @@ impl Render for ZedisRecentKeysPalette {
             .occlude()
             .track_focus(&self.focus_handle)
             .focus_trap("recent-keys-palette-focus-trap", &self.focus_handle)
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _, _window, cx| {
-                    this.dismiss(cx);
-                }),
-            )
+            // A click (down and up) on the dim backdrop closes; the panel
+            // swallows its own mouse-downs, so a drag out of it is not one.
+            .on_click(cx.listener(|this, _, _window, cx| this.dismiss(cx)))
             .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
                 match event.keystroke.key.as_str() {
                     "escape" => {

@@ -20,10 +20,14 @@
 
 use crate::helpers::{humanize_keystroke, overlay_backdrop_color, shortcut_reference};
 use crate::states::i18n_shortcuts;
+use crate::views::overlay_handoff::{HeldFocus, OverlayHandoff};
 use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Window, div, prelude::*, px};
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, StyledExt, h_flex, kbd::Kbd, label::Label, v_flex};
+
+/// The dim layer behind the panel; a click on it closes the overlay.
+const SHORTCUTS_BACKDROP_ID: &str = "shortcuts-overlay-backdrop";
 
 pub struct ZedisShortcutsOverlay {
     open: bool,
@@ -41,6 +45,9 @@ pub struct ZedisShortcutsOverlay {
     /// Set by a close that has no `Window` (⌘/ again); the next render
     /// hands the focus back.
     pending_restore: bool,
+    /// The focus another overlay held for its opener when it yielded to
+    /// this one ([`OverlayHandoff`]).
+    handoff: OverlayHandoff,
     /// Scroll handle for the (possibly overflowing) shortcuts list.
     scroll_handle: ScrollHandle,
 }
@@ -54,6 +61,7 @@ impl ZedisShortcutsOverlay {
             prev_focus: None,
             page_focus,
             pending_restore: false,
+            handoff: OverlayHandoff::default(),
             scroll_handle: ScrollHandle::new(),
         }
     }
@@ -61,6 +69,28 @@ impl ZedisShortcutsOverlay {
     /// Follow the active tab: its page is where a close leaves the focus.
     pub fn bind_to_page(&mut self, page_focus: FocusHandle) {
         self.page_focus = page_focus;
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Close without handing the focus back, because another overlay is
+    /// opening in its place ([`OverlayHandoff`]).
+    pub fn yield_focus(&mut self, cx: &mut Context<Self>) -> HeldFocus {
+        if !self.open {
+            return None;
+        }
+        self.open = false;
+        self.pending_restore = false;
+        cx.notify();
+        self.handoff
+            .yield_held(std::mem::take(&mut self.pending_focus), &mut self.prev_focus)
+    }
+
+    /// Hand back what a yielding overlay held, instead of the live focus.
+    pub fn inherit_focus(&mut self, held: HeldFocus) {
+        self.handoff.inherit(held);
     }
 
     /// Open the overlay (or close it if already open). Invoked from the
@@ -118,7 +148,7 @@ impl Render for ZedisShortcutsOverlay {
         // focus the backdrop so it captures Esc on the first render.
         if self.pending_focus {
             self.pending_focus = false;
-            self.prev_focus = window.focused(cx);
+            self.prev_focus = self.handoff.opener_focus(|| window.focused(cx));
             self.focus_handle.focus(window, cx);
         }
 
@@ -165,6 +195,7 @@ impl Render for ZedisShortcutsOverlay {
         }
 
         div()
+            .id(SHORTCUTS_BACKDROP_ID)
             .absolute()
             .top_0()
             .left_0()
@@ -180,13 +211,9 @@ impl Render for ZedisShortcutsOverlay {
             .occlude()
             .track_focus(&self.focus_handle)
             .focus_trap("shortcuts-overlay-focus-trap", &self.focus_handle)
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    // Click on the dim backdrop closes.
-                    this.close(window, cx);
-                }),
-            )
+            // A click (down and up) on the dim backdrop closes; the panel
+            // swallows its own mouse-downs, so a drag out of it is not one.
+            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
             .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key.as_str() == "escape" {
                     this.close(window, cx);
