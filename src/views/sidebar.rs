@@ -20,7 +20,7 @@ pub(crate) use menu::open_new_group_dialog;
 use crate::{
     assets::Assets,
     connection::get_servers,
-    constants::{STATUS_BAR_HEIGHT, editor_key_bar_height},
+    constants::{STATUS_BAR_HEIGHT, editor_key_bar_height, sidebar_collapsed_width},
     helpers::{
         get_mono_font_family, healthy_color, humanize_keystroke, is_quiet_tag, resolve_tag_chip, resolve_tag_color,
         sidebar_accent_color, unique_monograms,
@@ -60,7 +60,8 @@ pub(super) const SIDEBAR_CONTAINER_ID: &str = "sidebar-container";
 const SIDEBAR_LIST_ID: &str = "sidebar-redis-servers";
 const SIDEBAR_HOME_ROW_ID: &str = "sidebar-home-row";
 const SIDEBAR_HOME_ITEM_ID: &str = "sidebar-home-item";
-const SIDEBAR_COLLAPSE_TOGGLE_ID: &str = "sidebar-collapse-toggle";
+/// The one collapse / expand control. It sits in the same slot whether the
+/// sidebar is expanded or a rail, so it leaves and returns along one path.
 const SIDEBAR_RAIL_TOGGLE_ID: &str = "sidebar-rail-toggle";
 const SIDEBAR_EMPTY_ID: &str = "sidebar-empty";
 
@@ -446,11 +447,10 @@ impl ZedisSidebar {
             .children(rows)
     }
 
-    /// Fixed-height top band aligned with the editor key bar containing Home and Collapse.
+    /// Fixed-height top band aligned with the editor key bar containing Home.
     fn home_band(&self, is_home_current: bool, look: &ListLook, window: &mut Window, cx: &mut App) -> AnyElement {
         let sidebar_collapsed = look.sidebar_collapsed;
         let home_tooltip = i18n_sidebar(cx, "home");
-        let collapse_label = i18n_sidebar(cx, "collapse");
         let mark = if cx.theme().is_dark() {
             self.logo_light.clone()
         } else {
@@ -514,17 +514,6 @@ impl ZedisSidebar {
             .items_center()
             .gap_1()
             .child(home_control)
-            .when(!sidebar_collapsed, |this| {
-                this.child(
-                    Button::new(SIDEBAR_COLLAPSE_TOGGLE_ID)
-                        .ghost()
-                        .small()
-                        .aria_expanded(true)
-                        .icon(IconName::ChevronLeft)
-                        .tooltip(collapse_label)
-                        .on_click(move |_, _window, cx| toggle_sidebar_collapsed(cx)),
-                )
-            })
             .border_b_1()
             .border_color(look.divider_color)
             .into_any_element()
@@ -1021,12 +1010,6 @@ impl Render for ZedisSidebar {
         );
         let is_home_current = is_match_route && self.state.server_id.is_empty();
         let show_pinned_home = home_lives_in_the_sidebar();
-        let toggle_at_the_bottom = sidebar_collapsed || !show_pinned_home;
-        let toggle_tooltip = if sidebar_collapsed {
-            i18n_sidebar(cx, "expand")
-        } else {
-            i18n_sidebar(cx, "collapse")
-        };
         let theme = cx.theme();
         let sidebar_bg = theme.sidebar;
         let sidebar_border = theme.sidebar_border;
@@ -1051,30 +1034,37 @@ impl Render for ZedisSidebar {
                 window,
                 cx,
             )))
-            .when(toggle_at_the_bottom, |this| {
-                this.child(
-                    h_flex()
-                        .flex_none()
-                        .w_full()
-                        .h(STATUS_BAR_HEIGHT)
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Button::new(SIDEBAR_RAIL_TOGGLE_ID)
-                                .ghost()
-                                .small()
-                                .aria_expanded(!sidebar_collapsed)
-                                .icon(if sidebar_collapsed {
-                                    IconName::ChevronRight
-                                } else {
-                                    IconName::ChevronLeft
-                                })
-                                .tooltip(toggle_tooltip)
-                                .on_click(move |_, _window, cx| toggle_sidebar_collapsed(cx)),
-                        ),
-                )
-            })
+            .child(collapse_toggle(sidebar_collapsed, window, cx))
     }
+}
+
+/// The bottom band's collapse / expand toggle, centred in a leading slot as
+/// wide as the rail: the button sits at the same place in both states.
+fn collapse_toggle(sidebar_collapsed: bool, window: &Window, cx: &App) -> impl IntoElement {
+    let tooltip = if sidebar_collapsed {
+        i18n_sidebar(cx, "expand")
+    } else {
+        i18n_sidebar(cx, "collapse")
+    };
+    h_flex().flex_none().w_full().h(STATUS_BAR_HEIGHT).items_center().child(
+        h_flex()
+            .flex_none()
+            .w(sidebar_collapsed_width(window.rem_size()))
+            .justify_center()
+            .child(
+                Button::new(SIDEBAR_RAIL_TOGGLE_ID)
+                    .ghost()
+                    .small()
+                    .aria_expanded(!sidebar_collapsed)
+                    .icon(if sidebar_collapsed {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronLeft
+                    })
+                    .tooltip(tooltip)
+                    .on_click(move |_, _window, cx| toggle_sidebar_collapsed(cx)),
+            ),
+    )
 }
 
 #[cfg(test)]
@@ -1236,7 +1226,7 @@ mod tests {
             window.render_frame(cx);
             for id in [
                 SIDEBAR_HOME_ITEM_ID,
-                SIDEBAR_COLLAPSE_TOGGLE_ID,
+                SIDEBAR_RAIL_TOGGLE_ID,
                 "sidebar-srv-a",
                 "sidebar-srv-b",
                 "sidebar-srv-c",
@@ -1268,7 +1258,7 @@ mod tests {
         sidebar.update(cx, |_, cx| cx.notify());
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.try_find(SIDEBAR_COLLAPSE_TOGGLE_ID).is_none());
+            assert_eq!(window.find(SIDEBAR_RAIL_TOGGLE_ID).expanded(), Some(false));
             for id in [SIDEBAR_HOME_ITEM_ID, "sidebar-srv-a", "sidebar-srv-b", "sidebar-srv-c"] {
                 assert!(window.try_find(id).is_some(), "{id} in the rail");
             }
@@ -1425,6 +1415,64 @@ mod tests {
         .expect("the window is open");
     }
 
+    /// Collapse and expand are one control at one anchor: the toggle that
+    /// collapses the sidebar is where the rail's expand toggle appears, so
+    /// the pointer that collapsed it can expand it again without moving.
+    #[gpui::test]
+    fn the_collapse_toggle_keeps_one_anchor_in_both_states(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, sidebar, _) = open_sidebar(cx);
+        let anchor = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let container = window.find(SIDEBAR_CONTAINER_ID).bounds();
+                let toggle = window.find(SIDEBAR_RAIL_TOGGLE_ID);
+                let bounds = toggle.bounds();
+                (
+                    bounds.center().x - container.left(),
+                    container.bottom() - bounds.center().y,
+                    toggle.expanded(),
+                    toggle.label().map(str::to_string),
+                )
+            })
+            .expect("the window is open")
+        };
+
+        let (expanded_x, expanded_y, expanded_state, expanded_label) = anchor(cx);
+        assert_eq!(expanded_state, Some(true));
+        assert_eq!(
+            expanded_label.as_deref(),
+            Some(cx.read(|cx| i18n_sidebar(cx, "collapse")).as_ref())
+        );
+
+        cx.update_window(handle, |_, window, cx| {
+            window.click(SIDEBAR_RAIL_TOGGLE_ID, cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        sidebar.update(cx, |_, cx| cx.notify());
+        assert!(cx.read(|cx| cx.global::<ZedisGlobalStore>().read(cx).sidebar_collapsed()));
+
+        let (rail_x, rail_y, rail_state, rail_label) = anchor(cx);
+        assert_eq!(rail_state, Some(false));
+        assert_eq!(
+            rail_label.as_deref(),
+            Some(cx.read(|cx| i18n_sidebar(cx, "expand")).as_ref())
+        );
+        assert!(
+            (expanded_x - rail_x).abs() <= px(0.5) && (expanded_y - rail_y).abs() <= px(0.5),
+            "expanded ({expanded_x:?}, {expanded_y:?}) vs rail ({rail_x:?}, {rail_y:?})"
+        );
+
+        // The same click, from the same place, expands it again.
+        cx.update_window(handle, |_, window, cx| {
+            window.click(SIDEBAR_RAIL_TOGGLE_ID, cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        assert!(!cx.read(|cx| cx.global::<ZedisGlobalStore>().read(cx).sidebar_collapsed()));
+    }
+
     #[gpui::test]
     fn rail_toggle_carries_expand_tooltip_and_focus_rings_fit_unclipped(cx: &mut TestAppContext) {
         init_ui(cx);
@@ -1434,7 +1482,7 @@ mod tests {
             let container = window.find(SIDEBAR_CONTAINER_ID).bounds();
             for id in [
                 SIDEBAR_HOME_ITEM_ID,
-                SIDEBAR_COLLAPSE_TOGGLE_ID,
+                SIDEBAR_RAIL_TOGGLE_ID,
                 "sidebar-grp-h-prod",
                 "sidebar-srv-a",
                 "sidebar-srv-b",

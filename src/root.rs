@@ -18,7 +18,7 @@
 #[cfg(not(target_family = "wasm"))]
 use crate::connection::servers_toml_redacted;
 use crate::connection::{DangerKind, clear_expired_cache, get_server, get_servers};
-use crate::constants::{SIDEBAR_AUTO_COLLAPSE_WIDTH, editor_key_bar_height, effective_sidebar_width};
+use crate::constants::{SIDEBAR_AUTO_COLLAPSE_WIDTH, editor_key_bar_height};
 #[cfg(not(target_family = "wasm"))]
 use crate::db::PanelUsageManager;
 use crate::db::{TRASH_RETENTION_MS, purge_all_trash};
@@ -96,6 +96,7 @@ mod tabs;
 use desktop::DesktopOnly;
 #[cfg(test)]
 use sidebar_resize::SIDEBAR_RESIZE_HANDLE_ID;
+use sidebar_resize::SidebarDrag;
 #[cfg(test)]
 pub(crate) use tabs::WORKSPACE_NEW_TAB_ID;
 pub(crate) use tabs::{ContentTab, MAX_TABS, TabAction};
@@ -105,6 +106,8 @@ pub struct Zedis {
     last_bounds: Bounds<Pixels>,
     // views
     sidebar: Entity<ZedisSidebar>,
+    /// The press-and-drag on the sidebar's resize handle, while one is going.
+    sidebar_drag: SidebarDrag,
     /// Workspace tabs (single tab today; the tab bar UI comes later). Only
     /// the active tab's content reacts to global route/server broadcasts.
     tabs: Vec<ContentTab>,
@@ -212,6 +215,7 @@ impl Zedis {
 
         Self {
             sidebar,
+            sidebar_drag: SidebarDrag::default(),
             tabs,
             active_tab,
             tab_scroll: ScrollHandle::new(),
@@ -547,8 +551,7 @@ impl Render for Zedis {
             let state = store.read(cx);
             (state.sidebar_collapsed(), state.sidebar_width())
         };
-        let rem_size = window.rem_size();
-        let sidebar_width = effective_sidebar_width(sidebar_collapsed, saved_sidebar_width, rem_size, viewport_width);
+        let sidebar_width = self.sidebar_render_width(sidebar_collapsed, saved_sidebar_width, window, cx);
 
         let content = v_flex()
             .id(PKG_NAME)
@@ -1008,14 +1011,14 @@ mod ui_tests {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             let new_btn = window.find(WORKSPACE_NEW_TAB_ID);
-            let collapse_btn = window.find("sidebar-collapse-toggle");
+            let home_btn = window.find("sidebar-home-item");
             assert!(new_btn.visible());
             assert_ne!(new_btn.disabled(), Some(true));
             let new_center_y = new_btn.bounds().center().y;
-            let collapse_center_y = collapse_btn.bounds().center().y;
+            let home_center_y = home_btn.bounds().center().y;
             assert!(
-                (new_center_y - collapse_center_y).abs() <= px(1.0),
-                "tab strip new-tab button ({new_center_y:?}) should align with sidebar collapse ({collapse_center_y:?})"
+                (new_center_y - home_center_y).abs() <= px(1.0),
+                "tab strip new-tab button ({new_center_y:?}) should align with sidebar home ({home_center_y:?})"
             );
             window.click(WORKSPACE_NEW_TAB_ID, cx);
         })
@@ -1110,6 +1113,74 @@ mod ui_tests {
 
         assert_eq!(stored(cx, |s| s.sidebar_width()), None);
         assert_eq!(sidebar_width_px(cx, handle), px(180.));
+    }
+
+    /// The edge moves by the pointer's travel since the press (grabbing it
+    /// off the hairline never jumps it), and past a width limit it follows
+    /// damped, then snaps back to the stored legal width on release.
+    #[gpui::test]
+    fn sidebar_drag_keeps_grab_offset_and_rubber_bands_past_limits(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, _) = open_root(cx);
+        assert_eq!(sidebar_width_px(cx, handle), px(180.));
+
+        let press = |cx: &mut TestAppContext, dx: Pixels| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let center = window.find(SIDEBAR_RESIZE_HANDLE_ID).bounds().center();
+                let grab = point(center.x + dx, center.y);
+                window.pointer_move(grab, None, cx);
+                window.pointer_down(grab, MouseButton::Left, cx);
+                grab
+            })
+            .expect("the window is open")
+        };
+        let move_to = |cx: &mut TestAppContext, to: gpui::Point<Pixels>| {
+            cx.update_window(handle, |_, window, cx| {
+                window.pointer_move(to, Some(MouseButton::Left), cx);
+            })
+            .expect("the window is open");
+            cx.run_until_parked();
+        };
+        let release = |cx: &mut TestAppContext, at: gpui::Point<Pixels>| {
+            cx.update_window(handle, |_, window, cx| window.pointer_up(at, MouseButton::Left, cx))
+                .expect("the window is open");
+            cx.run_until_parked();
+        };
+
+        // Grabbed 3px right of the hairline and moved 4px: the edge moves 4px.
+        // (The first 3px start the drag; GPUI reports moves after that.)
+        let grab = press(cx, px(3.));
+        move_to(cx, point(grab.x + px(3.), grab.y));
+        move_to(cx, point(grab.x + px(4.), grab.y));
+        assert_eq!(sidebar_width_px(cx, handle), px(184.), "the edge keeps the grab offset");
+
+        // Far past the maximum: drawn damped beyond 400px, stored at 400px.
+        let far = point(grab.x + px(400.), grab.y);
+        move_to(cx, far);
+        let stretched = sidebar_width_px(cx, handle);
+        assert!(
+            stretched > px(400.) && stretched < px(454.),
+            "rubber band past max: {stretched:?}"
+        );
+        assert_eq!(stored(cx, |s| s.sidebar_width()), Some(px(400.)));
+        release(cx, far);
+        assert_eq!(sidebar_width_px(cx, handle), px(400.), "snaps to the legal width");
+
+        // Between the collapse threshold and the minimum: damped, not collapsed.
+        let grab = press(cx, px(0.));
+        move_to(cx, point(grab.x - px(3.), grab.y));
+        let short = point(grab.x - px(270.), grab.y);
+        move_to(cx, short);
+        let squeezed = sidebar_width_px(cx, handle);
+        assert!(
+            squeezed > px(106.) && squeezed < px(160.),
+            "rubber band past min: {squeezed:?}"
+        );
+        assert!(!stored(cx, |s| s.sidebar_collapsed()));
+        assert_eq!(stored(cx, |s| s.sidebar_width()), Some(px(160.)));
+        release(cx, short);
+        assert_eq!(sidebar_width_px(cx, handle), px(160.), "snaps to the minimum");
     }
 
     #[gpui::test]
