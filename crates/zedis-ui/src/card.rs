@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use gpui::{AnyElement, App, ClickEvent, ElementId, Fill, Hsla, SharedString, Window, div, prelude::*, px, rems};
+use gpui_kit::TestSupportExt;
 use gpui_kit::component::{
     ActiveTheme, Icon, Sizable, StyledExt, button::Button, h_flex, label::Label, list::ListItem, tooltip::Tooltip,
     v_flex,
@@ -181,6 +182,7 @@ impl RenderOnce for ZedisCard {
         // bleed into each other's hover state.
         const CARD_GROUP: &str = "zedis-card";
 
+        let card_id = self.id.clone();
         let hover_only_actions = self.hover_only_actions;
         let muted = cx.theme().muted_foreground;
         // Three rows. The first is what a card is found by — the name and its
@@ -284,7 +286,8 @@ impl RenderOnce for ZedisCard {
                 })
                 .child(
                     div()
-                        .id("zedis-card-description")
+                        .id((card_id, "description"))
+                        .test_support()
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
@@ -324,5 +327,161 @@ impl RenderOnce for ZedisCard {
             );
 
         div().group(CARD_GROUP).child(card).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{AppContext, Context, Render, Role, TestAppContext, size};
+    use gpui_kit::assets::IconName;
+    use gpui_kit::component::button::ButtonVariants;
+    use gpui_kit::component::{Root, v_flex};
+    use gpui_kit::test::{TestQueryExt, TestWindowExt};
+    use std::collections::HashSet;
+
+    struct CardsHarness;
+
+    impl Render for CardsHarness {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            v_flex()
+                .gap_2()
+                .p_4()
+                .child(
+                    ZedisCard::new("card-alpha")
+                        .icon(Icon::new(IconName::Database))
+                        .title("Primary Redis")
+                        .subtitle("127.0.0.1:6379")
+                        .tag("PROD", None)
+                        .meta(Label::new("2m ago"))
+                        .description("Main production cache cluster")
+                        .hover_only_actions(vec![
+                            Button::new("card-alpha-up")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ChevronUp)
+                                .tooltip("Move up"),
+                        ])
+                        .actions(vec![
+                            Button::new("card-alpha-edit")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::FilePenLine)
+                                .tooltip("Edit"),
+                        ])
+                        .trailing(
+                            Button::new("card-alpha-more")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Ellipsis)
+                                .tooltip("More"),
+                        ),
+                )
+                .child(
+                    ZedisCard::new("card-beta")
+                        .icon(Icon::new(IconName::Database))
+                        .title("Staging Redis")
+                        .subtitle("10.0.0.2:6380")
+                        .tag("STG", None)
+                        .meta(Label::new("5m ago"))
+                        .description("Staging environment cache")
+                        .hover_only_actions(vec![
+                            Button::new("card-beta-up")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ChevronUp)
+                                .tooltip("Move up"),
+                        ])
+                        .actions(vec![
+                            Button::new("card-beta-edit")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::FilePenLine)
+                                .tooltip("Edit"),
+                        ])
+                        .trailing(
+                            Button::new("card-beta-more")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Ellipsis)
+                                .tooltip("More"),
+                        ),
+                )
+                .child(
+                    ZedisCard::new("card-gamma")
+                        .icon(Icon::new(IconName::Database))
+                        .title("Local Scratch")
+                        .subtitle("127.0.0.1:6381"),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn multiple_cards_with_descriptions_render_distinct_ids_and_labels(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::component::init);
+        let handle = cx.open_window(size(px(640.), px(480.)), |window, cx| {
+            let view = cx.new(|_| CardsHarness);
+            Root::new(view, window, cx)
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+
+            assert!(window.try_find("zedis-card-description").is_none());
+
+            for card_id in ["card-alpha", "card-beta", "card-gamma"] {
+                let card = window.find(card_id);
+                assert!(card.visible(), "{card_id} should be visible");
+            }
+
+            let alpha_desc_id = ElementId::from((ElementId::from("card-alpha"), "description"));
+            let beta_desc_id = ElementId::from((ElementId::from("card-beta"), "description"));
+            let alpha_desc = window.find(alpha_desc_id.clone());
+            let beta_desc = window.find(beta_desc_id.clone());
+            assert!(alpha_desc.visible());
+            assert!(beta_desc.visible());
+            assert_ne!(alpha_desc.bounds().origin.y, beta_desc.bounds().origin.y);
+            assert!(window.within("card-alpha").try_find(beta_desc_id).is_none());
+            assert!(window.within("card-beta").try_find(alpha_desc_id).is_none());
+
+            for action_id in [
+                "card-alpha-up",
+                "card-alpha-edit",
+                "card-alpha-more",
+                "card-beta-up",
+                "card-beta-edit",
+                "card-beta-more",
+            ] {
+                assert!(window.try_find(action_id).is_some(), "missing {action_id}");
+            }
+
+            let labels = window.find_all_by_role(Role::Label);
+            let unique_paths: HashSet<_> = labels.iter().map(|node| node.path().to_vec()).collect();
+            assert_eq!(
+                unique_paths.len(),
+                labels.len(),
+                "every label across concurrent cards must have a unique global path"
+            );
+            let values: Vec<&str> = labels.iter().filter_map(|node| node.value()).collect();
+            for expected in [
+                "Primary Redis",
+                "127.0.0.1:6379",
+                "PROD",
+                "2m ago",
+                "Main production cache cluster",
+                "Staging Redis",
+                "10.0.0.2:6380",
+                "STG",
+                "5m ago",
+                "Staging environment cache",
+                "Local Scratch",
+                "127.0.0.1:6381",
+            ] {
+                assert!(
+                    values.contains(&expected),
+                    "missing label {expected:?} in Role::Label nodes: {values:?}"
+                );
+            }
+        })
+        .expect("the window is open");
     }
 }
