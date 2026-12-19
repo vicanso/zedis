@@ -100,10 +100,10 @@ impl Render for ZedisGeoMap {
                     MouseButton::Left,
                     cx.listener(|this, event, _window, cx| this.on_down(event, cx)),
                 )
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|this, event, _window, cx| this.on_up(event, cx)),
-                )
+                .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _window, cx| this.end_drag(cx)))
+                // A drag carried past the canvas edge and released over a
+                // neighbouring panel still has to let go of the map.
+                .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _window, cx| this.end_drag(cx)))
                 .on_mouse_move(cx.listener(|this, event, _window, cx| this.on_move(event, cx)));
 
             h_flex()

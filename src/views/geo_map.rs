@@ -35,9 +35,9 @@ use crate::{
     states::{ZedisServerState, dialog_button_props, i18n_common, i18n_geo_map},
 };
 use gpui::{
-    BorderStyle, Bounds, Context, Entity, EventEmitter, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollEvent, ScrollHandle, SharedString, Subscription, Task, Window, bounds, canvas,
-    div, fill, point, prelude::*, px, quad, size, transparent_black, uniform_list,
+    BorderStyle, Bounds, Context, Entity, EventEmitter, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
+    Point, ScrollEvent, ScrollHandle, SharedString, Subscription, Task, Window, bounds, canvas, div, fill, point,
+    prelude::*, px, quad, size, transparent_black, uniform_list,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -65,8 +65,13 @@ const NODE_SIZE: f32 = 8.0;
 const HIT_RADIUS: f32 = 10.0;
 /// Inner padding so points never touch the canvas edge (pixels).
 const FIT_PADDING: f32 = 28.0;
+/// Radius of a highlighted node's glow halo — the widest thing drawn
+/// around a point (pixels).
+const HALO_RADIUS: f32 = NODE_SIZE * 0.9 * 2.2;
 
+mod interaction;
 mod render;
+use interaction::{TooltipEdge, tooltip_placement};
 use render::{
     GeoAddForm, GeoDistanceForm, haversine, lat_to_world, lon_to_world, nice_scale, project, project_geo, unproject,
 };
@@ -327,93 +332,6 @@ impl ZedisGeoMap {
         cx.notify();
     }
 
-    /// Local cursor position (canvas-relative pixels) for a window event.
-    fn local(&self, position: Point<Pixels>) -> Option<Point<f32>> {
-        let vp = self.viewport.get()?;
-        Some(point(
-            (position.x - vp.origin.x).as_f32(),
-            (position.y - vp.origin.y).as_f32(),
-        ))
-    }
-
-    fn on_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
-        let dy = event.delta.pixel_delta(px(20.0)).y.as_f32();
-        if dy == 0.0 {
-            return;
-        }
-        let factor = if dy > 0.0 { 1.1 } else { 1.0 / 1.1 };
-        self.zoom = (self.zoom * factor).clamp(0.2, 50.0);
-        cx.notify();
-    }
-
-    fn on_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        // Shift+click measures: pick data nodes (A then B); a 3rd pick or a
-        // click on empty space resets the ruler.
-        if event.modifiers.shift {
-            if let Some(local) = self.local(event.position) {
-                match self.hit_test(local) {
-                    Some(ix) => {
-                        if self.ruler.len() >= 2 {
-                            self.ruler.clear();
-                        }
-                        self.ruler.push(ix);
-                    }
-                    None => self.ruler.clear(),
-                }
-                cx.notify();
-            }
-            return;
-        }
-        // A normal click dismisses any active measurement.
-        if !self.ruler.is_empty() {
-            self.ruler.clear();
-        }
-        self.dragging = true;
-        self.drag_last = event.position;
-        cx.notify();
-    }
-
-    fn on_up(&mut self, _event: &MouseUpEvent, cx: &mut Context<Self>) {
-        if self.dragging {
-            self.dragging = false;
-            cx.notify();
-        }
-    }
-
-    fn on_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if self.dragging {
-            let dx = (event.position.x - self.drag_last.x).as_f32();
-            let dy = (event.position.y - self.drag_last.y).as_f32();
-            self.offset.x += dx;
-            self.offset.y += dy;
-            self.drag_last = event.position;
-            cx.notify();
-            return;
-        }
-        let Some(local) = self.local(event.position) else {
-            return;
-        };
-        self.cursor = Some(local);
-        self.hovered = self.hit_test(local);
-        cx.notify();
-    }
-
-    /// Find the nearest point within [`HIT_RADIUS`] of the local cursor.
-    fn hit_test(&self, local: Point<f32>) -> Option<usize> {
-        let vp = self.viewport.get()?;
-        let data = self.data.as_ref()?;
-        let (vw, vh) = (vp.size.width.as_f32(), vp.size.height.as_f32());
-        let mut best: Option<(usize, f32)> = None;
-        for (ix, p) in data.points.iter().enumerate() {
-            let (sx, sy) = project(p.wx, p.wy, data.bbox, vw, vh, self.zoom, self.offset);
-            let d = (sx - local.x).hypot(sy - local.y);
-            if d <= HIT_RADIUS && best.is_none_or(|(_, bd)| d < bd) {
-                best = Some((ix, d));
-            }
-        }
-        best.map(|(ix, _)| ix)
-    }
-
     fn render_canvas(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let grid = theme.border.opacity(0.5);
@@ -556,7 +474,9 @@ impl ZedisGeoMap {
                 // Data nodes.
                 for (ix, p) in data.points.iter().enumerate() {
                     let (sx, sy) = project(p.wx, p.wy, data.bbox, vw, vh, zoom, offset);
-                    if sx < -NODE_SIZE || sy < -NODE_SIZE || sx > vw + NODE_SIZE || sy > vh + NODE_SIZE {
+                    // Cull by the halo, not the dot: a highlighted point just
+                    // past the edge still shows the rim of its glow.
+                    if sx < -HALO_RADIUS || sy < -HALO_RADIUS || sx > vw + HALO_RADIUS || sy > vh + HALO_RADIUS {
                         continue;
                     }
                     let is_hi = hovered == Some(ix) || ruler.contains(&ix);
@@ -564,7 +484,7 @@ impl ZedisGeoMap {
                     let r = if is_hi { NODE_SIZE * 0.9 } else { NODE_SIZE / 2.0 };
                     if is_hi {
                         // Glow halo behind the highlighted node.
-                        let gr = r * 2.2;
+                        let gr = HALO_RADIUS;
                         window.paint_quad(quad(
                             bounds(
                                 point(origin.x + px(sx - gr), origin.y + px(sy - gr)),
@@ -738,22 +658,24 @@ impl ZedisGeoMap {
         let vp = self.viewport.get()?;
         let data = self.data.as_ref()?;
         let p = data.points.get(ix)?;
-        let (sx, sy) = project(
-            p.wx,
-            p.wy,
-            data.bbox,
-            vp.size.width.as_f32(),
-            vp.size.height.as_f32(),
-            self.zoom,
-            self.offset,
-        );
+        let (vw, vh) = (vp.size.width.as_f32(), vp.size.height.as_f32());
+        let (sx, sy) = project(p.wx, p.wy, data.bbox, vw, vh, self.zoom, self.offset);
+        // Flips left / up near the right / bottom edge so the canvas's
+        // `overflow_hidden` never cuts the tooltip off.
+        let placement = tooltip_placement(sx, sy, vw, vh);
         let muted = cx.theme().muted_foreground;
+        let tooltip = div().absolute();
+        let tooltip = match placement.x {
+            TooltipEdge::Start(inset) => tooltip.left(px(inset)),
+            TooltipEdge::End(inset) => tooltip.right(px(inset)),
+        };
+        let tooltip = match placement.y {
+            TooltipEdge::Start(inset) => tooltip.top(px(inset)),
+            TooltipEdge::End(inset) => tooltip.bottom(px(inset)),
+        };
         Some(
-            div()
-                .absolute()
-                .left(px(sx + 12.0))
-                .top(px(sy + 12.0))
-                .max_w(px(260.))
+            tooltip
+                .max_w(px(placement.max_w))
                 .px_2()
                 .py_1()
                 .rounded_md()
