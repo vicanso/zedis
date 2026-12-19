@@ -260,4 +260,64 @@ mod tests {
         })
         .expect("reduced motion immediate frame");
     }
+
+    #[gpui::test]
+    fn clicking_esc_kbd_dismisses_every_global_overlay_and_restores_focus(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, root) = open_root(cx);
+        let page = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let page = root.read(cx).active_content().read(cx).focus_handle();
+                page.focus(window, cx);
+                window.render_frame(cx);
+                window.focused(cx)
+            })
+            .expect("the window is open");
+        assert!(page.is_some());
+
+        let dismiss_ids: [(Overlay, Toggle, &'static str); 4] = [
+            (
+                Overlay::CommandPalette,
+                Zedis::toggle_command_palette,
+                "command-palette-esc-dismiss",
+            ),
+            (
+                Overlay::RecentKeys,
+                Zedis::toggle_recent_keys_palette,
+                "recent-keys-esc-dismiss",
+            ),
+            (
+                Overlay::MultiSearch,
+                Zedis::toggle_multi_search,
+                "multi-search-esc-dismiss",
+            ),
+            (Overlay::Shortcuts, Zedis::toggle_shortcuts, "shortcuts-esc-dismiss"),
+        ];
+
+        for (overlay, open_fn, dismiss_id) in dismiss_ids {
+            let (open, focused) = toggle(cx, handle, &root, open_fn);
+            assert_eq!(open, vec![overlay]);
+            assert_ne!(focused, page, "{overlay:?} takes focus from the opener");
+
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(dismiss_id, cx);
+            })
+            .expect("overlay open for Esc click");
+            cx.run_until_parked();
+
+            let (open, focused) = cx
+                .update_window(handle, |_, window, cx| {
+                    window.render_frame(cx);
+                    (root.read(cx).open_overlays(cx), window.focused(cx))
+                })
+                .expect("overlay closed after Esc click");
+            assert!(open.is_empty(), "{overlay:?} remained open after clicking {dismiss_id}");
+            assert_eq!(
+                focused, page,
+                "clicking {dismiss_id} must restore focus back to the opener"
+            );
+        }
+    }
 }

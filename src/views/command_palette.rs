@@ -29,7 +29,8 @@ use crate::states::{i18n_status_bar, i18n_trash, i18n_troubleshoot};
 // installed program, none of which a page has (#240).
 use crate::views::OverlayLayout;
 use crate::views::overlay_handoff::{
-    HeldFocus, OverlayEntrance, OverlayHandoff, finish_overlay_backdrop, overlay_backdrop, style_overlay_panel,
+    HeldFocus, OverlayEntrance, OverlayHandoff, finish_overlay_backdrop, overlay_backdrop, overlay_dismiss_button,
+    style_overlay_panel,
 };
 use crate::views::placeholders::Placeholders;
 #[cfg(not(target_family = "wasm"))]
@@ -1149,14 +1150,31 @@ impl Render for ZedisCommandPalette {
                     _ => {}
                 }
             }));
+        let entity = cx.entity();
         let panel = style_overlay_panel(v_flex(), layout, entrance, cx)
             .overflow_hidden()
             .child(
-                div()
-                    .p_2()
+                gpui_kit::component::h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
                     .border_b_1()
                     .border_color(border)
-                    .child(gpui_kit::component::input::Input::new(&self.query)),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(gpui_kit::component::input::Input::new(&self.query)),
+                    )
+                    .child(overlay_dismiss_button(
+                        "command-palette-esc-dismiss",
+                        move |_, cx| {
+                            entity.update(cx, |this, cx| this.dismiss(cx));
+                        },
+                        cx,
+                    )),
             )
             .child(
                 // Relative wrapper so the absolutely-positioned

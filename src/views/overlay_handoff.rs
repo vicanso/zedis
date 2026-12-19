@@ -22,14 +22,17 @@
 //! on the focus it holds for its opener, and the one opening hands that
 //! back when it closes — as if it had been opened from there.
 
-use crate::helpers::{MOTION_FAST, motion_duration, overlay_backdrop_color, should_animate};
+use crate::helpers::{MOTION_FAST, humanize_keystroke, motion_duration, overlay_backdrop_color, should_animate};
+use crate::states::i18n_common;
 use gpui::{
     AnyElement, App, Div, FocusHandle, Hsla, InteractiveElement, IntoElement as _, MouseButton, ParentElement as _,
     Pixels, SharedString, Stateful, Styled, Window, div, px,
 };
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::base::motion::{MotionStatus, Presence, Transition};
-use gpui_kit::component::{ActiveTheme as _, Colorize as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::{ActiveTheme as _, Colorize as _, Sizable as _};
 
 /// Viewport-clamped `rems`-scaled geometry for the root's global overlays.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -127,6 +130,28 @@ pub(crate) fn finish_overlay_backdrop(
         .child(panel)
         .focus_trap(trap_id, focus_handle)
         .into_any_element()
+}
+
+/// Shared clickable `Esc` `Kbd` dismiss button for the header of global overlays.
+///
+/// Uses a native `Button` so pointer hover, click-and-release cancel, tooltip,
+/// accessibility label, and keyboard focus styling match across all four overlays.
+pub(crate) fn overlay_dismiss_button(
+    id: &'static str,
+    on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Button {
+    let close_label = i18n_common(cx, "close");
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .compact()
+        .tooltip(close_label)
+        .child(Kbd::label(humanize_keystroke("escape")).outline())
+        .on_click(move |_, window, cx| {
+            on_dismiss(window, cx);
+            cx.stop_propagation();
+        })
 }
 
 /// Apply floating panel geometry, crisp border/shadow separation, and

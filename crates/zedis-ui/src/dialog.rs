@@ -13,15 +13,31 @@
 // limitations under the License.
 
 use gpui::{
-    AnyElement, App, ClickEvent, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, SharedString,
-    Styled, Window, div,
+    AnyElement, App, ClickEvent, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels,
+    SharedString, Styled, Window, div,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::{DialogButtonProps, DialogFooter};
 use gpui_kit::component::kbd::Kbd;
-use gpui_kit::component::{ActiveTheme, Icon, WindowExt, h_flex};
+use gpui_kit::component::{ActiveTheme, Icon, Theme, WindowExt, h_flex};
 use std::rc::Rc;
+
+/// High-contrast `(bg, text, border)` colors for a dialog confirm button's
+/// embedded shortcut [`Kbd`] chip.
+///
+/// In dark mode, `.danger()` buttons pair a light red fill with a red
+/// `button_danger_foreground` fallback, so tinted transparent `Kbd` chips fall
+/// well below 4.5:1 contrast. Using the theme's `background` / `foreground`
+/// guarantees >= 4.5:1 legibility in both light and dark themes.
+fn ok_shortcut_colors(danger: bool, theme: &Theme) -> (Hsla, Hsla, Hsla) {
+    if danger {
+        (theme.background, theme.foreground, theme.foreground.opacity(0.28))
+    } else {
+        let fg = theme.button_primary_foreground;
+        (fg.opacity(0.18), fg, fg.opacity(0.32))
+    }
+}
 
 type ZedisDialogOnOk = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) -> bool + 'static>;
 type ZedisDialogOnClose = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -364,16 +380,12 @@ impl ZedisDialog {
                         let button = Button::new("zedis-dialog-ok").label(ok);
                         let mut button = if danger { button.danger() } else { button.primary() };
                         if let Some(ref hint) = ok_shortcut {
-                            let fg = if danger {
-                                $cx.theme().button_danger_foreground
-                            } else {
-                                $cx.theme().button_primary_foreground
-                            };
+                            let (bg, fg, border) = ok_shortcut_colors(danger, $cx.theme());
                             button = button.child(
                                 Kbd::label(hint.clone())
-                                    .bg(fg.opacity(0.18))
+                                    .bg(bg)
                                     .border_1()
-                                    .border_color(fg.opacity(0.32))
+                                    .border_color(border)
                                     .text_color(fg),
                             );
                         }
@@ -637,5 +649,60 @@ mod tests {
             })
             .expect("the window is open");
         assert!(still_open, "returning false from on_ok keeps the dialog open");
+    }
+
+    fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
+        let luminance = |color: Hsla| {
+            let gpui::Rgba { r, g, b, .. } = gpui::Rgba::from(color);
+            let linear = |c: f32| {
+                if c <= 0.03928 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[gpui::test]
+    fn danger_ok_shortcut_colors_meet_wcag_aa_contrast(cx: &mut TestAppContext) {
+        use gpui_kit::component::ThemeMode;
+
+        let handle = window(cx);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            cx.update(|cx| Theme::change(mode, None, cx));
+            let (bg, fg, _border) = cx.read(|cx| ok_shortcut_colors(true, cx.theme()));
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 4.5,
+                "danger ok_shortcut contrast in {mode:?} must be >= 4.5:1, got {ratio:.2}"
+            );
+
+            cx.update_window(handle, |_, window, cx| {
+                ZedisDialog::new_alert("Delete \"k\"?", "It cannot be undone.")
+                    .danger()
+                    .ok_text("Delete")
+                    .cancel_text("Cancel")
+                    .ok_shortcut("⌘⏎")
+                    .open(window, cx);
+            })
+            .expect("the window is open");
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(
+                    gpui_kit::base::test_support::texts(window)
+                        .iter()
+                        .any(|t| t.text() == "⌘⏎"),
+                    "danger ok_shortcut should render in {mode:?}"
+                );
+                window.close_dialog(cx);
+            })
+            .expect("the window is open");
+            cx.run_until_parked();
+        }
     }
 }

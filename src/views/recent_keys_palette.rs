@@ -22,7 +22,8 @@ use crate::helpers::{fuzzy_score, get_mono_font_family};
 use crate::states::{Route, ServerView, ZedisGlobalStore, ZedisServerState, i18n_recent_keys_palette};
 use crate::views::OverlayLayout;
 use crate::views::overlay_handoff::{
-    HeldFocus, OverlayEntrance, OverlayHandoff, finish_overlay_backdrop, overlay_backdrop, style_overlay_panel,
+    HeldFocus, OverlayEntrance, OverlayHandoff, finish_overlay_backdrop, overlay_backdrop, overlay_dismiss_button,
+    style_overlay_panel,
 };
 use crate::views::placeholders::Placeholders;
 use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Window, div, prelude::*};
@@ -349,18 +350,33 @@ impl Render for ZedisRecentKeysPalette {
                     _ => {}
                 }
             }));
+        let entity = cx.entity();
         let panel = style_overlay_panel(v_flex(), layout, entrance, cx)
             .overflow_hidden()
             .child(
-                div()
-                    .p_2()
+                v_flex()
+                    .px_3()
+                    .py_2()
+                    .gap_1()
                     .border_b_1()
                     .border_color(border)
                     .child(
-                        Label::new(i18n_recent_keys_palette(cx, "title"))
-                            .text_xs()
-                            .text_color(muted)
-                            .mb_1(),
+                        gpui_kit::component::h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                Label::new(i18n_recent_keys_palette(cx, "title"))
+                                    .text_xs()
+                                    .text_color(muted),
+                            )
+                            .child(overlay_dismiss_button(
+                                "recent-keys-esc-dismiss",
+                                move |_, cx| {
+                                    entity.update(cx, |this, cx| this.dismiss(cx));
+                                },
+                                cx,
+                            )),
                     )
                     .child(gpui_kit::component::input::Input::new(&self.query)),
             )

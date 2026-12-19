@@ -22,7 +22,8 @@ use crate::helpers::{humanize_keystroke, shortcut_reference};
 use crate::states::i18n_shortcuts;
 use crate::views::OverlayLayout;
 use crate::views::overlay_handoff::{
-    HeldFocus, OverlayEntrance, OverlayHandoff, finish_overlay_backdrop, overlay_backdrop, style_overlay_panel,
+    HeldFocus, OverlayEntrance, OverlayHandoff, finish_overlay_backdrop, overlay_backdrop, overlay_dismiss_button,
+    style_overlay_panel,
 };
 use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Window, div, prelude::*};
 use gpui_kit::TestSupportExt;
@@ -222,15 +223,26 @@ impl Render for ZedisShortcutsOverlay {
                     cx.stop_propagation();
                 }
             }));
+        let entity = cx.entity();
         let panel = style_overlay_panel(v_flex().id(SHORTCUTS_PANEL_ID).test_support(), layout, entrance, cx)
             .overflow_hidden()
             .child(
-                div()
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
                     .px_3()
                     .py_2()
                     .border_b_1()
                     .border_color(border)
-                    .child(Label::new(i18n_shortcuts(cx, "title")).font_semibold()),
+                    .child(Label::new(i18n_shortcuts(cx, "title")).font_semibold())
+                    .child(overlay_dismiss_button(
+                        "shortcuts-esc-dismiss",
+                        move |window, cx| {
+                            entity.update(cx, |this, cx| this.close(window, cx));
+                        },
+                        cx,
+                    )),
             )
             .child(
                 // Relative wrapper so the absolutely-positioned

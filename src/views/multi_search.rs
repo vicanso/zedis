@@ -41,7 +41,8 @@ use crate::states::{
 use crate::views::OverlayLayout;
 use crate::views::export_to_file_global;
 use crate::views::overlay_handoff::{
-    HeldFocus, OverlayEntrance, OverlayHandoff, finish_overlay_backdrop, overlay_backdrop, style_overlay_panel,
+    HeldFocus, OverlayEntrance, OverlayHandoff, finish_overlay_backdrop, overlay_backdrop, overlay_dismiss_button,
+    style_overlay_panel,
 };
 use crate::views::placeholders::Placeholders;
 use gpui::{
@@ -925,18 +926,24 @@ impl Render for ZedisMultiSearch {
 
         let layout = OverlayLayout::for_viewport(window, 40.0, 42.0);
         let entrance = OverlayEntrance::sample("multi-search-entrance", entrance_epoch, window, cx);
+        let entity = cx.entity();
         let panel = style_overlay_panel(v_flex(), layout, entrance, cx)
             .p_3()
             .gap_2()
-            // Title row — names the palette and surfaces Esc (the dim
-            // backdrop also closes, but a label helps discoverability).
+            // Title row — names the palette and surfaces a clickable Esc Kbd dismiss control.
             .child(
                 h_flex()
                     .w_full()
                     .items_center()
                     .justify_between()
                     .child(Label::new(i18n_multi_search(cx, "title")).text_sm().font_semibold())
-                    .child(Label::new("Esc").text_xs().text_color(muted)),
+                    .child(overlay_dismiss_button(
+                        "multi-search-esc-dismiss",
+                        move |window, cx| {
+                            entity.update(cx, |this, cx| this.close(window, cx));
+                        },
+                        cx,
+                    )),
             )
             // Query is the only full-width primary control. Scan limit
             // used to sit beside it and stole visual weight from typing.

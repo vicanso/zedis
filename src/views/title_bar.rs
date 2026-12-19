@@ -18,8 +18,10 @@ use crate::assets::Assets;
 use crate::views::focus_button;
 // What only the desktop's menu lists: the application's own chores (settings,
 // updates, logs, diagnostics).
+#[cfg(target_family = "wasm")]
+use crate::helpers::hot_key_label;
 #[cfg(not(target_family = "wasm"))]
-use crate::helpers::{DiagnosticsAction, UpdateAction, is_app_store_build};
+use crate::helpers::{DiagnosticsAction, UpdateAction, hot_key_table, humanize_keystroke, is_app_store_build};
 use crate::helpers::{
     MemuAction, MultiSearchAction, PaletteAction, ShortcutsAction, get_mono_font_family, prod_banner_colors,
     resolve_tag_chip,
@@ -43,6 +45,7 @@ use gpui_kit::component::{
     TitleBar,
     button::{Button, ButtonVariants},
     h_flex,
+    kbd::Kbd,
     label::Label,
     menu::{DropdownMenu, PopupMenu, PopupMenuItem},
     tag::Tag,
@@ -51,6 +54,36 @@ use gpui_kit::component::{
 #[cfg(target_family = "wasm")]
 use std::sync::Arc;
 use zedis_core::string::format_host_port;
+
+#[cfg(not(target_family = "wasm"))]
+fn fallback_menu_kbd(hot_key_id: &str, cx: &App) -> Option<Kbd> {
+    let effective = hot_key_table().iter().find(|hk| hk.id == hot_key_id)?.effective();
+    let kbd = gpui::KeyBinding::load(effective, Box::new(MultiSearchAction::Toggle), None, false, None, cx)
+        .ok()
+        .and_then(|binding| {
+            binding.keystrokes().first().map(|ks| {
+                Kbd::new(gpui::Keystroke {
+                    modifiers: *ks.modifiers(),
+                    key: ks.key().into(),
+                    key_char: None,
+                })
+            })
+        })
+        .unwrap_or_else(|| Kbd::label(humanize_keystroke(effective)));
+    Some(kbd.p_0().flex_nowrap().border_0().bg(gpui::transparent_white()))
+}
+
+#[cfg(target_family = "wasm")]
+fn fallback_menu_kbd(hot_key_id: &str, _cx: &App) -> Option<Kbd> {
+    let label = hot_key_label(hot_key_id)?;
+    Some(
+        Kbd::label(label)
+            .p_0()
+            .flex_nowrap()
+            .border_0()
+            .bg(gpui::transparent_white()),
+    )
+}
 
 /// Centered title-bar server identity trigger (tooltip + UI test target).
 pub(crate) const TITLE_SERVER_IDENTITY_ID: &str = "zedis-titlebar-identity";
@@ -257,10 +290,39 @@ impl ZedisTitleBar {
         // Multi-database search (⌘⇧F): the only global overlay without a
         // click entry — surfaced here beside the palette for parity and
         // discoverability. Label reuses the shortcuts-panel string.
-        let this = this.menu_with_icon(
-            i18n_shortcuts(cx, "multi_search"),
-            Icon::new(IconName::Search),
-            Box::new(MultiSearchAction::Toggle),
+        // On macOS `cmd-shift-f` is globally shadowed in dispatch by `Replace`
+        // (for searchable editors), so render the fallback `Kbd` hint cleanly
+        // when `PopupMenu`'s global lookup returns `None`.
+        let multi_search_label = i18n_shortcuts(cx, "multi_search");
+        let this = this.item(
+            PopupMenuItem::element(move |window, cx| {
+                let hotkeys_bound = Kbd::global_binding_for_action(&PaletteAction::Toggle, window).is_some()
+                    || Kbd::global_binding_for_action(&ShortcutsAction::Toggle, window).is_some();
+                let kbd = (hotkeys_bound
+                    && Kbd::global_binding_for_action(&MultiSearchAction::Toggle, window).is_none())
+                .then(|| fallback_menu_kbd("multi_search", cx))
+                .flatten();
+                gpui::div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        gpui::div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(multi_search_label.clone()),
+                    )
+                    .children(kbd)
+            })
+            .icon(Icon::new(IconName::Search))
+            .accessibility_label(i18n_shortcuts(cx, "multi_search"))
+            .action(Box::new(MultiSearchAction::Toggle)),
         );
         let this = this
             .menu_with_icon(
@@ -818,6 +880,48 @@ mod tests {
                 menu_labels.iter().any(|label| label == "GitHub"),
                 "expected GitHub item in settings menu, got {menu_labels:?}"
             );
+        })
+        .expect("the window is open");
+    }
+
+    #[gpui::test]
+    fn settings_menu_displays_shortcuts_for_all_global_overlay_actions(cx: &mut TestAppContext) {
+        use crate::helpers::new_hot_keys;
+        use gpui_kit::base::test_support::texts;
+
+        init_ui(cx);
+        cx.update(|cx| {
+            let bindings = new_hot_keys(cx);
+            cx.bind_keys(bindings);
+        });
+        let handle = cx.open_window(size(px(1100.), px(600.)), |window, cx| {
+            let view = cx.new(|cx| ZedisTitleBar::new(window, cx));
+            Root::new(view, window, cx)
+        });
+        let window_handle: gpui::AnyWindowHandle = handle.into();
+
+        cx.update_window(window_handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("settings", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        cx.update_window(window_handle, |_, window, cx| {
+            window.render_frame(cx);
+            let menu_texts: Vec<String> = texts(window).into_iter().map(|t| t.text().to_string()).collect();
+            let expected_multi = if cfg!(target_os = "macos") {
+                "⇧⌘F"
+            } else {
+                "Ctrl+Shift+F"
+            };
+            let expected_palette = if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" };
+            let expected_shortcuts = if cfg!(target_os = "macos") { "⌘/" } else { "Ctrl+/" };
+            for expected in [expected_palette, expected_multi, expected_shortcuts] {
+                assert!(
+                    menu_texts.iter().any(|text| text == expected),
+                    "expected shortcut {expected:?} in settings menu, got {menu_texts:?}"
+                );
+            }
         })
         .expect("the window is open");
     }
