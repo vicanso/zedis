@@ -1262,6 +1262,7 @@ unpause_tooltip = "コマンド処理を再開 (CLIENT UNPAUSE) — 残留した
 unpause_success = "CLIENT UNPAUSE を送信しました — コマンド処理を再開"
 unpause_failed = "CLIENT UNPAUSE に失敗しました: %{error}"
 no_clients = "クライアント接続がありません。サーバーに接続してアクティブなクライアントを確認してください。"
+no_other_clients = "他のクライアント接続はありません"
 show_own = "このアプリを表示"
 show_own_tooltip = "Zedis 自身が開いた接続を表示します"
 only_own_hidden = "このアプリからの %{count} 件の接続が非表示です"

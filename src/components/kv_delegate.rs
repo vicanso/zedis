@@ -38,6 +38,10 @@ use std::{cell::Cell, collections::HashSet, rc::Rc, sync::Arc};
 const HEADER_FORMAT_CHIP_ID: &str = "kv-header-format";
 /// Test/element ID for a per-cell format badge shown when formats are mixed.
 const CELL_FORMAT_CHIP_ID: &str = "kv-cell-format";
+/// Minimum column width (in pixels) needed to display inline header format
+/// tags and hover copy buttons without truncating the header or occluding
+/// cell prefixes.
+const NARROW_COLUMN_THRESHOLD: f32 = 140.0;
 
 /// What a row's right-click menu offers besides copying, mirrored from the
 /// table before each render like the open row: the delegate draws the
@@ -280,6 +284,10 @@ pub struct ZedisKvDelegate<T: ZedisKvFetcher> {
     /// panel. Mirrored from the table's state before each render
     /// (`set_open_row`), which a cell cannot read while it is being drawn.
     open_row: Option<usize>,
+    /// Whether the right-hand entry inspector is open (Edit or Add), mirrored
+    /// from the table before each render so narrow split cells skip inline
+    /// header badges and occluding hover-copy overlays.
+    inspector_open: bool,
     /// What the row menu offers, mirrored the same way (`set_row_menu`).
     row_menu: KvRowMenu,
     /// Where the row menu's Open and Delete go; without one the menu only
@@ -449,6 +457,7 @@ impl<T: ZedisKvFetcher> ZedisKvDelegate<T> {
             selected_rows: HashSet::new(),
             row_density,
             open_row: None,
+            inspector_open: false,
             row_menu: KvRowMenu::default(),
             on_row_action: None,
         }
@@ -479,6 +488,15 @@ impl<T: ZedisKvFetcher> ZedisKvDelegate<T> {
     /// Tell the cells which row the table draws as selected.
     pub fn set_open_row(&mut self, row: Option<usize>) {
         self.open_row = row;
+    }
+
+    /// Tell the delegate whether the right-hand entry inspector is open.
+    pub fn set_inspector_open(&mut self, open: bool) {
+        self.inspector_open = open;
+    }
+
+    fn suppress_inline_chrome(&self, column: &Column) -> bool {
+        self.inspector_open || self.open_row.is_some() || column.width < px(NARROW_COLUMN_THRESHOLD)
     }
 
     /// Tell the row menu what the table lets it offer.
@@ -639,7 +657,9 @@ impl<T: ZedisKvFetcher + 'static> TableDelegate for ZedisKvDelegate<T> {
         // Same foreground as body cells (no primary accent) — hierarchy is
         // bold weight only. JetBrains Mono is required so BOLD actually
         // paints (system UI fonts often don't synthesize heavy weights).
-        let uniform_format = self.uniform_format(col_ix);
+        let uniform_format = (!self.suppress_inline_chrome(&column))
+            .then(|| self.uniform_format(col_ix))
+            .flatten();
         let chip_text = cx.theme().foreground.opacity(0.7);
         h_flex()
             .size_full()
@@ -778,8 +798,9 @@ impl<T: ZedisKvFetcher + 'static> TableDelegate for ZedisKvDelegate<T> {
         };
         let copy_bg = cx.theme().background.blend(row_fill);
         let copy_inset = column.paddings.map(|paddings| paddings.right).unwrap_or_default();
+        let show_hover_copy = !self.suppress_inline_chrome(&column);
         base.relative()
-            .group(group_name.clone())
+            .when(show_hover_copy, |this| this.group(group_name.clone()))
             .overflow_hidden()
             .when_some(row_format, |this, format| {
                 this.child(format_chip(format, CELL_FORMAT_CHIP_ID, chip_text).mr_1())
@@ -793,33 +814,35 @@ impl<T: ZedisKvFetcher + 'static> TableDelegate for ZedisKvDelegate<T> {
                     .flex_1()
                     .min_w_0(),
             )
-            .child(
-                // Drawn over the end of the cell, not beside the label (as
-                // `ZedisTextTable` does): its width, reserved for the moment
-                // the pointer arrives, was 32px of every cell's text — a
-                // third of a column beside the entry panel (#182).
-                h_flex()
-                    .id(("copy-wrapper", row_ix * 100 + col_ix))
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .right(copy_inset)
-                    .bg(copy_bg)
-                    .invisible()
-                    .group_hover(group_name, |style| style.visible())
-                    .on_click(|_, _, cx: &mut App| cx.stop_propagation())
-                    .child(
-                        Button::new(("copy-cell", row_ix * 100 + col_ix))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Copy)
-                            .tooltip(i18n_common(cx, "copy"))
-                            .on_click(move |_, window, cx: &mut App| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
-                                window.push_notification(Notification::info(copied_message.clone()), cx);
-                            }),
-                    ),
-            )
+            .when(show_hover_copy, |this| {
+                this.child(
+                    // Drawn over the end of the cell, not beside the label (as
+                    // `ZedisTextTable` does): its width, reserved for the moment
+                    // the pointer arrives, was 32px of every cell's text — a
+                    // third of a column beside the entry panel (#182).
+                    h_flex()
+                        .id(("copy-wrapper", row_ix * 100 + col_ix))
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right(copy_inset)
+                        .bg(copy_bg)
+                        .invisible()
+                        .group_hover(group_name, |style| style.visible())
+                        .on_click(|_, _, cx: &mut App| cx.stop_propagation())
+                        .child(
+                            Button::new(("copy-cell", row_ix * 100 + col_ix))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Copy)
+                                .tooltip(i18n_common(cx, "copy"))
+                                .on_click(move |_, window, cx: &mut App| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
+                                    window.push_notification(Notification::info(copied_message.clone()), cx);
+                                }),
+                        ),
+                )
+            })
             .into_any_element()
     }
     /// A row's right-click menu (#217): copy any of its cells, open it in
@@ -1426,5 +1449,78 @@ mod tests {
             assert_eq!(delegate.visible_fetcher_cols(), vec![1, 3]);
             assert_eq!(delegate.uniform_format(2), Some(DataFormat::MessagePack));
         });
+    }
+
+    #[gpui::test]
+    fn narrow_or_split_columns_suppress_header_format_tag_and_hover_copy_overlay(cx: &mut TestAppContext) {
+        use gpui::Role;
+
+        let (handle, table_state) = open_table_window(
+            cx,
+            false,
+            vec![
+                (KvElement::from_text("f1"), KvElement::from_text(r#"{"sku":"ABC"}"#)),
+                (KvElement::from_text("f2"), KvElement::from_text(r#"{"sku":"XYZ"}"#)),
+            ],
+        );
+
+        // Wide table with inspector closed: header shows `json` and cells carry copy button.
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window
+                    .within(("col-header", 2usize))
+                    .find(HEADER_FORMAT_CHIP_ID)
+                    .value(),
+                Some("json")
+            );
+            assert!(window.try_find(("copy-cell", 2usize)).is_some());
+        })
+        .expect("wide render");
+
+        // Opening the inspector suppresses both the header format chip and cell hover copy.
+        table_state.update(cx, |state, cx| {
+            state.delegate_mut().set_inspector_open(true);
+            state.refresh(cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let header_labels: Vec<Option<String>> = window
+                .within(("col-header", 2usize))
+                .find_all_by_role(Role::Label)
+                .into_iter()
+                .map(|snap| snap.value().map(str::to_string))
+                .collect();
+            assert_eq!(header_labels, vec![Some("Value".to_string())]);
+            assert!(window.try_find(HEADER_FORMAT_CHIP_ID).is_none());
+            assert!(window.try_find(("copy-cell", 2usize)).is_none());
+        })
+        .expect("split render");
+
+        // Even with inspector closed, a narrow Value column (< 140px) suppresses them too.
+        table_state.update(cx, |state, cx| {
+            let delegate = state.delegate_mut();
+            delegate.set_inspector_open(false);
+            delegate.set_columns(with_leading_columns(
+                vec![
+                    KvTableColumn::new("Field", Some(120.)),
+                    KvTableColumn::new("Value", Some(120.)),
+                ],
+                false,
+            ));
+            state.refresh(cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(HEADER_FORMAT_CHIP_ID).is_none());
+            assert!(window.try_find(("copy-cell", 2usize)).is_none());
+        })
+        .expect("narrow render");
     }
 }

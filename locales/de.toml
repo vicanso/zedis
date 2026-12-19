@@ -1262,6 +1262,7 @@ unpause_tooltip = "Befehlsverarbeitung fortsetzen (CLIENT UNPAUSE) — hebt ein 
 unpause_success = "CLIENT UNPAUSE gesendet — Befehlsverarbeitung fortgesetzt"
 unpause_failed = "CLIENT UNPAUSE fehlgeschlagen: %{error}"
 no_clients = "Keine Client-Verbindungen. Mit einem Server verbinden, um aktive Clients anzuzeigen."
+no_other_clients = "Keine weiteren Client-Verbindungen"
 show_own = "Diese App anzeigen"
 show_own_tooltip = "Eigene Verbindungen von Zedis einblenden"
 only_own_hidden = "%{count} Verbindungen dieser App sind ausgeblendet"

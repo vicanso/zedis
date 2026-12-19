@@ -809,11 +809,16 @@ impl<T: ZedisKvFetcher> Render for ZedisKvTable<T> {
 
         // The cells draw their hover button on the row's colour, and only
         // the table's state knows which row it paints as selected.
-        let open_row = self.table_state.read(cx).selected_row();
+        let open_row = self
+            .edit_row
+            .filter(|row| *row != usize::MAX)
+            .or_else(|| self.table_state.read(cx).selected_row());
+        let inspector_open = self.edit_row.is_some();
         let row_menu = self.row_menu(cx);
         self.table_state.update(cx, |state, _| {
             let delegate = state.delegate_mut();
             delegate.set_open_row(open_row);
+            delegate.set_inspector_open(inspector_open);
             delegate.set_row_menu(row_menu);
         });
 
@@ -2364,5 +2369,112 @@ mod tests {
             }
         })
         .expect("batch footer controls match");
+    }
+
+    #[gpui::test]
+    fn writable_json_entry_panel_avoids_duplicate_preview_and_preserves_tree_and_edits(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext, Role, px, size};
+        use gpui_kit::component::Root;
+        use gpui_kit::test::TestWindowExt;
+        use std::sync::Arc;
+        use zedis_ui::ZedisFormFieldType;
+
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| state.select_key("hash:json".into(), cx));
+        cx.run_until_parked();
+        server_state.update(cx, |state, _| {
+            state.show_value_for_test(RedisValue {
+                key_type: KeyType::Hash,
+                data: Some(RedisValueData::Hash(Arc::new(RedisHashValue {
+                    size: 2,
+                    done: true,
+                    values: vec![
+                        (
+                            KvElement::from_text("item:1"),
+                            KvElement::from_text(r#"{"sku":"ABC","qty":5}"#),
+                        ),
+                        (
+                            KvElement::from_text("item:2"),
+                            KvElement::from_text(r#"{"sku":"XYZ","qty":1}"#),
+                        ),
+                    ],
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            });
+        });
+
+        let mut table_slot = None;
+        let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+            let columns = vec![
+                KvTableColumn::new("Field", Some(160.)),
+                KvTableColumn::new_flex("Value").field_type(ZedisFormFieldType::Editor),
+            ];
+            let table = cx.new(|cx| ZedisKvTable::<BatchSampleFetcher>::new(columns, server_state.clone(), window, cx));
+            table_slot = Some(table.clone());
+            Root::new(table, window, cx)
+        });
+        let table = table_slot.expect("table opened");
+
+        // Open row 0 in Text mode (default).
+        table.update(cx, |table, cx| table.handle_select_row(0, cx));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Split table hides narrow header format tag and occluding copy overlay.
+            assert!(window.try_find("kv-header-format").is_none());
+            assert!(window.try_find(("copy-cell", 2usize)).is_none());
+            // Inspector keeps mode switcher and copy button, with only one TextInput for Field + one Editor for Value (no duplicate preview editor).
+            assert!(window.find("kv-preview-decoded").visible());
+            assert!(window.find("kv-preview-tree").visible());
+            assert!(window.find("kv-preview-hex").visible());
+            assert!(window.find("kv-inspector-copy").visible());
+            let field_inputs = window
+                .within("kv-table-on-edit-overlay")
+                .find_all_by_role(Role::TextInput);
+            let value_editors = window
+                .within("kv-table-on-edit-overlay")
+                .find_all_by_role(Role::MultilineTextInput);
+            assert_eq!(field_inputs.len(), 1, "expected 1 Field input, got {field_inputs:?}");
+            assert_eq!(
+                value_editors.len(),
+                1,
+                "expected 1 unified Value editor (no duplicate preview), got {value_editors:?}"
+            );
+            window.click("kv-inspector-copy", cx);
+        })
+        .expect("unified text inspector");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("{\n  \"sku\": \"ABC\",\n  \"qty\": 5\n}".to_string())
+        );
+        table.read_with(cx, |table, _| {
+            assert!(
+                table.preview_editor.is_none(),
+                "stored JSON in Text mode must not spawn a duplicate read-only preview editor"
+            );
+        });
+
+        // Switch to Tree mode and back to Text; verify Tree renders on demand and Text returns to unified form.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("kv-preview-tree", cx);
+        })
+        .expect("switch to tree");
+        cx.run_until_parked();
+        table.read_with(cx, |table, _| {
+            assert_eq!(table.preview, PreviewMode::Tree);
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("kv-preview-decoded", cx);
+        })
+        .expect("switch back to text");
+        cx.run_until_parked();
+        table.read_with(cx, |table, _| {
+            assert_eq!(table.preview, PreviewMode::Decoded);
+        });
     }
 }

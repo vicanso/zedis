@@ -1262,6 +1262,7 @@ unpause_tooltip = "Возобновить обработку команд (CLIEN
 unpause_success = "CLIENT UNPAUSE отправлен — обработка команд возобновлена"
 unpause_failed = "CLIENT UNPAUSE не выполнен: %{error}"
 no_clients = "Нет клиентских подключений. Подключитесь к серверу для просмотра активных клиентов."
+no_other_clients = "Других клиентских подключений нет"
 show_own = "Показать это приложение"
 show_own_tooltip = "Включать подключения, открытые самим Zedis"
 only_own_hidden = "Скрыто подключений этого приложения: %{count}"

@@ -1261,6 +1261,7 @@ unpause_tooltip = "恢复命令处理 (CLIENT UNPAUSE) —— 解除遗留的 CL
 unpause_success = "已发送 CLIENT UNPAUSE，命令处理恢复"
 unpause_failed = "CLIENT UNPAUSE 失败：%{error}"
 no_clients = "暂无客户端连接。连接服务器后查看活跃客户端。"
+no_other_clients = "没有其他客户端连接"
 show_own = "显示本应用"
 show_own_tooltip = "显示由 Zedis 自身建立的客户端连接"
 only_own_hidden = "已隐藏 %{count} 条来自本应用的客户端连接"

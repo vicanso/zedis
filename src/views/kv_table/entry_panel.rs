@@ -16,6 +16,8 @@
 //! a single collection row in [`ZedisKvTable`].
 
 use super::*;
+use gpui::ClipboardItem;
+use gpui_kit::component::notification::Notification;
 
 /// The entry panel's decoded preview: what a MessagePack / gzip / JSON
 /// element decodes to, above the form that edits its bytes.
@@ -541,6 +543,10 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
             modes[0]
         };
         let stored_json = !has_override && detail.format != DataFormat::Script && element.format() == DataFormat::Json;
+        let skip_duplicate_text_preview = stored_json
+            && mode == PreviewMode::Decoded
+            && detail.view_as_error.is_none()
+            && detail.viewer_failure.is_none();
         let label_for = |mode: PreviewMode| -> SharedString {
             match mode {
                 PreviewMode::Decoded if stored_json => i18n_editor(cx, "json_view_text"),
@@ -560,7 +566,9 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                 )
             },
         );
-        let body = self.render_element_preview_body(element, &detail, mode, max_len, window, cx);
+        let body = (!skip_duplicate_text_preview)
+            .then(|| self.render_element_preview_body(element, &detail, mode, max_len, window, cx));
+        let copy_value: SharedString = detail.text.clone().unwrap_or_else(|| element.edit_text());
         let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
         let format_label: SharedString = if has_override {
             let fmt_name = if detail.view_as_error.is_some() {
@@ -584,11 +592,13 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                 0.0
             };
         let view_as_picker = render_view_as_picker("kv-view-as-select", &self.element_view_as_select, true, cx);
-        v_flex()
-            .w_full()
-            .h(px(PREVIEW_HEIGHT + extra_height))
-            .mb_2()
-            .gap_1()
+        let container = v_flex().w_full().mb_2().gap_1();
+        let container = if body.is_some() {
+            container.h(px(PREVIEW_HEIGHT + extra_height))
+        } else {
+            container
+        };
+        container
             .child(
                 h_flex()
                     .items_center()
@@ -603,6 +613,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                         )
                     })
                     .child(view_as_picker)
+                    .child(copy_inspector_button(copy_value, cx))
                     .child(div().flex_1())
                     .when(modes.len() > 1, |this| {
                         this.child(
@@ -637,7 +648,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                         .font_family(get_mono_font_family()),
                 )
             })
-            .child(body)
+            .children(body)
     }
 
     fn render_element_view_as_strip(&self, element: &KvElement, cx: &Context<Self>) -> impl IntoElement {
@@ -657,6 +668,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
             .flex_wrap()
             .gap_2()
             .child(Label::new(format_label).text_xs().text_color(muted))
+            .child(copy_inspector_button(element.edit_text(), cx))
             .child(div().flex_1())
             .child(render_view_as_picker(
                 "kv-view-as-select",
@@ -1053,6 +1065,19 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
         self.editor_form = Some(form.clone());
         form
     }
+}
+
+fn copy_inspector_button(value: SharedString, cx: &App) -> Button {
+    let copied_message = i18n_common(cx, "copied_to_clipboard");
+    Button::new("kv-inspector-copy")
+        .ghost()
+        .xsmall()
+        .icon(IconName::Copy)
+        .tooltip(i18n_common(cx, "copy"))
+        .on_click(move |_, window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
+            window.push_notification(Notification::info(copied_message.clone()), cx);
+        })
 }
 
 pub(super) fn build_kv_add_batches(

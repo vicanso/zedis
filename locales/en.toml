@@ -1262,6 +1262,7 @@ unpause_tooltip = "Resume command processing (CLIENT UNPAUSE) — lifts a leftov
 unpause_success = "CLIENT UNPAUSE sent — command processing resumed"
 unpause_failed = "CLIENT UNPAUSE failed: %{error}"
 no_clients = "No client connections. Connect to a server to view active clients."
+no_other_clients = "No other client connections"
 show_own = "Show this app"
 show_own_tooltip = "Include connections opened by Zedis itself"
 only_own_hidden = "%{count} connections from this app are hidden"

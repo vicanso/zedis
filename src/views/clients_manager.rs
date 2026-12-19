@@ -922,13 +922,18 @@ impl gpui::Render for ZedisClientsManager {
                         let only_own_hidden = !self.raw_rows.is_empty()
                             && !other_filters_active
                             && own_hidden_count == self.raw_rows.len();
+                        let title = if only_own_hidden {
+                            i18n_clients_manager(cx, "no_other_clients")
+                        } else {
+                            i18n_clients_manager(cx, "no_clients")
+                        };
                         let mut header = EmptyHeader::new()
                             .media(
                                 EmptyMedia::new()
                                     .with_variant(EmptyMediaVariant::Icon)
                                     .child(Icon::new(IconName::AudioWaveform)),
                             )
-                            .title(EmptyTitle::new().child(i18n_clients_manager(cx, "no_clients")));
+                            .title(EmptyTitle::new().child(Label::new(title).text_sm().font_medium()));
                         let mut empty = Empty::new();
                         if only_own_hidden {
                             let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
@@ -1231,6 +1236,21 @@ mod tests {
             assert!(!view.read(cx).show_own);
             assert_eq!(view.read(cx).row_count, 0);
             assert!(window.find("clients-empty-show-own").visible());
+            let labels: Vec<String> = window
+                .find_all_by_role(Role::Label)
+                .into_iter()
+                .filter_map(|l| l.value().map(str::to_string))
+                .collect();
+            let expected_title = i18n_clients_manager(cx, "no_other_clients").to_string();
+            let disconnected_title = i18n_clients_manager(cx, "no_clients").to_string();
+            assert!(
+                labels.contains(&expected_title),
+                "expected '{expected_title}' in {labels:?}"
+            );
+            assert!(
+                !labels.contains(&disconnected_title),
+                "must not show disconnected copy '{disconnected_title}' when only own connections are hidden"
+            );
             window.click("clients-empty-show-own", cx);
         })
         .expect("clients empty cta");

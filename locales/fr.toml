@@ -1263,6 +1263,7 @@ unpause_tooltip = "Reprendre le traitement des commandes (CLIENT UNPAUSE) — l�
 unpause_success = "CLIENT UNPAUSE envoyé — traitement des commandes repris"
 unpause_failed = "Échec de CLIENT UNPAUSE : %{error}"
 no_clients = "Pas de connexions client. Connectez-vous à un serveur pour afficher les clients actifs."
+no_other_clients = "Aucune autre connexion client"
 show_own = "Afficher cette app"
 show_own_tooltip = "Inclure les connexions ouvertes par Zedis"
 only_own_hidden = "%{count} connexions de cette app sont masquées"
