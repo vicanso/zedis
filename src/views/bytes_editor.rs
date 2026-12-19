@@ -26,8 +26,8 @@ use crate::states::{
 use crate::views::placeholders::Placeholders;
 use bytes::Bytes;
 use gpui::{
-    AnyElement, App, Entity, FocusHandle, Focusable, Image, ObjectFit, SharedString, Subscription, Window, img, px,
-    rems,
+    AnyElement, App, Entity, EventEmitter, FocusHandle, Focusable, Image, ObjectFit, SharedString, Subscription,
+    Window, img, px, rems,
 };
 use gpui::{div, prelude::*};
 use gpui_kit::assets::IconName;
@@ -44,6 +44,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use super::bitmap_editor::{bitmap_view_switch, is_bitmap_candidate};
 use super::jsonpath_completion::{JsonDoc, JsonPathCompletionProvider};
 use super::{JsonTreeEvent, JsonTreeTarget, ZedisJsonTree};
 use crate::helpers::get_mono_font_family;
@@ -91,6 +92,13 @@ const JSONPATH_RESULT_MAX_ROWS: usize = 13;
 // Fallback row height used until the editor has laid out once and can report
 // its own: the theme's 13px mono font at the editor's 1.5 line height.
 const DEFAULT_EDITOR_ROW_HEIGHT: f32 = 20.0;
+
+/// Events emitted by [`ZedisBytesEditor`] to its parent [`ZedisEditor`].
+pub enum BytesEditorEvent {
+    ViewBitmap,
+}
+
+impl EventEmitter<BytesEditorEvent> for ZedisBytesEditor {}
 
 /// String value editor component for Redis String data type
 ///
@@ -171,6 +179,8 @@ pub struct ZedisBytesEditor {
 
     /// Formatted data format badge (e.g. `json`, `bytes(png)`) for the value sub-bar.
     data_format: Option<SharedString>,
+    /// Whether the current value is eligible for the `Raw | Bitmap` switcher.
+    bitmap_candidate: bool,
     /// Active viewer mode (`Auto` / `Plain` / `Hex`) mirrored from the loaded bytes value.
     view_mode: ViewMode,
     /// Session-scoped manual `"View as"` selection and its result state.
@@ -541,6 +551,7 @@ impl ZedisBytesEditor {
             focus_handle: cx.focus_handle(),
             is_hex_text: false,
             data_format: None,
+            bitmap_candidate: false,
             view_mode: ViewMode::Auto,
             view_as: DecodeFormat::Auto,
             view_as_error: None,
@@ -626,6 +637,7 @@ impl ZedisBytesEditor {
         let readonly = server_state.readonly();
 
         let redis_bytes_value = value.and_then(|v| v.bytes_value());
+        self.bitmap_candidate = value.is_some_and(is_bitmap_candidate);
 
         // Hex text mode is determined by the *requested* view mode, not the
         // resulting `ByteEditorData` (which is `Text` in both Plain and Hex

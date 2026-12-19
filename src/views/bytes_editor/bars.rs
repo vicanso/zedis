@@ -216,6 +216,20 @@ impl ZedisBytesEditor {
                 )
                 .child(self.render_json_view_switch(cx));
         }
+        if self.bitmap_candidate {
+            right = right.child(bitmap_view_switch(
+                "bytes-bitmap-switch",
+                "bytes-view-raw",
+                "bytes-view-bitmap",
+                false,
+                cx,
+                cx.listener(|_this, select_bitmap: &bool, _window, cx| {
+                    if *select_bitmap {
+                        cx.emit(BytesEditorEvent::ViewBitmap);
+                    }
+                }),
+            ));
+        }
 
         h_flex()
             .w_full()

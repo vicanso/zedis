@@ -236,13 +236,7 @@ impl ZedisEditor {
                 // `infer` can't recognise Protobuf/MessagePack, so the byte
                 // heuristic alone would wrongly grab them.
                 preview = value.preview_of().is_some();
-                bitmap_candidate = value.key_type() == KeyType::String
-                    && !preview
-                    && value.bytes_value().is_some_and(|b| {
-                        matches!(b.format, DataFormat::Bytes)
-                            && !looks_like_hll(b.bytes.as_ref())
-                            && bitmap_eligible(b.bytes.as_ref())
-                    });
+                bitmap_candidate = is_bitmap_candidate(value);
                 bitmap_view = bitmap_candidate
                     && self
                         .bitmap_override

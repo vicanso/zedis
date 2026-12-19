@@ -15,24 +15,50 @@
 //! Render implementation and dialog form bodies for [`ZedisGeoMap`].
 
 use super::*;
+/// Segmented `Table | Map` switcher shared between the ZSET table footer
+/// and the Geo map header so both views use identical icons and labels.
+pub(in crate::views) fn geo_view_switch(
+    group_id: &'static str,
+    table_id: &'static str,
+    map_id: &'static str,
+    is_map: bool,
+    small: bool,
+    cx: &App,
+    on_select_map: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> ButtonGroup {
+    ButtonGroup::new(group_id)
+        .compact()
+        .when(small, |this| this.small())
+        .outline()
+        .child(
+            Button::new(table_id)
+                .icon(IconName::Table)
+                .label(i18n_geo_map(cx, "table"))
+                .selected(!is_map),
+        )
+        .child(
+            Button::new(map_id)
+                .icon(IconName::Map)
+                .label(i18n_geo_map(cx, "map"))
+                .selected(is_map),
+        )
+        .on_click(move |clicks: &Vec<usize>, window, cx| {
+            if let Some(&ix) = clicks.first() {
+                on_select_map(&(ix == 1), window, cx);
+            }
+        })
+}
+
 impl Render for ZedisGeoMap {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
 
         let mut header = h_flex()
             .w_full()
+            .flex_wrap()
             .items_center()
             .gap_2()
-            .child(Label::new(i18n_geo_map(cx, "title")).font_semibold())
-            // Icon-only "back to table" button (matches the footer toggle).
-            .child(
-                Button::new("geo-view-table")
-                    .small()
-                    .ghost()
-                    .icon(IconName::Menu)
-                    .tooltip(i18n_geo_map(cx, "table"))
-                    .on_click(cx.listener(|_this, _, _window, cx| cx.emit(GeoMapEvent::ExitToTable))),
-            );
+            .child(Label::new(i18n_geo_map(cx, "title")).font_semibold());
         if let Some(data) = self.data.as_ref() {
             header = header.child(
                 Label::new(format!("{} / {}", data.points.len(), data.total))
@@ -54,12 +80,32 @@ impl Render for ZedisGeoMap {
                 );
             }
         }
+        let view_switch = geo_view_switch(
+            "geo-view-switch",
+            "geo-view-table",
+            "geo-view-map",
+            true,
+            true,
+            cx,
+            cx.listener(|_this, select_map: &bool, _window, cx| {
+                if !*select_map {
+                    cx.emit(GeoMapEvent::ExitToTable);
+                }
+            }),
+        );
         header = header.child(div().flex_1()).child(
-            Button::new("geo-fit")
-                .small()
-                .ghost()
-                .label(i18n_geo_map(cx, "fit"))
-                .on_click(cx.listener(|this, _, _window, cx| this.fit(cx))),
+            h_flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("geo-fit")
+                        .small()
+                        .ghost()
+                        .label(i18n_geo_map(cx, "fit"))
+                        .on_click(cx.listener(|this, _, _window, cx| this.fit(cx))),
+                )
+                .child(view_switch),
         );
 
         let body = if let Some(error) = self.error.clone() {

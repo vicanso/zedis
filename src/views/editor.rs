@@ -32,16 +32,16 @@ use crate::{
     states::{
         ConnectionErrorKind, DataFormat, HINT_EDITOR_GUIDE, KeyType, LinkProblem, MAX_INLINE_VALUE_SIZE, ServerEvent,
         VALUE_PREVIEW_BYTES, ViewMode, ViewerKind, ZedisGlobalStore, ZedisServerState, dialog_button_props,
-        i18n_bitmap, i18n_common, i18n_copy, i18n_editor, i18n_expire_at, i18n_geo_map, i18n_key_ops, i18n_key_tree,
-        i18n_shortcuts, i18n_status_bar, update_app_state_and_save_quiet,
+        i18n_bitmap, i18n_common, i18n_copy, i18n_editor, i18n_expire_at, i18n_key_ops, i18n_key_tree, i18n_shortcuts,
+        i18n_status_bar, update_app_state_and_save_quiet,
     },
     views::{
-        BitmapEvent, CopyDialogPurpose, DiffCloseCallback, GeoMapEvent, ZedisBitmapEditor, ZedisBytesEditor,
-        ZedisCopyKeyDialog, ZedisExpireAtDialog, ZedisGeoMap, ZedisHashEditor, ZedisHllEditor, ZedisListEditor,
-        ZedisProbabilisticEditor, ZedisSetEditor, ZedisStreamEditor, ZedisTimeSeriesEditor, ZedisValueDiff,
-        ZedisVectorSetEditor, ZedisZsetEditor, bitmap_eligible, confirm_delete_key, export_to_file, key_op_title_key,
-        looks_like_bitmap, looks_like_hll, open_change_log_dialog, open_file, open_key_op_dialog,
-        open_key_timeline_dialog, open_lcs_dialog,
+        BitmapEvent, BytesEditorEvent, CopyDialogPurpose, DiffCloseCallback, GeoMapEvent, ZedisBitmapEditor,
+        ZedisBytesEditor, ZedisCopyKeyDialog, ZedisExpireAtDialog, ZedisGeoMap, ZedisHashEditor, ZedisHllEditor,
+        ZedisListEditor, ZedisProbabilisticEditor, ZedisSetEditor, ZedisStreamEditor, ZedisTimeSeriesEditor,
+        ZedisValueDiff, ZedisVectorSetEditor, ZedisZsetEditor, confirm_delete_key, export_to_file, geo_view_switch,
+        is_bitmap_candidate, key_op_title_key, looks_like_bitmap, looks_like_hll, open_change_log_dialog, open_file,
+        open_key_op_dialog, open_key_timeline_dialog, open_lcs_dialog,
     },
 };
 use crate::{states::i18n_servers, views::open_connection_diagnostics};
@@ -1358,5 +1358,137 @@ mod tests {
             }
         })
         .expect("the window is open");
+    }
+
+    #[gpui::test]
+    fn geo_zset_view_switch_round_trips_between_table_and_map(cx: &mut TestAppContext) {
+        use crate::states::{KeyType, KvElement, RedisValue, RedisValueData, RedisZsetValue, ZedisServerState};
+        use crate::test_support::init_ui;
+        use gpui::{AppContext, size};
+        use gpui_kit::component::Root;
+        use gpui_kit::test::TestWindowExt;
+
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| state.select_key("geo:stores".into(), cx));
+        cx.run_until_parked();
+        server_state.update(cx, |state, _| {
+            state.show_value_for_test(RedisValue {
+                key_type: KeyType::Zset,
+                data: Some(RedisValueData::Zset(std::sync::Arc::new(RedisZsetValue {
+                    values: vec![(KvElement::from_text("store:1"), 4069885360208904.0)],
+                    size: 1,
+                    done: true,
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            });
+        });
+
+        let mut editor = None;
+        let handle = cx.open_window(size(px(960.), px(640.)), |window, cx| {
+            let view = cx.new(|cx| ZedisEditor::new(server_state.clone(), window, cx));
+            editor = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let editor = editor.expect("editor created");
+        editor.update(cx, |editor, cx| {
+            editor.zset_is_geo = Some(true);
+            cx.notify();
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("zset-view-table").is_some());
+            assert!(window.try_find("zset-view-map").is_some());
+            assert_eq!(window.find("zset-view-table").checked(), Some(true));
+            assert_eq!(window.find("zset-view-map").checked(), Some(false));
+            window.click("zset-view-map", cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("zset-view-table").is_none());
+            assert!(window.try_find("geo-fit").is_some());
+            assert_eq!(window.find("geo-view-table").checked(), Some(false));
+            assert_eq!(window.find("geo-view-map").checked(), Some(true));
+            window.click("geo-view-table", cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("geo-view-table").is_none());
+            assert_eq!(window.find("zset-view-table").checked(), Some(true));
+            assert_eq!(window.find("zset-view-map").checked(), Some(false));
+        })
+        .expect("window is open");
+    }
+
+    #[gpui::test]
+    fn binary_string_view_switch_round_trips_between_raw_and_bitmap(cx: &mut TestAppContext) {
+        use crate::states::{DataFormat, KeyType, RedisBytesValue, RedisValue, RedisValueData, ZedisServerState};
+        use crate::test_support::init_ui;
+        use gpui::{AppContext, size};
+        use gpui_kit::component::Root;
+        use gpui_kit::test::TestWindowExt;
+
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| state.select_key("bitmap:flags".into(), cx));
+        cx.run_until_parked();
+        let mut raw = vec![0u8; 32];
+        raw[0] = 0x80;
+        raw[15] = 0x01;
+        server_state.update(cx, |state, _| {
+            state.show_value_for_test(RedisValue {
+                key_type: KeyType::String,
+                data: Some(RedisValueData::Bytes(std::sync::Arc::new(RedisBytesValue {
+                    format: DataFormat::Bytes,
+                    bytes: raw.into(),
+                    ..Default::default()
+                }))),
+                size: 32,
+                ..Default::default()
+            });
+        });
+
+        let handle = cx.open_window(size(px(960.), px(640.)), |window, cx| {
+            let view = cx.new(|cx| ZedisEditor::new(server_state.clone(), window, cx));
+            Root::new(view, window, cx)
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("bitmap-view-raw").checked(), Some(false));
+            assert_eq!(window.find("bitmap-view-bitmap").checked(), Some(true));
+            window.click("bitmap-view-raw", cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("bitmap-view-raw").is_none());
+            assert_eq!(window.find("bytes-view-raw").checked(), Some(true));
+            assert_eq!(window.find("bytes-view-bitmap").checked(), Some(false));
+            window.click("bytes-view-bitmap", cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("bytes-view-raw").is_none());
+            assert_eq!(window.find("bitmap-view-raw").checked(), Some(false));
+            assert_eq!(window.find("bitmap-view-bitmap").checked(), Some(true));
+        })
+        .expect("window is open");
     }
 }

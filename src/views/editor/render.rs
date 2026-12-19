@@ -445,14 +445,10 @@ impl ZedisEditor {
         // string keys — anything the format pipeline decoded (Protobuf,
         // MessagePack, JSON, timestamps, compressed, …) keeps its own viewer.
         // Then the user's explicit override, else the small-binary heuristic.
-        let bitmap_view = value.key_type() == KeyType::String
-            && preview_of.is_none()
-            && !is_hll
+        let bitmap_view = is_bitmap_candidate(value)
             && value.bytes_value().is_some_and(|b| {
-                matches!(b.format, DataFormat::Bytes)
-                    && self
-                        .bitmap_override
-                        .unwrap_or_else(|| looks_like_bitmap(b.bytes.as_ref()))
+                self.bitmap_override
+                    .unwrap_or_else(|| looks_like_bitmap(b.bytes.as_ref()))
             });
 
         match value.key_type() {
@@ -528,25 +524,32 @@ impl ZedisEditor {
                                                     server_state.update(cx, |state, cx| {
                                                         state.set_zset_sort_order(order.toggled(), cx);
                                                     });
-                                                }),
+                                                })
+                                                .into_any_element(),
                                         );
                                     }
                                     if ed.read(cx).zset_is_geo == Some(true) {
                                         let w_map = weak_actions.clone();
                                         buttons.push(
-                                            Button::new("zset-view-map")
-                                                .outline()
-                                                .icon(IconName::Map)
-                                                .label(i18n_geo_map(cx, "map"))
-                                                .tooltip(i18n_geo_map(cx, "map"))
-                                                .on_click(move |_, _, cx| {
-                                                    let _ = w_map.update(cx, |e, cx| {
-                                                        if !e.zset_map_mode {
-                                                            e.zset_map_mode = true;
-                                                            cx.notify();
-                                                        }
-                                                    });
-                                                }),
+                                            geo_view_switch(
+                                                "zset-view-switch",
+                                                "zset-view-table",
+                                                "zset-view-map",
+                                                false,
+                                                false,
+                                                cx,
+                                                move |select_map: &bool, _, cx| {
+                                                    if *select_map {
+                                                        let _ = w_map.update(cx, |e, cx| {
+                                                            if !e.zset_map_mode {
+                                                                e.zset_map_mode = true;
+                                                                cx.notify();
+                                                            }
+                                                        });
+                                                    }
+                                                },
+                                            )
+                                            .into_any_element(),
                                         );
                                     }
                                     buttons
@@ -671,7 +674,15 @@ impl ZedisEditor {
                     .bytes_editor
                     .get_or_insert_with(|| {
                         debug!("Creating new bytes editor");
-                        cx.new(|cx| ZedisBytesEditor::new(self.server_state.clone(), window, cx))
+                        let editor = cx.new(|cx| ZedisBytesEditor::new(self.server_state.clone(), window, cx));
+                        cx.subscribe(&editor, |this, _, event: &BytesEditorEvent, cx| match event {
+                            BytesEditorEvent::ViewBitmap => {
+                                this.bitmap_override = Some(true);
+                                cx.notify();
+                            }
+                        })
+                        .detach();
+                        editor
                     })
                     .clone();
                 // Swap the bytes editor out for the side-by-side diff

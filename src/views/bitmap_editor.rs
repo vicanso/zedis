@@ -30,7 +30,8 @@
 use crate::helpers::canvas_surface_background;
 use crate::{
     connection::{BitOpKind, BitmapInfo, Capability, ServerDb, bit_field, bit_op, bitmap_info, set_bit},
-    states::{ZedisServerState, dialog_button_props, i18n_bitmap, i18n_common},
+    states::{DataFormat, KeyType, RedisValue, ZedisServerState, dialog_button_props, i18n_bitmap, i18n_common},
+    views::looks_like_hll,
 };
 use gpui::{
     App, BorderStyle, Bounds, Context, Entity, EventEmitter, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
@@ -40,7 +41,7 @@ use gpui::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Selectable, Sizable, StyledExt,
-    button::{Button, ButtonVariants},
+    button::{Button, ButtonGroup, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     label::Label,
@@ -90,6 +91,52 @@ pub(crate) fn bitmap_eligible(bytes: &[u8]) -> bool {
 /// one click returns to the raw view.
 pub(crate) fn looks_like_bitmap(bytes: &[u8]) -> bool {
     bytes.len() < BITMAP_AUTO_MAX_BYTES && bitmap_eligible(bytes)
+}
+
+/// Whether `value` is eligible for the Bitmap view / `Raw | Bitmap` switcher:
+/// an opaque `DataFormat::Bytes` string key that isn't a HyperLogLog sketch
+/// or a partial preview.
+pub(in crate::views) fn is_bitmap_candidate(value: &RedisValue) -> bool {
+    value.key_type() == KeyType::String
+        && value.preview_of().is_none()
+        && value.bytes_value().is_some_and(|b| {
+            matches!(b.format, DataFormat::Bytes)
+                && !looks_like_hll(b.bytes.as_ref())
+                && bitmap_eligible(b.bytes.as_ref())
+        })
+}
+
+/// Segmented `Raw | Bitmap` switcher shared between the string value sub-bar
+/// and the bitmap editor header.
+pub(in crate::views) fn bitmap_view_switch(
+    group_id: &'static str,
+    raw_id: &'static str,
+    bitmap_id: &'static str,
+    is_bitmap: bool,
+    cx: &App,
+    on_select_bitmap: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> ButtonGroup {
+    ButtonGroup::new(group_id)
+        .compact()
+        .small()
+        .outline()
+        .child(
+            Button::new(raw_id)
+                .icon(IconName::Code)
+                .label(i18n_bitmap(cx, "raw"))
+                .selected(!is_bitmap),
+        )
+        .child(
+            Button::new(bitmap_id)
+                .icon(IconName::Binary)
+                .label(i18n_bitmap(cx, "bitmap"))
+                .selected(is_bitmap),
+        )
+        .on_click(move |clicks: &Vec<usize>, window, cx| {
+            if let Some(&ix) = clicks.first() {
+                on_select_bitmap(&(ix == 1), window, cx);
+            }
+        })
 }
 
 /// Whether `bytes` read as human-readable text. A bitmap is dominated by
@@ -577,17 +624,10 @@ impl Render for ZedisBitmapEditor {
 
         let mut header = h_flex()
             .w_full()
+            .flex_wrap()
             .items_center()
             .gap_3()
             .child(Label::new(i18n_bitmap(cx, "title")).font_semibold())
-            .child(
-                Button::new("bitmap-view-raw")
-                    .small()
-                    .ghost()
-                    .icon(IconName::Menu)
-                    .tooltip(i18n_bitmap(cx, "raw"))
-                    .on_click(cx.listener(|_this, _, _window, cx| cx.emit(BitmapEvent::ExitToRaw))),
-            )
             .when(self.server_state.read(cx).can(Capability::BitmapCombine), |this| {
                 this.child(
                     Button::new("bitmap-bitop")
@@ -629,6 +669,19 @@ impl Render for ZedisBitmapEditor {
                 );
             }
         }
+        let view_switch = bitmap_view_switch(
+            "bitmap-view-switch",
+            "bitmap-view-raw",
+            "bitmap-view-bitmap",
+            true,
+            cx,
+            cx.listener(|_this, select_bitmap: &bool, _window, cx| {
+                if !*select_bitmap {
+                    cx.emit(BitmapEvent::ExitToRaw);
+                }
+            }),
+        );
+        header = header.child(div().flex_1()).child(view_switch);
 
         let body = if let Some(error) = self.error.clone() {
             div()

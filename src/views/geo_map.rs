@@ -35,14 +35,14 @@ use crate::{
     states::{ZedisServerState, dialog_button_props, i18n_common, i18n_geo_map},
 };
 use gpui::{
-    BorderStyle, Bounds, Context, Entity, EventEmitter, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
+    App, BorderStyle, Bounds, Context, Entity, EventEmitter, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
     Point, ScrollEvent, ScrollHandle, SharedString, Subscription, Task, Window, bounds, canvas, div, fill, point,
     prelude::*, px, quad, size, transparent_black, uniform_list,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Sizable, StyledExt,
-    button::{Button, ButtonVariants},
+    ActiveTheme, Selectable, Sizable, StyledExt,
+    button::{Button, ButtonGroup, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
@@ -72,6 +72,7 @@ const HALO_RADIUS: f32 = NODE_SIZE * 0.9 * 2.2;
 mod interaction;
 mod render;
 use interaction::{TooltipEdge, tooltip_placement};
+pub(in crate::views) use render::geo_view_switch;
 use render::{
     GeoAddForm, GeoDistanceForm, haversine, lat_to_world, lon_to_world, nice_scale, project, project_geo, unproject,
 };

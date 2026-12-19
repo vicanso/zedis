@@ -328,7 +328,7 @@ struct DestinationRowInput<'a> {
     active: bool,
     disabled_reason: Option<SharedString>,
     server_state: Option<Entity<ZedisServerState>>,
-    menu_ctx: RowMenuContext,
+    menu_ctx: Option<RowMenuContext>,
     look: &'a ListLook,
 }
 
@@ -364,26 +364,16 @@ fn render_destination_row(input: DestinationRowInput<'_>, window: &mut Window, c
         cx,
     );
 
-    if look.sidebar_collapsed {
-        return h_flex()
-            .id(wrap_id)
-            .w_full()
-            .justify_center()
-            .child(
-                button
-                    .size_7()
-                    .flex_none()
-                    .justify_center()
-                    .child(Icon::new(spec.icon).xsmall().text_color(icon_color)),
-            )
-            .context_menu(move |menu, _window, cx| build_shortcut_context_menu(menu, shortcut, &menu_ctx, cx))
-            .into_any_element();
-    }
-
-    div()
-        .id(wrap_id)
-        .w_full()
-        .child(
+    let row = if look.sidebar_collapsed {
+        h_flex().id(wrap_id).w_full().justify_center().child(
+            button
+                .size_7()
+                .flex_none()
+                .justify_center()
+                .child(Icon::new(spec.icon).xsmall().text_color(icon_color)),
+        )
+    } else {
+        div().id(wrap_id).w_full().child(
             button.w_full().h_7().pl_5().pr_2().justify_start().child(
                 h_flex()
                     .items_center()
@@ -408,8 +398,13 @@ fn render_destination_row(input: DestinationRowInput<'_>, window: &mut Window, c
                     ),
             ),
         )
-        .context_menu(move |menu, _window, cx| build_shortcut_context_menu(menu, shortcut, &menu_ctx, cx))
-        .into_any_element()
+    };
+    if let Some(menu_ctx) = menu_ctx {
+        row.context_menu(move |menu, _window, cx| build_shortcut_context_menu(menu, shortcut, &menu_ctx, cx))
+            .into_any_element()
+    } else {
+        row.into_any_element()
+    }
 }
 
 fn render_sidebar_shortcuts_submenu(
@@ -569,7 +564,7 @@ pub(super) fn render_active_server_tools(
     let visible_shortcuts: Vec<SidebarShortcut> = visible.iter().map(|(spec, _)| spec.shortcut).collect();
     let total = visible.len();
 
-    let mut rows = Vec::with_capacity(total + 1);
+    let mut rows = Vec::with_capacity(total + 2);
     for (idx, (spec, disabled_reason)) in visible.into_iter().enumerate() {
         let active = is_tool_active(spec.shortcut, active_view, is_terminal);
         let menu_ctx = RowMenuContext {
@@ -583,12 +578,35 @@ pub(super) fn render_active_server_tools(
                 active,
                 disabled_reason,
                 server_state: server_state.clone(),
-                menu_ctx,
+                menu_ctx: Some(menu_ctx),
                 look,
             },
             window,
             cx,
         ));
+    }
+    // An unpinned tool opened via `All tools…` or the command palette gets a
+    // transient active row above `All tools…` so the user can see where they
+    // are and click back to `Keys` (which dismisses it).
+    if let Some(view) = active_view
+        && view != ServerView::Editor
+    {
+        let active_shortcut = SidebarShortcut::Panel(view);
+        if !visible_shortcuts.contains(&active_shortcut) {
+            let spec = shortcut_spec(active_shortcut, cx);
+            rows.push(render_destination_row(
+                DestinationRowInput {
+                    spec,
+                    active: true,
+                    disabled_reason: None,
+                    server_state: server_state.clone(),
+                    menu_ctx: None,
+                    look,
+                },
+                window,
+                cx,
+            ));
+        }
     }
     rows.push(render_all_tools_trigger(server_state, test_features, look, cx));
 
@@ -1185,5 +1203,75 @@ mod tests {
                 SidebarShortcut::DEFAULT_SHORTCUTS.to_vec()
             );
         });
+    }
+
+    #[gpui::test]
+    fn unpinned_tool_shows_transient_active_row_and_returns_to_keys(cx: &mut TestAppContext) {
+        init_ui(cx);
+
+        for (collapsed, width) in [(false, SIDEBAR_WIDTH), (true, SIDEBAR_COLLAPSED_WIDTH)] {
+            cx.update(|cx| {
+                let current = cx.global::<ZedisGlobalStore>().read(cx).sidebar_collapsed();
+                if current != collapsed {
+                    update_app_state_and_save(cx, "toggle_for_unpinned_tool_test", |state, _| {
+                        state.toggle_sidebar_collapsed();
+                    });
+                }
+            });
+
+            let (handle, sidebar, _server_state) = open_tools_sidebar(cx, width, px(700.));
+            set_health(cx, &sidebar, "a", ConnectionHealth::Connected);
+
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(
+                    window.try_find("sidebar-tool-config").is_none(),
+                    "unpinned Config starts hidden (collapsed={collapsed})"
+                );
+                assert_eq!(window.find(SIDEBAR_TOOL_KEYS_ID).selected(), Some(true));
+            })
+            .expect("window is open");
+
+            // Open unpinned Config (simulating All tools… or Command Palette).
+            cx.update(|cx| {
+                cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
+                    store.update(cx, |state, cx| state.toggle_view(ServerView::Config, cx));
+                });
+            });
+            cx.run_until_parked();
+
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let config = window.find("sidebar-tool-config");
+                let all_tools = window.find(SIDEBAR_TOOL_ALL_ID);
+                assert_eq!(config.selected(), Some(true));
+                assert_eq!(window.find(SIDEBAR_TOOL_KEYS_ID).selected(), Some(false));
+                assert!(
+                    config.bounds().origin.y < all_tools.bounds().origin.y,
+                    "transient Config row must appear above All tools (collapsed={collapsed})"
+                );
+                if collapsed {
+                    let bounds = config.bounds();
+                    assert!(
+                        (bounds.size.width - bounds.size.height).abs() < px(1.5),
+                        "transient rail row must be square: {bounds:?}"
+                    );
+                    assert!(config.description().is_some(), "transient rail row needs tooltip");
+                }
+                window.click(SIDEBAR_TOOL_KEYS_ID, cx);
+            })
+            .expect("window is open");
+            cx.run_until_parked();
+
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(window.find(SIDEBAR_TOOL_KEYS_ID).selected(), Some(true));
+                assert!(
+                    window.try_find("sidebar-tool-config").is_none(),
+                    "returning to Keys must dismiss the transient Config row (collapsed={collapsed})"
+                );
+            })
+            .expect("window is open");
+        }
     }
 }

@@ -466,7 +466,8 @@ impl ZedisStreamEditor {
                                     cx.notify();
                                 });
                             }
-                        }),
+                        })
+                        .into_any_element(),
                     Button::new("stream-tail-btn")
                         .outline()
                         .selected(is_tailing)
@@ -477,7 +478,8 @@ impl ZedisStreamEditor {
                             if let Some(editor) = weak_tail.upgrade() {
                                 editor.update(cx, |this, cx| this.toggle_tail(cx));
                             }
-                        }),
+                        })
+                        .into_any_element(),
                 ]
             }));
             table.set_more_menu_factory(Rc::new(move |_window, cx| {

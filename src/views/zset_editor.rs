@@ -34,14 +34,13 @@ use crate::{
         kv_table::{ZedisKvTableMoreMenuFactory, define_kv_editor},
     },
 };
-use gpui::{App, Entity, SharedString, Window, prelude::*};
-use gpui_kit::component::button::Button;
+use gpui::{AnyElement, App, Entity, SharedString, Window, prelude::*};
 use zedis_ui::ZedisFormFieldType;
 pub(crate) use zmpop_dialog::open_zmpop_dialog;
 
-/// Factory producing extra footer buttons each render (e.g. the Table/Map
+/// Factory producing extra footer controls each render (e.g. the Table/Map
 /// toggle). Mirrors the kv table's own factory type.
-type ActionButtonFactory = Box<dyn Fn(&mut Window, &mut App) -> Vec<Button>>;
+type ActionButtonFactory = Box<dyn Fn(&mut Window, &mut App) -> Vec<AnyElement>>;
 
 /// Data adapter for Redis ZSET values to work with the KV table component.
 ///

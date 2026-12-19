@@ -84,7 +84,7 @@ use layout::{TABLE_MIN_WIDTH, entry_panel_split, width_probe};
 
 pub const FOOTER_HEIGHT: f32 = 40.0;
 
-type ZedisKvTableActionButtonFactory = Box<dyn Fn(&mut Window, &mut App) -> Vec<Button>>;
+type ZedisKvTableActionButtonFactory = Box<dyn Fn(&mut Window, &mut App) -> Vec<AnyElement>>;
 pub type ZedisKvTableMoreMenuFactory = Rc<dyn Fn(&mut Window, &mut App) -> Vec<PopupMenuItem>>;
 
 /// A generic table view for displaying Redis key-value data.
@@ -2290,7 +2290,9 @@ mod tests {
             let table = cx.new(|cx| {
                 let mut table = ZedisKvTable::<BatchSampleFetcher>::new(columns, server_state.clone(), window, cx);
                 table.set_action_button_factory(Box::new(|_, _| {
-                    vec![Button::new("kv-table-test-action").ghost().icon(IconName::Info)]
+                    vec![gpui::IntoElement::into_any_element(
+                        Button::new("kv-table-test-action").ghost().icon(IconName::Info),
+                    )]
                 }));
                 table
             });

@@ -445,7 +445,8 @@ impl ZedisHashEditor {
                                 state_for_click.update(cx, |state, cx| {
                                     state.toggle_hash_expiring_only(cx);
                                 });
-                            }),
+                            })
+                            .into_any_element(),
                     ]
                 } else {
                     Vec::new()
