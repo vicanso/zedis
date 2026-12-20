@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.20.0](https://github.com/vicanso/zedis/compare/v0.19.0..v0.20.0) - 2026-12-20
+
+### ⛰️  Features
+
+- *(geo)* Show inline validation errors in geo add and distance dialogs - ([c007df6](https://github.com/vicanso/zedis/commit/c007df6de4520501e9e069ea105689cf7f009d0c))
+- *(ui)* Refine card hover contrast, json tree toolbar controls, and stream column widths - ([8603d3c](https://github.com/vicanso/zedis/commit/8603d3c8f24395ebe5876b6b2395c0830ad32754))
+- *(ui)* Show active unpinned tool in sidebar and unify view mode toggles - ([bc0e628](https://github.com/vicanso/zedis/commit/bc0e62836cc5022a8fe3b06d3ca0fcf0724549fc))
+- *(ui)* Deepen dark overlay backdrop and wire reduced-motion fade transitions - ([77a42da](https://github.com/vicanso/zedis/commit/77a42dab91a45bca7f723bf17d7ac542a75befdf))
+- *(ui)* Polish scan pacing, telemetry panels, command palette, settings theme, and narrow layout - ([8598826](https://github.com/vicanso/zedis/commit/8598826745e3b4daab07ed255f40f01b94c18cd9))
+- Rework first-run onboarding and DB switcher, add View-as value decoders and sidebar tools, and update docs - ([6e4049a](https://github.com/vicanso/zedis/commit/6e4049ab534d3032ec5eebf46175e04a74bb5506))
+
+### 🐛 Bug Fixes
+
+- *(geo)* Anchor map zoom to cursor and release drag outside canvas - ([42eb9ad](https://github.com/vicanso/zedis/commit/42eb9adb59ec22d8b05750967b1658b6e816525d))
+- *(sidebar)* Keep resize grab offset, rubber-band limits, and pin collapse toggle anchor - ([6c6ad00](https://github.com/vicanso/zedis/commit/6c6ad0009d66b71f07f6a9f64804fbb37280e76f))
+- *(test)* Isolate per-test app state persistence and guard shared global caches - ([7a22557](https://github.com/vicanso/zedis/commit/7a2255771cadd4f1d9edd0653484ed23fa74a2a0))
+- *(ui)* Scale overlays, status bar, and filter input cleanly for large fonts and narrow windows - ([c224086](https://github.com/vicanso/zedis/commit/c2240868ead0fff6d90b67c92aec2f6a7862b611))
+- *(ui)* Commit overlay rows on click and keep a single global overlay open - ([3152d23](https://github.com/vicanso/zedis/commit/3152d23c7f1f5c466d270b6f03216acb3bf0fb84))
+- *(ui)* Scope ZedisCard description element id per card - ([ab9566b](https://github.com/vicanso/zedis/commit/ab9566bd17613518819d547668c97670d1cf17a9))
+- *(views)* Clarify hidden-own clients state and declutter narrow kv split inspector - ([ed904bb](https://github.com/vicanso/zedis/commit/ed904bba6af7a6e35dcebc4e43324ab105e7fe0c))
+- *(window)* Align secondary window title bar height with main window chrome - ([0333a62](https://github.com/vicanso/zedis/commit/0333a626952e3a58088e692bc69e314e3ac3f196))
+
+### 📚 Documentation
+
+- Update documents - ([75da08d](https://github.com/vicanso/zedis/commit/75da08df13fe670416717aac5b80c55e1ddc494e))
+
+### Polish
+
+- *(ui)* Unify overlay Esc affordances and improve danger dialog shortcut contrast - ([be34a09](https://github.com/vicanso/zedis/commit/be34a094f24a45fc02cfd78a90f21b6cb072b3d9))
+- *(views)* Refine welcome step framing, scroll affordances, and add-key type selector - ([da7dc70](https://github.com/vicanso/zedis/commit/da7dc706b704ece91b00021121d688ebbbc52d8d))
+
 ## [0.19.0](https://github.com/vicanso/zedis/compare/v0.18.0..v0.19.0) - 2026-12-12
 
 ### ⛰️  Features

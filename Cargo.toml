@@ -60,7 +60,7 @@ accesskit_macos = { path = "patches/accesskit_macos" }
 # while after the crates were split out). Inheriting here keeps every member —
 # and the name Redis sees — on the app's version, bumped in one place.
 [workspace.package]
-version = "0.19.0"
+version = "0.20.0"
 edition = "2024"
 authors = ["Tree Xie <tree.xie@outlook.com>"]
 categories = ["database"]
@@ -262,10 +262,10 @@ ahash = { version = "0.8.17", default-features = false, features = ["std", "comp
 # The in-tree crates. `version` is what a published manifest keeps once
 # cargo strips `path` — it must equal [workspace.package].version, and
 # scripts/bump-version.sh moves the two together.
-zedis-connection = { path = "crates/zedis-connection", version = "0.19.0" }
-zedis-core = { path = "crates/zedis-core", version = "0.19.0" }
-zedis-db = { path = "crates/zedis-db", version = "0.19.0" }
-zedis-ui = { path = "crates/zedis-ui", version = "0.19.0", default-features = false }
+zedis-connection = { path = "crates/zedis-connection", version = "0.20.0" }
+zedis-core = { path = "crates/zedis-core", version = "0.20.0" }
+zedis-db = { path = "crates/zedis-db", version = "0.20.0" }
+zedis-ui = { path = "crates/zedis-ui", version = "0.20.0", default-features = false }
 # Dev-only: the hot-path benches in crates/zedis-core/benches (`make bench`).
 criterion = "0.8.2"
 dashmap = "6.2.1"
