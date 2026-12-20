@@ -131,7 +131,7 @@ pub struct ZedisForm {
     support_add_fields_on: Option<(SharedString, Vec<usize>)>,
     add_fields_mode: Option<ZedisFormAddFieldsMode>,
     add_fields_modes_on: Option<(SharedString, Vec<(usize, ZedisFormAddFieldsMode)>)>,
-    errors: HashMap<SharedString, SharedString>,
+    errors: IndexMap<SharedString, SharedString>,
     required_msg: SharedString,
     on_submit: Option<ZedisFormSubmitHandler>,
     on_cancel: Option<ZedisFormCancelHandler>,
@@ -290,7 +290,7 @@ impl ZedisForm {
         let mut this = Self {
             id,
             field_states,
-            errors: HashMap::new(),
+            errors: IndexMap::new(),
             required_msg: options.required_error_msg,
             title: options.title,
             description: options.description,
@@ -451,7 +451,7 @@ impl ZedisForm {
 
     /// Clear the validation error for a specific field when its value changes.
     fn on_value_change(&mut self, name: SharedString, cx: &mut Context<Self>) {
-        self.errors.remove(&name);
+        self.errors.shift_remove(&name);
         cx.notify();
     }
 
@@ -651,7 +651,7 @@ impl ZedisForm {
         };
         for (field, value) in updates {
             self.set_field_value(field.as_ref(), value, window, cx);
-            self.errors.remove(&field);
+            self.errors.shift_remove(&field);
         }
         cx.notify();
         true
@@ -1072,7 +1072,7 @@ fn fill_field(field: &ZedisFormField, control: AnyElement, cx: &App) -> AnyEleme
 }
 
 /// Formats validation errors as a bulleted plain-text list.
-fn format_validation_errors(errors: &HashMap<SharedString, SharedString>) -> SharedString {
+fn format_validation_errors(errors: &IndexMap<SharedString, SharedString>) -> SharedString {
     errors
         .iter()
         .map(|(name, value)| format!("• {name}: {value}"))
@@ -1183,14 +1183,22 @@ mod tests {
     fn formats_validation_errors_as_plain_text_bullets() {
         use super::*;
 
-        let mut errors = HashMap::new();
-        errors.insert(SharedString::from("host"), SharedString::from("Required"));
+        let mut errors = IndexMap::new();
         errors.insert(SharedString::from("port"), SharedString::from("Invalid port"));
+        errors.insert(SharedString::from("host"), SharedString::from("Required"));
+        errors.insert(SharedString::from("database"), SharedString::from("Out of range"));
 
         let formatted = format_validation_errors(&errors);
-        let mut lines: Vec<&str> = formatted.split('\n').collect();
-        lines.sort_unstable();
-        assert_eq!(lines, vec!["• host: Required", "• port: Invalid port"]);
+        assert_eq!(
+            formatted,
+            "• port: Invalid port\n• host: Required\n• database: Out of range"
+        );
+
+        errors.shift_remove(&SharedString::from("host"));
+        assert_eq!(
+            format_validation_errors(&errors),
+            "• port: Invalid port\n• database: Out of range"
+        );
     }
 
     #[gpui::test]
