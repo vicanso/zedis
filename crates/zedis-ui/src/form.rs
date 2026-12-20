@@ -34,7 +34,6 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::radio::RadioGroup;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::text::TextView;
 use gpui_kit::component::v_flex;
 use gpui_kit::component::{ActiveTheme, Disableable, Selectable, Sizable, StyledExt, h_flex};
 use indexmap::IndexMap;
@@ -968,19 +967,12 @@ impl Render for ZedisForm {
             items.push(FormItem::field(add_item));
         }
 
-        // Render validation errors as a markdown alert.
+        // Render validation errors as plain text so `Alert` exposes them to the
+        // accessibility tree (`TextView::markdown` emits no a11y nodes).
         if !self.errors.is_empty() {
             let alert_id = ElementId::NamedChild(parent_id.clone(), "alert".into());
-            let textview_id = ElementId::NamedChild(parent_id.clone(), "textview".into());
-            let error_text = self
-                .errors
-                .iter()
-                .map(|(name, value)| format!("- {name}: {value}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            items.push(FormItem::field(
-                row().child(Alert::error(alert_id, TextView::markdown(textview_id, error_text))),
-            ));
+            let error_text = format_validation_errors(&self.errors);
+            items.push(FormItem::field(row().child(Alert::error(alert_id, error_text))));
         }
 
         // Inline forms keep the action bar in-body. Dialog forms hoist it to
@@ -1079,6 +1071,16 @@ fn fill_field(field: &ZedisFormField, control: AnyElement, cx: &App) -> AnyEleme
         .into_any_element()
 }
 
+/// Formats validation errors as a bulleted plain-text list.
+fn format_validation_errors(errors: &HashMap<SharedString, SharedString>) -> SharedString {
+    errors
+        .iter()
+        .map(|(name, value)| format!("• {name}: {value}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into()
+}
+
 /// The text a field submits: trimmed, unless the field is verbatim.
 fn submitted_value(raw: &str, verbatim: bool) -> String {
     if verbatim {
@@ -1175,5 +1177,69 @@ mod tests {
             assert!(!submitted.get(), "read_only form must ignore submit");
         })
         .expect("window open");
+    }
+
+    #[test]
+    fn formats_validation_errors_as_plain_text_bullets() {
+        use super::*;
+
+        let mut errors = HashMap::new();
+        errors.insert(SharedString::from("host"), SharedString::from("Required"));
+        errors.insert(SharedString::from("port"), SharedString::from("Invalid port"));
+
+        let formatted = format_validation_errors(&errors);
+        let mut lines: Vec<&str> = formatted.split('\n').collect();
+        lines.sort_unstable();
+        assert_eq!(lines, vec!["• host: Required", "• port: Invalid port"]);
+    }
+
+    #[gpui::test]
+    fn validation_alert_exposes_error_text_in_accessibility_tree(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        use gpui::{AppContext, px, size};
+        use gpui_kit::component::Root;
+        use gpui_kit::test::TestWindowExt;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            gpui_kit::component::init(cx);
+            cx.set_reduce_motion(true);
+        });
+
+        let form_holder: Rc<RefCell<Option<Entity<ZedisForm>>>> = Rc::new(RefCell::new(None));
+        let holder_for_window = form_holder.clone();
+
+        let handle = cx.open_window(size(px(700.), px(500.)), |window, cx| {
+            let fields = vec![
+                ZedisFormField::new("host", "Host")
+                    .required()
+                    .field_type(ZedisFormFieldType::Input),
+            ];
+            let opts = ZedisFormOptions::new(fields).on_submit(|_, _, _| true);
+            let form = cx.new(|cx| ZedisForm::new("a11y-form", opts, window, cx));
+            *holder_for_window.borrow_mut() = Some(form.clone());
+            Root::new(form, window, cx)
+        });
+        cx.run_until_parked();
+
+        let form = form_holder.borrow().as_ref().expect("form initialized").clone();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            form.update(cx, |f, cx| f.submit(window, cx));
+        })
+        .expect("window open");
+        cx.run_until_parked();
+
+        let mut vcx = gpui::VisualTestContext::from_window(handle.into(), cx);
+        vcx.simulate_accessibility_activation();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+            assert!(
+                tree.contains("• host: Required"),
+                "expected alert error text in accessibility tree, got: {tree}"
+            );
+        });
     }
 }
