@@ -232,6 +232,7 @@ impl Render for ZedisConfigEditor {
                 } else {
                     let side_title = |mark: &'static str, color: Hsla, text: SharedString| {
                         h_flex()
+                            .id(SharedString::from(format!("config-diff-side-title-{mark}")))
                             .flex_1()
                             .min_w_0()
                             .px_3()
@@ -335,5 +336,58 @@ impl Render for ZedisConfigEditor {
                     .child(sections)
                     .into_any_element()
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, TestAppContext, VisualTestContext, size};
+    use gpui_kit::component::Root;
+    use gpui_kit::test::TestWindowExt;
+
+    #[gpui::test]
+    fn config_diff_side_titles_expose_unique_a11y_nodes(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let mut editor_slot = None;
+        let handle = cx.open_window(size(px(900.), px(640.)), |window, cx| {
+            let editor = cx.new(|cx| ZedisConfigEditor::new(server_state.clone(), window, cx));
+            editor_slot = Some(editor.clone());
+            Root::new(editor, window, cx)
+        });
+        let editor = editor_slot.expect("editor built");
+        cx.run_until_parked();
+
+        editor.update(cx, |ed, cx| {
+            let rows = vec![("maxmemory".into(), "0".into(), "1073741824".into())];
+            let files = build_config_diff_files(&rows, "");
+            let state = cx.new(|cx| {
+                DiffState::new(files, cx)
+                    .with_mode(DiffMode::Split)
+                    .with_context_lines(None)
+                    .with_inline_unit(Some(DiffInlineUnit::Word))
+            });
+            ed.diff = Some(ConfigDiff {
+                local_label: "local:6379".into(),
+                other_label: "prod:6379".into(),
+                rows,
+                state,
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+        vcx.simulate_accessibility_activation();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let tree = window.debug_a11y_tree_json().expect("a11y tree");
+            assert!(
+                tree.contains("local:6379") && tree.contains("prod:6379"),
+                "expected both config diff titles in a11y tree: {tree}"
+            );
+        });
     }
 }

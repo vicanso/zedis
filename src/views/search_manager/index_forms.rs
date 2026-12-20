@@ -685,6 +685,7 @@ impl ZedisSearchManager {
         }));
 
         h_flex()
+            .id(("create-field-row", id as u32))
             .gap_2()
             .items_center()
             .flex_wrap()

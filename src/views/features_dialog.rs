@@ -113,7 +113,7 @@ pub fn open_features_dialog(server_state: Entity<ZedisServerState>, window: &mut
                             .bordered(false)
                             .small()
                             .label_width(rems(14.))
-                            .children(rows.iter().map(|(command, reason, status)| {
+                            .children(rows.iter().enumerate().map(|(ix, (command, reason, status))| {
                                 let slot = div().w(rems(1.25)).flex_none().flex().justify_center();
                                 let slot = match status {
                                     CommandStatus::Available => {
@@ -132,11 +132,17 @@ pub fn open_features_dialog(server_state: Entity<ZedisServerState>, window: &mut
                                         .items_center()
                                         .gap_2()
                                         .child(slot)
-                                        .child(Label::new(command.clone()).text_sm().font_family(mono.clone()))
+                                        .child(
+                                            Label::new(command.clone())
+                                                .id(("features-cmd", ix))
+                                                .text_sm()
+                                                .font_family(mono.clone()),
+                                        )
                                         .into_any_element(),
                                 )
                                 .value(
                                     Label::new(reason.clone())
+                                        .id(("features-reason", ix))
                                         .text_xs()
                                         .text_color(muted)
                                         .into_any_element(),
@@ -162,6 +168,18 @@ pub fn open_features_dialog(server_state: Entity<ZedisServerState>, window: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, Render, TestAppContext, VisualTestContext, size};
+    use gpui_kit::component::Root;
+    use gpui_kit::test::TestWindowExt;
+
+    struct Host;
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
 
     /// The limited commands lead the list, in the matrix's own order within
     /// each verdict — they are what the menu's count sent the user to see.
@@ -181,5 +199,34 @@ mod tests {
             names,
             ["CONFIG GET", "HOTKEYS GET", "TS.ADD", "ACL LOG", "INFO", "SCAN"]
         );
+    }
+
+    #[gpui::test]
+    fn features_dialog_exposes_unique_a11y_nodes_for_all_commands(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let handle = cx.open_window(size(px(800.), px(640.)), |window, cx| {
+            let host = cx.new(|_| Host);
+            Root::new(host, window, cx)
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            open_features_dialog(server_state.clone(), window, cx);
+            window.render_frame(cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+
+        let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+        vcx.simulate_accessibility_activation();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let tree = window.debug_a11y_tree_json().expect("a11y tree");
+            assert!(
+                tree.contains("INFO") && tree.contains("SCAN"),
+                "expected probed commands in a11y tree: {tree}"
+            );
+        });
     }
 }

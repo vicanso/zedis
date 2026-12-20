@@ -513,8 +513,10 @@ impl ZedisFunctionEditor {
 
     fn chip(&self, text: SharedString, color: gpui::Hsla, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let bg = color.opacity(0.18);
+        let id = SharedString::from(format!("fn-chip-{text}"));
         let _ = cx;
         div()
+            .id(id)
             .px_2()
             .rounded_sm()
             .bg(bg)

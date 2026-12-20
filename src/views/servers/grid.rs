@@ -407,11 +407,21 @@ fn server_card(
                 );
             has_leading = true;
         }
-        for flag in flags {
+        for (flag_ix, flag) in flags.into_iter().enumerate() {
             if has_leading {
-                meta_row = meta_row.child(Label::new("·").text_xs().text_color(muted));
+                meta_row = meta_row.child(
+                    Label::new("·")
+                        .id(("servers-card-flag-sep", flag_ix))
+                        .text_xs()
+                        .text_color(muted),
+                );
             }
-            meta_row = meta_row.child(Label::new(flag).text_xs().text_color(muted));
+            meta_row = meta_row.child(
+                Label::new(flag)
+                    .id(("servers-card-flag", flag_ix))
+                    .text_xs()
+                    .text_color(muted),
+            );
             has_leading = true;
         }
         if let Some((relative, tip)) = time_part {
@@ -507,4 +517,65 @@ fn server_card(
         .trailing(card_actions)
         .on_click(Box::new(handle_select_server))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::set_servers_cache;
+    use crate::test_support::{hold_the_server_list, init_ui};
+    use gpui::{TestAppContext, VisualTestContext, size};
+    use gpui_kit::component::Root;
+    use gpui_kit::test::{TestQueryExt, TestWindowExt};
+    use std::collections::HashSet;
+
+    #[gpui::test]
+    fn server_cards_with_multiple_flags_expose_unique_a11y_nodes(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let _list = hold_the_server_list();
+        set_servers_cache(vec![
+            RedisServer {
+                id: "srv-all-flags".to_string(),
+                name: "Prod Bastion".to_string(),
+                host: "10.0.0.10".to_string(),
+                port: 6380,
+                tls: Some(true),
+                ssh_tunnel: Some(true),
+                ssh_addr: Some("bastion.internal:22".to_string()),
+                readonly: Some(true),
+                updated_at: Some("2026-12-19T12:00:00Z".to_string()),
+                ..Default::default()
+            },
+            RedisServer {
+                id: "srv-two-flags".to_string(),
+                name: "Staging TLS".to_string(),
+                host: "10.0.0.11".to_string(),
+                port: 6380,
+                tls: Some(true),
+                readonly: Some(true),
+                ..Default::default()
+            },
+        ]);
+
+        let handle = cx.open_window(size(px(1000.), px(720.)), |window, cx| {
+            let view = cx.new(|cx| ZedisServers::new(window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+
+        let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+        vcx.simulate_accessibility_activation();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let tree = window.debug_a11y_tree_json().expect("a11y tree");
+            assert!(tree.contains("SSH"), "expected SSH flag in a11y tree: {tree}");
+            let labels = window.find_all_by_role(Role::Label);
+            let unique: HashSet<_> = labels.iter().map(|n| n.path().to_vec()).collect();
+            assert_eq!(
+                unique.len(),
+                labels.len(),
+                "every label on server cards must have a unique path"
+            );
+        });
+    }
 }

@@ -344,7 +344,12 @@ impl ZedisKeyTree {
                     );
                 for (seg_idx, (ix, label, _)) in sticky.iter().enumerate() {
                     if seg_idx > 0 {
-                        crumb = crumb.child(Label::new(separator.clone()).text_xs().text_color(muted));
+                        crumb = crumb.child(
+                            Label::new(separator.clone())
+                                .id(("ktree-sticky-sep", seg_idx))
+                                .text_xs()
+                                .text_color(muted),
+                        );
                     }
                     let row_ix = *ix;
                     let is_last = seg_idx + 1 == sticky.len();
@@ -959,7 +964,7 @@ mod tests {
     use super::*;
     use crate::states::{KeyTypeFilter, QueryMode};
     use crate::test_support::init_ui;
-    use gpui::{AnyWindowHandle, MouseButton, TestAppContext, point, size};
+    use gpui::{AnyWindowHandle, MouseButton, TestAppContext, VisualTestContext, point, size};
     use gpui_kit::component::Root;
     use gpui_kit::test::{TestEventExt, TestWindowExt};
 
@@ -1591,5 +1596,84 @@ mod tests {
             assert!(more.right() <= width_20, "more overflows {width_20:?}: {more:?}");
         })
         .expect("20px narrow frame");
+    }
+
+    #[gpui::test]
+    fn deep_sticky_breadcrumb_exposes_unique_a11y_nodes(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, tree, _server_state, _sent) = open_tree(cx);
+
+        let mut items = vec![
+            KeyTreeItem {
+                id: "app".into(),
+                label: "app".into(),
+                is_folder: true,
+                expanded: true,
+                depth: 0,
+                parent_ix: None,
+                ..Default::default()
+            },
+            KeyTreeItem {
+                id: "app:user".into(),
+                label: "user".into(),
+                is_folder: true,
+                expanded: true,
+                depth: 1,
+                parent_ix: Some(0),
+                ..Default::default()
+            },
+            KeyTreeItem {
+                id: "app:user:profile".into(),
+                label: "profile".into(),
+                is_folder: true,
+                expanded: true,
+                depth: 2,
+                parent_ix: Some(1),
+                ..Default::default()
+            },
+        ];
+        items.extend((0..60).map(|i| KeyTreeItem {
+            id: format!("app:user:profile:k{i:02}").into(),
+            label: format!("k{i:02}").into(),
+            key_type: KeyType::String,
+            depth: 3,
+            parent_ix: Some(2),
+            ..Default::default()
+        }));
+
+        tree.update(cx, |tree, cx| {
+            tree.state.expanded_items.insert("app".into());
+            tree.state.expanded_items.insert("app:user".into());
+            tree.state.expanded_items.insert("app:user:profile".into());
+            tree.key_tree_list_state.update(cx, |list, _| {
+                list.delegate_mut().items = items;
+            });
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            tree.update(cx, |tree, cx| {
+                tree.key_tree_list_state.update(cx, |list, cx| {
+                    list.scroll_to_item(IndexPath::new(25), ScrollStrategy::Center, window, cx);
+                });
+            });
+            window.render_frame(cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+        vcx.simulate_accessibility_activation();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.find(("ktree-sticky-seg", 0usize)).visible());
+            assert!(window.find(("ktree-sticky-seg", 1usize)).visible());
+            assert!(window.find(("ktree-sticky-seg", 2usize)).visible());
+            let a11y = window.debug_a11y_tree_json().expect("a11y tree");
+            assert!(
+                a11y.contains("profile"),
+                "expected deep sticky segment in a11y tree: {a11y}"
+            );
+        });
     }
 }
