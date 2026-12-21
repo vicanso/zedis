@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.20.1](https://github.com/vicanso/zedis/compare/v0.20.0..v0.20.1) - 2026-12-21
+
+### ⛰️  Features
+
+- *(sidebar)* Group active server and its shortcuts in a distinct card - ([0d9472f](https://github.com/vicanso/zedis/commit/0d9472ffbe509c98bb9b580919a2e7a660d89296))
+
+### 🐛 Bug Fixes
+
+- *(ui)* Scope sibling label a11y element IDs across views - ([3813c77](https://github.com/vicanso/zedis/commit/3813c77e17331c1c78fad9383a07e0f017c653a6))
+
 ## [0.20.0](https://github.com/vicanso/zedis/compare/v0.19.0..v0.20.0) - 2026-12-20
 
 ### ⛰️  Features
