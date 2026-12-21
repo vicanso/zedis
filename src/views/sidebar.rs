@@ -23,7 +23,7 @@ use crate::{
     constants::{editor_key_bar_height, sidebar_collapsed_width, status_bar_height},
     helpers::{
         get_mono_font_family, healthy_color, humanize_keystroke, is_quiet_tag, resolve_tag_chip, resolve_tag_color,
-        sidebar_accent_color, unique_monograms,
+        sidebar_accent_color, sidebar_active_group_surface, unique_monograms,
     },
     states::{
         ConnectionHealth, GlobalEvent, Route, ServerEvent, ZedisGlobalStore, ZedisServerState, i18n_servers,
@@ -57,6 +57,7 @@ use std::sync::Arc;
 use tracing::info;
 
 pub(super) const SIDEBAR_CONTAINER_ID: &str = "sidebar-container";
+pub(super) const SIDEBAR_ACTIVE_GROUP_ID: &str = "sidebar-active-group";
 const SIDEBAR_LIST_ID: &str = "sidebar-redis-servers";
 const SIDEBAR_HOME_ROW_ID: &str = "sidebar-home-row";
 const SIDEBAR_HOME_ITEM_ID: &str = "sidebar-home-item";
@@ -381,7 +382,7 @@ impl ZedisSidebar {
                     },
                 };
 
-                rows.push(server_row(
+                let row = server_row(
                     ServerRowInput {
                         entry,
                         is_current,
@@ -394,7 +395,7 @@ impl ZedisSidebar {
                     },
                     window,
                     cx,
-                ));
+                );
 
                 if shows_tools {
                     let active_server_state = self
@@ -405,13 +406,11 @@ impl ZedisSidebar {
                     let test_features = self.test_features_override.clone();
                     #[cfg(not(test))]
                     let test_features = None;
-                    rows.push(tools::render_active_server_tools(
-                        active_server_state,
-                        test_features,
-                        look,
-                        window,
-                        cx,
-                    ));
+                    let tools_list =
+                        tools::render_active_server_tools(active_server_state, test_features, look, window, cx);
+                    rows.push(active_server_group(row, tools_list, look));
+                } else {
+                    rows.push(row);
                 }
             }
         }
@@ -618,7 +617,13 @@ fn server_row(input: ServerRowInput<'_>, window: &mut Window, cx: &mut App) -> A
     .on_click(move |e: &ClickEvent, _window, cx| navigate_server(&server_id, is_current, e.modifiers(), cx));
 
     let wrap = if look.sidebar_collapsed {
-        h_flex().id(wrap_id).w_full().my_0p5().justify_center()
+        h_flex()
+            .id(wrap_id)
+            .w_full()
+            .when(!shows_tools, |this| this.my_0p5())
+            .justify_center()
+    } else if shows_tools {
+        div().id(wrap_id).w_full().min_w_0()
     } else {
         div().id(wrap_id).mx_2()
     };
@@ -690,6 +695,34 @@ pub(super) fn sidebar_focus_button(
         .when(is_focused, |this| this.focus_ring_style(window, cx))
 }
 
+fn active_server_group(header_row: AnyElement, tools_list: AnyElement, look: &ListLook) -> AnyElement {
+    let card = v_flex()
+        .id(SIDEBAR_ACTIVE_GROUP_ID)
+        .test_support()
+        .mx_2()
+        .my_1p5()
+        .min_w_0()
+        .rounded(look.group_radius)
+        .bg(look.active_group_bg)
+        .border_1()
+        .border_color(look.active_group_border);
+
+    if look.sidebar_collapsed {
+        card.py_1p5()
+            .items_center()
+            .child(header_row)
+            .child(Separator::horizontal().mx_1p5().my_1().color(look.divider_color))
+            .child(tools_list)
+            .into_any_element()
+    } else {
+        card.p_1()
+            .gap_0p5()
+            .child(header_row)
+            .child(tools_list)
+            .into_any_element()
+    }
+}
+
 fn rail_monogram_button(row: &ResolvedServerRow<'_>, window: &mut Window, cx: &mut App) -> BaseButton {
     let look = row.look;
     let icon_color = if row.is_current {
@@ -698,6 +731,11 @@ fn rail_monogram_button(row: &ResolvedServerRow<'_>, window: &mut Window, cx: &m
         look.muted_fg
     };
     let show_selected_fill = row.is_current && !row.shows_tools;
+    let dot_ring = if row.shows_tools {
+        look.active_group_bg
+    } else {
+        look.dot_ring_color
+    };
 
     sidebar_focus_button(
         row.item_id.clone(),
@@ -729,7 +767,7 @@ fn rail_monogram_button(row: &ResolvedServerRow<'_>, window: &mut Window, cx: &m
                 .rounded_full_style(cx)
                 .bg(color)
                 .border_2()
-                .border_color(look.dot_ring_color),
+                .border_color(dot_ring),
         )
     })
     .when_some(row.health_color, |this, color| {
@@ -742,7 +780,7 @@ fn rail_monogram_button(row: &ResolvedServerRow<'_>, window: &mut Window, cx: &m
                 .rounded_full_style(cx)
                 .bg(color)
                 .border_2()
-                .border_color(look.dot_ring_color),
+                .border_color(dot_ring),
         )
     })
 }
@@ -773,8 +811,8 @@ fn expanded_server_button(row: &ResolvedServerRow<'_>, window: &mut Window, cx: 
     .aria_selected(row.is_current)
     .w_full()
     .h_8()
-    .pl_3p5()
-    .pr_2()
+    .when(row.shows_tools, |this| this.pl_2p5().pr_1())
+    .when(!row.shows_tools, |this| this.pl_3p5().pr_2())
     .justify_start()
     .child(
         h_flex()
@@ -883,14 +921,17 @@ pub(super) struct ListLook {
     pressed_bg: Hsla,
     pub(super) row_fg: Hsla,
     pub(super) muted_fg: Hsla,
-    divider_color: Hsla,
+    pub(super) divider_color: Hsla,
     pub(super) accent_color: Hsla,
     connected_color: Hsla,
     reconnecting_color: Hsla,
     offline_color: Hsla,
     dot_ring_color: Hsla,
+    pub(super) active_group_bg: Hsla,
+    pub(super) active_group_border: Hsla,
     dark: bool,
     pub(super) radius: Pixels,
+    pub(super) group_radius: Pixels,
 }
 
 pub(super) fn list_look(cx: &App) -> ListLook {
@@ -921,6 +962,7 @@ pub(super) fn list_look(cx: &App) -> ListLook {
 
     let theme = cx.theme();
     let dark = theme.is_dark();
+    let (active_group_bg, active_group_border) = sidebar_active_group_surface(cx);
     ListLook {
         sidebar_collapsed: store.sidebar_collapsed(),
         new_tab_hint,
@@ -937,8 +979,11 @@ pub(super) fn list_look(cx: &App) -> ListLook {
         reconnecting_color: theme.warning,
         offline_color: theme.danger,
         dot_ring_color: theme.sidebar,
+        active_group_bg,
+        active_group_border,
         dark,
         radius: theme.radius,
+        group_radius: theme.radius_lg,
     }
 }
 
@@ -1730,6 +1775,132 @@ mod tests {
             assert_eq!(window.find("sidebar-srv-a").selected(), Some(true));
             assert!(window.try_find("sidebar-active-tools").is_some());
             assert_eq!(window.find("sidebar-tool-keys").selected(), Some(true));
+        })
+        .expect("the window is open");
+    }
+
+    #[gpui::test]
+    fn active_server_group_encloses_tools_and_separates_siblings_in_both_modes(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, sidebar, _) = open_sidebar_with_size(cx, px(180.), px(640.));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("sidebar-srv-a", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(SIDEBAR_ACTIVE_GROUP_ID).is_none());
+        })
+        .expect("the window is open");
+
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_health(HashMap::from([("a".to_string(), ConnectionHealth::Connected)]), cx);
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let container = window.find(SIDEBAR_CONTAINER_ID).bounds();
+            let group_bounds = window.find(SIDEBAR_ACTIVE_GROUP_ID).bounds();
+            let header_bounds = window.find("sidebar-srv-a").bounds();
+            let tools_bounds = window.find("sidebar-active-tools").bounds();
+            let keys_bounds = window.find("sidebar-tool-keys").bounds();
+            let term_bounds = window.find("sidebar-tool-terminal").bounds();
+            let all_bounds = window.find("sidebar-tool-all").bounds();
+            let sibling_bounds = window.find("sidebar-srv-b").bounds();
+
+            assert!(group_bounds.left() <= header_bounds.left());
+            assert!(group_bounds.right() >= header_bounds.right());
+            assert!(group_bounds.top() <= header_bounds.top());
+            assert!(group_bounds.bottom() >= header_bounds.bottom());
+
+            assert!(group_bounds.left() <= tools_bounds.left());
+            assert!(group_bounds.right() >= tools_bounds.right());
+            assert!(group_bounds.top() <= tools_bounds.top());
+            assert!(group_bounds.bottom() >= tools_bounds.bottom());
+
+            assert!(sibling_bounds.top() > group_bounds.bottom());
+            let inner_gap = term_bounds.top() - keys_bounds.bottom();
+            let outer_gap = sibling_bounds.top() - all_bounds.bottom();
+            assert!(
+                outer_gap > inner_gap,
+                "outer sibling separation ({outer_gap:?}) must exceed internal tool gap ({inner_gap:?})"
+            );
+            assert!(
+                keys_bounds.left() > header_bounds.left(),
+                "tool rows must indent right of parent server row ({keys_bounds:?} vs {header_bounds:?})"
+            );
+
+            for id in [
+                "sidebar-srv-a",
+                "sidebar-tool-keys",
+                "sidebar-tool-all",
+                "sidebar-srv-b",
+            ] {
+                assert_inset_for_focus_ring(window, id, container);
+            }
+        })
+        .expect("the window is open");
+
+        cx.update(|cx| {
+            update_app_state_and_save(cx, "collapse_for_active_group_rail_test", |state, _| {
+                if !state.sidebar_collapsed() {
+                    state.toggle_sidebar_collapsed();
+                }
+            });
+        });
+        let (rail_handle, rail_sidebar, _) = open_sidebar_with_size(cx, px(52.), px(640.));
+        cx.update_window(rail_handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("sidebar-srv-a", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        rail_sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_health(HashMap::from([("a".to_string(), ConnectionHealth::Connected)]), cx);
+        });
+        cx.run_until_parked();
+
+        cx.update_window(rail_handle, |_, window, cx| {
+            window.render_frame(cx);
+            let container = window.find(SIDEBAR_CONTAINER_ID).bounds();
+            let group_bounds = window.find(SIDEBAR_ACTIVE_GROUP_ID).bounds();
+            let header_bounds = window.find("sidebar-srv-a").bounds();
+            let tools_bounds = window.find("sidebar-active-tools").bounds();
+            let keys_bounds = window.find("sidebar-tool-keys").bounds();
+            let term_bounds = window.find("sidebar-tool-terminal").bounds();
+            let sibling_bounds = window.find("sidebar-srv-b").bounds();
+
+            assert!(group_bounds.left() <= header_bounds.left());
+            assert!(group_bounds.right() >= header_bounds.right());
+            assert!(group_bounds.top() <= header_bounds.top());
+            assert!(group_bounds.bottom() >= header_bounds.bottom());
+
+            assert!(group_bounds.left() <= tools_bounds.left());
+            assert!(group_bounds.right() >= tools_bounds.right());
+            assert!(group_bounds.top() <= tools_bounds.top());
+            assert!(group_bounds.bottom() >= tools_bounds.bottom());
+
+            assert!(sibling_bounds.top() > group_bounds.bottom());
+            let header_to_tools_gap = keys_bounds.top() - header_bounds.bottom();
+            let tool_to_tool_gap = term_bounds.top() - keys_bounds.bottom();
+            assert!(
+                header_to_tools_gap > tool_to_tool_gap,
+                "rail inner separator gap ({header_to_tools_gap:?}) must exceed tool-to-tool gap ({tool_to_tool_gap:?})"
+            );
+
+            for id in [
+                "sidebar-srv-a",
+                "sidebar-tool-keys",
+                "sidebar-tool-all",
+                "sidebar-srv-b",
+            ] {
+                assert_inset_for_focus_ring(window, id, container);
+            }
         })
         .expect("the window is open");
     }

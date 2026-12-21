@@ -89,6 +89,19 @@ pub fn sidebar_accent_color(dark: bool) -> Hsla {
     rgb(if dark { 0x6b95c4 } else { 0x2563eb }).into()
 }
 
+/// Subtle container `(background, border)` wrapping the active connected
+/// server and its nested shortcut tools in the sidebar so the parent-child
+/// unit separates cleanly from sibling connections in both themes.
+pub fn sidebar_active_group_surface(cx: &App) -> (Hsla, Hsla) {
+    let theme = cx.theme();
+    let (bg_mix, border_mix) = if theme.is_dark() { (0.055, 0.08) } else { (0.035, 0.06) };
+    let base = theme.sidebar;
+    let fg = theme.sidebar_foreground;
+    let bg = base.mix(fg, bg_mix);
+    let border = base.blend(theme.sidebar_border).mix(fg, border_mix);
+    (bg, border)
+}
+
 /// Production-environment banner and chip `(background, foreground)` pair.
 pub fn prod_banner_colors(dark: bool) -> (Hsla, Hsla) {
     if dark {
@@ -303,6 +316,29 @@ mod tests {
                     hover.background
                 );
                 assert_ne!(hover.border, cx.theme().border);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn sidebar_active_group_surface_separates_from_sidebar_in_light_and_dark(cx: &mut gpui::TestAppContext) {
+        use crate::test_support::init_ui;
+        use gpui_kit::component::{Theme, ThemeMode};
+
+        init_ui(cx);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            cx.update(|cx| Theme::change(mode, None, cx));
+            cx.read(|cx| {
+                let sidebar = cx.theme().sidebar;
+                let (bg, border) = sidebar_active_group_surface(cx);
+                assert!(
+                    (bg.l - sidebar.l).abs() >= 0.025,
+                    "active group surface must separate from sidebar in {mode:?}: sidebar={sidebar:?}, bg={bg:?}"
+                );
+                assert!(
+                    (border.l - bg.l).abs() >= 0.04,
+                    "active group border must separate from group bg in {mode:?}: bg={bg:?}, border={border:?}"
+                );
             });
         }
     }

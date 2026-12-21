@@ -373,8 +373,8 @@ fn render_destination_row(input: DestinationRowInput<'_>, window: &mut Window, c
                 .child(Icon::new(spec.icon).xsmall().text_color(icon_color)),
         )
     } else {
-        div().id(wrap_id).w_full().child(
-            button.w_full().h_7().pl_5().pr_2().justify_start().child(
+        div().id(wrap_id).w_full().min_w_0().child(
+            button.w_full().h_7().px_2().justify_start().child(
                 h_flex()
                     .items_center()
                     .gap_1p5()
@@ -498,8 +498,7 @@ fn render_all_tools_trigger(
             .rounded(look.radius)
             .w_full()
             .h_7()
-            .pl_5()
-            .pr_2()
+            .px_2()
             .accessibility_label(label.clone())
             .child(
                 h_flex()
@@ -532,7 +531,7 @@ fn render_all_tools_trigger(
     if look.sidebar_collapsed {
         h_flex().w_full().justify_center().child(trigger).into_any_element()
     } else {
-        div().w_full().child(trigger).into_any_element()
+        div().w_full().min_w_0().child(trigger).into_any_element()
     }
 }
 
@@ -610,11 +609,18 @@ pub(super) fn render_active_server_tools(
     }
     rows.push(render_all_tools_trigger(server_state, test_features, look, cx));
 
-    let container = v_flex().id(SIDEBAR_TOOLS_ID).test_support().gap_0p5().my_0p5();
+    let container = v_flex().id(SIDEBAR_TOOLS_ID).test_support().gap_0p5();
     if look.sidebar_collapsed {
         container.w_full().items_center().children(rows).into_any_element()
     } else {
-        container.mx_2().children(rows).into_any_element()
+        container
+            .ml_3p5()
+            .pl_1p5()
+            .border_l_1()
+            .border_color(look.divider_color)
+            .min_w_0()
+            .children(rows)
+            .into_any_element()
     }
 }
 
