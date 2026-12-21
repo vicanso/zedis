@@ -264,13 +264,24 @@ impl ZedisDialog {
         let title = self.title;
         let icon = self.icon;
         let message = self.message;
+        let has_custom_body = self.child.is_some();
+        let has_custom_footer = self.footer_child.is_some();
         let child = self.child;
         let footer_child = self.footer_child;
         let on_ok = self.on_ok;
         let on_close = self.on_close;
         // An alert asks a question, and a question can be declined.
         let button_props = if self.alert {
-            Some(self.button_props.unwrap_or_default().show_cancel(true))
+            let mut bp = self.button_props.unwrap_or_default().show_cancel(true);
+            if !danger {
+                if let Some(ref ok) = self.ok_text {
+                    bp = bp.ok_text(ok.clone());
+                }
+                if let Some(ref cancel) = self.cancel_text {
+                    bp = bp.cancel_text(cancel.clone());
+                }
+            }
+            Some(bp)
         } else {
             self.button_props
         };
@@ -288,6 +299,7 @@ impl ZedisDialog {
             None
         };
         let danger_handles = danger.then(|| (cx.focus_handle(), cx.focus_handle()));
+        let plain_ok_focus = (!self.alert && !has_custom_body && own_footer.is_some()).then(|| cx.focus_handle());
 
         /// Applies common configuration to a dialog.
         /// Works with both `Dialog` and `AlertDialog` since they share the same builder API.
@@ -391,6 +403,8 @@ impl ZedisDialog {
                         }
                         if let Some((_, ref ok_focus)) = danger_handles {
                             button = button.track_focus(ok_focus);
+                        } else if let Some(ref ok_focus) = plain_ok_focus {
+                            button = button.track_focus(ok_focus);
                         }
                         buttons.push(button.on_click(move |e, window, cx| {
                             // Mirror the ConfirmDialog contract: on_ok
@@ -428,18 +442,38 @@ impl ZedisDialog {
             // No `overlay_closable` here: gpui-component disabled backdrop
             // dismissal for alert dialogs, so the setter is deprecated and
             // does nothing.
-            let initial_focus = std::cell::Cell::new(danger);
+            let initial_focus = std::cell::Cell::new(true);
             let cancel_focus = danger_handles.as_ref().map(|(cancel_focus, _)| cancel_focus.clone());
+            let focus_stock_ok = !danger && !has_custom_body && !has_custom_footer && own_footer.is_none();
             window.open_alert_dialog(cx, move |dialog, window, cx| {
-                if initial_focus.replace(false)
-                    && let Some(ref cancel_focus) = cancel_focus
-                {
-                    cancel_focus.focus(window, cx);
+                if initial_focus.replace(false) {
+                    if let Some(ref cancel_focus) = cancel_focus {
+                        cancel_focus.focus(window, cx);
+                    } else if focus_stock_ok {
+                        // Stock AlertDialog renders `[Cancel, OK]`. Queue a deferred
+                        // step before gpui-component 1.1.0's `schedule_initial_focus`
+                        // so initial focus lands on the primary OK button instead of
+                        // Cancel, making immediate Return confirm non-danger alerts.
+                        let shell_focus = window.focused(cx);
+                        window.defer(cx, move |window, cx| {
+                            if shell_focus.as_ref().is_some_and(|h| h.is_focused(window)) {
+                                window.focus_next(cx);
+                                window.focus_next(cx);
+                            }
+                        });
+                    }
                 }
                 apply_config!(dialog, cx)
             });
         } else {
-            window.open_dialog(cx, move |dialog, _, cx| {
+            let initial_focus = std::cell::Cell::new(plain_ok_focus.is_some());
+            let ok_focus_init = plain_ok_focus.clone();
+            window.open_dialog(cx, move |dialog, window, cx| {
+                if initial_focus.replace(false)
+                    && let Some(ref ok_focus) = ok_focus_init
+                {
+                    ok_focus.focus(window, cx);
+                }
                 let mut d = apply_config!(dialog, cx);
                 if let Some(oc) = overlay_closable {
                     d = d.overlay_closable(oc);
@@ -530,8 +564,26 @@ mod tests {
         assert!(ran.get(), "its Delete button goes ahead");
 
         let ran = ask(cx, handle, false);
-        press_return(cx, handle);
+        assert!(!press_return(cx, handle), "Return closes a plain alert");
         assert!(ran.get(), "a plain alert's Return is its OK");
+
+        let ran = Rc::new(Cell::new(false));
+        let seen = ran.clone();
+        cx.update_window(handle, |_, window, cx| {
+            ZedisDialog::new("Accept host key?")
+                .message("Fingerprint...")
+                .ok_text("Accept")
+                .cancel_text("Reject")
+                .on_ok(move |_, _, _| {
+                    seen.set(true);
+                    true
+                })
+                .open(window, cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        assert!(!press_return(cx, handle), "Return closes a bodyless message dialog");
+        assert!(ran.get(), "a bodyless message dialog's Return is its OK");
     }
 
     #[gpui::test]

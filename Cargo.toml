@@ -46,7 +46,7 @@ default-members = ["."]
 exclude = ["patches/accesskit_macos"]
 
 # accesskit_macos 0.26.3 with AccessKit's fix (#835, released in 0.27.2):
-# `gpui-fast-macos 0.1.23` has moved to `accesskit 0.25.2` / `accesskit_macos 0.27.3`,
+# `gpui-fast-macos 0.1.24` has moved to `accesskit 0.25.2` / `accesskit_macos 0.27.3`,
 # while official `gpui_platform_macos 0.3.0` still pins `accesskit 0.24` / `accesskit_macos 0.26.3`:
 # closing a secondary window crashes on Macs with a Touch Bar without PR #835.
 # Remove this patch once `gpui_platform_macos` also uses 0.27.2 or later; see
@@ -228,7 +228,7 @@ rust-embed = { version = "8.12.0", default-features = false, features = [
 # `TestAppContext` (headless fake platform) and `gpui_kit::test` — find a
 # control by its id in a headless window, click, type, and read back focus,
 # value and bounds (the gpui-kit skill's `references/gpui/test.md`). `gpui-kit`
-# 1.0.0 forwards `test-support` to whichever engine feature (`gpui-pre` or
+# 1.1.0 forwards `test-support` to whichever engine feature (`gpui-pre` or
 # `gpui-fast`) is active, so Fast tests never drag official `gpui` in.
 gpui-kit = { workspace = true, features = ["test-support"] }
 rmp-serde = { workspace = true }
@@ -246,7 +246,7 @@ gpui-pre = [
 # `zedis-windows-<arch>-fast.msi`, `zedis-<arch>-fast.AppImage.tar.gz`…):
 # the same app on GPUI Fast, gpui-kit's optional engine (0.7.2+), in place
 # of the default `gpui-pre` (which selects official `gpui =0.3.0` in
-# `gpui-kit 1.0.0`). Built with `--no-default-features --features
+# `gpui-kit 1.1.0`). Built with `--no-default-features --features
 # gpui-fast` so `gpui-kit` skips compiling official `gpui`.
 # Desktop only: `zedis-web` names the default engine's web platform.
 # publish.yml's macos / windows / linux jobs build it, `make lint-fast` and
@@ -396,7 +396,7 @@ ruzstd = "0.9.1"
 simdutf8 = "0.1.5"
 snap = "1.1.2"
 # GPUI comes from crates.io as the official standalone `gpui` 0.3.0 family
-# that `gpui-kit 1.0.0` selects under its `gpui-pre` feature. Keep these exact
+# that `gpui-kit 1.1.0` selects under its `gpui-pre` feature. Keep these exact
 # pins matching `gpui-kit`'s manifest so only one GPUI ends up in the tree —
 # `cargo tree -i gpui` must show one, and `cargo tree -i gpui-pre` none.
 # `default-features = false` on `gpui_platform` and `gpui_web` disables
@@ -427,7 +427,7 @@ gpui_web = { package = "gpui_platform_web", version = "=0.3.0", default-features
 # Turning off defaults drops `gpui-pre` (chosen explicitly by `default = ["gpui-pre"]`
 # in the app and `zedis-ui`, skipped by `--no-default-features --features gpui-fast`)
 # and `web-threads` (so `zedis-web` builds on stable Rust).
-gpui-kit = { version = "1.0.0", default-features = false, features = [
+gpui-kit = { version = "1.1.0", default-features = false, features = [
     "component",
     "assets",
     "x11",

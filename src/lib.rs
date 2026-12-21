@@ -585,11 +585,18 @@ pub fn launch(cx: &mut App, app_state: ZedisAppState) {
                         std::process::exit(0);
                     });
                 }
-                // Stage 2: a painted frame — the real signal wherever a
-                // display exists.
-                window.on_next_frame(|_window, _cx| {
-                    println!("ZEDIS_SMOKE_OK");
-                    std::process::exit(0);
+                // Stage 2: two consecutive painted frames — the first proves the
+                // window mapped and drew (`show_initially` on Windows), and
+                // scheduling a second via `refresh` + `on_next_frame` proves
+                // post-first-frame VSync / FrameRequest wakeups still work
+                // (catches the gpui-fast-windows 0.1.23 lost-wakeup deadlock,
+                // which painted frame 1 and permanently stalled frame 2+).
+                window.on_next_frame(|window, _cx| {
+                    window.refresh();
+                    window.on_next_frame(|_window, _cx| {
+                        println!("ZEDIS_SMOKE_OK");
+                        std::process::exit(0);
+                    });
                 });
                 // Note for CI: under Xvfb + llvmpipe this hook has
                 // never fired — the frame-present signal doesn't
