@@ -76,6 +76,13 @@ use zedis_connection::{
     script_flush, stream_ack_delete, stream_nack,
 };
 use zedis_connection::{
+    ArrayGrepMode, ArrayGrepOptions, IDMP_MAX_DURATION_SEC, IDMP_MAX_SIZE, StreamIdmpOption, array_del,
+    array_del_range, array_get, array_grep, array_info, array_insert, array_mset, array_page, array_ring, array_scan,
+    array_seek, array_set_at, entry_to_redis_commands, ft_hybrid, ft_hybrid_with_params, ft_profile_hybrid,
+    is_array_missing_error, is_read_only_command, stream_add_with_options, stream_cfgset, stream_idmp_config,
+    ts_aggregators,
+};
+use zedis_connection::{
     BfReserve, CfReserve, StreamGroupTailSpec, TsCreate, bf_reserve, cf_reserve, ft_aggregate_cursor, ft_cursor_del,
     ft_cursor_read, list_move, list_mpop, memory_purge, string_range, ts_create, zset_mpop,
 };

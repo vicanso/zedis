@@ -46,6 +46,32 @@ pub(super) fn replace_term(query: &str, term: &str, suggestion: &str) -> String 
     out
 }
 
+pub(super) fn parse_hybrid_args(raw: &str) -> std::result::Result<Vec<String>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("hybrid_query_required");
+    }
+    let Some(args) = shlex::split(trimmed) else {
+        return Err("hybrid_invalid_syntax");
+    };
+    if args.is_empty() {
+        return Err("hybrid_query_required");
+    }
+    Ok(args)
+}
+
+pub(super) fn is_hybrid_vsim_param(query: &str, name: &str) -> bool {
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    let wanted = format!("${name}");
+    tokens
+        .windows(3)
+        .any(|win| win[0].eq_ignore_ascii_case("VSIM") && win[1].starts_with('@') && win[2] == wanted)
+}
+
+fn hybrid_has_explicit_params(args: &[String]) -> bool {
+    args.iter().any(|arg| arg.eq_ignore_ascii_case("PARAMS"))
+}
+
 impl ZedisSearchManager {
     /// Issue the query for the current mode. Reads input entities at
     /// call time and snapshots their values into the spawned task; no
@@ -66,6 +92,58 @@ impl ZedisSearchManager {
             return;
         }
 
+        let mode = self.mode;
+        if mode == SearchMode::Hybrid {
+            let raw_query = self.hybrid_query_input.read(cx).value().to_string();
+            let args = match parse_hybrid_args(&raw_query) {
+                Ok(args) => args,
+                Err(err_key) => {
+                    self.error = Some(i18n_search(cx, err_key));
+                    cx.notify();
+                    return;
+                }
+            };
+            let params = if hybrid_has_explicit_params(&args) {
+                Vec::new()
+            } else {
+                match self.collect_params(&raw_query, cx) {
+                    Ok(params) => params,
+                    Err(message) => {
+                        self.error = Some(message);
+                        cx.notify();
+                        return;
+                    }
+                }
+            };
+            self.running_query = true;
+            self.error = None;
+            self.spelling.clear();
+            let index_for_task = index.clone();
+            self._query_task = Some(cx.spawn(async move |handle, cx| {
+                let task = cx.background_spawn(async move {
+                    let at = ServerDb::new(&*server_id, db);
+                    ft_hybrid_with_params(&at, index_for_task.as_ref(), &args, &params).await
+                });
+                let result: Result<SearchResult> = task.await.map_err(Into::into);
+                let _ = handle.update(cx, |this, cx| {
+                    this.running_query = false;
+                    match result {
+                        Ok(r) => {
+                            this.last_result = Some(LastResult::Search(r));
+                            this.last_result_mode = Some(SearchMode::Hybrid);
+                            this.error = None;
+                        }
+                        Err(e) => {
+                            this.error = Some(e.to_string().into());
+                        }
+                    }
+                    cx.notify();
+                });
+            }));
+            cx.notify();
+            return;
+        }
+
         let raw_query = self.query_input.read(cx).value().to_string();
         // RediSearch needs a non-empty query; the universal "match all"
         // value is `*`. Surface that as the default so an empty input
@@ -76,7 +154,6 @@ impl ZedisSearchManager {
             raw_query.trim().to_string()
         };
 
-        let mode = self.mode;
         let offset = parse_u32(&self.limit_offset_input.read(cx).value()).unwrap_or(0);
         let count = parse_u32(&self.limit_count_input.read(cx).value()).unwrap_or(DEFAULT_LIMIT_COUNT);
         let dialect = parse_u32(&self.dialect_input.read(cx).value());
@@ -141,6 +218,7 @@ impl ZedisSearchManager {
                                 // index what the user may have meant.
                                 let nothing = r.total == 0 && query_for_check != "*";
                                 this.last_result = Some(LastResult::Search(r));
+                                this.last_result_mode = Some(SearchMode::Search);
                                 this.error = None;
                                 if nothing {
                                     this.spellcheck(index.clone(), query_for_check.clone(), dialect, cx);
@@ -190,6 +268,7 @@ impl ZedisSearchManager {
                             match result {
                                 Ok(r) => {
                                     this.last_result = Some(LastResult::Aggregate(r));
+                                    this.last_result_mode = Some(SearchMode::Aggregate);
                                     this.error = None;
                                 }
                                 Err(e) => {
@@ -201,6 +280,7 @@ impl ZedisSearchManager {
                     }));
                 }
             }
+            SearchMode::Hybrid => unreachable!("handled above"),
         }
         cx.notify();
     }
@@ -222,6 +302,69 @@ impl ZedisSearchManager {
         if server_id.is_empty() {
             return;
         }
+
+        if self.mode == SearchMode::Hybrid {
+            if !profile {
+                return;
+            }
+            if !self.supports_profile_hybrid(cx) {
+                self.error = Some(i18n_search(cx, "profile_hybrid_requires_88"));
+                cx.notify();
+                return;
+            }
+            let raw_query = self.hybrid_query_input.read(cx).value().to_string();
+            let args = match parse_hybrid_args(&raw_query) {
+                Ok(args) => args,
+                Err(err_key) => {
+                    self.error = Some(i18n_search(cx, err_key));
+                    cx.notify();
+                    return;
+                }
+            };
+            let params = if hybrid_has_explicit_params(&args) {
+                Vec::new()
+            } else {
+                match self.collect_params(&raw_query, cx) {
+                    Ok(params) => params,
+                    Err(message) => {
+                        self.error = Some(message);
+                        cx.notify();
+                        return;
+                    }
+                }
+            };
+            let limited = self.hybrid_profile_limited;
+            self.running_query = true;
+            self.error = None;
+            self._plan_task = Some(cx.spawn(async move |handle, cx| {
+                let task = cx.background_spawn(async move {
+                    let at = ServerDb::new(&*server_id, db);
+                    ft_profile_hybrid(&at, index.as_ref(), limited, &args, &params).await
+                });
+                let result: Result<(SearchResult, String)> = task.await.map_err(Into::into);
+                let _ = handle.update(cx, |this, cx| {
+                    this.running_query = false;
+                    match result {
+                        Ok((search_res, tree)) => {
+                            this.last_result = Some(LastResult::Search(search_res));
+                            this.last_result_mode = Some(SearchMode::Hybrid);
+                            this.plan = Some(PlanOutput {
+                                profile: true,
+                                text: tree.into(),
+                            });
+                            this.error = None;
+                        }
+                        Err(e) => {
+                            this.error = Some(e.to_string().into());
+                        }
+                    }
+                    cx.notify();
+                });
+            }));
+            cx.notify();
+            return;
+        }
+
         let raw_query = self.query_input.read(cx).value().to_string();
         let query = if raw_query.trim().is_empty() {
             "*".to_string()
@@ -379,7 +522,8 @@ impl ZedisSearchManager {
         cx: &mut gpui::Context<Self>,
     ) {
         let snippet = format!("@{field}:{{{}}}", escape_tag_value(value));
-        self.query_input.update(cx, |state, cx| {
+        let input = self.active_query_input().clone();
+        input.update(cx, |state, cx| {
             let cur = state.value().to_string();
             let next = if cur.trim().is_empty() {
                 snippet
@@ -430,9 +574,16 @@ impl ZedisSearchManager {
         window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        let snippet = field_query_snippet(field);
-        self.aim_sort_at_the_distance(&snippet, window, cx);
-        self.query_input.update(cx, |state, cx| {
+        let snippet = if self.mode == SearchMode::Hybrid && field.kind() == FieldKind::Vector {
+            format!("VSIM @{} $BLOB KNN 2 K 10", field.name)
+        } else {
+            field_query_snippet(field)
+        };
+        if self.mode != SearchMode::Hybrid {
+            self.aim_sort_at_the_distance(&snippet, window, cx);
+        }
+        let input = self.active_query_input().clone();
+        input.update(cx, |state, cx| {
             let cur = state.value().to_string();
             let next = if cur.trim().is_empty() {
                 snippet
@@ -454,8 +605,11 @@ impl ZedisSearchManager {
         window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        self.aim_sort_at_the_distance(query, window, cx);
-        self.query_input.update(cx, |state, cx| {
+        if self.mode != SearchMode::Hybrid {
+            self.aim_sort_at_the_distance(query, window, cx);
+        }
+        let input = self.active_query_input().clone();
+        input.update(cx, |state, cx| {
             state.set_value(SharedString::from(query.to_string()), window, cx);
         });
         self.sync_params(window, cx);
@@ -511,7 +665,7 @@ impl ZedisSearchManager {
     /// their row while it holds text, and are pruned once empty so typing
     /// `$BLOB` letter by letter leaves no `$B` / `$BL` litter behind.
     pub(super) fn sync_params(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
-        let query = self.query_input.read(cx).value().to_string();
+        let query = self.active_query_input().read(cx).value().to_string();
         let names = param_names(&query);
         let before = self.params.len();
         self.params
@@ -520,7 +674,7 @@ impl ZedisSearchManager {
             if self.params.iter().any(|row| row.name == name) {
                 continue;
             }
-            let kind = if is_vector_param(&query, &name) {
+            let kind = if is_vector_param(&query, &name) || is_hybrid_vsim_param(&query, &name) {
                 ParamKind::Float32
             } else {
                 ParamKind::Text
@@ -579,6 +733,26 @@ impl ZedisSearchManager {
     }
 
     pub(super) fn example_queries(&self) -> Vec<(SharedString, String)> {
+        if self.mode == SearchMode::Hybrid {
+            let vector_field = self
+                .index_info
+                .as_ref()
+                .and_then(|info| info.fields.iter().find(|f| f.kind() == FieldKind::Vector))
+                .map(|f| f.name.as_str())
+                .unwrap_or("vec");
+            return vec![
+                (
+                    "RRF".into(),
+                    format!("SEARCH * VSIM @{vector_field} $BLOB KNN 2 K 10 COMBINE RRF 0 LIMIT 0 20"),
+                ),
+                (
+                    "LINEAR".into(),
+                    format!(
+                        "SEARCH * VSIM @{vector_field} $BLOB KNN 2 K 10 COMBINE LINEAR 4 ALPHA 0.5 BETA 0.5 LIMIT 0 20"
+                    ),
+                ),
+            ];
+        }
         let mut out = vec![("*".into(), "*".to_string())];
         let Some(info) = &self.index_info else {
             return out;

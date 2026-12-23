@@ -16,14 +16,17 @@
 //! for [`ZedisStreamEditor`].
 
 use super::ZedisStreamEditor;
+use crate::connection::{IDMP_MAX_DURATION_SEC, IDMP_MAX_SIZE};
 use crate::helpers::humanize_keystroke;
 use crate::states::{
     StreamRefPolicy, StreamTrim, ZedisGlobalStore, dialog_button_props, escalate_dangerous_body, i18n_common,
     i18n_stream_editor,
 };
-use gpui::{Context, Entity, Render, SharedString, Window, prelude::*, px};
+use gpui::{Context, Entity, Render, SharedString, Window, div, prelude::*, px};
+use gpui_kit::TestSupportExt;
 use gpui_kit::component::{
     ActiveTheme, Selectable, Sizable, WindowExt,
+    alert::Alert,
     button::Button,
     h_flex,
     input::{Input, InputState},
@@ -32,6 +35,44 @@ use gpui_kit::component::{
 };
 use rust_i18n::t;
 use zedis_ui::ZedisDialog;
+
+pub(super) const IDMP_DURATION_INPUT_ID: &str = "stream-idmp-duration-input";
+pub(super) const IDMP_MAXSIZE_INPUT_ID: &str = "stream-idmp-maxsize-input";
+pub(super) const IDMP_ERROR_ID: &str = "stream-idmp-error";
+
+pub(super) fn parse_idmp_cfg_inputs(
+    duration_raw: &str,
+    maxsize_raw: &str,
+) -> Result<(Option<u64>, Option<u64>), &'static str> {
+    let duration_str = duration_raw.trim();
+    let maxsize_str = maxsize_raw.trim();
+    let duration_sec = if duration_str.is_empty() {
+        None
+    } else {
+        let val = duration_str
+            .parse::<u64>()
+            .map_err(|_| "configure_idmp_duration_invalid")?;
+        if !(1..=IDMP_MAX_DURATION_SEC).contains(&val) {
+            return Err("configure_idmp_duration_invalid");
+        }
+        Some(val)
+    };
+    let maxsize = if maxsize_str.is_empty() {
+        None
+    } else {
+        let val = maxsize_str
+            .parse::<u64>()
+            .map_err(|_| "configure_idmp_maxsize_invalid")?;
+        if !(1..=IDMP_MAX_SIZE).contains(&val) {
+            return Err("configure_idmp_maxsize_invalid");
+        }
+        Some(val)
+    };
+    if duration_sec.is_none() && maxsize.is_none() {
+        return Err("configure_idmp_empty");
+    }
+    Ok((duration_sec, maxsize))
+}
 
 impl ZedisStreamEditor {
     /// XGROUP CREATE dialog: group name + start ID (defaults to `$`).
@@ -472,6 +513,136 @@ impl ZedisStreamEditor {
             .open(window, cx);
         focus_threshold.update(cx, |state, cx| state.focus(window, cx));
     }
+
+    /// `XCFGSET` dialog: configure stream IDMP retention duration and per-producer
+    /// max tracked IDs (Redis 8.6+, `floors::STREAM_IDMP`).
+    pub(super) fn configure_idmp_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let duration_default = self
+            .idmp_config
+            .as_ref()
+            .and_then(|cfg| cfg.duration_sec)
+            .map(|d| d.to_string())
+            .unwrap_or_default();
+        let maxsize_default = self
+            .idmp_config
+            .as_ref()
+            .and_then(|cfg| cfg.maxsize)
+            .map(|m| m.to_string())
+            .unwrap_or_default();
+        let form = cx.new(|cx| StreamIdmpConfigForm::new(duration_default, maxsize_default, window, cx));
+        let focus_duration = form.read(cx).duration.clone();
+        let body = form.clone();
+        let editor_weak = cx.weak_entity();
+        let server_state = self.server_state.clone();
+
+        ZedisDialog::new(i18n_stream_editor(cx, "configure_idmp_title"))
+            .w(px(480.))
+            .ok_text(i18n_common(cx, "confirm"))
+            .cancel_text(i18n_common(cx, "cancel"))
+            .button_props(
+                dialog_button_props(cx)
+                    .ok_text(i18n_common(cx, "confirm"))
+                    .cancel_text(i18n_common(cx, "cancel")),
+            )
+            .child(move || body.clone())
+            .on_ok(move |_, _window, cx| {
+                let (duration_raw, maxsize_raw) = {
+                    let f = form.read(cx);
+                    (
+                        f.duration.read(cx).value().to_string(),
+                        f.maxsize.read(cx).value().to_string(),
+                    )
+                };
+                match parse_idmp_cfg_inputs(&duration_raw, &maxsize_raw) {
+                    Ok((duration_sec, maxsize)) => {
+                        if let Some(editor) = editor_weak.upgrade() {
+                            editor.update(cx, |this, _cx| {
+                                this.idmp_config_dirty = true;
+                            });
+                        }
+                        server_state.update(cx, |state, cx| {
+                            state.configure_stream_idmp(duration_sec, maxsize, cx);
+                        });
+                        true
+                    }
+                    Err(err_key) => {
+                        let msg = i18n_stream_editor(cx, err_key);
+                        form.update(cx, |this, cx| {
+                            this.error = Some(msg);
+                            cx.notify();
+                        });
+                        false
+                    }
+                }
+            })
+            .open(window, cx);
+        focus_duration.update(cx, |state, cx| state.focus(window, cx));
+    }
+}
+
+struct StreamIdmpConfigForm {
+    duration: Entity<InputState>,
+    maxsize: Entity<InputState>,
+    error: Option<SharedString>,
+}
+
+impl StreamIdmpConfigForm {
+    fn new(duration_default: String, maxsize_default: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let duration = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder("100");
+            if !duration_default.is_empty() {
+                state.set_value(duration_default, window, cx);
+            }
+            state
+        });
+        let maxsize = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder("100");
+            if !maxsize_default.is_empty() {
+                state.set_value(maxsize_default, window, cx);
+            }
+            state
+        });
+        Self {
+            duration,
+            maxsize,
+            error: None,
+        }
+    }
+}
+
+impl Render for StreamIdmpConfigForm {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        v_flex()
+            .gap_2()
+            .w_full()
+            .when_some(self.error.clone(), |this, err| {
+                this.child(
+                    div()
+                        .id(IDMP_ERROR_ID)
+                        .test_support()
+                        .child(Alert::error("stream-idmp-alert", err).small()),
+                )
+            })
+            .child(
+                Label::new(i18n_stream_editor(cx, "configure_idmp_duration_label"))
+                    .text_xs()
+                    .text_color(muted),
+            )
+            .child(Input::new(&self.duration).id(IDMP_DURATION_INPUT_ID))
+            .child(
+                Label::new(i18n_stream_editor(cx, "configure_idmp_maxsize_label"))
+                    .text_xs()
+                    .text_color(muted),
+            )
+            .child(Input::new(&self.maxsize).id(IDMP_MAXSIZE_INPUT_ID))
+            .child(
+                Label::new(i18n_stream_editor(cx, "configure_idmp_hint"))
+                    .text_xs()
+                    .text_color(muted)
+                    .whitespace_normal(),
+            )
+    }
 }
 
 /// The XTRIM dialog body as a **view entity** (a dialog body holding an
@@ -712,5 +883,35 @@ impl Render for StreamDeleteConsumerPicker {
             .w_full()
             .child(row)
             .child(Label::new(self.hint.clone()).text_xs())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idmp_config_validation_enforces_bounds_and_at_least_one_field() {
+        assert_eq!(parse_idmp_cfg_inputs("", ""), Err("configure_idmp_empty"));
+        assert_eq!(parse_idmp_cfg_inputs("0", ""), Err("configure_idmp_duration_invalid"));
+        assert_eq!(
+            parse_idmp_cfg_inputs("86401", ""),
+            Err("configure_idmp_duration_invalid")
+        );
+        assert_eq!(
+            parse_idmp_cfg_inputs("abc", "100"),
+            Err("configure_idmp_duration_invalid")
+        );
+        assert_eq!(parse_idmp_cfg_inputs("", "0"), Err("configure_idmp_maxsize_invalid"));
+        assert_eq!(
+            parse_idmp_cfg_inputs("", "10001"),
+            Err("configure_idmp_maxsize_invalid")
+        );
+        assert_eq!(parse_idmp_cfg_inputs("300", ""), Ok((Some(300), None)));
+        assert_eq!(parse_idmp_cfg_inputs("", "500"), Ok((None, Some(500))));
+        assert_eq!(
+            parse_idmp_cfg_inputs(" 86400 ", " 10000 "),
+            Ok((Some(86400), Some(10000)))
+        );
     }
 }

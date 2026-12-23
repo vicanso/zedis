@@ -501,13 +501,13 @@ async fn get_async_connection(client: &RClient, db: usize, use_cache: bool) -> R
             // Per-server timeouts are baked into the cluster builder at
             // build time, so the no-config getter uses them.
             let mut conn = client.get_async_connection().await?;
-            configure_client_connection(&mut conn).await;
+            configure_client_connection(&mut conn).await?;
             Ok(RedisAsyncConn::Cluster(conn))
         }
         RClient::SshCluster(client) => {
             let mut conn: redis::cluster_async::ClusterConnection<SshMultiplexedConnection> =
                 client.get_async_generic_connection().await?;
-            configure_client_connection(&mut conn).await;
+            configure_client_connection(&mut conn).await?;
             Ok(RedisAsyncConn::SshCluster(conn))
         }
     }

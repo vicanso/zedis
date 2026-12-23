@@ -27,6 +27,7 @@ pub use app::*;
 pub use command_history::{command_history, record_command};
 pub use i18n::i18n_account;
 pub use i18n::i18n_acl;
+pub use i18n::i18n_array_editor;
 pub use i18n::i18n_bitmap;
 pub use i18n::i18n_clients_manager;
 pub use i18n::i18n_command_palette;

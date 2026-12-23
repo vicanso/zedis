@@ -136,6 +136,7 @@ impl ZedisSearchManager {
     pub(super) fn render_search_result(&self, r: SearchResult, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let mark_bg = cx.theme().yellow.opacity(0.35);
+        let show_paging = self.last_result_mode != Some(SearchMode::Hybrid);
         let offset = parse_u32(&self.limit_offset_input.read(cx).value()).unwrap_or(0);
         let can_prev = offset > 0;
         let can_next = (u64::from(offset) + r.hits.len() as u64) < r.total;
@@ -215,15 +216,21 @@ impl ZedisSearchManager {
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                Button::new(SharedString::from(format!("open-hit-{id}")))
-                                    .ghost()
-                                    .xsmall()
-                                    .label(SharedString::from(id))
-                                    .tooltip(i18n_search(cx, "open_key"))
-                                    .on_click(cx.listener(move |this, _, _w, cx| {
-                                        this.open_hit_key(id_for_open.clone(), cx);
-                                    })),
+                            .when_else(
+                                !id.is_empty(),
+                                |this| {
+                                    this.child(
+                                        Button::new(("search-open-hit", hit_ix))
+                                            .ghost()
+                                            .xsmall()
+                                            .label(SharedString::from(id))
+                                            .tooltip(i18n_search(cx, "open_key"))
+                                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                                this.open_hit_key(id_for_open.clone(), cx);
+                                            })),
+                                    )
+                                },
+                                |this| this.child(Label::new(format!("#{}", hit_ix + 1)).text_xs().text_color(muted)),
                             )
                             .child(div().flex_1()),
                     )
@@ -251,22 +258,24 @@ impl ZedisSearchManager {
                             .text_color(muted),
                     )
                     .child(div().flex_1())
-                    .child(
-                        Button::new("search-page-prev")
-                            .outline()
-                            .xsmall()
-                            .label(i18n_search(cx, "page_prev"))
-                            .disabled(!can_prev || self.running_query)
-                            .on_click(cx.listener(|this, _, window, cx| this.page_by(-1, window, cx))),
-                    )
-                    .child(
-                        Button::new("search-page-next")
-                            .outline()
-                            .xsmall()
-                            .label(i18n_search(cx, "page_next"))
-                            .disabled(!can_next || self.running_query)
-                            .on_click(cx.listener(|this, _, window, cx| this.page_by(1, window, cx))),
-                    ),
+                    .when(show_paging, |this| {
+                        this.child(
+                            Button::new("search-page-prev")
+                                .outline()
+                                .xsmall()
+                                .label(i18n_search(cx, "page_prev"))
+                                .disabled(!can_prev || self.running_query)
+                                .on_click(cx.listener(|this, _, window, cx| this.page_by(-1, window, cx))),
+                        )
+                        .child(
+                            Button::new("search-page-next")
+                                .outline()
+                                .xsmall()
+                                .label(i18n_search(cx, "page_next"))
+                                .disabled(!can_next || self.running_query)
+                                .on_click(cx.listener(|this, _, window, cx| this.page_by(1, window, cx))),
+                        )
+                    }),
             )
             .children(rows)
     }

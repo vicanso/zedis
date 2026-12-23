@@ -178,16 +178,25 @@ impl ZedisMemoryAnalysis {
         let chart = make_bar_chart(params, Arc::new(values), theme.chart_1);
 
         // Type picker — Redis type names verbatim, with each type's exact
-        // key count so the busiest type is pickable at a glance.
-        let mut picker = h_flex().gap_1().items_center().flex_wrap();
+        // key count so the busiest type is pickable at a glance. When a type
+        // has both `items` and `bytes` distributions (Redis 8.6+
+        // `key-memory-histograms`), append the localized unit so the buttons
+        // stay distinguishable.
+        let unit_bytes = i18n_memory_analysis(cx, "keysizes_unit_bytes");
+        let unit_items = i18n_memory_analysis(cx, "keysizes_unit_items");
+        let mut picker = h_flex().gap_1().items_center().flex_wrap().min_w_0().justify_end();
         for (ix, d) in self.keysizes.iter().enumerate() {
             let active = ix == self.keysizes_selected;
+            let unit_slug = match d.unit {
+                KeysizesUnit::Bytes => "bytes",
+                KeysizesUnit::Items => "items",
+            };
             picker = picker.child(
-                Button::new(SharedString::from(format!("keysizes-type-{ix}")))
+                Button::new(SharedString::from(format!("keysizes-type-{}-{unit_slug}", d.type_name)))
                     .outline()
                     .xsmall()
                     .selected(active)
-                    .label(format!("{} ({})", d.type_name, group_thousands(d.total())))
+                    .label(keysizes_picker_label(&self.keysizes, d, &unit_bytes, &unit_items))
                     .on_click(cx.listener(move |this, _, _w, cx| {
                         this.keysizes_selected = ix;
                         cx.notify();
@@ -221,7 +230,6 @@ impl ZedisMemoryAnalysis {
                 v_flex()
                     .w_full()
                     .flex_none()
-                    .h(px(220.0))
                     .border_1()
                     .border_color(theme.border)
                     .rounded(theme.radius_lg)
@@ -232,10 +240,17 @@ impl ZedisMemoryAnalysis {
                             .justify_between()
                             .gap_2()
                             .mb_2()
-                            .child(div().font_semibold().child(i18n_memory_analysis(cx, "keysizes_title")))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_semibold()
+                                    .child(i18n_memory_analysis(cx, "keysizes_title")),
+                            )
                             .child(picker),
                     )
-                    .child(chart),
+                    // Chart plot height stays constant even when the type picker
+                    // wraps across multiple rows under `key-memory-histograms`.
+                    .child(div().w_full().h(px(164.0)).child(chart)),
             )
             .child(div().px_2().child(Label::new(summary).text_sm().text_color(muted)))
             .into_any_element()
@@ -375,5 +390,119 @@ impl ZedisMemoryAnalysis {
                     }),
             )
             .into_any_element()
+    }
+}
+
+/// Format a picker button label for one `INFO keysizes` entry, appending the
+/// unit only when `dists` contains multiple distributions for the same
+/// `type_name` (Redis 8.6 `key-memory-histograms`).
+fn keysizes_picker_label(dists: &[KeysizesDist], dist: &KeysizesDist, unit_bytes: &str, unit_items: &str) -> String {
+    let has_duplicate_type = dists.iter().filter(|other| other.type_name == dist.type_name).count() > 1;
+    if has_duplicate_type {
+        let unit = match dist.unit {
+            KeysizesUnit::Bytes => unit_bytes,
+            KeysizesUnit::Items => unit_items,
+        };
+        format!("{} · {} ({})", dist.type_name, unit, group_thousands(dist.total()))
+    } else {
+        format!("{} ({})", dist.type_name, group_thousands(dist.total()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, TestAppContext, size};
+    use gpui_kit::component::{Root, Theme};
+    use gpui_kit::test::TestWindowExt;
+
+    #[test]
+    fn keysizes_picker_label_disambiguates_duplicate_type_names() {
+        let dists = vec![
+            KeysizesDist {
+                type_name: "strings".to_string(),
+                unit: KeysizesUnit::Bytes,
+                buckets: vec![("64".to_string(), 10)],
+            },
+            KeysizesDist {
+                type_name: "lists".to_string(),
+                unit: KeysizesUnit::Items,
+                buckets: vec![("8".to_string(), 5)],
+            },
+            KeysizesDist {
+                type_name: "lists".to_string(),
+                unit: KeysizesUnit::Bytes,
+                buckets: vec![("256".to_string(), 5)],
+            },
+        ];
+        assert_eq!(
+            keysizes_picker_label(&dists, &dists[0], "value bytes", "element count"),
+            "strings (10)"
+        );
+        assert_eq!(
+            keysizes_picker_label(&dists, &dists[1], "value bytes", "element count"),
+            "lists · element count (5)"
+        );
+        assert_eq!(
+            keysizes_picker_label(&dists, &dists[2], "value bytes", "element count"),
+            "lists · value bytes (5)"
+        );
+    }
+
+    #[gpui::test]
+    fn keysizes_picker_switches_between_items_and_bytes_series(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::new_for_test("mem-keysizes-test"));
+        let mut view_slot = None;
+        let handle = cx.open_window(size(px(1000.), px(720.)), |window, cx| {
+            let view = cx.new(|cx| ZedisMemoryAnalysis::new(server_state.clone(), window, cx));
+            view_slot = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let view = view_slot.expect("memory analysis view created");
+
+        view.update(cx, |this, cx| {
+            this.keysizes = vec![
+                KeysizesDist {
+                    type_name: "strings".to_string(),
+                    unit: KeysizesUnit::Bytes,
+                    buckets: vec![("2".to_string(), 3)],
+                },
+                KeysizesDist {
+                    type_name: "lists".to_string(),
+                    unit: KeysizesUnit::Items,
+                    buckets: vec![("8".to_string(), 4)],
+                },
+                KeysizesDist {
+                    type_name: "lists".to_string(),
+                    unit: KeysizesUnit::Bytes,
+                    buckets: vec![("128".to_string(), 4)],
+                },
+            ];
+            this.keysizes_selected = 0;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let strings_btn = window.find("keysizes-type-strings-bytes");
+            let lists_items_btn = window.find("keysizes-type-lists-items");
+            let lists_bytes_btn = window.find("keysizes-type-lists-bytes");
+            assert_eq!(strings_btn.label(), Some("strings (3)"));
+            assert_eq!(lists_items_btn.label(), Some("lists · element count (4)"));
+            assert_eq!(lists_bytes_btn.label(), Some("lists · value bytes (4)"));
+            window.click("keysizes-type-lists-bytes", cx);
+        })
+        .expect("keysizes window updated");
+        cx.run_until_parked();
+
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.keysizes_selected, 2);
+        });
     }
 }

@@ -23,46 +23,49 @@
 //!
 //! Data is fetched directly through the pooled connection (the metrics
 //! view's self-owned-task pattern) rather than through `ServerState`
-//! ops: `TS.INFO` for metadata and `TS.RANGE` (server-side `AVG`
-//! aggregation, bucketed to ~[`TARGET_POINTS`]) for the line itself, so
-//! a multi-million-sample series never ships every point to the UI.
+//! ops: `TS.INFO` for metadata and `TS.RANGE` (server-side `AVG`, or
+//! Redis 8.8+ `avg,min,max,countnan`, bucketed to ~[`TARGET_POINTS`])
+//! for the chart and sample table, so a multi-million-sample series never
+//! ships every point to the UI.
 
-use crate::connection::{Capability, ServerCommand};
-use crate::helpers::{format_unix_millis_with, get_mono_font_family, humanize_keystroke};
-use crate::{
-    connection::{
-        ServerDb, TS_AGGREGATORS, TsAlter, TsInfo, TsWindow, ts_add, ts_alter, ts_create_rule, ts_delete_rule,
-        ts_window,
-    },
-    error::Error,
-    states::{ZedisGlobalStore, ZedisServerState, dialog_button_props, i18n_common, i18n_timeseries},
-    views::{ChartParams, ValueLabel, make_line_chart, value_range},
+use crate::connection::{
+    Capability, ServerCommand, ServerDb, TsAlter, TsInfo, TsWindow, floors, ts_add, ts_aggregators, ts_alter,
+    ts_create_rule, ts_delete_rule, ts_window,
 };
+use crate::error::Error;
+use crate::helpers::{format_unix_millis_with, get_mono_font_family, humanize_keystroke};
+use crate::states::{
+    ZedisGlobalStore, ZedisServerState, content_area_width, dialog_button_props, i18n_common, i18n_timeseries,
+};
+use crate::views::{ChartParams, ChartSeries, ValueLabel, make_line_chart, make_series_chart, value_range};
 use gpui::{Context, Entity, SharedString, Task, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Selectable, Sizable, StyledExt, WindowExt,
+    ActiveTheme, IndexPath, Selectable, Sizable, StyledExt, WindowExt,
     alert::Alert,
     button::{Button, ButtonVariants},
     empty::{Empty, EmptyHeader, EmptyTitle},
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
     label::Label,
+    select::{Select, SelectState},
+    table::{DataTable, TableState},
     tag::Tag,
     v_flex,
 };
 use rust_i18n::t;
+use std::rc::Rc;
 use std::sync::Arc;
 use tracing::info;
-use zedis_ui::ZedisDialog;
+use zedis_ui::{CellStyle, CellStyleProvider, TextColumn, ZedisDialog, ZedisTextTable, fitted_table};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Target number of points to draw. The range is bucketed with a
-/// server-side `AVG` aggregation so the chart stays readable (and the
+/// server-side aggregation so the chart stays readable (and the
 /// payload bounded) regardless of how dense the underlying series is.
 const TARGET_POINTS: i64 = 240;
-const CHART_HEIGHT: f32 = 320.;
+const CHART_HEIGHT: f32 = 260.;
 /// Half the width of the widest x label (`%m-%d %H:%M`), which is how far the
 /// last label reaches past the plot.
 const CHART_LABEL_OVERHANG: f32 = 40.;
@@ -120,6 +123,7 @@ pub struct ZedisTimeSeriesEditor {
     key: SharedString,
     range: TsRange,
     data: Option<TsWindow>,
+    table_state: Option<Entity<TableState<ZedisTextTable>>>,
     error: Option<SharedString>,
     loading: bool,
     /// In-flight fetch. Dropping it (new key, range switch, teardown)
@@ -136,6 +140,7 @@ impl ZedisTimeSeriesEditor {
             key,
             range: TsRange::All,
             data: None,
+            table_state: None,
             error: None,
             loading: false,
             load_task: None,
@@ -165,6 +170,7 @@ impl ZedisTimeSeriesEditor {
                 match result {
                     Ok(data) => {
                         this.data = Some(data);
+                        this.table_state = None;
                         this.error = None;
                     }
                     Err(e) => this.error = Some(SharedString::from(e.to_string())),
@@ -197,7 +203,8 @@ impl ZedisTimeSeriesEditor {
         bar
     }
 
-    fn render_meta(&self, info: &TsInfo, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_meta(&self, data: &TsWindow, cx: &mut Context<Self>) -> impl IntoElement {
+        let info = &data.info;
         let muted = cx.theme().muted_foreground;
         let chip = |label: SharedString, value: String| {
             let id = SharedString::from(format!("ts-chip-{label}"));
@@ -216,6 +223,15 @@ impl ZedisTimeSeriesEditor {
 
         let mut row = h_flex().flex_wrap().gap_x_4().gap_y_1().items_center();
         row = row.child(chip(i18n_timeseries(cx, "samples"), info.total_samples.to_string()));
+        if data.nan_count > 0 {
+            row = row.child(chip(i18n_timeseries(cx, "nan_samples"), data.nan_count.to_string()));
+        }
+        if let Some((lo, hi)) = band_overall_range(&data.band_min_max) {
+            row = row.child(chip(
+                i18n_timeseries(cx, "bucket_range"),
+                format!("{} – {}", format_ts_value(lo), format_ts_value(hi)),
+            ));
+        }
         if info.memory_usage > 0 {
             let mem = humansize::format_size(info.memory_usage as u64, humansize::DECIMAL);
             row = row.child(chip(i18n_timeseries(cx, "memory"), mem));
@@ -284,6 +300,84 @@ impl ZedisTimeSeriesEditor {
             .when(!info.rules.is_empty(), |this| this.child(rules))
     }
 
+    fn build_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(data) = self.data.as_ref() else {
+            return;
+        };
+        if data.samples.is_empty() {
+            return;
+        }
+        let has_band = !data.band_min_max.is_empty() && data.band_min_max.len() == data.samples.len();
+        let time_width = 180.;
+        let value_width = 140.;
+        let (columns, rows): (Vec<TextColumn>, Vec<Vec<SharedString>>) = if has_band {
+            let columns = vec![
+                TextColumn::new("time", i18n_timeseries(cx, "col_time"), time_width).sort_by_cell(4),
+                TextColumn::new("avg", i18n_timeseries(cx, "col_avg"), 120.).fills(),
+                TextColumn::new("min", i18n_timeseries(cx, "col_min"), 120.),
+                TextColumn::new("max", i18n_timeseries(cx, "col_max"), 120.),
+            ];
+            let rows = data
+                .samples
+                .iter()
+                .zip(&data.band_min_max)
+                .rev()
+                .map(|((ts, avg), (_, mn, mx))| {
+                    let formatted = format_unix_millis_with(*ts, "%Y-%m-%d %H:%M:%S")
+                        .map(SharedString::from)
+                        .unwrap_or_else(|| ts.to_string().into());
+                    vec![
+                        formatted,
+                        format_ts_value(*avg).into(),
+                        format_ts_value(*mn).into(),
+                        format_ts_value(*mx).into(),
+                        ts.to_string().into(),
+                    ]
+                })
+                .collect();
+            (columns, rows)
+        } else {
+            let columns = vec![
+                TextColumn::new("time", i18n_timeseries(cx, "col_time"), time_width).sort_by_cell(2),
+                TextColumn::new("value", i18n_timeseries(cx, "col_value"), value_width).fills(),
+            ];
+            let rows = data
+                .samples
+                .iter()
+                .rev()
+                .map(|(ts, val)| {
+                    let formatted = format_unix_millis_with(*ts, "%Y-%m-%d %H:%M:%S")
+                        .map(SharedString::from)
+                        .unwrap_or_else(|| ts.to_string().into());
+                    vec![formatted, format_ts_value(*val).into(), ts.to_string().into()]
+                })
+                .collect();
+            (columns, rows)
+        };
+
+        let style: CellStyleProvider = Rc::new(|col_ix, cells, cx| {
+            let theme = cx.theme();
+            let color = if col_ix == 0 {
+                theme.muted_foreground
+            } else if cells.get(col_ix).map(AsRef::as_ref) == Some("NaN") {
+                theme.warning
+            } else {
+                theme.foreground
+            };
+            CellStyle {
+                color: Some(color),
+                ..Default::default()
+            }
+        });
+
+        let mut table = ZedisTextTable::new(columns, i18n_common(cx, "copied_to_clipboard"))
+            .copy_tooltip(i18n_common(cx, "copy_cell_tooltip"))
+            .cell_style(style)
+            .fitted_to(content_area_width(window, cx));
+        table.set_rows(rows);
+        self.table_state = Some(cx.new(|cx| TableState::new(table, window, cx)));
+    }
+
     /// Runs one module write against this series and reloads.
     ///
     /// A reload rather than an optimistic edit: every one of these changes
@@ -322,7 +416,7 @@ impl ZedisTimeSeriesEditor {
         }));
     }
 
-    /// `TS.ADD`: a timestamp (blank = now) and a value.
+    /// `TS.ADD`: a timestamp (blank = now) and a value (finite float or `NaN`).
     fn add_sample_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ts_state = cx.new(|cx| InputState::new(window, cx).placeholder(i18n_timeseries(cx, "add_now")));
         let value_state = cx.new(|cx| InputState::new(window, cx).default_value("0"));
@@ -355,6 +449,9 @@ impl ZedisTimeSeriesEditor {
                 let Ok(value) = submit.1.read(cx).value().trim().parse::<f64>() else {
                     return false;
                 };
+                if !value.is_finite() && !value.is_nan() {
+                    return false;
+                }
                 // Blank means "now" (`*`); anything else must be a whole
                 // number of milliseconds, not a silent zero.
                 let timestamp = if raw_ts.is_empty() {
@@ -468,15 +565,18 @@ impl ZedisTimeSeriesEditor {
         focus_retention.update(cx, |state, cx| state.focus(window, cx));
     }
 
-    /// `TS.CREATERULE`: destination series, aggregator, bucket duration.
+    /// `TS.CREATERULE`: destination series, aggregator picker (gated on
+    /// `floors::TS_NAN_AGGREGATORS`), bucket duration.
     fn create_rule_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let supports_nan = self.server_state.read(cx).supports(floors::TS_NAN_AGGREGATORS);
+        let available_aggs: Vec<String> = ts_aggregators(supports_nan).iter().map(|s| (*s).to_string()).collect();
         let dest_state = cx.new(|cx| InputState::new(window, cx).placeholder(i18n_timeseries(cx, "rule_destination")));
         let bucket_state = cx.new(|cx| InputState::new(window, cx).default_value("60000"));
-        let agg_state = cx.new(|cx| InputState::new(window, cx).default_value("avg"));
+        let agg_state = cx.new(|cx| SelectState::new(available_aggs.clone(), Some(IndexPath::new(0)), window, cx));
         let dest_label = i18n_timeseries(cx, "rule_destination");
         let bucket_label = i18n_timeseries(cx, "rule_bucket");
         let agg_label = i18n_timeseries(cx, "rule_aggregation");
-        let hint: SharedString = format!("{} — {}", i18n_timeseries(cx, "rule_hint"), TS_AGGREGATORS.join(", ")).into();
+        let hint: SharedString = format!("{} — {}", i18n_timeseries(cx, "rule_hint"), available_aggs.join(", ")).into();
         let body_view = cx.new(|_| TsCreateRuleForm {
             dest: dest_state.clone(),
             bucket: bucket_state.clone(),
@@ -502,11 +602,16 @@ impl ZedisTimeSeriesEditor {
             .child(move || body_view.clone())
             .on_ok(move |_, _window, cx| {
                 let destination = submit.0.read(cx).value().trim().to_string();
-                let aggregation = submit.2.read(cx).value().trim().to_lowercase();
+                let aggregation = submit
+                    .2
+                    .read(cx)
+                    .selected_value()
+                    .cloned()
+                    .unwrap_or_else(|| "avg".to_string());
                 let Ok(bucket_ms) = submit.1.read(cx).value().trim().parse::<i64>() else {
                     return false;
                 };
-                if destination.is_empty() || !TS_AGGREGATORS.contains(&aggregation.as_str()) || bucket_ms <= 0 {
+                if destination.is_empty() || !available_aggs.contains(&aggregation) || bucket_ms <= 0 {
                     return false;
                 }
                 if let Some(editor) = editor.upgrade() {
@@ -569,16 +674,105 @@ impl ZedisTimeSeriesEditor {
             .open(window, cx);
     }
 
-    fn render_chart(&self, data: &TsWindow, cx: &mut Context<Self>) -> impl IntoElement {
-        // Labels as precise as the window needs: a day or a week of
-        // `HH:MM:SS` repeats itself, and says nothing about which day.
-        let span_ms = match (data.samples.first(), data.samples.last()) {
+    fn render_chart(&self, data: &TsWindow, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let has_band = !data.band_min_max.is_empty() && data.band_min_max.len() == data.samples.len();
+
+        if has_band {
+            let finite_rows: Vec<(i64, f64, f64, f64)> = data
+                .samples
+                .iter()
+                .zip(&data.band_min_max)
+                .filter_map(|((ts, avg), (_, mn, mx))| {
+                    (avg.is_finite() && mn.is_finite() && mx.is_finite()).then_some((*ts, *avg, *mn, *mx))
+                })
+                .collect();
+            if finite_rows.is_empty() {
+                return Empty::new()
+                    .w_full()
+                    .h(px(CHART_HEIGHT))
+                    .header(EmptyHeader::new().title(
+                        EmptyTitle::new().child(Label::new(i18n_timeseries(cx, "all_nan")).text_sm().text_color(muted)),
+                    ))
+                    .into_any_element();
+            }
+            let span_ms = match (finite_rows.first(), finite_rows.last()) {
+                (Some((first, ..)), Some((last, ..))) => last - first,
+                _ => 0,
+            };
+            let label_format = ts_label_format(span_ms);
+            let dates: Vec<SharedString> = finite_rows
+                .iter()
+                .map(|(ts, ..)| {
+                    format_unix_millis_with(*ts, label_format)
+                        .map(SharedString::from)
+                        .unwrap_or_else(|| "--".into())
+                })
+                .collect();
+            let avg_values: Vec<f64> = finite_rows.iter().map(|(_, avg, ..)| *avg).collect();
+            let min_values: Vec<f64> = finite_rows.iter().map(|(_, _, mn, _)| *mn).collect();
+            let max_values: Vec<f64> = finite_rows.iter().map(|(_, _, _, mx)| *mx).collect();
+            let mut all_vals = Vec::with_capacity(finite_rows.len() * 3);
+            all_vals.extend_from_slice(&avg_values);
+            all_vals.extend_from_slice(&min_values);
+            all_vals.extend_from_slice(&max_values);
+            let (y_min, y_max) = value_range(&all_vals);
+            let tick_margin = (dates.len() / 6).max(1);
+            let params = ChartParams {
+                id: "ts-editor-band".into(),
+                y_min,
+                dates: Arc::new(dates),
+                y_max,
+                y_label: ValueLabel::decimals(2),
+                tick_margin,
+            };
+            let series = vec![
+                ChartSeries {
+                    name: i18n_timeseries(cx, "col_max"),
+                    values: Arc::new(max_values),
+                    stroke: cx.theme().chart_3,
+                    fill: None,
+                },
+                ChartSeries {
+                    name: i18n_timeseries(cx, "col_avg"),
+                    values: Arc::new(avg_values),
+                    stroke: cx.theme().chart_1,
+                    fill: None,
+                },
+                ChartSeries {
+                    name: i18n_timeseries(cx, "col_min"),
+                    values: Arc::new(min_values),
+                    stroke: cx.theme().chart_2,
+                    fill: None,
+                },
+            ];
+            let chart = make_series_chart(params, series, false);
+            return v_flex()
+                .w_full()
+                .h(px(CHART_HEIGHT))
+                .pr(px(CHART_LABEL_OVERHANG))
+                .child(chart)
+                .into_any_element();
+        }
+
+        // Filter non-finite samples so NaN/Inf never pollute axis bounds or plot coordinates.
+        let finite_samples: Vec<(i64, f64)> = data.samples.iter().copied().filter(|(_, v)| v.is_finite()).collect();
+        if finite_samples.is_empty() {
+            return Empty::new()
+                .w_full()
+                .h(px(CHART_HEIGHT))
+                .header(EmptyHeader::new().title(
+                    EmptyTitle::new().child(Label::new(i18n_timeseries(cx, "all_nan")).text_sm().text_color(muted)),
+                ))
+                .into_any_element();
+        }
+
+        let span_ms = match (finite_samples.first(), finite_samples.last()) {
             (Some((first, _)), Some((last, _))) => last - first,
             _ => 0,
         };
         let label_format = ts_label_format(span_ms);
-        let dates: Vec<SharedString> = data
-            .samples
+        let dates: Vec<SharedString> = finite_samples
             .iter()
             .map(|(ts, _)| {
                 format_unix_millis_with(*ts, label_format)
@@ -586,7 +780,7 @@ impl ZedisTimeSeriesEditor {
                     .unwrap_or_else(|| "--".into())
             })
             .collect();
-        let values: Vec<f64> = data.samples.iter().map(|(_, v)| *v).collect();
+        let values: Vec<f64> = finite_samples.iter().map(|(_, v)| *v).collect();
         let (y_min, y_max) = value_range(&values);
         let tick_margin = (dates.len() / 6).max(1);
 
@@ -599,15 +793,35 @@ impl ZedisTimeSeriesEditor {
             tick_margin,
         };
         let chart = make_line_chart(params, Arc::new(values), cx.theme().chart_1);
-        // The x labels are centred under their samples, so the last one
-        // overhangs the plot by half its width: without room on the right it
-        // was cut off at the pane's edge.
         v_flex()
             .w_full()
             .h(px(CHART_HEIGHT))
             .pr(px(CHART_LABEL_OVERHANG))
             .child(chart)
+            .into_any_element()
     }
+}
+
+/// Formats a TimeSeries sample/aggregate value for display in meta chips and the sample table.
+fn format_ts_value(value: f64) -> String {
+    if value.is_nan() {
+        "NaN".to_string()
+    } else if value.is_infinite() {
+        if value.is_sign_positive() {
+            "inf".to_string()
+        } else {
+            "-inf".to_string()
+        }
+    } else {
+        format!("{value:.3}")
+    }
+}
+
+/// Computes the overall finite `(min, max)` across all buckets in `band_min_max`.
+fn band_overall_range(band: &[(i64, f64, f64)]) -> Option<(f64, f64)> {
+    let mut vals = band.iter().flat_map(|(_, mn, mx)| [*mn, *mx]).filter(|v| v.is_finite());
+    let first = vals.next()?;
+    Some(vals.fold((first, first), |(lo, hi), v| (lo.min(v), hi.max(v))))
 }
 
 /// The x-axis label format for a window `span_ms` long.
@@ -623,7 +837,10 @@ fn ts_label_format(span_ms: i64) -> &'static str {
 }
 
 impl Render for ZedisTimeSeriesEditor {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.table_state.is_none() && self.data.as_ref().is_some_and(|d| !d.samples.is_empty()) {
+            self.build_table(window, cx);
+        }
         let muted = cx.theme().muted_foreground;
         // Writes only when the module answers *and* the connection allows
         // them; a server without RedisTimeSeries simply keeps the panel as
@@ -697,9 +914,24 @@ impl Render for ZedisTimeSeriesEditor {
             } else {
                 v_flex()
                     .w_full()
+                    .flex_1()
+                    .min_h_0()
                     .gap_3()
-                    .child(self.render_meta(&data.info, cx))
+                    .child(self.render_meta(data, cx))
                     .child(self.render_chart(data, cx))
+                    .when_some(self.table_state.clone(), |this, table| {
+                        this.child(
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .min_h(px(140.))
+                                .font_family(get_mono_font_family())
+                                .child(fitted_table(
+                                    &table,
+                                    DataTable::new(&table).bordered(false).scrollbar_visible(true, true),
+                                )),
+                        )
+                    })
                     .into_any_element()
             }
         } else {
@@ -776,7 +1008,7 @@ impl Render for TsAlterForm {
 struct TsCreateRuleForm {
     dest: Entity<InputState>,
     bucket: Entity<InputState>,
-    agg: Entity<InputState>,
+    agg: Entity<SelectState<Vec<String>>>,
     dest_label: SharedString,
     bucket_label: SharedString,
     agg_label: SharedString,
@@ -793,7 +1025,123 @@ impl Render for TsCreateRuleForm {
             .child(Label::new(self.bucket_label.clone()).text_xs())
             .child(Input::new(&self.bucket))
             .child(Label::new(self.agg_label.clone()).text_xs())
-            .child(Input::new(&self.agg))
+            .child(div().w_full().child(Select::new(&self.agg).id("ts-rule-aggregation")))
             .child(Label::new(self.hint.clone()).text_xs())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ZedisTimeSeriesEditor, band_overall_range, format_ts_value};
+    use crate::connection::{TsInfo, TsWindow};
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
+    use crate::states::ZedisServerState;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, TestAppContext, px, size};
+    use gpui_kit::component::{Root, Theme};
+    use gpui_kit::test::TestWindowExt;
+
+    #[test]
+    fn formats_nan_infinite_and_finite_sample_values() {
+        assert_eq!(format_ts_value(f64::NAN), "NaN");
+        assert_eq!(format_ts_value(f64::INFINITY), "inf");
+        assert_eq!(format_ts_value(f64::NEG_INFINITY), "-inf");
+        assert_eq!(format_ts_value(12.5), "12.500");
+    }
+
+    #[test]
+    fn band_overall_range_ignores_non_finite_values() {
+        assert_eq!(
+            band_overall_range(&[(1000, f64::NAN, f64::NAN), (2000, 3.0, 9.0), (3000, 1.0, 7.0)]),
+            Some((1.0, 9.0))
+        );
+        assert_eq!(band_overall_range(&[(1000, f64::NAN, f64::NAN)]), None);
+        assert_eq!(band_overall_range(&[]), None);
+    }
+
+    #[gpui::test]
+    fn editor_renders_nan_samples_and_multi_agg_band_without_panicking(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+
+        let mut view = None;
+        let handle = cx.open_window(size(px(960.), px(720.)), |window, cx| {
+            let panel = cx.new(|cx| ZedisTimeSeriesEditor::new(server_state.clone(), window, cx));
+            view = Some(panel.clone());
+            Root::new(panel, window, cx)
+        });
+        cx.run_until_parked();
+
+        let panel = view.expect("ts editor");
+        panel.update(cx, |editor, cx| {
+            editor.loading = false;
+            editor.data = Some(TsWindow {
+                info: TsInfo {
+                    total_samples: 5,
+                    ..Default::default()
+                },
+                samples: vec![(1000, 10.0), (2000, f64::NAN), (3000, 30.0)],
+                band_min_max: vec![(1000, 5.0, 15.0), (2000, f64::NAN, f64::NAN), (3000, 20.0, 40.0)],
+                nan_count: 2,
+            });
+            editor.table_state = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .expect("render multi-agg window");
+
+        panel.read_with(cx, |editor, cx| {
+            let rows = editor
+                .table_state
+                .as_ref()
+                .expect("sample table built")
+                .read(cx)
+                .delegate()
+                .visible_rows();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0][1].as_ref(), "30.000");
+            assert_eq!(rows[1][1].as_ref(), "NaN");
+            assert_eq!(rows[1][2].as_ref(), "NaN");
+            assert_eq!(rows[2][2].as_ref(), "5.000");
+        });
+
+        // All-NaN window renders empty-chart fallback cleanly while preserving NaN table rows.
+        panel.update(cx, |editor, cx| {
+            editor.data = Some(TsWindow {
+                info: TsInfo {
+                    total_samples: 2,
+                    ..Default::default()
+                },
+                samples: vec![(1000, f64::NAN), (2000, f64::NAN)],
+                band_min_max: Vec::new(),
+                nan_count: 2,
+            });
+            editor.table_state = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .expect("render all-nan window");
+
+        panel.read_with(cx, |editor, cx| {
+            let rows = editor
+                .table_state
+                .as_ref()
+                .expect("sample table built for all-nan")
+                .read(cx)
+                .delegate()
+                .visible_rows();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0][1].as_ref(), "NaN");
+            assert_eq!(rows[1][1].as_ref(), "NaN");
+        });
     }
 }

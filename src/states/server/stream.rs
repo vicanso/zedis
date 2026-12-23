@@ -24,10 +24,10 @@ use crate::states::ZedisGlobalStore;
 use crate::states::i18n_stream_editor;
 use crate::{
     connection::{
-        PENDING_PAGE, ServerDb, StreamEntry, StreamGroup, StreamInfo, StreamPending, consumer_create, consumer_delete,
-        group_create, group_destroy, group_set_id, next_stream_id, pending_page, stream_ack, stream_ack_delete,
-        stream_ack_many, stream_add, stream_autoclaim, stream_claim, stream_delete, stream_info, stream_len,
-        stream_nack, stream_page, stream_set_id, stream_trim,
+        PENDING_PAGE, ServerDb, StreamEntry, StreamGroup, StreamIdmpOption, StreamInfo, StreamPending, consumer_create,
+        consumer_delete, group_create, group_destroy, group_set_id, next_stream_id, pending_page, stream_ack,
+        stream_ack_delete, stream_ack_many, stream_add_with_options, stream_autoclaim, stream_cfgset, stream_claim,
+        stream_delete, stream_info, stream_len, stream_nack, stream_page, stream_set_id, stream_trim,
     },
     error::Error,
 };
@@ -425,8 +425,20 @@ impl ZedisServerState {
         values: Vec<(SharedString, SharedString)>,
         cx: &mut Context<Self>,
     ) {
+        self.add_stream_value_with_idmp(entry_id, values, StreamIdmpOption::None, cx);
+    }
+
+    /// `XADD` with optional Redis 8.6+ `IDMP` / `IDMPAUTO` idempotency fields.
+    pub fn add_stream_value_with_idmp(
+        &mut self,
+        entry_id: Option<SharedString>,
+        values: Vec<(SharedString, SharedString)>,
+        idmp: StreamIdmpOption,
+        cx: &mut Context<Self>,
+    ) {
         let values_clone = values.clone();
         let id = entry_id.unwrap_or("*".into());
+        let has_idmp = !matches!(idmp, StreamIdmpOption::None);
 
         self.exec_stream_op(
             ServerTask::AddStreamEntry,
@@ -437,22 +449,65 @@ impl ZedisServerState {
                     .into_iter()
                     .map(|(field, value)| (field.to_string(), value.to_string()))
                     .collect();
-                Ok(stream_add(&at, &key, id.as_str(), &fields).await?)
+                let new_id = stream_add_with_options(&at, &key, id.as_str(), &fields, &idmp).await?;
+                let new_len = if has_idmp {
+                    stream_len(&at, &key).await.ok()
+                } else {
+                    None
+                };
+                Ok((new_id, new_len))
             },
-            |this, id, cx| {
+            move |this, (id, new_len), cx| {
+                let mut duplicate = false;
                 if let Some(RedisValueData::Stream(stream_data)) =
                     this.open.value.as_mut().and_then(|v| v.data.as_mut())
                 {
                     let stream = Arc::make_mut(stream_data);
-                    stream.size += 1;
-                    place_new_entry(
-                        &mut stream.values,
-                        (id.into(), values_clone),
-                        stream.reverse,
-                        stream.done,
-                    );
+                    if let Some(len) = new_len {
+                        duplicate = len == stream.size;
+                        stream.size = len;
+                    } else {
+                        stream.size += 1;
+                    }
+                    if !duplicate
+                        && !stream
+                            .values
+                            .iter()
+                            .any(|(existing, _)| existing.as_str() == id.as_str())
+                    {
+                        place_new_entry(
+                            &mut stream.values,
+                            (id.clone().into(), values_clone),
+                            stream.reverse,
+                            stream.done,
+                        );
+                    }
+                }
+                if duplicate {
+                    let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
+                    let msg: SharedString = t!("stream_editor.idmp_duplicate_suppressed", id = id, locale = locale)
+                        .to_string()
+                        .into();
+                    this.emit_info_notification(msg, cx);
                 }
                 cx.emit(ServerEvent::ValueUpdated);
+            },
+        );
+    }
+
+    /// `XCFGSET key [IDMP-DURATION d] [IDMP-MAXSIZE m]` (Redis 8.6+).
+    pub fn configure_stream_idmp(&mut self, duration_sec: Option<u64>, maxsize: Option<u64>, cx: &mut Context<Self>) {
+        self.exec_stream_op(
+            ServerTask::RunKeyOperation,
+            cx,
+            |_| {},
+            move |key, at| async move {
+                stream_cfgset(&at, &key, duration_sec, maxsize).await?;
+                Ok(())
+            },
+            |this, _, cx| {
+                this.emit_info_notification(i18n_stream_editor(cx, "idmp_configured"), cx);
+                this.fetch_stream_info(cx);
             },
         );
     }

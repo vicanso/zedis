@@ -24,9 +24,10 @@
 #[cfg(target_family = "wasm")]
 use crate::bridge::BridgeQuery as _;
 use crate::error::Error;
+use crate::floors;
 use crate::reply;
 use crate::server_db::ServerDb;
-use redis::{Value, cmd};
+use redis::{RedisError, Value, cmd};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -75,7 +76,12 @@ pub async fn ts_add(at: &ServerDb, key: &str, timestamp: Option<i64>, value: f64
         Some(ts) => command.arg(ts),
         None => command.arg("*"),
     };
-    Ok(command.arg(value).query_async(&mut at.connection().await?).await?)
+    if value.is_nan() {
+        command.arg("NaN");
+    } else {
+        command.arg(value);
+    }
+    Ok(command.query_async(&mut at.connection().await?).await?)
 }
 
 /// One `TS.ALTER` change set. Every field is optional and an omitted one is
@@ -147,11 +153,26 @@ pub async fn ts_delete_rule(at: &ServerDb, source: &str, destination: &str) -> R
         .await?)
 }
 
-/// The aggregators `TS.CREATERULE` accepts, in the order the dialog lists
-/// them. Kept here next to the command so the two never drift.
+const BASE_AGGREGATORS_LEN: usize = 13;
+
+/// The aggregators `TS.CREATERULE` / `TS.RANGE` / `TS.MRANGE` accept, in the
+/// order the pickers list them. Kept here next to the command so the two
+/// never drift. `"countnan"` and `"countall"` require Redis 8.6+
+/// (`floors::TS_NAN_AGGREGATORS`).
 pub const TS_AGGREGATORS: &[&str] = &[
     "avg", "sum", "min", "max", "range", "count", "first", "last", "std.p", "std.s", "var.p", "var.s", "twa",
+    "countnan", "countall",
 ];
+
+/// Returns the aggregator slice supported by the server (`TS_AGGREGATORS` when
+/// `supports_nan` clears `floors::TS_NAN_AGGREGATORS`, or the base 13 otherwise).
+pub fn ts_aggregators(supports_nan: bool) -> &'static [&'static str] {
+    if supports_nan {
+        TS_AGGREGATORS
+    } else {
+        &TS_AGGREGATORS[..BASE_AGGREGATORS_LEN]
+    }
+}
 
 /// A compaction rule out of a series: `TS.INFO` reports them as
 /// `[destination, bucket, aggregator]` triples.
@@ -183,6 +204,13 @@ pub struct TsInfo {
 pub struct TsWindow {
     pub info: TsInfo,
     pub samples: Vec<(i64, f64)>,
+    /// `(timestamp_ms, min, max)` per bucket when Redis 8.8+ multi-aggregator
+    /// `TS.RANGE` (`avg,min,max,countnan`) ran; empty on unaggregated windows
+    /// or older servers.
+    pub band_min_max: Vec<(i64, f64, f64)>,
+    /// Number of `NaN` samples observed in the window (from raw samples or
+    /// Redis 8.8+ `countnan` buckets).
+    pub nan_count: usize,
 }
 
 /// The `TS.RANGE` a window asks for: `(from, to, bucket_ms)`, or `None` when
@@ -202,10 +230,122 @@ fn window_bounds(first_ts: i64, last_ts: i64, window_ms: Option<i64>, target_poi
     Some((from, to, ((to - from).max(1) / target_points.max(1)).max(1)))
 }
 
+/// Leniently decode a `TS.RANGE` sample list (`[[ts, val], …]`), accepting RESP2
+/// bulk/simple strings (including `"NaN"`, `"nan"`, `"-nan"`, `"inf"`) and
+/// RESP3 `Double`s (including `f64::NAN`). Unreadable entries are skipped rather
+/// than failing the whole query.
+fn parse_ts_samples(value: &Value) -> Vec<(i64, f64)> {
+    let Value::Array(items) = reply::unwrap_attribute(value) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let Value::Array(pair) = reply::unwrap_attribute(item) else {
+                return None;
+            };
+            let ts = reply::int(pair.first()?)?;
+            let sample = reply::float(pair.get(1)?)?;
+            Some((ts, sample))
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct TsMultiRange {
+    samples: Vec<(i64, f64)>,
+    band_min_max: Vec<(i64, f64, f64)>,
+    nan_count: usize,
+}
+
+/// Parse a Redis 8.8+ multi-aggregator `TS.RANGE` reply.
+/// Accepts `[ts, avg, min, max, countnan]`, `[ts, avg, min, max]`, or `[ts, val]`.
+fn parse_ts_multi_range(value: &Value) -> TsMultiRange {
+    let Value::Array(items) = reply::unwrap_attribute(value) else {
+        return TsMultiRange::default();
+    };
+    let mut samples = Vec::with_capacity(items.len());
+    let mut band_min_max = Vec::with_capacity(items.len());
+    let mut nan_count = 0usize;
+    for item in items {
+        let Value::Array(row) = reply::unwrap_attribute(item) else {
+            continue;
+        };
+        let Some(ts) = row.first().and_then(reply::int) else {
+            continue;
+        };
+        match row.len() {
+            5.. => {
+                let Some(avg) = row.get(1).and_then(reply::float) else {
+                    continue;
+                };
+                let Some(min) = row.get(2).and_then(reply::float) else {
+                    continue;
+                };
+                let Some(max) = row.get(3).and_then(reply::float) else {
+                    continue;
+                };
+                samples.push((ts, avg));
+                band_min_max.push((ts, min, max));
+                if let Some(nans) = row.get(4).and_then(reply::float)
+                    && nans.is_finite()
+                    && nans > 0.0
+                {
+                    nan_count = nan_count.saturating_add(nans.round() as usize);
+                }
+            }
+            4 => {
+                let Some(avg) = row.get(1).and_then(reply::float) else {
+                    continue;
+                };
+                let Some(min) = row.get(2).and_then(reply::float) else {
+                    continue;
+                };
+                let Some(max) = row.get(3).and_then(reply::float) else {
+                    continue;
+                };
+                samples.push((ts, avg));
+                band_min_max.push((ts, min, max));
+                if avg.is_nan() {
+                    nan_count += 1;
+                }
+            }
+            2 | 3 => {
+                let Some(val) = row.get(1).and_then(reply::float) else {
+                    continue;
+                };
+                samples.push((ts, val));
+                if val.is_nan() {
+                    nan_count += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    TsMultiRange {
+        samples,
+        band_min_max,
+        nan_count,
+    }
+}
+
+fn should_fallback_multi_agg(err: &RedisError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    if msg.contains("does not exist") || msg.contains("no such key") || msg.contains("noperm") {
+        return false;
+    }
+    msg.contains("syntax")
+        || msg.contains("aggregation")
+        || msg.contains("argument")
+        || msg.contains("invalid")
+        || msg.contains("unknown")
+        || msg.contains("not supported")
+}
+
 /// `TS.INFO` plus a `TS.RANGE` over the last `window_ms` of the series (all of
-/// it for `None`), bucketed with a server-side `avg` so that about
-/// `target_points` come back however dense the series is. An empty series is
-/// its info and no samples, not an error.
+/// it for `None`), bucketed with a server-side `avg` (or Redis 8.8+ multi-aggregator
+/// `avg,min,max,countnan`) so that about `target_points` come back however dense
+/// the series is. An empty series is its info and no samples, not an error.
 ///
 /// The aggregation is aligned to the window's start (`ALIGN from`;
 /// RedisTimeSeries 1.6+, and `ALIGN` sits immediately before `AGGREGATION`).
@@ -224,16 +364,78 @@ pub async fn ts_window(at: &ServerDb, key: &str, window_ms: Option<i64>, target_
     let Some((from, to, bucket)) = bounds else {
         return Ok(TsWindow {
             info,
-            samples: Vec::new(),
+            ..Default::default()
         });
     };
-    let mut range = cmd("TS.RANGE");
-    range.arg(key).arg(from).arg(to);
-    if bucket > 1 {
-        range.arg("ALIGN").arg(from).arg("AGGREGATION").arg("avg").arg(bucket);
+    if bucket <= 1 {
+        let raw: Value = cmd("TS.RANGE")
+            .arg(key)
+            .arg(from)
+            .arg(to)
+            .query_async(&mut conn)
+            .await?;
+        let samples = parse_ts_samples(&raw);
+        let nan_count = samples.iter().filter(|(_, v)| v.is_nan()).count();
+        return Ok(TsWindow {
+            info,
+            samples,
+            band_min_max: Vec::new(),
+            nan_count,
+        });
     }
-    let samples: Vec<(i64, f64)> = range.query_async(&mut conn).await?;
-    Ok(TsWindow { info, samples })
+
+    let supports_multi = at
+        .client()
+        .await
+        .is_ok_and(|client| client.supports(floors::TS_MULTI_AGGREGATION));
+    if supports_multi {
+        let multi_raw: std::result::Result<Value, RedisError> = cmd("TS.RANGE")
+            .arg(key)
+            .arg(from)
+            .arg(to)
+            .arg("ALIGN")
+            .arg(from)
+            .arg("AGGREGATION")
+            .arg("avg,min,max,countnan")
+            .arg(bucket)
+            .query_async(&mut conn)
+            .await;
+        match multi_raw {
+            Ok(raw) => {
+                let parsed = parse_ts_multi_range(&raw);
+                return Ok(TsWindow {
+                    info,
+                    samples: parsed.samples,
+                    band_min_max: parsed.band_min_max,
+                    nan_count: parsed.nan_count,
+                });
+            }
+            Err(err) if should_fallback_multi_agg(&err) => {
+                // Server rejected multi-aggregator syntax; fall back to single "avg".
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    let raw: Value = cmd("TS.RANGE")
+        .arg(key)
+        .arg(from)
+        .arg(to)
+        .arg("ALIGN")
+        .arg(from)
+        .arg("AGGREGATION")
+        .arg("avg")
+        .arg(bucket)
+        .query_async(&mut conn)
+        .await?;
+    let samples = parse_ts_samples(&raw);
+    let nan_count = samples.iter().filter(|(_, v)| v.is_nan()).count();
+    Ok(TsWindow {
+        info,
+        samples,
+        band_min_max: Vec::new(),
+        nan_count,
+    })
 }
 
 /// The fields of a `TS.INFO` reply, RESP3 map or RESP2 flat array alike.
@@ -403,65 +605,63 @@ pub async fn ts_mrange(at: &ServerDb, query: &TsMRange) -> Result<Vec<TsSeries>>
     Ok(parse_mrange(&raw))
 }
 
-/// `[[key, [[label, value] …], [[ts, value] …]] …]`.
+/// `[[key, [[label, value] …], [[ts, value] …]] …]` (RESP2) or
+/// `{ key => [labels_map, metadata_map?, [[ts, value] …]] }` (RESP3).
 ///
 /// Anything that does not have that shape is skipped rather than defaulted:
 /// a series drawn at the wrong key or a sample at timestamp 0 would be worse
 /// than one missing from the chart.
 fn parse_mrange(value: &Value) -> Vec<TsSeries> {
-    let Value::Array(entries) = value else {
-        return Vec::new();
+    let text_of = |v: &Value| reply::text_lossy(v).or_else(|| reply::text(v));
+    let parse_entry = |key: String, rest: &[Value]| -> TsSeries {
+        let labels = match rest.first().map(reply::unwrap_attribute) {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|item| {
+                    let Value::Array(pair) = reply::unwrap_attribute(item) else {
+                        return None;
+                    };
+                    Some((text_of(pair.first()?)?, text_of(pair.get(1)?)?))
+                })
+                .collect(),
+            Some(map @ Value::Map(_)) => reply::pairs(map)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(k, v)| Some((k, text_of(&v)?)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        // RESP3 `TS.MRANGE` emits an aggregator metadata map before the samples array.
+        let samples_field = match rest.get(1).map(reply::unwrap_attribute) {
+            Some(Value::Map(_)) => rest.get(2),
+            other => other,
+        };
+        let samples = samples_field.map(parse_ts_samples).unwrap_or_default();
+        TsSeries { key, labels, samples }
     };
-    entries
-        .iter()
-        .filter_map(|entry| {
-            let Value::Array(fields) = entry else {
-                return None;
-            };
-            let key = value_text(fields.first()?)?;
-            let labels = match fields.get(1) {
-                Some(Value::Array(items)) => items
-                    .iter()
-                    .filter_map(|item| {
-                        let Value::Array(pair) = item else {
-                            return None;
-                        };
-                        Some((value_text(pair.first()?)?, value_text(pair.get(1)?)?))
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            let samples = match fields.get(2) {
-                Some(Value::Array(items)) => items
-                    .iter()
-                    .filter_map(|item| {
-                        let Value::Array(pair) = item else {
-                            return None;
-                        };
-                        let ts = match pair.first()? {
-                            Value::Int(ts) => *ts,
-                            other => value_text(other)?.parse().ok()?,
-                        };
-                        // Values come back as bulk strings even though they
-                        // are doubles, which is why this is not `as_f64`.
-                        let sample = value_text(pair.get(1)?)?.parse().ok()?;
-                        Some((ts, sample))
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            Some(TsSeries { key, labels, samples })
-        })
-        .collect()
-}
 
-fn value_text(value: &Value) -> Option<String> {
-    match value {
-        Value::BulkString(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
-        Value::SimpleString(text) => Some(text.clone()),
-        Value::Int(number) => Some(number.to_string()),
-        Value::Double(number) => Some(number.to_string()),
-        _ => None,
+    match reply::unwrap_attribute(value) {
+        Value::Array(entries) => entries
+            .iter()
+            .filter_map(|entry| {
+                let Value::Array(fields) = reply::unwrap_attribute(entry) else {
+                    return None;
+                };
+                let key = text_of(fields.first()?)?;
+                Some(parse_entry(key, fields.get(1..).unwrap_or_default()))
+            })
+            .collect(),
+        Value::Map(entries) => entries
+            .iter()
+            .filter_map(|(k, v)| {
+                let key = text_of(k)?;
+                let Value::Array(fields) = reply::unwrap_attribute(v) else {
+                    return None;
+                };
+                Some(parse_entry(key, fields))
+            })
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -471,12 +671,15 @@ fn value_text(value: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{TsAlter, TsSeries, has_positive_matcher, parse_mrange, window_bounds};
+    use super::{
+        TS_AGGREGATORS, TsAlter, TsSeries, has_positive_matcher, parse_mrange, parse_ts_multi_range, parse_ts_samples,
+        ts_aggregators, window_bounds,
+    };
+    use redis::Value;
 
     #[test]
     fn ts_info_is_read_from_both_protocols_and_survives_an_odd_field() {
         use super::{TsRule, parse_ts_info};
-        use redis::Value;
         let b = |s: &str| Value::BulkString(s.as_bytes().to_vec());
         let resp2 = Value::Array(vec![
             b("totalSamples"),
@@ -529,7 +732,6 @@ mod tests {
         // Not a TS.INFO at all: everything at its default.
         assert_eq!(parse_ts_info(&Value::Nil).total_samples, 0);
     }
-    use redis::Value;
 
     #[test]
     fn an_alter_with_nothing_set_sends_nothing() {
@@ -589,6 +791,123 @@ mod tests {
                 samples: vec![(1000, 1.5), (2000, 2.0)],
             }]
         );
+    }
+
+    #[test]
+    fn mrange_handles_nan_strings_resp3_doubles_and_metadata_map() {
+        let reply = Value::Array(vec![Value::Array(vec![
+            bulk("cpu:nan"),
+            Value::Map(vec![(bulk("host"), bulk("b"))]),
+            Value::Map(vec![(bulk("aggregators"), Value::Array(vec![bulk("avg")]))]),
+            Value::Array(vec![
+                Value::Array(vec![Value::Int(1000), bulk("NaN")]),
+                Value::Array(vec![Value::Int(2000), Value::SimpleString("nan".to_string())]),
+                Value::Array(vec![Value::Int(3000), Value::Double(f64::NAN)]),
+                Value::Array(vec![Value::Int(4000), Value::Double(4.25)]),
+            ]),
+        ])]);
+        let parsed = parse_mrange(&reply);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].key, "cpu:nan");
+        assert_eq!(parsed[0].labels, vec![("host".to_string(), "b".to_string())]);
+        assert_eq!(parsed[0].samples.len(), 4);
+        assert!(parsed[0].samples[0].1.is_nan());
+        assert!(parsed[0].samples[1].1.is_nan());
+        assert!(parsed[0].samples[2].1.is_nan());
+        assert_eq!(parsed[0].samples[3], (4000, 4.25));
+
+        // RESP3 top-level Value::Map: { key => [labels_map, metadata_map, samples_array] }.
+        let resp3_map = Value::Map(vec![(
+            bulk("cpu:resp3"),
+            Value::Array(vec![
+                Value::Map(vec![(bulk("env"), bulk("prod"))]),
+                Value::Map(vec![(bulk("aggregators"), Value::Array(vec![bulk("avg")]))]),
+                Value::Array(vec![
+                    Value::Array(vec![Value::Int(1000), Value::Double(f64::NAN)]),
+                    Value::Array(vec![Value::Int(2000), Value::Double(7.5)]),
+                ]),
+            ]),
+        )]);
+        let parsed_map = parse_mrange(&resp3_map);
+        assert_eq!(parsed_map.len(), 1);
+        assert_eq!(parsed_map[0].key, "cpu:resp3");
+        assert_eq!(parsed_map[0].labels, vec![("env".to_string(), "prod".to_string())]);
+        assert_eq!(parsed_map[0].samples.len(), 2);
+        assert!(parsed_map[0].samples[0].1.is_nan());
+        assert_eq!(parsed_map[0].samples[1], (2000, 7.5));
+    }
+
+    #[test]
+    fn parse_ts_samples_accepts_resp2_nan_inf_and_resp3_doubles() {
+        let reply = Value::Array(vec![
+            Value::Array(vec![Value::Int(100), bulk("NaN")]),
+            Value::Array(vec![Value::Int(200), Value::SimpleString("nan".to_string())]),
+            Value::Array(vec![Value::Int(300), bulk("-nan")]),
+            Value::Array(vec![Value::Int(400), bulk("inf")]),
+            Value::Array(vec![Value::Int(500), Value::Double(f64::NAN)]),
+            Value::Array(vec![Value::Int(600), Value::Double(12.5)]),
+            Value::Array(vec![Value::Int(700), bulk("not_a_float")]),
+        ]);
+        let samples = parse_ts_samples(&reply);
+        assert_eq!(samples.len(), 6);
+        assert!(samples[0].1.is_nan());
+        assert!(samples[1].1.is_nan());
+        assert!(samples[2].1.is_nan());
+        assert!(samples[3].1.is_infinite() && samples[3].1.is_sign_positive());
+        assert!(samples[4].1.is_nan());
+        assert_eq!(samples[5], (600, 12.5));
+    }
+
+    #[test]
+    fn parse_ts_multi_range_decodes_band_and_nan_counts() {
+        let resp2 = Value::Array(vec![
+            Value::Array(vec![
+                Value::Int(1000),
+                Value::SimpleString("20".to_string()),
+                Value::SimpleString("10".to_string()),
+                Value::SimpleString("30".to_string()),
+                Value::SimpleString("1".to_string()),
+            ]),
+            Value::Array(vec![
+                Value::Int(2000),
+                Value::SimpleString("NaN".to_string()),
+                Value::SimpleString("NaN".to_string()),
+                Value::SimpleString("NaN".to_string()),
+                Value::SimpleString("2".to_string()),
+            ]),
+        ]);
+        let parsed = parse_ts_multi_range(&resp2);
+        assert_eq!(parsed.samples.len(), 2);
+        assert_eq!(parsed.samples[0], (1000, 20.0));
+        assert!(parsed.samples[1].1.is_nan());
+        assert_eq!(parsed.band_min_max.len(), 2);
+        assert_eq!(parsed.band_min_max[0], (1000, 10.0, 30.0));
+        assert!(parsed.band_min_max[1].1.is_nan() && parsed.band_min_max[1].2.is_nan());
+        assert_eq!(parsed.nan_count, 3);
+
+        // 4-column [ts, avg, min, max] shape (without countnan column) + RESP3 Doubles.
+        let resp3 = Value::Array(vec![Value::Array(vec![
+            Value::Int(5000),
+            Value::Double(15.0),
+            Value::Double(5.0),
+            Value::Double(25.0),
+        ])]);
+        let parsed3 = parse_ts_multi_range(&resp3);
+        assert_eq!(parsed3.samples, vec![(5000, 15.0)]);
+        assert_eq!(parsed3.band_min_max, vec![(5000, 5.0, 25.0)]);
+        assert_eq!(parsed3.nan_count, 0);
+    }
+
+    #[test]
+    fn ts_aggregators_gates_nan_aggregators() {
+        let base = ts_aggregators(false);
+        assert_eq!(base.len(), 13);
+        assert!(!base.contains(&"countnan"));
+        assert!(!base.contains(&"countall"));
+
+        let full = ts_aggregators(true);
+        assert_eq!(full, TS_AGGREGATORS);
+        assert_eq!(&full[13..], &["countnan", "countall"]);
     }
 
     #[test]

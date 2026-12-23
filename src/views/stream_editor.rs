@@ -20,7 +20,7 @@ use crate::helpers::channel;
 use crate::{
     components::ZedisKvFetcher,
     components::{KvTableColumn, KvTableMode},
-    connection::{Capability, ServerDb, StreamTail},
+    connection::{Capability, ServerDb, StreamIdmp, StreamIdmpOption, StreamTail, floors, stream_idmp_config},
     helpers::fast_contains_ignore_case,
     states::{
         ConnectionErrorKind, GlobalEvent, KeyType, NotificationAction, RedisStreamEntry, RedisValue, ServerEvent,
@@ -44,6 +44,11 @@ use info_pending::SimpleTableDelegate;
 use info_pending::matches_pending_filter;
 use std::rc::Rc;
 use zedis_ui::ZedisFormFieldType;
+
+/// Internal form field names injected into the Stream Add Entry panel on Redis 8.6+.
+pub(in crate::views) const STREAM_IDMP_MODE_FIELD: &str = "__zedis_idmp_mode";
+pub(in crate::views) const STREAM_IDMP_PRODUCER_FIELD: &str = "__zedis_idmp_producer_id";
+pub(in crate::views) const STREAM_IDMP_IID_FIELD: &str = "__zedis_idmp_iid";
 
 /// Width of the Entry Id column: capped so a millisecond stamp and sequence
 /// (`1722990000000-12`) stay readable while leaving generous space for
@@ -302,29 +307,76 @@ impl ZedisKvFetcher for ZedisStreamValues {
 
     fn handle_update_value(&self, _row_ix: usize, _values: Vec<SharedString>, _window: &mut Window, _cx: &mut App) {}
 
-    fn handle_add_value(&self, values: Vec<SharedString>, _window: &mut Window, cx: &mut App) {
-        let mut field_values = Vec::with_capacity(values.len() / 2);
-        let mut iter = values.into_iter();
+    fn handle_add_value(&self, values: Vec<SharedString>, window: &mut Window, cx: &mut App) {
+        let _ = self.handle_add_values(vec![values], window, cx);
+    }
 
-        while let (Some(key), Some(value)) = (iter.next(), iter.next()) {
-            field_values.push((key, value));
+    fn handle_add_values(&self, batches: Vec<Vec<SharedString>>, _window: &mut Window, cx: &mut App) -> bool {
+        let Some(values) = batches.into_iter().next() else {
+            return true;
+        };
+        let (entry_id, idmp, field_values) = parse_stream_add_submission(&values);
+        if !matches!(idmp, StreamIdmpOption::None) && entry_id.as_ref().is_some_and(|id| id.trim() != "*") {
+            self.server_state.update(cx, |this, cx| {
+                this.emit_error_notification(i18n_stream_editor(cx, "idmp_requires_auto_id"), cx);
+            });
+            return false;
+        }
+        if field_values.is_empty() {
+            self.server_state.update(cx, |this, cx| {
+                this.emit_error_notification(i18n_stream_editor(cx, "entry_fields_required"), cx);
+            });
+            return false;
         }
 
-        let entry_id = field_values
-            .first()
-            .map(|(_, value)| value.clone())
-            .filter(|value| !value.is_empty());
-
-        let field_values: Vec<(SharedString, SharedString)> = field_values
-            .into_iter()
-            .skip(1)
-            .filter(|(name, value)| !name.is_empty() && !value.is_empty())
-            .collect();
-
         self.server_state.update(cx, |this, cx| {
-            this.add_stream_value(entry_id, field_values, cx);
+            this.add_stream_value_with_idmp(entry_id, field_values, idmp, cx);
         });
+        true
     }
+}
+
+fn parse_stream_add_submission(
+    values: &[SharedString],
+) -> (
+    Option<SharedString>,
+    StreamIdmpOption,
+    Vec<(SharedString, SharedString)>,
+) {
+    let mut iter = values.as_chunks::<2>().0.iter();
+    let entry_id = iter
+        .next()
+        .map(|[_, value]| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(SharedString::from);
+
+    let mut idmp_mode = String::new();
+    let mut producer_id = String::new();
+    let mut idempotent_id = String::new();
+    let mut field_values = Vec::new();
+
+    for [key, value] in iter {
+        match key.as_ref() {
+            STREAM_IDMP_MODE_FIELD => idmp_mode = value.to_string(),
+            STREAM_IDMP_PRODUCER_FIELD => producer_id = value.trim().to_string(),
+            STREAM_IDMP_IID_FIELD => idempotent_id = value.trim().to_string(),
+            _ if !key.is_empty() && !value.is_empty() => {
+                field_values.push((key.clone(), value.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    let idmp = match idmp_mode.as_str() {
+        "1" => StreamIdmpOption::Auto { producer_id },
+        "2" => StreamIdmpOption::Explicit {
+            producer_id,
+            idempotent_id,
+        },
+        _ => StreamIdmpOption::None,
+    };
+
+    (entry_id, idmp, field_values)
 }
 
 // ─── Stream editor ───────────────────────────────────────────────────────────
@@ -344,6 +396,11 @@ pub struct ZedisStreamEditor {
     tailing: bool,
     /// Optional consumer-group tail configuration (`XREADGROUP`).
     tail_mode: tail::StreamTailMode,
+    /// Cached IDMP configuration and counters (`XINFO STREAM`, Redis 8.6+).
+    idmp_config: Option<StreamIdmp>,
+    /// Set after `XCFGSET` succeeds so the next `ValueUpdated` refreshes `idmp_config`.
+    idmp_config_dirty: bool,
+    _idmp_config_task: Option<Task<()>>,
     /// The cancellable tail loop. Dropping it (stop, key/server
     /// switch, or view teardown) cancels the loop and its dedicated
     /// connection.
@@ -352,6 +409,31 @@ pub struct ZedisStreamEditor {
 }
 
 impl ZedisStreamEditor {
+    /// Fetch `idmp-duration` / `idmp-maxsize` from `XINFO STREAM` on Redis 8.6+
+    /// so the `Configure IDMP…` dialog prefills with the server's active values.
+    pub(super) fn refresh_idmp_config(&mut self, cx: &mut Context<Self>) {
+        if !self.server_state.read(cx).supports(floors::STREAM_IDMP) {
+            return;
+        }
+        let Some(key) = self.server_state.read(cx).key() else {
+            return;
+        };
+        let at = self.server_state.read(cx).at();
+        let guard_key = key.clone();
+        self._idmp_config_task = Some(cx.spawn(async move |handle, cx| {
+            let task = cx.background_spawn(async move { stream_idmp_config(&at, guard_key.as_ref()).await });
+            let result = task.await;
+            let _ = handle.update(cx, |this, cx| {
+                if this.server_state.read(cx).key().as_ref() != Some(&key) {
+                    return;
+                }
+                if let Ok(cfg) = result {
+                    this.idmp_config = cfg;
+                    cx.notify();
+                }
+            });
+        }));
+    }
     /// Select exactly `entry_id` and scroll it into view. A keyword filter
     /// would also match `…-20` when the id is `…-2`, and would miss an
     /// entry that has not been paged in yet.
@@ -468,6 +550,7 @@ impl ZedisStreamEditor {
                                     this.is_info_view = !this.is_info_view;
                                     if this.is_info_view {
                                         this.server_state.update(cx, |s, cx| s.fetch_stream_info(cx));
+                                        this.refresh_idmp_config(cx);
                                     }
                                     cx.notify();
                                 });
@@ -542,12 +625,18 @@ impl ZedisStreamEditor {
                         }
                         this.rebuild_info_tables(&info, window, cx);
                     }
+                    if this.is_info_view && std::mem::take(&mut this.idmp_config_dirty) {
+                        this.refresh_idmp_config(cx);
+                    }
                     cx.notify();
                 }
                 ServerEvent::KeySelected(_) => {
                     this.is_info_view = false;
                     this.groups_consumers_table = None;
                     this.pending_group_filter = None;
+                    this.idmp_config = None;
+                    this.idmp_config_dirty = false;
+                    this._idmp_config_task = None;
                     this.pending_filter_input.update(cx, |input, cx| {
                         input.set_value(SharedString::default(), window, cx);
                     });
@@ -574,6 +663,9 @@ impl ZedisStreamEditor {
             pending_group_filter: None,
             tailing: false,
             tail_mode: tail::StreamTailMode::default(),
+            idmp_config: None,
+            idmp_config_dirty: false,
+            _idmp_config_task: None,
             tail_task: None,
             _subscriptions: vec![sub, filter_sub],
         }
@@ -676,5 +768,121 @@ mod tests {
             raw_w > entry_id_w && raw_w > type_w * 2.0,
             "trailing payload width ({raw_w}) must exceed Entry ID ({entry_id_w}) and >2x type ({type_w})"
         );
+    }
+
+    #[test]
+    fn parse_stream_add_submission_extracts_idmp_options_without_leaking_fields() {
+        let plain: Vec<SharedString> = vec![
+            "Entry ID".into(),
+            "1000-0".into(),
+            "msg".into(),
+            "hi".into(),
+            "empty".into(),
+            "".into(),
+        ];
+        let (id, idmp, fields) = parse_stream_add_submission(&plain);
+        assert_eq!(id.as_deref(), Some("1000-0"));
+        assert_eq!(idmp, StreamIdmpOption::None);
+        assert_eq!(fields, vec![("msg".into(), "hi".into())]);
+
+        let auto: Vec<SharedString> = vec![
+            "Entry ID".into(),
+            "".into(),
+            STREAM_IDMP_MODE_FIELD.into(),
+            "1".into(),
+            STREAM_IDMP_PRODUCER_FIELD.into(),
+            "worker-1".into(),
+            "msg".into(),
+            "hello".into(),
+        ];
+        let (id, idmp, fields) = parse_stream_add_submission(&auto);
+        assert_eq!(id, None);
+        assert_eq!(
+            idmp,
+            StreamIdmpOption::Auto {
+                producer_id: "worker-1".to_string()
+            }
+        );
+        assert_eq!(fields, vec![("msg".into(), "hello".into())]);
+
+        let explicit: Vec<SharedString> = vec![
+            "Entry ID".into(),
+            "*".into(),
+            STREAM_IDMP_MODE_FIELD.into(),
+            "2".into(),
+            STREAM_IDMP_PRODUCER_FIELD.into(),
+            "worker-1".into(),
+            STREAM_IDMP_IID_FIELD.into(),
+            "iid-9".into(),
+            "msg".into(),
+            "world".into(),
+        ];
+        let (id, idmp, fields) = parse_stream_add_submission(&explicit);
+        assert_eq!(id.as_deref(), Some("*"));
+        assert_eq!(
+            idmp,
+            StreamIdmpOption::Explicit {
+                producer_id: "worker-1".to_string(),
+                idempotent_id: "iid-9".to_string(),
+            }
+        );
+        assert_eq!(fields, vec![("msg".into(), "world".into())]);
+    }
+
+    #[gpui::test]
+    fn configure_idmp_dialog_prefills_and_focuses_duration_input(cx: &mut gpui::TestAppContext) {
+        use super::dialogs::{IDMP_DURATION_INPUT_ID, IDMP_ERROR_ID, IDMP_MAXSIZE_INPUT_ID};
+        use crate::test_support::init_ui;
+        use gpui::{AppContext, px, size};
+        use gpui_kit::component::Root;
+        use gpui_kit::test::TestWindowExt;
+
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let mut editor = None;
+        let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+            let view = cx.new(|cx| ZedisStreamEditor::new(server_state.clone(), window, cx));
+            editor = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let editor = editor.expect("window built stream editor");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(IDMP_DURATION_INPUT_ID).is_none());
+            editor.update(cx, |this, cx| {
+                this.idmp_config = Some(StreamIdmp {
+                    duration_sec: Some(360),
+                    maxsize: Some(512),
+                    ..Default::default()
+                });
+                this.configure_idmp_dialog(window, cx);
+            });
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let duration = window.find(IDMP_DURATION_INPUT_ID);
+            let maxsize = window.find(IDMP_MAXSIZE_INPUT_ID);
+            assert_eq!(duration.value(), Some("360"));
+            assert_eq!(duration.focused(), Some(true));
+            assert_eq!(maxsize.value(), Some("512"));
+            assert!(window.try_find(IDMP_ERROR_ID).is_none());
+
+            // Invalid out-of-range duration keeps the dialog open with an inline error.
+            window.input("999999", cx);
+            window.click("zedis-dialog-ok", cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(IDMP_ERROR_ID).is_some());
+            assert!(window.try_find(IDMP_DURATION_INPUT_ID).is_some());
+        })
+        .expect("window is open");
     }
 }

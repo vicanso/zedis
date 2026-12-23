@@ -634,6 +634,14 @@ impl ZedisEditor {
                 });
                 editor.clone().into_any_element()
             }
+            KeyType::Array => {
+                self.reset_editors(KeyType::Array);
+                let editor = self.array_editor.get_or_insert_with(|| {
+                    debug!("Creating new array editor");
+                    cx.new(|cx| ZedisArrayEditor::new(self.server_state.clone(), window, cx))
+                });
+                editor.clone().into_any_element()
+            }
             _ => {
                 // Default to bytes editor for String type and other types
                 self.reset_editors(KeyType::String);

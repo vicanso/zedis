@@ -34,7 +34,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 use std::{sync::LazyLock, time::Duration};
-use tracing::{debug, error};
+use tracing::debug;
 use zedis_core::features::ServerFlavor;
 use zedis_core::string::split_host_port;
 use zedis_core::ttl_cache::{TtlCache, now_secs};
@@ -183,11 +183,23 @@ pub fn resolve_response_timeout(config: &RedisServer) -> Duration {
         .unwrap_or_else(get_redis_response_timeout)
 }
 
-/// Post-connect client setup, all best-effort.
+/// Whether a post-connect setup failure means the connection itself cannot
+/// serve commands — protected-mode rejection (`-DENIED`), a dropped or broken
+/// transport (including TLS 1.3 post-handshake `certificate_required` alerts),
+/// or a timeout — rather than an unsupported subcommand or ACL `NOPERM`.
+fn is_fatal_setup_error(err: &redis::RedisError) -> bool {
+    err.code() == Some("DENIED") || err.is_io_error() || err.is_connection_dropped() || err.is_timeout()
+}
+
+/// Post-connect client setup, best-effort for unsupported/ACL-restricted
+/// commands and fail-fast for fatal denials (`-DENIED`) or dead links.
 ///
+/// - `INFO server` probes the flavor/version first on its own round trip so a
+///   server that rejects the first command and drops the socket (e.g. Redis in
+///   protected mode answering `-DENIED ...`, or TLS 1.3 closing on a missing
+///   client cert) returns that reply cleanly instead of stalling in a
+///   multi-reply pipeline until EOF turns the error into `broken pipe`.
 /// - `SETNAME` identifies the connection in `CLIENT LIST` / the slow log.
-///   Failure is logged at error level — SETNAME exists everywhere, so an
-///   error here is real signal.
 /// - `NO-EVICT ON` (Redis ≥ 7.0): an admin GUI should stay connected
 ///   exactly when the server is under memory pressure and evicting
 ///   clients — the moment the operator needs it most.
@@ -195,20 +207,45 @@ pub fn resolve_response_timeout(config: &RedisServer) -> Duration {
 ///   LRU/LFU accounting the memory analyzer's `OBJECT IDLETIME`/`FREQ`
 ///   heat column reports — observation shouldn't perturb the observed.
 ///   **Withheld from the servers it would crash** — see
-///   [`floors::no_touch_is_safe`], which is why this asks for `INFO server`
-///   first. That one round trip buys the version; without it the flag would
-///   be set before anything knows what it is talking to, and on Redis
-///   8.0–8.2.6 the next `XADD` that wakes a blocked `XREAD` segfaults the
-///   server.
+///   [`floors::no_touch_is_safe`], which is why `INFO server` runs first.
 ///
-/// The flags are silently skipped where unsupported (older servers,
-/// proxies, NOPERM-restricted users) — debug log only.
-pub(crate) async fn configure_client_connection(conn: &mut impl ConnectionLike) {
-    // One round trip for the lot, where it used to be one per command, on
-    // every dial. Each is best-effort and answered on its own, so a server
-    // that refuses one — `CLIENT SETINFO` before 7.2, `NO-EVICT` before 7.0,
-    // a user without the permission — still takes the others.
-    const STEPS: [&str; 4] = ["client setname", "client setinfo lib-name", "client setinfo lib-ver", "client no-evict"];
+/// All `CLIENT` attributes are folded into one pipeline (two round trips
+/// total on a healthy connect); unsupported subcommands and `NOPERM` replies
+/// are silently skipped with a debug log.
+pub(crate) async fn configure_client_connection(conn: &mut impl ConnectionLike) -> Result<()> {
+    let mut info_cmd = cmd("INFO");
+    info_cmd.arg("server");
+    let info_reply = match conn.req_packed_command(&info_cmd).await {
+        Ok(Value::ServerError(err)) => {
+            let err: redis::RedisError = err.into();
+            if is_fatal_setup_error(&err) {
+                return Err(err.into());
+            }
+            debug!(error = %err, "info server probe not applied");
+            None
+        }
+        Ok(value) => reply::text(&value),
+        Err(err) => {
+            if is_fatal_setup_error(&err) {
+                return Err(err.into());
+            }
+            debug!(error = %err, "info server probe not applied");
+            None
+        }
+    };
+
+    // A server that will not say its version (a proxy, a NOPERM user, a
+    // reply this cannot parse) is treated as unsafe: not setting the flag
+    // costs a little accuracy in one panel, and setting it on the wrong
+    // server costs the server.
+    let no_touch_is_safe = info_reply.as_deref().is_some_and(no_touch_is_safe_per);
+
+    let mut steps = vec![
+        "client setname",
+        "client setinfo lib-name",
+        "client setinfo lib-ver",
+        "client no-evict",
+    ];
     let mut pipe = redis::pipe();
     pipe.cmd("CLIENT").arg("SETNAME").arg(CLIENT_NAME);
     // `CLIENT SETINFO` fills the `lib-name` / `lib-ver` columns of
@@ -217,31 +254,31 @@ pub(crate) async fn configure_client_connection(conn: &mut impl ConnectionLike) 
         pipe.cmd("CLIENT").arg("SETINFO").arg(field).arg(value);
     }
     pipe.cmd("CLIENT").arg("NO-EVICT").arg("ON");
-    // Read for the one question `floors::no_touch_is_safe` asks.
-    pipe.cmd("INFO").arg("server");
-    let replies = match conn.req_packed_commands(&pipe, 0, STEPS.len() + 1).await {
-        Ok(replies) => replies,
+    if no_touch_is_safe {
+        steps.push("client no-touch");
+        pipe.cmd("CLIENT").arg("NO-TOUCH").arg("ON");
+    }
+
+    match conn.req_packed_commands(&pipe, 0, steps.len()).await {
+        Ok(replies) => {
+            for (step, reply) in steps.iter().zip(replies) {
+                if let Value::ServerError(err) = reply {
+                    let err: redis::RedisError = err.into();
+                    if is_fatal_setup_error(&err) {
+                        return Err(err.into());
+                    }
+                    debug!(error = %err, step, "not applied");
+                }
+            }
+        }
         Err(err) => {
-            error!(error = %err, "configuring the connection failed");
-            return;
-        }
-    };
-    for (step, reply) in STEPS.iter().zip(&replies) {
-        if let Value::ServerError(err) = reply {
-            debug!(error = ?err, step, "not applied");
+            if is_fatal_setup_error(&err) {
+                return Err(err.into());
+            }
+            debug!(error = %err, "configuring client attributes not applied");
         }
     }
-    // A server that will not say its version (a proxy, a NOPERM user, a
-    // reply this cannot parse) is treated as unsafe: not setting the flag
-    // costs a little accuracy in one panel, and setting it on the wrong
-    // server costs the server.
-    let no_touch_is_safe = replies
-        .get(STEPS.len())
-        .and_then(reply::text)
-        .is_some_and(|info| no_touch_is_safe_per(&info));
-    if no_touch_is_safe && let Err(err) = cmd("CLIENT").arg("NO-TOUCH").arg("ON").exec_async(conn).await {
-        debug!(error = %err, "client no-touch not applied");
-    }
+    Ok(())
 }
 
 /// The verdict for an `INFO server` reply. Valkey prints `redis_version`
@@ -327,7 +364,7 @@ pub(crate) async fn open_multiplexed_connection(
         client.get_multiplexed_async_connection_with_config(&cfg).await?
     };
 
-    configure_client_connection(&mut conn).await;
+    configure_client_connection(&mut conn).await?;
     // Select the specified database if not the default (db 0)
     if db != 0 {
         let _: () = cmd("SELECT").arg(db).query_async(&mut conn).await?;
@@ -498,10 +535,11 @@ pub fn remove_node_connection_for_config(config: &RedisServer, host_port: &str, 
 /// A Redis client ready to establish connections
 pub fn open_single_client(config: &RedisServer) -> Result<Client> {
     let mut info = with_keepalive(config.get_connection_url().into_connection_info()?);
+    let mut settings = info.redis_settings().clone().set_skip_set_lib_name();
     if config.uses_resp3() {
-        let settings = info.redis_settings().clone().set_protocol(redis::ProtocolVersion::RESP3);
-        info = info.set_redis_settings(settings);
+        settings = settings.set_protocol(redis::ProtocolVersion::RESP3);
     }
+    info = info.set_redis_settings(settings);
     // Build client with TLS if certificates are provided
     let client = if let Some(certificates) = config.tls_certificates()? {
         Client::build_with_tls(info, certificates)?
@@ -653,7 +691,10 @@ async fn open_node_connection_inner(
 
 #[cfg(test)]
 mod no_touch_tests {
-    use super::no_touch_is_safe_per;
+    use super::{configure_client_connection, no_touch_is_safe_per};
+    use redis::aio::ConnectionLike;
+    use redis::{Cmd, Pipeline, RedisError, RedisFuture, RedisResult, Value, parse_redis_value};
+    use std::io::{Error as IoError, ErrorKind as IoErrorKind};
 
     #[test]
     fn valkeys_own_version_line_decides_not_its_compatibility_one() {
@@ -670,5 +711,132 @@ mod no_touch_tests {
         assert!(no_touch_is_safe_per("redis_version:8.2.7\r\n"));
         // A server that will not say is treated as unsafe.
         assert!(!no_touch_is_safe_per("# Server\r\nuptime_in_seconds:5\r\n"));
+    }
+
+    struct MockSetupConn {
+        info_result: Option<RedisResult<Value>>,
+        pipeline_result: Option<RedisResult<Vec<Value>>>,
+        single_calls: usize,
+        pipeline_counts: Vec<usize>,
+    }
+
+    impl MockSetupConn {
+        fn new(info_result: RedisResult<Value>, pipeline_result: RedisResult<Vec<Value>>) -> Self {
+            Self {
+                info_result: Some(info_result),
+                pipeline_result: Some(pipeline_result),
+                single_calls: 0,
+                pipeline_counts: Vec::new(),
+            }
+        }
+    }
+
+    impl ConnectionLike for MockSetupConn {
+        fn req_packed_command<'a>(&'a mut self, _cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+            self.single_calls += 1;
+            let res = self.info_result.take().expect("info_result consumed");
+            Box::pin(async move { res })
+        }
+
+        fn req_packed_commands<'a>(
+            &'a mut self,
+            _cmd: &'a Pipeline,
+            _offset: usize,
+            count: usize,
+        ) -> RedisFuture<'a, Vec<Value>> {
+            self.pipeline_counts.push(count);
+            let res = self.pipeline_result.take().expect("pipeline_result consumed");
+            Box::pin(async move { res })
+        }
+
+        fn get_db(&self) -> i64 {
+            0
+        }
+    }
+
+    fn resp_err_value(raw: &[u8]) -> Value {
+        parse_redis_value(raw).expect("valid RESP error")
+    }
+
+    fn resp_err(raw: &[u8]) -> RedisError {
+        match resp_err_value(raw) {
+            Value::ServerError(err) => err.into(),
+            other => panic!("expected ServerError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn configure_fails_fast_on_denied_without_sending_pipeline() {
+        let mut conn = MockSetupConn::new(
+            Ok(resp_err_value(b"-DENIED Redis is running in protected mode\r\n")),
+            Ok(vec![]),
+        );
+        let err = smol::block_on(configure_client_connection(&mut conn))
+            .expect_err("protected mode DENIED must fail setup");
+        assert!(err.to_string().contains("DENIED"), "unexpected error: {err}");
+        assert_eq!(conn.single_calls, 1);
+        assert!(conn.pipeline_counts.is_empty());
+    }
+
+    #[test]
+    fn configure_propagates_io_errors_on_info_and_pipeline() {
+        let mut info_eof = MockSetupConn::new(
+            Err(RedisError::from(IoError::new(
+                IoErrorKind::UnexpectedEof,
+                "unexpected eof",
+            ))),
+            Ok(vec![]),
+        );
+        assert!(smol::block_on(configure_client_connection(&mut info_eof)).is_err());
+        assert!(info_eof.pipeline_counts.is_empty());
+
+        let mut pipe_broken = MockSetupConn::new(
+            Ok(Value::BulkString(b"redis_version:8.4.0\r\n".to_vec())),
+            Err(RedisError::from(IoError::new(
+                IoErrorKind::BrokenPipe,
+                "broken pipe",
+            ))),
+        );
+        assert!(smol::block_on(configure_client_connection(&mut pipe_broken)).is_err());
+        assert_eq!(pipe_broken.pipeline_counts, vec![5]);
+    }
+
+    #[test]
+    fn configure_keeps_non_fatal_permission_and_unknown_errors_best_effort() {
+        let mut server_err_values = MockSetupConn::new(
+            Ok(resp_err_value(b"-NOPERM no INFO permission\r\n")),
+            Ok(vec![
+                Value::Okay,
+                resp_err_value(b"-ERR unknown subcommand 'SETINFO'\r\n"),
+                resp_err_value(b"-ERR unknown subcommand 'SETINFO'\r\n"),
+                resp_err_value(b"-NOPERM no CLIENT NO-EVICT permission\r\n"),
+            ]),
+        );
+        smol::block_on(configure_client_connection(&mut server_err_values)).expect("non-fatal replies");
+        assert_eq!(server_err_values.pipeline_counts, vec![4]);
+
+        let mut noauth_and_err = MockSetupConn::new(
+            Err(resp_err(b"-NOAUTH Authentication required.\r\n")),
+            Err(resp_err(b"-ERR pipeline unsupported\r\n")),
+        );
+        smol::block_on(configure_client_connection(&mut noauth_and_err)).expect("non-fatal Err replies");
+        assert_eq!(noauth_and_err.pipeline_counts, vec![4]);
+    }
+
+    #[test]
+    fn configure_folds_no_touch_only_when_safe() {
+        let mut safe_conn = MockSetupConn::new(
+            Ok(Value::BulkString(b"redis_version:8.4.0\r\n".to_vec())),
+            Ok(vec![Value::Okay; 5]),
+        );
+        smol::block_on(configure_client_connection(&mut safe_conn)).expect("safe setup");
+        assert_eq!(safe_conn.pipeline_counts, vec![5]);
+
+        let mut unsafe_conn = MockSetupConn::new(
+            Ok(Value::BulkString(b"redis_version:8.0.6\r\n".to_vec())),
+            Ok(vec![Value::Okay; 4]),
+        );
+        smol::block_on(configure_client_connection(&mut unsafe_conn)).expect("unsafe setup");
+        assert_eq!(unsafe_conn.pipeline_counts, vec![4]);
     }
 }

@@ -18,7 +18,7 @@
 use super::*;
 use crate::connection::{
     ExpireCondition, TtlTarget, create_key, delete_key, delete_keys, delete_keys_matching, expire_key, expire_key_at,
-    flush_all, flush_db, key_types, persist_key, rename_key, set_hash_fields_ttl, set_keys_ttl_target,
+    floors, flush_all, flush_db, key_types, persist_key, rename_key, set_hash_fields_ttl, set_keys_ttl_target,
     set_ttl_matching_target,
 };
 use crate::db::move_local_records;
@@ -729,10 +729,16 @@ impl ZedisServerState {
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(-1)
         };
+        let supports_array = self.supports(floors::ARRAY);
         self.spawn_with_arg(
             ServerTask::AddKey,
             key.clone(),
             move || async move {
+                if key_type == KeyType::Array && !supports_array {
+                    return Err(Error::Invalid {
+                        message: "Redis Array (AR*) commands require Redis 8.8+".to_string(),
+                    });
+                }
                 let ttl_secs = if ttl.is_empty() {
                     None
                 } else if let Ok(secs) = ttl.parse::<u64>() {

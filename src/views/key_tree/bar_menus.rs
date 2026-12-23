@@ -227,6 +227,11 @@ impl FilterMenu {
                             Box::new(KeyTypeFilter::Stream),
                             |_, _| Label::new("Stream"),
                         )
+                        .menu_element_with_check(
+                            type_filter == Some(KeyType::Array),
+                            Box::new(KeyTypeFilter::Array),
+                            |_, _| Label::new("Array"),
+                        )
                         // Module types: no `SCAN … TYPE` narrowing exists
                         // for these — the client-side post-filter over the
                         // resolved types does the work alone.

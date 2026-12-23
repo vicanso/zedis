@@ -33,7 +33,9 @@ use crate::server_db::ServerDb;
 use redis::{Cmd, Value, cmd};
 
 mod cursor;
+mod hybrid;
 pub use cursor::{AggregateCursorResult, ft_aggregate_cursor, ft_cursor_del, ft_cursor_read};
+pub use hybrid::{ft_hybrid, ft_hybrid_with_params, ft_profile_hybrid};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -436,7 +438,7 @@ pub async fn ft_info(at: &ServerDb, index: &str) -> Result<IndexInfo> {
 /// covers the filter expression, not the pipeline).
 /// `PARAMS n name value …` — binary-safe values, so a vector blob goes out
 /// as the exact bytes the field's TYPE expects.
-fn push_params(c: &mut Cmd, params: &[(String, Vec<u8>)]) {
+pub(super) fn push_params(c: &mut Cmd, params: &[(String, Vec<u8>)]) {
     if params.is_empty() {
         return;
     }
@@ -1104,7 +1106,7 @@ fn profile_section(value: &Value) -> &Value {
 /// Render any reply value as an indented tree. Arrays that look like
 /// flat key/value pair lists become `key: value` lines; nested arrays
 /// indent one level per depth.
-fn pretty_value(value: &Value, depth: usize, out: &mut String) {
+pub(super) fn pretty_value(value: &Value, depth: usize, out: &mut String) {
     let indent = "  ".repeat(depth);
     match value {
         Value::Array(items) | Value::Set(items) => {
@@ -1112,6 +1114,22 @@ fn pretty_value(value: &Value, depth: usize, out: &mut String) {
             if let Some(pairs) = extract_scalar_pairs(items) {
                 for (k, v) in pairs {
                     out.push_str(&format!("{indent}{k}: {v}\n"));
+                }
+                return;
+            }
+            if !items.is_empty()
+                && items.len().is_multiple_of(2)
+                && items.chunks(2).all(|pair| reply::text(&pair[0]).is_some())
+            {
+                for pair in items.chunks(2) {
+                    let key = reply::text(&pair[0]).unwrap_or_default();
+                    match reply::text(&pair[1]) {
+                        Some(s) => out.push_str(&format!("{indent}{key}: {s}\n")),
+                        None => {
+                            out.push_str(&format!("{indent}{key}:\n"));
+                            pretty_value(&pair[1], depth + 1, out);
+                        }
+                    }
                 }
                 return;
             }

@@ -71,6 +71,7 @@ pub enum TypeHint {
     ZSet = 4,
     Hash = 5,
     Stream = 6,
+    Array = 7,
 }
 
 impl TypeHint {
@@ -83,6 +84,7 @@ impl TypeHint {
             4 => Self::ZSet,
             5 => Self::Hash,
             6 => Self::Stream,
+            7 => Self::Array,
             _ => Self::Unknown,
         }
     }
@@ -95,6 +97,7 @@ impl TypeHint {
             "zset" => Self::ZSet,
             "hash" => Self::Hash,
             "stream" => Self::Stream,
+            "array" => Self::Array,
             _ => Self::Unknown,
         }
     }

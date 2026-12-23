@@ -27,9 +27,10 @@
 #[cfg(target_family = "wasm")]
 use crate::bridge::BridgeQuery as _;
 use crate::error::Error;
+use crate::floors;
 use crate::reply::{int, text_lossy, uint};
 use crate::server_db::ServerDb;
-use redis::{Value, cmd};
+use redis::{Cmd, Value, cmd};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -83,10 +84,31 @@ pub struct StreamGroup {
     pub pending_done: bool,
 }
 
-/// Idempotent-producer counters (`XINFO STREAM`, Redis 8.6+ with IDMP in use
-/// or configured). Absent from older servers' replies.
+/// Maximum retention duration for IDMP idempotency IDs (`XCFGSET IDMP-DURATION`, seconds).
+pub const IDMP_MAX_DURATION_SEC: u64 = 86_400;
+/// Maximum tracked idempotency IDs per producer (`XCFGSET IDMP-MAXSIZE`).
+pub const IDMP_MAX_SIZE: u64 = 10_000;
+
+/// Idempotent-producer option for `XADD` (Redis 8.6+, [`floors::STREAM_IDMP`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum StreamIdmpOption {
+    #[default]
+    None,
+    /// `IDMPAUTO <producer_id>` — server hashes field/value pairs to derive an
+    /// idempotency ID automatically.
+    Auto { producer_id: String },
+    /// `IDMP <producer_id> <idempotent_id>` — caller provides both IDs.
+    Explicit { producer_id: String, idempotent_id: String },
+}
+
+/// Idempotent-producer configuration and counters (`XINFO STREAM`, Redis 8.6+).
+/// Absent from older servers' replies.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StreamIdmp {
+    /// Retention window for tracked idempotency IDs in seconds (`idmp-duration`).
+    pub duration_sec: Option<u64>,
+    /// Maximum tracked idempotency IDs per producer (`idmp-maxsize`).
+    pub maxsize: Option<u64>,
     /// Producers currently tracked (`pids-tracked`).
     pub pids_tracked: usize,
     /// Idempotency ids currently tracked (`iids-tracked`).
@@ -237,22 +259,7 @@ pub async fn stream_info(at: &ServerDb, key: &str) -> Result<StreamInfo> {
         .query_async(conn)
         .await
         .unwrap_or(Value::Nil);
-    let summary = fields(&stream_raw).map(|map| StreamSummary {
-        groups_count: field_usize(&map, "groups"),
-        first_entry_id: field(&map, "first-entry").map(entry_id).unwrap_or_default(),
-        last_entry_id: field(&map, "last-entry").map(entry_id).unwrap_or_default(),
-        last_generated_id: field_text(&map, "last-generated-id"),
-        radix_tree_keys: field_usize(&map, "radix-tree-keys"),
-        radix_tree_nodes: field_usize(&map, "radix-tree-nodes"),
-        // Presence-gated rather than version-gated: an older server simply
-        // does not report the fields.
-        idmp: map.iter().any(|(name, _)| name == "pids-tracked").then(|| StreamIdmp {
-            pids_tracked: field_usize(&map, "pids-tracked"),
-            iids_tracked: field_usize(&map, "iids-tracked"),
-            iids_added: field_usize(&map, "iids-added"),
-            iids_duplicates: field_usize(&map, "iids-duplicates"),
-        }),
-    });
+    let summary = parse_stream_summary(&stream_raw);
 
     let groups_raw: Value = cmd("XINFO").arg("GROUPS").arg(key).query_async(conn).await?;
     let mut groups = Vec::new();
@@ -312,15 +319,157 @@ pub async fn pending_page(at: &ServerDb, key: &str, group: &str, start: &str) ->
         .collect())
 }
 
-/// `XADD key id field value …`; `id` is `*` for a server-minted one. Answers
-/// the id the entry got.
-pub async fn stream_add(at: &ServerDb, key: &str, id: &str, fields: &[(String, String)]) -> Result<String> {
+/// Read only the IDMP section from `XINFO STREAM` (for prefilling `XCFGSET`).
+pub async fn stream_idmp_config(at: &ServerDb, key: &str) -> Result<Option<StreamIdmp>> {
+    let raw: Value = cmd("XINFO")
+        .arg("STREAM")
+        .arg(key)
+        .query_async(&mut at.connection().await?)
+        .await?;
+    Ok(parse_stream_summary(&raw).and_then(|summary| summary.idmp))
+}
+
+fn parse_stream_summary(stream_raw: &Value) -> Option<StreamSummary> {
+    fields(stream_raw).map(|map| StreamSummary {
+        groups_count: field_usize(&map, "groups"),
+        first_entry_id: field(&map, "first-entry").map(entry_id).unwrap_or_default(),
+        last_entry_id: field(&map, "last-entry").map(entry_id).unwrap_or_default(),
+        last_generated_id: field_text(&map, "last-generated-id"),
+        radix_tree_keys: field_usize(&map, "radix-tree-keys"),
+        radix_tree_nodes: field_usize(&map, "radix-tree-nodes"),
+        // Presence-gated rather than version-gated: an older server simply
+        // does not report the fields.
+        idmp: map
+            .iter()
+            .any(|(name, _)| matches!(name.as_str(), "pids-tracked" | "idmp-duration" | "idmp-maxsize"))
+            .then(|| StreamIdmp {
+                duration_sec: field(&map, "idmp-duration").and_then(uint),
+                maxsize: field(&map, "idmp-maxsize").and_then(uint),
+                pids_tracked: field_usize(&map, "pids-tracked"),
+                iids_tracked: field_usize(&map, "iids-tracked"),
+                iids_added: field_usize(&map, "iids-added"),
+                iids_duplicates: field_usize(&map, "iids-duplicates"),
+            }),
+    })
+}
+
+fn stream_add_cmd(key: &str, id: &str, fields: &[(String, String)], idmp: &StreamIdmpOption) -> Result<Cmd> {
     let mut c = cmd("XADD");
-    c.arg(key).arg(id);
+    c.arg(key);
+    match idmp {
+        StreamIdmpOption::None => {}
+        StreamIdmpOption::Auto { producer_id } => {
+            let pid = producer_id.trim();
+            if pid.is_empty() {
+                return Err(Error::Invalid {
+                    message: "IDMPAUTO requires a non-empty producer ID".to_string(),
+                });
+            }
+            if id.trim() != "*" {
+                return Err(Error::Invalid {
+                    message: "XADD IDMPAUTO can only be used with auto-generated '*' IDs".to_string(),
+                });
+            }
+            c.arg("IDMPAUTO").arg(pid);
+        }
+        StreamIdmpOption::Explicit {
+            producer_id,
+            idempotent_id,
+        } => {
+            let pid = producer_id.trim();
+            let iid = idempotent_id.trim();
+            if pid.is_empty() || iid.is_empty() {
+                return Err(Error::Invalid {
+                    message: "IDMP requires non-empty producer ID and idempotency ID".to_string(),
+                });
+            }
+            if id.trim() != "*" {
+                return Err(Error::Invalid {
+                    message: "XADD IDMP can only be used with auto-generated '*' IDs".to_string(),
+                });
+            }
+            c.arg("IDMP").arg(pid).arg(iid);
+        }
+    }
+    c.arg(id.trim());
     for (field, value) in fields {
         c.arg(field).arg(value);
     }
+    Ok(c)
+}
+
+/// `XADD key [IDMPAUTO pid | IDMP pid iid] id field value …`; `id` is `*` for
+/// a server-minted one. Answers the id the entry got.
+pub async fn stream_add_with_options(
+    at: &ServerDb,
+    key: &str,
+    id: &str,
+    fields: &[(String, String)],
+    idmp: &StreamIdmpOption,
+) -> Result<String> {
+    let c = stream_add_cmd(key, id, fields, idmp)?;
+    if !matches!(idmp, StreamIdmpOption::None) {
+        let client = at.client().await?;
+        if !client.supports(floors::STREAM_IDMP) {
+            return Err(Error::Invalid {
+                message: "XADD IDMP/IDMPAUTO requires Redis 8.6 or later".to_string(),
+            });
+        }
+        let mut conn = client.connection();
+        return Ok(c.query_async(&mut conn).await?);
+    }
     Ok(c.query_async(&mut at.connection().await?).await?)
+}
+
+/// `XADD key id field value …`; `id` is `*` for a server-minted one. Answers
+/// the id the entry got.
+pub async fn stream_add(at: &ServerDb, key: &str, id: &str, fields: &[(String, String)]) -> Result<String> {
+    stream_add_with_options(at, key, id, fields, &StreamIdmpOption::None).await
+}
+
+fn stream_cfgset_cmd(key: &str, duration_sec: Option<u64>, maxsize: Option<u64>) -> Result<Cmd> {
+    if duration_sec.is_none() && maxsize.is_none() {
+        return Err(Error::Invalid {
+            message: "XCFGSET requires at least one of IDMP-DURATION or IDMP-MAXSIZE".to_string(),
+        });
+    }
+    if let Some(duration) = duration_sec
+        && !(1..=IDMP_MAX_DURATION_SEC).contains(&duration)
+    {
+        return Err(Error::Invalid {
+            message: format!("IDMP-DURATION must be between 1 and {IDMP_MAX_DURATION_SEC} seconds"),
+        });
+    }
+    if let Some(size) = maxsize
+        && !(1..=IDMP_MAX_SIZE).contains(&size)
+    {
+        return Err(Error::Invalid {
+            message: format!("IDMP-MAXSIZE must be between 1 and {IDMP_MAX_SIZE} entries"),
+        });
+    }
+    let mut c = cmd("XCFGSET");
+    c.arg(key);
+    if let Some(duration) = duration_sec {
+        c.arg("IDMP-DURATION").arg(duration);
+    }
+    if let Some(size) = maxsize {
+        c.arg("IDMP-MAXSIZE").arg(size);
+    }
+    Ok(c)
+}
+
+/// `XCFGSET key [IDMP-DURATION d] [IDMP-MAXSIZE m]` (Redis 8.6+, [`floors::STREAM_IDMP`]).
+pub async fn stream_cfgset(at: &ServerDb, key: &str, duration_sec: Option<u64>, maxsize: Option<u64>) -> Result<()> {
+    let c = stream_cfgset_cmd(key, duration_sec, maxsize)?;
+    let client = at.client().await?;
+    if !client.supports(floors::STREAM_IDMP) {
+        return Err(Error::Invalid {
+            message: "XCFGSET requires Redis 8.6 or later".to_string(),
+        });
+    }
+    let mut conn = client.connection();
+    let _: () = c.query_async(&mut conn).await?;
+    Ok(())
 }
 
 /// `XDEL key id…`; answers how many entries were there to delete.
@@ -625,6 +774,194 @@ mod tests {
         assert_eq!(
             field_values(vec![vec![b'f', 0xff], vec![0x81, 0xa1, b'a', 0x01]]),
             vec![("f\u{fffd}".to_string(), vec![0x81, 0xa1, b'a', 0x01])]
+        );
+    }
+
+    fn cmd_args(c: &Cmd) -> Vec<Vec<u8>> {
+        c.args_iter()
+            .map(|a| match a {
+                redis::Arg::Simple(bytes) => bytes.to_vec(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn xadd_idmp_packs_options_and_validates_inputs() {
+        let fields = vec![("event".to_string(), "paid".to_string())];
+
+        let plain = cmd_args(&stream_add_cmd("orders", "*", &fields, &StreamIdmpOption::None).expect("plain"));
+        assert_eq!(plain, [b"XADD".as_slice(), b"orders", b"*", b"event", b"paid"]);
+
+        let auto = cmd_args(
+            &stream_add_cmd(
+                "orders",
+                "*",
+                &fields,
+                &StreamIdmpOption::Auto {
+                    producer_id: "worker-1".to_string(),
+                },
+            )
+            .expect("auto"),
+        );
+        assert_eq!(
+            auto,
+            [
+                b"XADD".as_slice(),
+                b"orders",
+                b"IDMPAUTO",
+                b"worker-1",
+                b"*",
+                b"event",
+                b"paid"
+            ]
+        );
+
+        let explicit = cmd_args(
+            &stream_add_cmd(
+                "orders",
+                "*",
+                &fields,
+                &StreamIdmpOption::Explicit {
+                    producer_id: "worker-1".to_string(),
+                    idempotent_id: "msg-42".to_string(),
+                },
+            )
+            .expect("explicit"),
+        );
+        assert_eq!(
+            explicit,
+            [
+                b"XADD".as_slice(),
+                b"orders",
+                b"IDMP",
+                b"worker-1",
+                b"msg-42",
+                b"*",
+                b"event",
+                b"paid"
+            ]
+        );
+
+        assert!(
+            stream_add_cmd(
+                "orders",
+                "1000-0",
+                &fields,
+                &StreamIdmpOption::Auto {
+                    producer_id: "worker-1".to_string(),
+                },
+            )
+            .is_err(),
+            "IDMPAUTO requires '*'"
+        );
+        assert!(
+            stream_add_cmd(
+                "orders",
+                "*",
+                &fields,
+                &StreamIdmpOption::Explicit {
+                    producer_id: "worker-1".to_string(),
+                    idempotent_id: " ".to_string(),
+                },
+            )
+            .is_err(),
+            "IDMP requires non-empty idempotent_id"
+        );
+        assert!(
+            stream_add_cmd(
+                "orders",
+                "*",
+                &fields,
+                &StreamIdmpOption::Auto {
+                    producer_id: "".to_string(),
+                },
+            )
+            .is_err(),
+            "IDMPAUTO requires non-empty producer_id"
+        );
+    }
+
+    #[test]
+    fn xcfgset_validates_bounds_and_packs_keywords() {
+        assert!(stream_cfgset_cmd("orders", None, None).is_err());
+        assert!(stream_cfgset_cmd("orders", Some(0), None).is_err());
+        assert!(stream_cfgset_cmd("orders", Some(IDMP_MAX_DURATION_SEC + 1), None).is_err());
+        assert!(stream_cfgset_cmd("orders", None, Some(0)).is_err());
+        assert!(stream_cfgset_cmd("orders", None, Some(IDMP_MAX_SIZE + 1)).is_err());
+
+        let both = cmd_args(&stream_cfgset_cmd("orders", Some(300), Some(500)).expect("both"));
+        assert_eq!(
+            both,
+            [
+                b"XCFGSET".as_slice(),
+                b"orders",
+                b"IDMP-DURATION",
+                b"300",
+                b"IDMP-MAXSIZE",
+                b"500"
+            ]
+        );
+
+        let duration_only = cmd_args(&stream_cfgset_cmd("orders", Some(1), None).expect("duration only"));
+        assert_eq!(
+            duration_only,
+            [b"XCFGSET".as_slice(), b"orders", b"IDMP-DURATION", b"1"]
+        );
+
+        let maxsize_only = cmd_args(&stream_cfgset_cmd("orders", None, Some(IDMP_MAX_SIZE)).expect("maxsize only"));
+        assert_eq!(
+            maxsize_only,
+            [b"XCFGSET".as_slice(), b"orders", b"IDMP-MAXSIZE", b"10000"]
+        );
+    }
+
+    #[test]
+    fn stream_summary_parses_idmp_config_and_counters_in_both_protocols() {
+        let resp2 = Value::Array(vec![
+            bulk("groups"),
+            Value::Int(1),
+            bulk("idmp-duration"),
+            Value::Int(100),
+            bulk("idmp-maxsize"),
+            Value::Int(250),
+            bulk("pids-tracked"),
+            Value::Int(2),
+            bulk("iids-tracked"),
+            Value::Int(10),
+            bulk("iids-added"),
+            Value::Int(12),
+            bulk("iids-duplicates"),
+            Value::Int(3),
+        ]);
+        let s2 = parse_stream_summary(&resp2).expect("summary");
+        assert_eq!(
+            s2.idmp,
+            Some(StreamIdmp {
+                duration_sec: Some(100),
+                maxsize: Some(250),
+                pids_tracked: 2,
+                iids_tracked: 10,
+                iids_added: 12,
+                iids_duplicates: 3,
+            })
+        );
+
+        let resp3 = Value::Map(vec![
+            (bulk("idmp-duration"), Value::Int(60)),
+            (bulk("idmp-maxsize"), Value::Int(100)),
+        ]);
+        let s3 = parse_stream_summary(&resp3).expect("summary resp3");
+        assert_eq!(
+            s3.idmp,
+            Some(StreamIdmp {
+                duration_sec: Some(60),
+                maxsize: Some(100),
+                pids_tracked: 0,
+                iids_tracked: 0,
+                iids_added: 0,
+                iids_duplicates: 0,
+            })
         );
     }
 }

@@ -12,24 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Keyspace Notifications subscriber.
+//! Keyspace and Redis 8.8 Subkey Notifications subscriber.
 //!
-//! Subscribes to both `__keyspace@*__:*` and `__keyevent@*__:*` on the
-//! connected server so the operator can answer "which client just
-//! touched key X" without leaving the GUI. Same background-task pattern
-//! as the generic Pub/Sub editor, with:
-//!
-//! 1. Channel-name parsing into `(db, key, event, source)`.
-//! 2. Post-subscription filters (event chips, key substring, DB, source).
-//! 3. Config banner + Enable presets for `notify-keyspace-events`.
-//! 4. Pause (drop inbound), export filtered rows as CSV, rate hint.
+//! Subscribes to `__keyspace@*__:*`, `__keyevent@*__:*`, and the Redis 8.8
+//! subkey channels (`__subkeyspace@*__:*`, `__subkeyevent@*__:*`,
+//! `__subkeyspaceitem@*__:*`, `__subkeyspaceevent@*__:*`) on the connected
+//! server so the operator can answer "which client just touched key X (or
+//! subkey F)" without leaving the GUI.
 
 use crate::connection::{
-    Capability, ChannelSubscription, DangerKind, ServerDb, SubscribeKind, config_get_one, config_set, get_server,
+    Capability, ChannelSubscription, DangerKind, ServerDb, SubscribeKind, config_get_one, config_set, floors,
+    get_server,
 };
 use crate::error::Error;
 use crate::helpers::channel;
-use crate::helpers::{build_csv, get_mono_font_family, now_clock, saves_files};
+use crate::helpers::{build_csv, get_mono_font_family, saves_files};
 use crate::states::{
     ServerEvent, ZedisGlobalStore, ZedisServerState, content_area_width, dialog_button_props, i18n_common,
     i18n_keyspace_notifications,
@@ -52,9 +49,11 @@ use gpui_kit::component::{
     label::Label,
     notification::Notification,
     table::{DataTable, TableState},
+    tag::Tag,
     tooltip::Tooltip,
     v_flex,
 };
+use rust_i18n::t;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use tracing::error;
@@ -64,20 +63,14 @@ use zedis_ui::{
     help_popover, panel_header,
 };
 
-const KEYSPACE_PATTERN: &str = "__keyspace@*__:*";
-const KEYEVENT_PATTERN: &str = "__keyevent@*__:*";
-/// Default Enable preset: K=keyspace, E=keyevent, A=all event classes.
-const ENABLE_FLAGS_AKE: &str = "AKE"; // spellchecker:disable-line
-/// Alias form also accepted by Redis.
-const ENABLE_FLAGS_KEA: &str = "KEA";
-/// String commands only (keyspace + keyevent + string class).
-const ENABLE_FLAGS_STRING: &str = "KEg$";
 const RING_BUFFER_CAPACITY: usize = 1000;
 const BATCH_LIMIT: usize = 200;
 /// Sliding window for events/sec badge.
 const RATE_WINDOW_SECS: f64 = 5.0;
 
+mod subkey;
 mod table;
+use subkey::*;
 use table::*;
 
 pub struct ZedisKeyspaceNotifications {
@@ -99,8 +92,8 @@ pub struct ZedisKeyspaceNotifications {
     source_filter: SourceFilter,
     key_filter: String,
     /// Optional key prefix handed from the key tree's "Watch This Prefix"
-    /// action; narrows the keyspace subscription pattern to
-    /// `__keyspace@<db>__:<prefix>*` while active.
+    /// action; narrows the keyspace/subkeyspace subscription patterns to
+    /// `@<db>__:<prefix>*` while active.
     prefix_filter: Option<SharedString>,
     key_filter_input: Entity<InputState>,
     /// Timestamps of recent ingests for events/sec.
@@ -149,7 +142,7 @@ impl ZedisKeyspaceNotifications {
                 this.subscribe_error = None;
                 this.selected_events = None;
                 this.selected_dbs = None;
-                this.source_filter = SourceFilter::Both;
+                this.source_filter = SourceFilter::All;
                 this.prefix_filter = None;
                 // The table holds the filter a batch is pushed through.
                 this.apply_filter_now(cx);
@@ -179,7 +172,7 @@ impl ZedisKeyspaceNotifications {
             subscribe_error: None,
             selected_events: None,
             selected_dbs: None,
-            source_filter: SourceFilter::Both,
+            source_filter: SourceFilter::All,
             key_filter: String::new(),
             prefix_filter: None,
             key_filter_input,
@@ -203,7 +196,7 @@ impl ZedisKeyspaceNotifications {
         }
         let db = self.server_state.read(cx).db() as u32;
         self.selected_dbs = Some(AHashSet::from_iter([db]));
-        self.source_filter = SourceFilter::KeyspaceOnly;
+        self.source_filter = SourceFilter::All;
         self.prefix_filter = Some(prefix.clone());
         self.key_filter = prefix.to_string();
         self.key_filter_input.update(cx, |input, cx| {
@@ -466,7 +459,7 @@ impl ZedisKeyspaceNotifications {
     fn open_enable_confirm(&mut self, flags: &str, window: &mut Window, cx: &mut Context<Self>) {
         let title = i18n_keyspace_notifications(cx, "enable_confirm_title");
         let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
-        let body: SharedString = rust_i18n::t!(
+        let body: SharedString = t!(
             "keyspace_notifications.enable_confirm_body",
             flags = flags,
             locale = locale
@@ -561,10 +554,18 @@ impl ZedisKeyspaceNotifications {
         }
     }
 
-    /// Default chips first, then any extra event names seen in the buffer.
+    /// Default chips first (including subkey TTL events when supported), then
+    /// any extra event names seen in the buffer.
     fn event_chip_list(&self, cx: &App) -> Vec<String> {
         let mut seen: AHashSet<String> = DEFAULT_EVENT_CHIPS.iter().map(|s| (*s).to_string()).collect();
         let mut out: Vec<String> = DEFAULT_EVENT_CHIPS.iter().map(|s| (*s).to_string()).collect();
+        if self.server_state.read(cx).supports(floors::SUBKEY_NOTIFICATIONS) {
+            for &event in SUBKEY_EVENT_CHIPS {
+                if seen.insert(event.to_string()) {
+                    out.push(event.to_string());
+                }
+            }
+        }
         let extra: AHashSet<String> = self
             .table_state
             .read(cx)
@@ -601,8 +602,7 @@ impl ZedisKeyspaceNotifications {
     }
 
     /// Export the visible rows (filtered when a filter is active) as a
-    /// CSV file — same `build_csv` + `export_to_file` flow as the
-    /// slow-log panel, instead of the old clipboard-only copy.
+    /// CSV file — using full un-truncated subkeys when present.
     fn export_csv(&mut self, cx: &mut Context<Self>) {
         let rows = self.table_state.read(cx).delegate().visible_rows();
         if rows.is_empty() {
@@ -610,9 +610,24 @@ impl ZedisKeyspaceNotifications {
         }
         let data: Vec<Vec<String>> = rows
             .iter()
-            .map(|cells| cells.iter().map(|c| c.to_string()).collect())
+            .map(|cells| {
+                let subkeys = cells
+                    .get(FULL_SUBKEYS_CELL)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| cells.get(SUBKEYS_COLUMN))
+                    .map(|c| c.to_string())
+                    .unwrap_or_default();
+                vec![
+                    cells.get(TIME_COLUMN).map(|c| c.to_string()).unwrap_or_default(),
+                    cells.get(DB_COLUMN).map(|c| c.to_string()).unwrap_or_default(),
+                    cells.get(KEY_COLUMN).map(|c| c.to_string()).unwrap_or_default(),
+                    subkeys,
+                    cells.get(EVENT_COLUMN).map(|c| c.to_string()).unwrap_or_default(),
+                    cells.get(SOURCE_COLUMN).map(|c| c.to_string()).unwrap_or_default(),
+                ]
+            })
             .collect();
-        let csv = build_csv(&["time", "db", "key", "event", "source"], &data);
+        let csv = build_csv(&["time", "db", "key", "subkeys", "event", "source"], &data);
         let server_state = self.server_state.clone();
         let success = i18n_common(cx, "csv_exported");
         let error = i18n_common(cx, "csv_export_failed");
@@ -758,6 +773,29 @@ impl ZedisKeyspaceNotifications {
         }
         let theme = cx.theme();
         let flags = self.notify_flags.clone();
+        let subkey_flags = active_subkey_flags(flags.as_ref());
+        let supports_subkey = self.server_state.read(cx).supports(floors::SUBKEY_NOTIFICATIONS);
+        let can_write = self.server_state.read(cx).can(Capability::ConfigWrite);
+        let subkey_badge = if subkey_flags.is_empty() {
+            None
+        } else {
+            let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+            let flag_list = subkey_flags
+                .iter()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let label: SharedString = t!(
+                "keyspace_notifications.subkey_flags_active",
+                flags = flag_list,
+                locale = locale
+            )
+            .to_string()
+            .into();
+            let tooltip = i18n_keyspace_notifications(cx, "subkey_flags_tooltip");
+            Some((label, tooltip))
+        };
+
         Some(
             h_flex()
                 .mx_4()
@@ -775,12 +813,39 @@ impl ZedisKeyspaceNotifications {
                         .text_color(theme.muted_foreground),
                 )
                 .child(
-                    Label::new(flags)
+                    Label::new(flags.clone())
                         .text_xs()
                         .font_family(get_mono_font_family())
                         .text_color(theme.green),
                 )
+                .when_some(subkey_badge, |this, (badge_label, tooltip)| {
+                    this.child(
+                        div()
+                            .id("ksn-subkey-flags-badge")
+                            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                            .child(
+                                Tag::secondary()
+                                    .small()
+                                    .px_2()
+                                    .py_0p5()
+                                    .child(Label::new(badge_label).text_xs()),
+                            ),
+                    )
+                })
                 .child(div().flex_1())
+                .when(subkey_flags.is_empty() && supports_subkey && can_write, |this| {
+                    let next_flags = enable_subkey_flags(flags.as_ref());
+                    this.child(
+                        Button::new("ksn-flags-enable-subkey")
+                            .outline()
+                            .xsmall()
+                            .label(i18n_keyspace_notifications(cx, "enable_subkey"))
+                            .tooltip(i18n_keyspace_notifications(cx, "enable_subkey_tooltip"))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.enable_notifications(&next_flags, w, cx);
+                            })),
+                    )
+                })
                 .child(
                     Button::new("ksn-flags-refresh")
                         .ghost()
@@ -805,6 +870,7 @@ impl ZedisKeyspaceNotifications {
         }
         let can_write = self.server_state.read(cx).can(Capability::ConfigWrite);
         let config_block = self.server_state.read(cx).blocked_by(Capability::ConfigWrite);
+        let supports_subkey = self.server_state.read(cx).supports(floors::SUBKEY_NOTIFICATIONS);
         let actions_row = h_flex()
             .gap_2()
             .items_center()
@@ -818,6 +884,18 @@ impl ZedisKeyspaceNotifications {
                         .tooltip(i18n_keyspace_notifications(cx, "enable_ake_tooltip"))
                         .on_click(cx.listener(|this, _, w, cx| this.enable_notifications(ENABLE_FLAGS_AKE, w, cx))),
                 )
+                .when(supports_subkey, |this| {
+                    this.child(
+                        Button::new("ksn-enable-akes")
+                            .outline()
+                            .small()
+                            .label(i18n_keyspace_notifications(cx, "enable_akes"))
+                            .tooltip(i18n_keyspace_notifications(cx, "enable_akes_tooltip"))
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.enable_notifications(ENABLE_FLAGS_AKES, w, cx); // spellchecker:disable-line
+                            })),
+                    )
+                })
                 .child(
                     Button::new("ksn-enable-kea")
                         .outline()
@@ -918,8 +996,6 @@ impl ZedisKeyspaceNotifications {
             })
             .collect();
 
-        let source_filter = self.source_filter;
-
         v_flex()
             .w_full()
             .gap_2()
@@ -971,50 +1047,57 @@ impl ZedisKeyspaceNotifications {
                         .children(db_btns),
                 )
             })
+            .child(self.render_source_filter_row(cx))
+    }
+
+    fn render_source_filter_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let source_filter = self.source_filter;
+        h_flex()
+            .gap_2()
+            .items_center()
+            .flex_wrap()
             .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .flex_wrap()
-                    .child(
-                        Label::new(i18n_keyspace_notifications(cx, "filter_source"))
-                            .text_xs()
-                            .text_color(theme.muted_foreground),
-                    )
-                    .child(
-                        Button::new("ksn-src-both")
-                            .outline()
-                            .selected(matches!(source_filter, SourceFilter::Both))
-                            .label(i18n_keyspace_notifications(cx, "source_both"))
-                            .on_click(cx.listener(|this, _, _w, cx| this.set_source_filter(SourceFilter::Both, cx))),
-                    )
-                    .child(
-                        Button::new("ksn-src-ke")
-                            .outline()
-                            .selected(matches!(source_filter, SourceFilter::KeyeventOnly))
-                            .label(i18n_keyspace_notifications(cx, "source_keyevent"))
-                            .on_click(
-                                cx.listener(|this, _, _w, cx| this.set_source_filter(SourceFilter::KeyeventOnly, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("ksn-src-ks")
-                            .outline()
-                            .selected(matches!(source_filter, SourceFilter::KeyspaceOnly))
-                            .label(i18n_keyspace_notifications(cx, "source_keyspace"))
-                            .on_click(
-                                cx.listener(|this, _, _w, cx| this.set_source_filter(SourceFilter::KeyspaceOnly, cx)),
-                            ),
-                    )
-                    .child(div().w(px(12.)))
-                    .child(
-                        Label::new(i18n_keyspace_notifications(cx, "filter_key_pattern"))
-                            .text_xs()
-                            .text_color(theme.muted_foreground),
-                    )
-                    // Wide enough for the placeholder, which names an example.
-                    .child(div().w(px(300.)).child(Input::new(&self.key_filter_input))),
+                Label::new(i18n_keyspace_notifications(cx, "filter_source"))
+                    .text_xs()
+                    .text_color(muted),
             )
+            .child(
+                Button::new("ksn-src-both")
+                    .outline()
+                    .selected(matches!(source_filter, SourceFilter::All))
+                    .label(i18n_keyspace_notifications(cx, "source_all"))
+                    .on_click(cx.listener(|this, _, _w, cx| this.set_source_filter(SourceFilter::All, cx))),
+            )
+            .child(
+                Button::new("ksn-src-ke")
+                    .outline()
+                    .selected(matches!(source_filter, SourceFilter::KeyeventOnly))
+                    .label(i18n_keyspace_notifications(cx, "source_keyevent"))
+                    .on_click(cx.listener(|this, _, _w, cx| this.set_source_filter(SourceFilter::KeyeventOnly, cx))),
+            )
+            .child(
+                Button::new("ksn-src-ks")
+                    .outline()
+                    .selected(matches!(source_filter, SourceFilter::KeyspaceOnly))
+                    .label(i18n_keyspace_notifications(cx, "source_keyspace"))
+                    .on_click(cx.listener(|this, _, _w, cx| this.set_source_filter(SourceFilter::KeyspaceOnly, cx))),
+            )
+            .child(
+                Button::new("ksn-src-subkey")
+                    .outline()
+                    .selected(matches!(source_filter, SourceFilter::SubkeyOnly))
+                    .label(i18n_keyspace_notifications(cx, "source_subkey"))
+                    .on_click(cx.listener(|this, _, _w, cx| this.set_source_filter(SourceFilter::SubkeyOnly, cx))),
+            )
+            .child(div().w(px(12.)))
+            .child(
+                Label::new(i18n_keyspace_notifications(cx, "filter_key_pattern"))
+                    .text_xs()
+                    .text_color(muted),
+            )
+            // Wide enough for the placeholder, which names an example.
+            .child(div().w(px(300.)).child(Input::new(&self.key_filter_input)))
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -1024,7 +1107,7 @@ impl ZedisKeyspaceNotifications {
         let is_filtered = self.selected_events.is_some()
             || self.selected_dbs.is_some()
             || !self.key_filter.is_empty()
-            || !matches!(self.source_filter, SourceFilter::Both);
+            || !matches!(self.source_filter, SourceFilter::All);
         let msg = if is_unsubscribed {
             if self.notify_flags.is_empty() && self.flags_error.is_none() {
                 i18n_keyspace_notifications(cx, "empty_enable_or_subscribe")
@@ -1070,7 +1153,7 @@ impl ZedisKeyspaceNotifications {
                         this.selected_dbs = None;
                         this.key_filter.clear();
                         this.prefix_filter = None;
-                        this.source_filter = SourceFilter::Both;
+                        this.source_filter = SourceFilter::All;
                         this.key_filter_input.update(cx, |s, cx| s.set_value("", window, cx));
                         this.apply_filter_now(cx);
                     })),
@@ -1150,37 +1233,11 @@ impl Render for ZedisKeyspaceNotifications {
     }
 }
 
-fn parse_notification(channel: &str, payload: &[u8]) -> Option<NotificationRow> {
-    let inner = channel.strip_prefix("__")?;
-    let (kind, rest) = inner.split_once('@')?;
-    let (db_str, after_db) = rest.split_once("__:")?;
-    let db: u32 = db_str.parse().ok()?;
-    if after_db.is_empty() {
-        return None;
-    }
-    let payload_str = String::from_utf8_lossy(payload).into_owned();
-    let timestamp = now_clock(true).into();
-
-    let (key, event, source) = match kind {
-        "keyspace" => (after_db.to_string(), payload_str, NotificationSource::Keyspace),
-        "keyevent" => (payload_str, after_db.to_string(), NotificationSource::Keyevent),
-        _ => return None,
-    };
-
-    Some(NotificationRow {
-        timestamp,
-        db,
-        key: key.into(),
-        event: event.to_lowercase().into(),
-        source,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        EVENT_COLUMN, KEY_COLUMN, KEYEVENT_PATTERN, KEYSPACE_PATTERN, NotificationSource, SourceFilter,
-        ZedisKeyspaceNotifications, parse_notification, row_predicate, subscription_patterns,
+        EVENT_COLUMN, FULL_SUBKEYS_CELL, KEY_COLUMN, NotificationRow, NotificationSource, SUBKEYS_COLUMN, SourceFilter,
+        ZedisKeyspaceNotifications, row_predicate,
     };
     use crate::helpers::DEFAULT_UI_FONT_SIZE;
     use crate::states::ZedisServerState;
@@ -1191,41 +1248,7 @@ mod tests {
     use gpui_kit::test::TestWindowExt;
 
     #[test]
-    fn parses_keyspace_channel() {
-        let row = parse_notification("__keyspace@0__:user:42", b"del").expect("parse");
-        assert_eq!(row.db, 0);
-        assert_eq!(row.key.as_ref(), "user:42");
-        assert_eq!(row.event.as_ref(), "del");
-        assert_eq!(row.source, NotificationSource::Keyspace);
-    }
-
-    #[test]
-    fn parses_keyevent_channel_swaps_key_and_event() {
-        let row = parse_notification("__keyevent@3__:expire", b"session:abc").expect("parse");
-        assert_eq!(row.db, 3);
-        assert_eq!(row.key.as_ref(), "session:abc");
-        assert_eq!(row.event.as_ref(), "expire");
-        assert_eq!(row.source, NotificationSource::Keyevent);
-    }
-
-    #[test]
-    fn subscription_patterns_narrows_to_escaped_keyspace_prefix_only() {
-        assert_eq!(
-            subscription_patterns(0, None),
-            vec![KEYSPACE_PATTERN.to_string(), KEYEVENT_PATTERN.to_string()]
-        );
-        assert_eq!(
-            subscription_patterns(0, Some("")),
-            vec![KEYSPACE_PATTERN.to_string(), KEYEVENT_PATTERN.to_string()]
-        );
-        assert_eq!(
-            subscription_patterns(3, Some("orders:[2026]*?\\")),
-            vec![r"__keyspace@3__:orders:\[2026\]\*\?\\*".to_string()]
-        );
-    }
-
-    #[test]
-    fn row_predicate_anchors_prefix_when_prefix_filter_is_set() {
+    fn row_predicate_anchors_prefix_and_filters_subkey_sources() {
         let predicate = row_predicate(&None, "orders:", Some("orders:"), &None, SourceFilter::KeyspaceOnly)
             .expect("prefix filter builds predicate");
 
@@ -1233,33 +1256,57 @@ mod tests {
             "12:00:00".into(),
             "0".into(),
             "orders:1".into(),
+            "--".into(),
             "set".into(),
             "keyspace".into(),
+            "".into(),
         ];
         let false_substring: Vec<SharedString> = vec![
             "12:00:00".into(),
             "0".into(),
             "my_orders:1".into(),
+            "--".into(),
             "set".into(),
             "keyspace".into(),
+            "".into(),
         ];
         let wrong_source: Vec<SharedString> = vec![
             "12:00:00".into(),
             "0".into(),
             "orders:1".into(),
+            "--".into(),
             "set".into(),
             "keyevent".into(),
+            "".into(),
         ];
 
         assert!(predicate(&match_row));
         assert!(!predicate(&false_substring));
         assert!(!predicate(&wrong_source));
 
-        let substring_only = row_predicate(&None, "orders:", None, &None, SourceFilter::Both)
-            .expect("substring filter builds predicate");
+        let subkey_only = row_predicate(&None, "", None, &None, SourceFilter::SubkeyOnly)
+            .expect("subkey source filter builds predicate");
+        assert!(!subkey_only(&match_row));
+        for src in ["subkeyspace", "subkeyevent", "subkeyspaceitem", "subkeyspaceevent"] {
+            let row: Vec<SharedString> = vec![
+                "12:00:00".into(),
+                "0".into(),
+                "h:1".into(),
+                "f1".into(),
+                "hset".into(),
+                src.into(),
+                "f1".into(),
+            ];
+            assert!(subkey_only(&row), "{src}");
+        }
+
+        let substring_only =
+            row_predicate(&None, "orders:", None, &None, SourceFilter::All).expect("substring filter builds predicate");
         assert!(substring_only(&false_substring));
-        assert_eq!(EVENT_COLUMN, 3);
         assert_eq!(KEY_COLUMN, 2);
+        assert_eq!(SUBKEYS_COLUMN, 3);
+        assert_eq!(EVENT_COLUMN, 4);
+        assert_eq!(FULL_SUBKEYS_CELL, 6);
     }
 
     #[gpui::test]
@@ -1272,7 +1319,7 @@ mod tests {
         });
 
         let mut view = None;
-        let handle = cx.open_window(size(px(900.), px(720.)), |window, cx| {
+        let handle = cx.open_window(size(px(960.), px(720.)), |window, cx| {
             let panel = cx.new(|cx| ZedisKeyspaceNotifications::new(server_state.clone(), window, cx));
             view = Some(panel.clone());
             Root::new(panel, window, cx)
@@ -1286,7 +1333,7 @@ mod tests {
             );
             let input_bounds = window.find(input_id).bounds();
             assert_eq!(input_bounds.size.height, px(28.));
-            for id in ["ksn-src-both", "ksn-src-ke", "ksn-src-ks"] {
+            for id in ["ksn-src-both", "ksn-src-ke", "ksn-src-ks", "ksn-src-subkey"] {
                 let b = window.find(id).bounds();
                 assert_eq!(b.size.height, px(28.), "{id}");
                 assert!((b.center().y - input_bounds.center().y).abs() < px(1.0), "{id}");
@@ -1297,10 +1344,73 @@ mod tests {
         let panel = view.expect("the window built keyspace notifications");
         panel.read_with(cx, |panel, cx| {
             assert_eq!(panel.prefix_filter.as_ref().map(AsRef::as_ref), Some("orders:"));
-            assert_eq!(panel.source_filter, SourceFilter::KeyspaceOnly);
+            assert_eq!(panel.source_filter, SourceFilter::All);
             assert_eq!(panel.selected_dbs, Some(AHashSet::from_iter([0])));
             assert_eq!(panel.key_filter_input.read(cx).value(), "orders:");
             assert_eq!(panel.key_filter, "orders:");
+        });
+    }
+
+    #[gpui::test]
+    fn subkey_rows_ingest_and_filter_in_ui(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+
+        let mut view = None;
+        let handle = cx.open_window(size(px(1000.), px(720.)), |window, cx| {
+            let panel = cx.new(|cx| ZedisKeyspaceNotifications::new(server_state.clone(), window, cx));
+            view = Some(panel.clone());
+            Root::new(panel, window, cx)
+        });
+        cx.run_until_parked();
+
+        let panel = view.expect("panel");
+        panel.update(cx, |panel, cx| {
+            panel.ingest_batch(
+                vec![
+                    NotificationRow {
+                        timestamp: "12:00:01".into(),
+                        db: 0,
+                        key: "user:1".into(),
+                        subkeys: vec![],
+                        event: "set".into(),
+                        source: NotificationSource::Keyspace,
+                    },
+                    NotificationRow {
+                        timestamp: "12:00:02".into(),
+                        db: 0,
+                        key: "h:sub".into(),
+                        subkeys: vec!["f1".into(), "f2".into(), "f3".into(), "f4".into(), "f5".into()],
+                        event: "hexpire".into(),
+                        source: NotificationSource::Subkeyspace,
+                    },
+                ],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.total_count, 2);
+            assert_eq!(panel.row_count, 2);
+            let rows = panel.table_state.read(cx).delegate().visible_rows();
+            assert_eq!(rows[0][SUBKEYS_COLUMN].as_ref(), "f1, f2 (+3)");
+            assert_eq!(rows[0][FULL_SUBKEYS_CELL].as_ref(), "f1, f2, f3, f4, f5");
+            assert_eq!(rows[1][SUBKEYS_COLUMN].as_ref(), "--");
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("ksn-src-subkey", cx);
+        })
+        .expect("press subkey filter");
+        cx.run_until_parked();
+
+        panel.read_with(cx, |panel, _cx| {
+            assert_eq!(panel.source_filter, SourceFilter::SubkeyOnly);
+            assert_eq!(panel.row_count, 1);
+            assert_eq!(panel.total_count, 2);
         });
     }
 }

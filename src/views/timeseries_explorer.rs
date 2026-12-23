@@ -25,21 +25,22 @@
 //! buckets. Without it each line would be drawn against its own x-axis and
 //! the picture would be confidently wrong.
 
-use crate::connection::{ServerDb, TS_AGGREGATORS, TsMRange, TsSeries, has_positive_matcher, ts_mrange};
+use crate::connection::{ServerDb, TsMRange, TsSeries, floors, has_positive_matcher, ts_aggregators, ts_mrange};
 use crate::error::Error;
 use crate::helpers::unix_ts_millis;
-use crate::states::{ZedisServerState, content_area_width, i18n_common, i18n_timeseries};
+use crate::states::{ServerEvent, ZedisServerState, content_area_width, i18n_common, i18n_timeseries};
 use crate::views::{ChartParams, ChartSeries, ValueLabel, format_timestamp_ms, make_series_chart, value_range};
-use gpui::{Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui::{Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px, rems};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Selectable, Sizable, StyledExt,
+    ActiveTheme, Disableable, IndexPath, Selectable, Sizable, StyledExt,
     alert::Alert,
     button::{Button, ButtonVariants},
     empty::{Empty, EmptyHeader, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
+    select::{Select, SelectEvent, SelectState},
     table::{DataTable, TableState},
     v_flex,
 };
@@ -56,17 +57,16 @@ const MAX_PLOTTED: usize = 8;
 const MAX_BUCKETS: u64 = 400;
 const CHART_HEIGHT: f32 = 260.0;
 
-/// A shared time axis and one value row per series, aligned onto it.
+/// A shared time axis and one finite value row per plottable series, aligned onto it.
 ///
 /// `TS.MRANGE … AGGREGATION` already snaps every series to the same bucket
-/// boundaries, so the axis is the union of the timestamps that came back. A
-/// series with no sample in a bucket carries its previous value forward —
-/// which is what a metric with a gap means, and what the line would draw
-/// anyway; leading gaps stay absent rather than being invented as zero.
+/// boundaries, so the axis is the union of the finite sample timestamps. Non-finite
+/// (`NaN`/`Inf`) samples are excluded from line coordinates so they never poison
+/// chart geometry, and a series with no finite samples produces no line.
 fn align_series(series: &[TsSeries]) -> (Vec<i64>, Vec<Vec<f64>>) {
     let mut axis: Vec<i64> = series
         .iter()
-        .flat_map(|s| s.samples.iter().map(|(ts, _)| *ts))
+        .flat_map(|s| s.samples.iter().filter(|(_, v)| v.is_finite()).map(|(ts, _)| *ts))
         .collect();
     axis.sort_unstable();
     axis.dedup();
@@ -75,25 +75,30 @@ fn align_series(series: &[TsSeries]) -> (Vec<i64>, Vec<Vec<f64>>) {
     }
     let rows = series
         .iter()
+        .filter(|s| s.samples.iter().any(|(_, v)| v.is_finite()))
         .map(|s| {
+            let first_finite = s
+                .samples
+                .iter()
+                .find_map(|(_, v)| v.is_finite().then_some(*v))
+                .unwrap_or(0.0);
             let mut row = Vec::with_capacity(axis.len());
             let mut cursor = 0usize;
             let mut last = 0.0_f64;
             let mut seen = false;
             for stamp in &axis {
                 while cursor < s.samples.len() && s.samples[cursor].0 <= *stamp {
-                    last = s.samples[cursor].1;
-                    seen = true;
+                    let val = s.samples[cursor].1;
+                    if val.is_finite() {
+                        last = val;
+                        seen = true;
+                    }
                     cursor += 1;
                 }
-                // Before this series' first sample there is nothing to carry,
-                // so the line starts flat at its own first value instead of
+                // Before this series' first finite sample there is nothing to carry,
+                // so the line starts flat at its own first finite value instead of
                 // dropping to zero and inventing a change.
-                row.push(if seen {
-                    last
-                } else {
-                    s.samples.first().map(|(_, v)| *v).unwrap_or(0.0)
-                });
+                row.push(if seen { last } else { first_finite });
             }
             row
         })
@@ -101,16 +106,33 @@ fn align_series(series: &[TsSeries]) -> (Vec<i64>, Vec<Vec<f64>>) {
     (axis, rows)
 }
 
-/// A series' one-line summary for the table.
-fn summarize(series: &TsSeries) -> (String, String, String) {
-    let values: Vec<f64> = series.samples.iter().map(|(_, v)| *v).collect();
-    if values.is_empty() {
-        return ("—".to_string(), "—".to_string(), "—".to_string());
+fn format_summary_value(value: f64) -> String {
+    if value.is_nan() {
+        "NaN".to_string()
+    } else if value.is_infinite() {
+        if value.is_sign_positive() {
+            "inf".to_string()
+        } else {
+            "-inf".to_string()
+        }
+    } else {
+        format!("{value:.3}")
     }
-    let last = values.last().copied().unwrap_or(0.0);
-    let min = values.iter().copied().fold(f64::INFINITY, f64::min);
-    let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    (format!("{last:.3}"), format!("{min:.3}"), format!("{max:.3}"))
+}
+
+/// A series' one-line summary for the table, showing `NaN` accurately for
+/// `last` while computing `min`/`max` over finite samples only.
+fn summarize(series: &TsSeries) -> (String, String, String) {
+    let Some((_, last)) = series.samples.last() else {
+        return ("—".to_string(), "—".to_string(), "—".to_string());
+    };
+    let last_str = format_summary_value(*last);
+    let mut finite = series.samples.iter().map(|(_, v)| *v).filter(|v| v.is_finite());
+    let Some(first_finite) = finite.next() else {
+        return (last_str, "—".to_string(), "—".to_string());
+    };
+    let (min, max) = finite.fold((first_finite, first_finite), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    (last_str, format!("{min:.3}"), format!("{max:.3}"))
 }
 
 /// Query window, mirroring the single-series chart's range bar.
@@ -148,7 +170,8 @@ pub struct ZedisTimeSeriesExplorer {
     server_state: Entity<ZedisServerState>,
     /// Label matchers, whitespace separated (`env=prod host!=a`).
     filter_input: Entity<InputState>,
-    aggregation_input: Entity<InputState>,
+    aggregation_select: Entity<SelectState<Vec<String>>>,
+    supports_nan_aggregators: bool,
     window: Window_,
     series: Vec<TsSeries>,
     table_state: Option<Entity<TableState<ZedisTextTable>>>,
@@ -162,17 +185,38 @@ impl ZedisTimeSeriesExplorer {
     pub fn new(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n_timeseries(cx, "explorer_filter_placeholder")));
-        let aggregation_input = cx.new(|cx| InputState::new(window, cx).default_value("avg"));
+        let supports_nan_aggregators = server_state.read(cx).supports(floors::TS_NAN_AGGREGATORS);
+        let agg_items: Vec<String> = ts_aggregators(supports_nan_aggregators)
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let aggregation_select = cx.new(|cx| SelectState::new(agg_items, Some(IndexPath::new(0)), window, cx));
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe(&filter_input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.load(cx);
             }
         }));
+        subscriptions.push(
+            cx.subscribe(&aggregation_select, |this, _, event: &SelectEvent<Vec<String>>, cx| {
+                if matches!(event, SelectEvent::Confirm(_)) && !this.series.is_empty() {
+                    this.load(cx);
+                }
+            }),
+        );
+        subscriptions.push(cx.subscribe(&server_state, |this, _state, event, cx| {
+            if let ServerEvent::ServerSelected(_) = event {
+                this.series.clear();
+                this.table_state = None;
+                this.error = None;
+                cx.notify();
+            }
+        }));
         Self {
             server_state,
             filter_input,
-            aggregation_input,
+            aggregation_select,
+            supports_nan_aggregators,
             window: Window_::H1,
             series: Vec::new(),
             table_state: None,
@@ -181,6 +225,24 @@ impl ZedisTimeSeriesExplorer {
             load_task: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    fn sync_aggregator_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let supports_nan = self.server_state.read(cx).supports(floors::TS_NAN_AGGREGATORS);
+        if supports_nan == self.supports_nan_aggregators {
+            return;
+        }
+        self.supports_nan_aggregators = supports_nan;
+        let items: Vec<String> = ts_aggregators(supports_nan).iter().map(|s| (*s).to_string()).collect();
+        let selected = self.aggregation_select.read(cx).selected_value().cloned();
+        let next_index = selected
+            .as_deref()
+            .and_then(|s| items.iter().position(|item| item == s))
+            .unwrap_or(0);
+        self.aggregation_select.update(cx, |select, cx| {
+            select.set_items(items, window, cx);
+            select.set_selected_index(Some(IndexPath::new(next_index)), window, cx);
+        });
     }
 
     /// The filters as typed, split on whitespace. A matcher with a quoted or
@@ -206,12 +268,15 @@ impl ZedisTimeSeriesExplorer {
             cx.notify();
             return;
         }
-        let aggregator = self.aggregation_input.read(cx).value().trim().to_lowercase();
-        let aggregator = if TS_AGGREGATORS.contains(&aggregator.as_str()) {
-            aggregator
-        } else {
-            "avg".to_string()
-        };
+        let supports_nan = self.server_state.read(cx).supports(floors::TS_NAN_AGGREGATORS);
+        let allowed = ts_aggregators(supports_nan);
+        let aggregator = self
+            .aggregation_select
+            .read(cx)
+            .selected_value()
+            .filter(|agg| allowed.contains(&agg.as_str()))
+            .cloned()
+            .unwrap_or_else(|| "avg".to_string());
         let state = self.server_state.read(cx);
         let server_id = state.server_id().to_string();
         let db = state.db();
@@ -313,13 +378,22 @@ impl ZedisTimeSeriesExplorer {
         self.table_state = Some(cx.new(|cx| TableState::new(table, window, cx)));
     }
 
+    fn plottable_series(&self) -> Vec<TsSeries> {
+        self.series
+            .iter()
+            .filter(|s| s.samples.iter().any(|(_, v)| v.is_finite()))
+            .take(MAX_PLOTTED)
+            .cloned()
+            .collect()
+    }
+
     /// Every plotted series on one chart: one date axis and one `y` range,
     /// which is the whole reason the query aggregates, and a hover tooltip
     /// with a row per key.
     fn render_chart(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let plotted: Vec<TsSeries> = self.series.iter().take(MAX_PLOTTED).cloned().collect();
+        let plotted = self.plottable_series();
         let (axis, rows) = align_series(&plotted);
-        if axis.is_empty() {
+        if axis.is_empty() || rows.is_empty() {
             return div().into_any_element();
         }
         let dates: Arc<Vec<SharedString>> = Arc::new(axis.iter().map(|ts| format_timestamp_ms(*ts)).collect());
@@ -370,7 +444,7 @@ impl ZedisTimeSeriesExplorer {
             cx.theme().chart_5,
         ];
         let mut legend = h_flex().flex_wrap().gap_x_3().gap_y_1().items_center();
-        for (index, series) in self.series.iter().take(MAX_PLOTTED).enumerate() {
+        for (index, series) in self.plottable_series().iter().enumerate() {
             legend = legend.child(
                 h_flex()
                     .id(("ts-legend", index))
@@ -392,6 +466,7 @@ impl ZedisTimeSeriesExplorer {
 
 impl Render for ZedisTimeSeriesExplorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_aggregator_options(window, cx);
         if self.table_state.is_none() && !self.series.is_empty() {
             self.build_table(window, cx);
         }
@@ -424,7 +499,12 @@ impl Render for ZedisTimeSeriesExplorer {
                     .text_xs()
                     .text_color(muted),
             )
-            .child(Input::new(&self.aggregation_input).w(px(90.)))
+            .child(
+                div()
+                    .w(rems(8.5))
+                    .flex_none()
+                    .child(Select::new(&self.aggregation_select).id("ts-explorer-aggregation")),
+            )
             .child(range_bar)
             .child(
                 Button::new("ts-explorer-run")
@@ -455,6 +535,7 @@ impl Render for ZedisTimeSeriesExplorer {
             v_flex()
                 .w_full()
                 .flex_1()
+                .min_h_0()
                 .gap_3()
                 .child(self.render_legend(cx))
                 .child(self.render_chart(cx))
@@ -472,6 +553,7 @@ impl Render for ZedisTimeSeriesExplorer {
                         div()
                             .flex_1()
                             .w_full()
+                            .min_h(px(140.))
                             .child(fitted_table(&table, DataTable::new(&table).bordered(false))),
                     )
                 })
@@ -484,8 +566,14 @@ impl Render for ZedisTimeSeriesExplorer {
 
 #[cfg(test)]
 mod tests {
-    use super::{align_series, summarize};
+    use super::{ZedisTimeSeriesExplorer, align_series, summarize};
     use crate::connection::TsSeries;
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
+    use crate::states::ZedisServerState;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, TestAppContext, px, size};
+    use gpui_kit::component::{Root, Theme};
+    use gpui_kit::test::TestWindowExt;
 
     fn series(key: &str, samples: &[(i64, f64)]) -> TsSeries {
         TsSeries {
@@ -522,6 +610,19 @@ mod tests {
         assert!(axis.is_empty() && rows.is_empty());
         let (axis, _) = align_series(&[series("empty", &[])]);
         assert!(axis.is_empty());
+        let (axis, rows) = align_series(&[series("all_nan", &[(1000, f64::NAN)])]);
+        assert!(axis.is_empty() && rows.is_empty());
+    }
+
+    #[test]
+    fn align_series_skips_non_finite_values() {
+        let (axis, rows) = align_series(&[
+            series("a", &[(1000, 1.0), (2000, f64::NAN), (3000, 3.0)]),
+            series("b", &[(2000, 20.0)]),
+        ]);
+        assert_eq!(axis, vec![1000, 2000, 3000]);
+        assert_eq!(rows[0], vec![1.0, 1.0, 3.0]);
+        assert!(rows.iter().flatten().all(|v| v.is_finite()));
     }
 
     #[test]
@@ -530,5 +631,59 @@ mod tests {
         assert_eq!((last.as_str(), min.as_str(), max.as_str()), ("3.000", "1.000", "5.000"));
         let (last, min, max) = summarize(&series("s", &[]));
         assert_eq!((last.as_str(), min.as_str(), max.as_str()), ("—", "—", "—"));
+        let (last, min, max) = summarize(&series("nan_last", &[(1, 2.0), (2, f64::NAN)]));
+        assert_eq!((last.as_str(), min.as_str(), max.as_str()), ("NaN", "2.000", "2.000"));
+        let (last, min, max) = summarize(&series("all_nan", &[(1, f64::NAN)]));
+        assert_eq!((last.as_str(), min.as_str(), max.as_str()), ("NaN", "—", "—"));
+    }
+
+    #[gpui::test]
+    fn explorer_toolbar_select_aligns_and_renders_nan_series(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+
+        let mut view = None;
+        let handle = cx.open_window(size(px(1080.), px(720.)), |window, cx| {
+            let panel = cx.new(|cx| ZedisTimeSeriesExplorer::new(server_state.clone(), window, cx));
+            view = Some(panel.clone());
+            Root::new(panel, window, cx)
+        });
+        cx.run_until_parked();
+
+        let panel = view.expect("ts explorer");
+        panel.update(cx, |explorer, cx| {
+            explorer.series = vec![
+                series("cpu:ok", &[(1000, 1.0), (2000, f64::NAN), (3000, 3.0)]),
+                series("cpu:nan", &[(1000, f64::NAN)]),
+            ];
+            explorer.table_state = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let agg = window.find("ts-explorer-aggregation").bounds();
+            let run = window.find("ts-explorer-run").bounds();
+            assert_eq!(agg.size.height, px(28.));
+            assert_eq!(run.size.height, px(28.));
+            assert!((agg.center().y - run.center().y).abs() < px(1.0));
+        })
+        .expect("render ts explorer");
+
+        panel.read_with(cx, |explorer, cx| {
+            assert!(!explorer.supports_nan_aggregators);
+            let rows = explorer
+                .table_state
+                .as_ref()
+                .expect("summary table built")
+                .read(cx)
+                .delegate()
+                .visible_rows();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1][3].as_ref(), "NaN");
+            assert_eq!(rows[1][4].as_ref(), "—");
+        });
     }
 }

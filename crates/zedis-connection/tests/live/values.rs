@@ -1546,3 +1546,251 @@ fn standalone_batch_set_zset_and_hash_adds() {
             .expect("cleanup");
     });
 }
+
+/// Redis 8.8 native `Array` (`AR*`) CRUD, sparse pagination, grep, ring
+/// wrap, key-removal on last delete, and `SCAN ... TYPE array`.
+#[test]
+#[ignore]
+fn standalone_array_operations_and_scan() {
+    smol::block_on(async {
+        let id = register(server("it-array-ops", standalone())).await;
+        if !supports(&id, floors::ARRAY).await {
+            eprintln!("skipped: Redis Array (AR*) requires Redis 8.8+");
+            return;
+        }
+        let at = ServerDb::new(&id, 0);
+        let mut c = conn(&id, 0).await;
+        let prefix = unique("arr");
+        let key = format!("{prefix}:main");
+        let ring_key = format!("{prefix}:ring");
+        let sibling_str = format!("{prefix}:str");
+
+        // ARINSERT returns the last inserted index; ARSET overwrites/inserts
+        // at a specific index; ARMSET writes sparse index-value pairs.
+        let last = array_insert(&at, &key, &[b"alpha".to_vec(), b"beta".to_vec()])
+            .await
+            .expect("arinsert");
+        assert_eq!(last, 1);
+        assert_eq!(array_set_at(&at, &key, 10, b"ten").await.expect("arset"), 1);
+        assert_eq!(array_set_at(&at, &key, 10, b"ten").await.expect("arset idempotent"), 0);
+        array_mset(&at, &key, &[(20, b"gamma".to_vec()), (35, b"\x80\xffarr".to_vec())])
+            .await
+            .expect("armset");
+
+        let info = array_info(&at, &key).await.expect("arinfo");
+        assert_eq!(info.count, 5);
+        assert_eq!(info.len, 36);
+        assert_eq!(info.next_insert_index, 2);
+        assert!(info.sparsity_percent().is_some_and(|pct| pct > 80.0));
+
+        assert_eq!(array_get(&at, &key, 10).await.expect("arget"), Some(b"ten".to_vec()));
+        assert_eq!(array_get(&at, &key, 5).await.expect("arget hole"), None);
+
+        let full_scan = array_scan(&at, &key, 0, (info.len - 1) as i64, None)
+            .await
+            .expect("arscan");
+        assert_eq!(full_scan.len(), 5);
+        assert_eq!(full_scan[4].index, 35);
+        assert_eq!(full_scan[4].value, b"\x80\xffarr".to_vec());
+
+        // Sparse pagination via array_page.
+        let page1 = array_page(&at, &key, 0, 2).await.expect("array_page 1");
+        assert_eq!(page1.entries.len(), 2);
+        assert!(!page1.done);
+        let next1 = page1.next_index.expect("next_index 1");
+        let page2 = array_page(&at, &key, next1, 2).await.expect("array_page 2");
+        assert_eq!(page2.entries.len(), 2);
+        let next2 = page2.next_index.expect("next_index 2");
+        let page3 = array_page(&at, &key, next2, 2).await.expect("array_page 3");
+        assert_eq!(page3.entries.len(), 1);
+        assert!(page3.done);
+
+        // ARGREP predicates.
+        let glob_hits = array_grep(
+            &at,
+            &key,
+            &ArrayGrepOptions {
+                mode: ArrayGrepMode::Glob,
+                pattern: "*ALP*".to_string(),
+                nocase: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("argrep glob");
+        assert_eq!(glob_hits.len(), 1);
+        assert_eq!(glob_hits[0].index, 0);
+
+        let exact_hits = array_grep(
+            &at,
+            &key,
+            &ArrayGrepOptions {
+                mode: ArrayGrepMode::Exact,
+                pattern: "gamma".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("argrep exact");
+        assert_eq!(exact_hits.len(), 1);
+        assert_eq!(exact_hits[0].index, 20);
+
+        let match_hits = array_grep(
+            &at,
+            &key,
+            &ArrayGrepOptions {
+                mode: ArrayGrepMode::Match,
+                pattern: "et".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("argrep match");
+        assert_eq!(match_hits.len(), 1);
+        assert_eq!(match_hits[0].index, 1);
+
+        let regex_hits = array_grep(
+            &at,
+            &key,
+            &ArrayGrepOptions {
+                mode: ArrayGrepMode::Regex,
+                pattern: "^t.n$".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("argrep regex");
+        assert_eq!(regex_hits.len(), 1);
+        assert_eq!(regex_hits[0].index, 10);
+
+        // ARSEEK moves ARNEXT cursor for subsequent ARINSERT.
+        array_seek(&at, &key, 100).await.expect("arseek");
+        assert_eq!(
+            array_insert(&at, &key, &[b"hundred".to_vec()])
+                .await
+                .expect("arinsert after seek"),
+            100
+        );
+        assert_eq!(
+            array_info(&at, &key)
+                .await
+                .expect("arinfo after seek")
+                .next_insert_index,
+            101
+        );
+
+        // SCAN ... TYPE array sees only the array key and not a sibling string.
+        cmd("SET")
+            .arg(&sibling_str)
+            .arg("not-an-array")
+            .exec_async(&mut c)
+            .await
+            .expect("set");
+        let (_, scanned) = scan_page(&at, None, &format!("{prefix}:*"), 100, false, Some("array"), None)
+            .await
+            .expect("scan type array");
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].0, key);
+
+        // ARRING wraps at capacity 3.
+        let ring_last = array_ring(
+            &at,
+            &ring_key,
+            3,
+            &[b"r1".to_vec(), b"r2".to_vec(), b"r3".to_vec(), b"r4".to_vec()],
+        )
+        .await
+        .expect("arring");
+        assert_eq!(ring_last, 0);
+        let ring_entries = array_scan(&at, &ring_key, 0, 10, None).await.expect("arscan ring");
+        assert_eq!(ring_entries.len(), 3);
+        assert_eq!(ring_entries[0].value, b"r4".to_vec());
+
+        // ARDEL & ARDELRANGE; removing all remaining elements deletes the key.
+        assert_eq!(array_del(&at, &key, &[10, 999]).await.expect("ardel"), 1);
+        assert_eq!(array_del_range(&at, &key, 0, 35).await.expect("ardelrange"), 4);
+        assert_eq!(array_del(&at, &key, &[100]).await.expect("ardel last"), 1);
+        let err = array_info(&at, &key).await.expect_err("key deleted when empty");
+        assert!(is_array_missing_error(&err), "expected missing error, got: {err}");
+
+        cmd("DEL")
+            .arg(&ring_key)
+            .arg(&sibling_str)
+            .exec_async(&mut c)
+            .await
+            .expect("cleanup");
+    });
+}
+
+/// Redis 8.6+ Stream idempotent-producer (`IDMPAUTO` / `IDMP`) and `XCFGSET`.
+#[test]
+#[ignore]
+fn standalone_stream_idmp_and_xcfgset() {
+    smol::block_on(async {
+        let id = register(server("it-stream-idmp", standalone())).await;
+        if !supports(&id, floors::STREAM_IDMP).await {
+            eprintln!("skipped: XCFGSET / XADD IDMP requires Redis 8.6+");
+            return;
+        }
+        let at = ServerDb::new(&id, 0);
+        let mut c = conn(&id, 0).await;
+        let key = unique("stream-idmp");
+
+        let fields = vec![("event".to_string(), "created".to_string())];
+        let id1 = stream_add_with_options(
+            &at,
+            &key,
+            "*",
+            &fields,
+            &StreamIdmpOption::Auto {
+                producer_id: "prod-a".to_string(),
+            },
+        )
+        .await
+        .expect("xadd idmpauto");
+        assert!(id1.contains('-'));
+
+        stream_cfgset(&at, &key, Some(120), Some(200)).await.expect("xcfgset");
+        let cfg = stream_idmp_config(&at, &key)
+            .await
+            .expect("xinfo idmp")
+            .expect("idmp fields present");
+        assert_eq!(cfg.duration_sec, Some(120));
+        assert_eq!(cfg.maxsize, Some(200));
+
+        // Duplicate explicit IDMP must return the original entry ID and not grow the stream.
+        let explicit = StreamIdmpOption::Explicit {
+            producer_id: "prod-a".to_string(),
+            idempotent_id: "msg-001".to_string(),
+        };
+        let first_id = stream_add_with_options(&at, &key, "*", &fields, &explicit)
+            .await
+            .expect("xadd idmp first");
+        let dup_id = stream_add_with_options(&at, &key, "*", &fields, &explicit)
+            .await
+            .expect("xadd idmp dup");
+        assert_eq!(dup_id, first_id, "duplicate IDMP returns original entry ID");
+        assert_eq!(stream_len(&at, &key).await.expect("xlen"), 2);
+
+        let info = stream_info(&at, &key).await.expect("stream_info");
+        let idmp = info.summary.and_then(|s| s.idmp).expect("summary idmp");
+        assert_eq!(idmp.duration_sec, Some(120));
+        assert_eq!(idmp.maxsize, Some(200));
+        assert!(idmp.iids_duplicates >= 1);
+
+        // Client-side bounds and non-`*` ID validation.
+        assert!(
+            stream_cfgset(&at, &key, Some(IDMP_MAX_DURATION_SEC + 1), None)
+                .await
+                .is_err()
+        );
+        assert!(stream_cfgset(&at, &key, None, Some(IDMP_MAX_SIZE + 1)).await.is_err());
+        assert!(
+            stream_add_with_options(&at, &key, "1000-0", &fields, &explicit)
+                .await
+                .is_err()
+        );
+
+        cmd("DEL").arg(&key).exec_async(&mut c).await.expect("cleanup");
+    });
+}

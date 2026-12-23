@@ -30,8 +30,8 @@ use crate::{
     connection::{
         AggregateOptions, AggregateResult, Capability, CreateFieldSpec, CreateIndexOptions, FieldKind, FieldSchema,
         IndexInfo, ReducerFn, ReducerSpec, SearchOptions, SearchResult, ServerDb, SpellingSuggestion, escape_tag_value,
-        ft_aggregate, ft_alter_add, ft_create, ft_dropindex, ft_explain, ft_info, ft_list, ft_profile, ft_search,
-        ft_spellcheck, ft_tagvals,
+        floors, ft_aggregate, ft_alter_add, ft_create, ft_dropindex, ft_explain, ft_hybrid_with_params, ft_info,
+        ft_list, ft_profile, ft_profile_hybrid, ft_search, ft_spellcheck, ft_tagvals,
     },
     error::Error,
     helpers::humanize_keystroke,
@@ -43,6 +43,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt,
     button::{Button, ButtonGroup, ButtonVariants, DropdownButton},
+    checkbox::Checkbox,
     empty::{Empty, EmptyHeader, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -72,11 +73,12 @@ use query::{field_query_snippet, parse_u32, split_csv};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Whether the run button issues an `FT.SEARCH` or an `FT.AGGREGATE`.
+/// Whether the run button issues `FT.SEARCH`, `FT.AGGREGATE`, or `FT.HYBRID`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SearchMode {
     Search,
     Aggregate,
+    Hybrid,
 }
 
 /// What kind of result was last produced — drives which result widget renders.
@@ -180,6 +182,7 @@ pub struct ZedisSearchManager {
     // Input entities (each owns its own state so they stay focusable
     // independently).
     query_input: Entity<InputState>,
+    hybrid_query_input: Entity<InputState>,
     limit_offset_input: Entity<InputState>,
     limit_count_input: Entity<InputState>,
     return_input: Entity<InputState>,
@@ -204,11 +207,15 @@ pub struct ZedisSearchManager {
     use_cursor: bool,
     /// Active `(index, cursor_id)` from `FT.AGGREGATE … WITHCURSOR`.
     active_cursor: Option<(SharedString, u64)>,
+    /// Whether `FT.PROFILE … HYBRID` includes `LIMITED` (Redis 8.8+).
+    hybrid_profile_limited: bool,
     /// When SORTBY is set: `true` = DESC, `false` = ASC.
     sort_desc: bool,
     /// Collapse the schema inspector to free space for results.
     schema_collapsed: bool,
     last_result: Option<LastResult>,
+    /// Mode that produced `last_result` (so Search-only pagination stays hidden on Hybrid).
+    last_result_mode: Option<SearchMode>,
     /// Inline FT.EXPLAIN / FT.PROFILE output; `None` hides the panel.
     plan: Option<PlanOutput>,
     error: Option<SharedString>,
@@ -248,8 +255,12 @@ impl ZedisSearchManager {
                 this.selected_index = None;
                 this.index_info = None;
                 this.last_result = None;
+                this.last_result_mode = None;
                 this.error = None;
                 this.module_unsupported = false;
+                if this.mode == SearchMode::Hybrid && !this.supports_hybrid(cx) {
+                    this.mode = SearchMode::Search;
+                }
                 this.refresh_indexes(cx);
             }
             // Also sent when writes are unlocked, the lock runs out or
@@ -259,6 +270,9 @@ impl ZedisSearchManager {
             // was never loaded — a panel restored before the connection
             // finished — and otherwise just redraws the write buttons.
             ServerEvent::ServerInfoUpdated => {
+                if this.mode == SearchMode::Hybrid && !this.supports_hybrid(cx) {
+                    this.mode = SearchMode::Search;
+                }
                 if this.indexes.is_empty() && this.selected_index.is_none() {
                     this.refresh_indexes(cx);
                 } else {
@@ -278,6 +292,17 @@ impl ZedisSearchManager {
                 _ => {}
             }),
         );
+        let hybrid_query_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n_search(cx, "hybrid_query_placeholder")));
+        subscriptions.push(cx.subscribe_in(
+            &hybrid_query_input,
+            window,
+            |this, _state, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.run(window, cx),
+                InputEvent::Change => this.sync_params(window, cx),
+                _ => {}
+            },
+        ));
         let limit_offset_input = cx.new(|cx| InputState::new(window, cx).default_value("0"));
         let limit_count_input = cx.new(|cx| InputState::new(window, cx).default_value(DEFAULT_LIMIT_COUNT.to_string()));
         let return_input = cx.new(|cx| InputState::new(window, cx).placeholder(i18n_search(cx, "return_placeholder")));
@@ -304,6 +329,7 @@ impl ZedisSearchManager {
             module_unsupported: false,
             mode: SearchMode::Search,
             query_input,
+            hybrid_query_input,
             limit_offset_input,
             limit_count_input,
             return_input,
@@ -319,9 +345,11 @@ impl ZedisSearchManager {
             reducer_fn: ReducerFn::Count,
             use_cursor: false,
             active_cursor: None,
+            hybrid_profile_limited: false,
             sort_desc: false,
             schema_collapsed: false,
             last_result: None,
+            last_result_mode: None,
             plan: None,
             error: None,
             loading_indexes: false,
@@ -439,6 +467,21 @@ impl ZedisSearchManager {
     /// the read-only and write-locked connections do not get.
     pub(super) fn can_write_index(&self, cx: &gpui::App) -> bool {
         self.server_state.read(cx).can(Capability::SearchIndexWrite)
+    }
+
+    pub(super) fn supports_hybrid(&self, cx: &gpui::App) -> bool {
+        self.server_state.read(cx).supports(floors::FT_HYBRID)
+    }
+
+    pub(super) fn supports_profile_hybrid(&self, cx: &gpui::App) -> bool {
+        self.server_state.read(cx).supports(floors::FT_PROFILE_HYBRID)
+    }
+
+    pub(super) fn active_query_input(&self) -> &Entity<InputState> {
+        match self.mode {
+            SearchMode::Hybrid => &self.hybrid_query_input,
+            SearchMode::Search | SearchMode::Aggregate => &self.query_input,
+        }
     }
 }
 
@@ -597,5 +640,99 @@ mod spelling_tests {
             "not inside a word"
         );
         assert_eq!(replace_term("@tags:{helo}", "helo", "hello"), "@tags:{hello}");
+    }
+}
+
+#[cfg(test)]
+mod hybrid_tests {
+    use super::query::{is_hybrid_vsim_param, parse_hybrid_args};
+    use super::{SearchMode, ZedisSearchManager};
+    use crate::states::ZedisServerState;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, TestAppContext, px, size};
+    use gpui_kit::component::Root;
+    use gpui_kit::test::TestWindowExt;
+
+    #[test]
+    fn parse_hybrid_args_splits_clauses_and_rejects_bad_quotes() {
+        assert_eq!(
+            parse_hybrid_args(r#"SEARCH "@title:redis engine" VSIM @vec $v KNN 2 K 10 COMBINE RRF 0"#),
+            Ok(vec![
+                "SEARCH".to_string(),
+                "@title:redis engine".to_string(),
+                "VSIM".to_string(),
+                "@vec".to_string(),
+                "$v".to_string(),
+                "KNN".to_string(),
+                "2".to_string(),
+                "K".to_string(),
+                "10".to_string(),
+                "COMBINE".to_string(),
+                "RRF".to_string(),
+                "0".to_string(),
+            ])
+        );
+        assert_eq!(parse_hybrid_args("   "), Err("hybrid_query_required"));
+        assert_eq!(parse_hybrid_args(r#"SEARCH "unclosed"#), Err("hybrid_invalid_syntax"));
+    }
+
+    #[test]
+    fn hybrid_vsim_param_detection_defaults_vector_slot_without_false_positives() {
+        assert!(is_hybrid_vsim_param("SEARCH * VSIM @vec $v KNN 2 K 10", "v"));
+        assert!(is_hybrid_vsim_param(
+            "SEARCH @title:x vsim @emb $query_vec",
+            "query_vec"
+        ));
+        assert!(!is_hybrid_vsim_param("SEARCH @title:$term VSIM @vec $v", "term"));
+        assert!(!is_hybrid_vsim_param("SEARCH * VSIM @vec $v", "other"));
+    }
+
+    #[gpui::test]
+    fn hybrid_mode_renders_clause_bar_and_binds_vsim_vector_param(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let mut manager = None;
+        let handle = cx.open_window(size(px(1000.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| ZedisSearchManager::new(server_state.clone(), window, cx));
+            manager = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let manager = manager.expect("window built search manager");
+
+        // Pre-8.4 default server hides the Hybrid mode segment.
+        cx.update_window(handle.into(), |_, window, cx| {
+            manager.update(cx, |this, cx| {
+                this.indexes = vec!["idx:docs".into()];
+                this.selected_index = Some("idx:docs".into());
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("search-mode-hybrid").is_none());
+            assert!(window.try_find("search-mode-search").is_some());
+            assert!(window.try_find("search-mode-aggregate").is_some());
+
+            // Switching to Hybrid mode shows the hybrid query input, disables Explain,
+            // and detects `$v` inside `VSIM @vec $v` as a Float32 vector parameter.
+            manager.update(cx, |this, cx| {
+                this.mode = SearchMode::Hybrid;
+                this.hybrid_query_input.update(cx, |input, cx| {
+                    input.set_value("SEARCH * VSIM @vec $v KNN 2 K 10 COMBINE RRF 0", window, cx);
+                });
+                this.sync_params(window, cx);
+                cx.notify();
+            });
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("search-hybrid-query-input").is_some());
+            assert!(window.try_find("search-param-row-v").is_some());
+            assert_eq!(window.find("search-explain").disabled(), Some(true));
+            assert_eq!(window.find("search-profile").disabled(), Some(true));
+            assert_eq!(window.find("search-param-v-FLOAT32").selected(), Some(true));
+        })
+        .expect("window is open");
     }
 }

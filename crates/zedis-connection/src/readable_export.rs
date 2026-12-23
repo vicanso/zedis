@@ -19,10 +19,12 @@
 //! raw bytes — no decompression or format detection, so the file shows
 //! exactly what is stored.
 
+use crate::array_ops::read_array_conn;
 #[cfg(target_family = "wasm")]
 use crate::bridge::BridgeQuery as _;
 use crate::conn::RedisAsyncConn;
 use crate::error::Error;
+use crate::floors;
 use crate::server_db::ServerDb;
 use futures::stream::{self, StreamExt};
 use redis::{FromRedisValue, RedisError, Value, cmd, pipe};
@@ -69,6 +71,8 @@ pub enum ReadableValue {
     Zset(Vec<(String, f64)>),
     /// Entries as `(id, field/value pairs)` in `XRANGE` order.
     Stream(Vec<(String, Vec<(String, String)>)>),
+    /// Sparse array entries as `(index, value)` in ascending index order (`ARSCAN`).
+    Array(Vec<(i64, String)>),
 }
 
 /// One exported key. `value` is `None` for types this exporter cannot
@@ -99,6 +103,7 @@ impl ReadableEntry {
                 .iter()
                 .map(|(id, fields)| id.len() + fields.iter().map(|(f, v)| f.len() + v.len()).sum::<usize>())
                 .sum(),
+            Some(ReadableValue::Array(items)) => items.iter().map(|(_, v)| 8 + v.len()).sum(),
         };
         value_bytes as u64
     }
@@ -292,6 +297,7 @@ pub async fn read_readable_chunk(at: &ServerDb, keys: &[String], limits: ReadLim
         .map(|replies| <(String, i64)>::from_redis_value(Value::Array(replies)).map_err(RedisError::from))
         .collect::<std::result::Result<_, _>>()?;
 
+    let supports_array = client.supports(floors::ARRAY);
     // Several keys at a time on the one multiplexed connection: every key
     // used to wait for the one before it, a round trip (or a collection's
     // pages) each. A key's own pages still go in order.
@@ -327,6 +333,10 @@ pub async fn read_readable_chunk(at: &ServerDb, keys: &[String], limits: ReadLim
                 "stream" => {
                     let (items, truncated) = read_stream(&mut conn, &key, limits).await?;
                     (Some(ReadableValue::Stream(items)), truncated)
+                }
+                "array" if supports_array => {
+                    let (items, truncated) = read_array_conn(&mut conn, &key, limits.page, limits.max_elems).await?;
+                    (Some(ReadableValue::Array(items)), truncated)
                 }
                 // Module types (ReJSON, Bloom, TimeSeries, ...) have no
                 // generic readable form — keep the key visible, value null.
@@ -396,6 +406,12 @@ fn value_to_json(value: &ReadableValue) -> serde_json::Value {
             entries
                 .iter()
                 .map(|(id, fields)| json!({ "id": id, "fields": stream_fields_to_json(fields) }))
+                .collect::<Vec<_>>()
+        ),
+        ReadableValue::Array(items) => json!(
+            items
+                .iter()
+                .map(|(index, value)| json!({ "index": index, "value": value }))
                 .collect::<Vec<_>>()
         ),
     }
@@ -591,6 +607,23 @@ pub fn entry_to_redis_commands(entry: &ReadableEntry) -> String {
                 out.push('\n');
             }
         }
+        ReadableValue::Array(items) => {
+            if items.is_empty() {
+                return out;
+            }
+            out.push_str(&format!("DEL {key}\n"));
+            for chunk in items.chunks(SCRIPT_CMD_BATCH / 2) {
+                out.push_str("ARMSET ");
+                out.push_str(&key);
+                for (index, val) in chunk {
+                    out.push(' ');
+                    out.push_str(&index.to_string());
+                    out.push(' ');
+                    out.push_str(&quote_redis_arg(val));
+                }
+                out.push('\n');
+            }
+        }
     }
     if entry.pttl_ms > 0 {
         out.push_str(&format!("PEXPIRE {key} {}\n", entry.pttl_ms));
@@ -755,6 +788,18 @@ mod tests {
         // Module type: value stays null but the key is still recorded.
         let module = entry(None);
         assert!(entry_to_json(&module)["value"].is_null());
+
+        let array = ReadableEntry {
+            key: "arr".into(),
+            key_type: "array".into(),
+            pttl_ms: -1,
+            value: Some(ReadableValue::Array(vec![(0, "a".into()), (100, "b".into())])),
+            truncated: false,
+        };
+        assert_eq!(
+            entry_to_json(&array).to_string(),
+            r#"{"key":"arr","type":"array","ttl_ms":null,"value":[{"index":0,"value":"a"},{"index":100,"value":"b"}]}"#
+        );
     }
 
     #[test]
@@ -838,5 +883,20 @@ mod tests {
         assert!(doc.push(&entry(None), usize::MAX));
         assert_eq!(doc.entries(), 2);
         assert_eq!(doc.finish(), entry_to_redis_commands(&text));
+
+        let array = ReadableEntry {
+            key: "arr".into(),
+            key_type: "array".into(),
+            pttl_ms: 5_000,
+            value: Some(ReadableValue::Array(vec![
+                (0, "first".into()),
+                (42, "two words".into()),
+            ])),
+            truncated: false,
+        };
+        assert_eq!(
+            entry_to_redis_commands(&array),
+            "DEL arr\nARMSET arr 0 first 42 \"two words\"\nPEXPIRE arr 5000\n"
+        );
     }
 }

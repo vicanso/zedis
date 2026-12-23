@@ -227,7 +227,7 @@ fn is_module_read(name: &str) -> bool {
         | "TS.GET" | "TS.MGET" | "TS.INFO" | "TS.RANGE" | "TS.REVRANGE" | "TS.MRANGE" | "TS.MREVRANGE"
         | "TS.QUERYINDEX"
         // RediSearch
-        | "FT.SEARCH" | "FT.AGGREGATE" | "FT.INFO" | "FT.EXPLAIN" | "FT.EXPLAINCLI" | "FT._LIST"
+        | "FT.SEARCH" | "FT.AGGREGATE" | "FT.HYBRID" | "FT.INFO" | "FT.EXPLAIN" | "FT.EXPLAINCLI" | "FT._LIST"
         | "FT.PROFILE" | "FT.SPELLCHECK" | "FT.SUGLEN" | "FT.SUGGET" | "FT.TAGVALS" | "FT.CURSOR"
         // RedisBloom and friends
         | "BF.EXISTS" | "BF.MEXISTS" | "BF.INFO" | "BF.CARD" | "BF.SCANDUMP"
@@ -443,6 +443,7 @@ mod tests {
             "JSON.GET doc $",
             "TS.RANGE series - +",
             "FT.SEARCH idx *",
+            "FT.HYBRID idx SEARCH foo",
             "BF.EXISTS filter item",
             "VSIM vset ELE a",
         ] {
@@ -563,5 +564,11 @@ mod tests {
     fn a_transaction_opens_but_carries_nothing_through() {
         assert!(allowed("MULTI") && allowed("EXEC") && allowed("DISCARD"));
         assert!(!allowed("SET k v"), "the write inside is judged on its own");
+    }
+
+    #[test]
+    fn ft_hybrid_is_allowed_as_module_read() {
+        assert!(is_read_only_command("FT.HYBRID", &["idx", "..."]));
+        assert!(is_read_only_command("ft.hybrid", &["idx", "SEARCH", "foo"]));
     }
 }

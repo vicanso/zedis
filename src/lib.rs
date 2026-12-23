@@ -886,6 +886,10 @@ mod tests {
         install_crypto_provider();
         // Panics ("Could not automatically determine the process-level
         // CryptoProvider") without the install above.
+        #[expect(
+            deprecated,
+            reason = "redis still calls ClientConfig::builder(), which panics without a process-level CryptoProvider when both ring and aws-lc-rs are linked"
+        )]
         let _ = rustls::ClientConfig::builder();
     }
 }

@@ -16,6 +16,9 @@
 //! a single collection row in [`ZedisKvTable`].
 
 use super::*;
+use crate::connection::floors;
+use crate::states::i18n_stream_editor;
+use crate::views::stream_editor::{STREAM_IDMP_IID_FIELD, STREAM_IDMP_MODE_FIELD, STREAM_IDMP_PRODUCER_FIELD};
 use gpui::ClipboardItem;
 use gpui_kit::component::notification::Notification;
 
@@ -961,6 +964,14 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
         {
             fields.insert(0, ttl_field);
         }
+        // When adding to a Stream on Redis 8.6+, offer optional IDMP / IDMPAUTO
+        // fields right after Entry ID.
+        if is_adding
+            && self.fetcher.key_type() == KeyType::Stream
+            && self.server_state.read(cx).supports(floors::STREAM_IDMP)
+        {
+            append_stream_idmp_fields(&mut fields, cx);
+        }
         let submit_entity = cx.entity().clone();
         let cancel_entity = submit_entity.clone();
         let remove_entity = submit_entity.clone();
@@ -1065,6 +1076,30 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
         self.editor_form = Some(form.clone());
         form
     }
+}
+
+fn append_stream_idmp_fields(fields: &mut Vec<ZedisFormField>, cx: &App) {
+    let idmp_fields = [
+        ZedisFormField::new(STREAM_IDMP_MODE_FIELD, i18n_stream_editor(cx, "idmp_mode"))
+            .field_type(ZedisFormFieldType::RadioGroup)
+            .options(vec![
+                i18n_stream_editor(cx, "idmp_mode_none"),
+                "IDMPAUTO".into(),
+                "IDMP".into(),
+            ]),
+        ZedisFormField::new(STREAM_IDMP_PRODUCER_FIELD, i18n_stream_editor(cx, "idmp_producer_id"))
+            .placeholder(i18n_stream_editor(cx, "idmp_producer_placeholder"))
+            .font_family(get_mono_font_family())
+            .visible_on(STREAM_IDMP_MODE_FIELD, &[1, 2])
+            .required(),
+        ZedisFormField::new(STREAM_IDMP_IID_FIELD, i18n_stream_editor(cx, "idmp_iid"))
+            .placeholder(i18n_stream_editor(cx, "idmp_iid_placeholder"))
+            .font_family(get_mono_font_family())
+            .visible_on(STREAM_IDMP_MODE_FIELD, &[2])
+            .required(),
+    ];
+    let insert_at = usize::from(!fields.is_empty());
+    fields.splice(insert_at..insert_at, idmp_fields);
 }
 
 fn copy_inspector_button(value: SharedString, cx: &App) -> Button {

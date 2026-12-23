@@ -1052,3 +1052,94 @@ fn monitor_replay_executes_only_reads_and_reports_latencies() {
         delete_key(&at, &key).await.expect("cleanup");
     });
 }
+
+/// Redis 8.6+ `INFO keysizes` when `key-memory-histograms` is enabled:
+/// `Items` and `Bytes` distributions for the same type stay separate.
+#[test]
+#[ignore]
+fn standalone_info_keysizes_histograms_keep_items_and_bytes_separate() {
+    smol::block_on(async {
+        let id = register(server("it-keysizes-hist", standalone())).await;
+        let client = get_connection_manager().get_client(&id, 0).await.expect("client");
+        let at = ServerDb::new(&id, 0);
+        if !client.supports_info_keysizes() {
+            eprintln!("skipped: server has no INFO keysizes (Redis 8+ only)");
+            return;
+        }
+        let enabled = config_get_one(&at, "key-memory-histograms")
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+        if !enabled {
+            eprintln!("skipped: key-memory-histograms is not enabled at startup");
+            return;
+        }
+
+        let prefix = unique("ks-hist");
+        let mut c = conn(&id, 0).await;
+        cmd("SET")
+            .arg(format!("{prefix}:s"))
+            .arg("x".repeat(64))
+            .exec_async(&mut c)
+            .await
+            .expect("set");
+        cmd("RPUSH")
+            .arg(format!("{prefix}:l"))
+            .arg("a")
+            .arg("b")
+            .arg("c")
+            .exec_async(&mut c)
+            .await
+            .expect("rpush");
+        cmd("SADD")
+            .arg(format!("{prefix}:set"))
+            .arg("m1")
+            .arg("m2")
+            .exec_async(&mut c)
+            .await
+            .expect("sadd");
+        cmd("HSET")
+            .arg(format!("{prefix}:h"))
+            .arg("f1")
+            .arg("v1")
+            .exec_async(&mut c)
+            .await
+            .expect("hset");
+        cmd("ZADD")
+            .arg(format!("{prefix}:z"))
+            .arg(1.0)
+            .arg("m1")
+            .exec_async(&mut c)
+            .await
+            .expect("zadd");
+
+        let dists = key_size_distributions(&at).await.expect("keysizes");
+        for kind in ["lists", "sets", "hashes", "zsets"] {
+            let items = dists
+                .iter()
+                .find(|d| d.type_name == kind && d.unit == KeysizesUnit::Items)
+                .unwrap_or_else(|| panic!("missing {kind} Items distribution: {dists:?}"));
+            let bytes = dists
+                .iter()
+                .find(|d| d.type_name == kind && d.unit == KeysizesUnit::Bytes)
+                .unwrap_or_else(|| panic!("missing {kind} Bytes distribution: {dists:?}"));
+            assert!(items.total() >= 1, "{kind} items total >= 1");
+            assert!(bytes.total() >= 1, "{kind} bytes total >= 1");
+            assert_ne!(
+                items.buckets, bytes.buckets,
+                "{kind} Items and Bytes buckets must stay distinct"
+            );
+        }
+
+        cmd("DEL")
+            .arg(format!("{prefix}:s"))
+            .arg(format!("{prefix}:l"))
+            .arg(format!("{prefix}:set"))
+            .arg(format!("{prefix}:h"))
+            .arg(format!("{prefix}:z"))
+            .exec_async(&mut c)
+            .await
+            .expect("cleanup");
+    });
+}

@@ -157,6 +157,11 @@ mod tests {
                 assert_eq!(plain.text_color(cx), muted);
                 assert_eq!(pill.text_color(cx), KeyType::Hash.color(cx.theme().is_dark()));
                 assert_ne!(plain.text_color(cx), pill.text_color(cx));
+
+                let array_pill = KeyTypeBadge::new(KeyType::Array).plain(false);
+                assert_eq!(KeyType::Array.badge_code().as_ref(), "ARR");
+                assert_eq!(array_pill.text_color(cx), KeyType::Array.color(cx.theme().is_dark()));
+                assert_ne!(plain.text_color(cx), array_pill.text_color(cx));
             });
         }
     }

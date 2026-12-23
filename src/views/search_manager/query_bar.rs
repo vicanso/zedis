@@ -16,6 +16,7 @@
 //! [`ZedisSearchManager`].
 
 use super::*;
+use gpui_kit::TestSupportExt;
 
 impl ZedisSearchManager {
     pub(super) fn render_query_bar(&self, _window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
@@ -40,8 +41,33 @@ impl ZedisSearchManager {
         }
         let params_editor = self.render_params_editor(cx);
         let muted = cx.theme().muted_foreground;
-        let modes = [SearchMode::Search, SearchMode::Aggregate];
+        let supports_hybrid = self.supports_hybrid(cx);
+        let supports_profile_hybrid = self.supports_profile_hybrid(cx);
+        let modes: Vec<SearchMode> = if supports_hybrid {
+            vec![SearchMode::Search, SearchMode::Aggregate, SearchMode::Hybrid]
+        } else {
+            vec![SearchMode::Search, SearchMode::Aggregate]
+        };
+        let modes_for_click = modes.clone();
+        let is_hybrid = self.mode == SearchMode::Hybrid;
         let exec_disabled = self.running_query || self.selected_index.is_none();
+        let explain_disabled = exec_disabled || is_hybrid;
+        let explain_tooltip = if is_hybrid {
+            i18n_search(cx, "hybrid_explain_unsupported")
+        } else {
+            i18n_search(cx, "explain_tooltip")
+        };
+        let profile_disabled = exec_disabled || (is_hybrid && !supports_profile_hybrid);
+        let profile_tooltip = if is_hybrid && !supports_profile_hybrid {
+            i18n_search(cx, "profile_hybrid_requires_88")
+        } else {
+            i18n_search(cx, "profile_tooltip")
+        };
+        let query_input_id = if is_hybrid {
+            "search-hybrid-query-input"
+        } else {
+            "search-query-input"
+        };
         h_flex()
             .w_full()
             .gap_2()
@@ -58,15 +84,19 @@ impl ZedisSearchManager {
                         let (id, key) = match mode {
                             SearchMode::Search => ("search-mode-search", "mode_search"),
                             SearchMode::Aggregate => ("search-mode-aggregate", "mode_aggregate"),
+                            SearchMode::Hybrid => ("search-mode-hybrid", "mode_hybrid"),
                         };
-                        Button::new(id).label(i18n_search(cx, key)).selected(self.mode == mode)
+                        let selected = self.mode == mode;
+                        Button::new(id)
+                            .label(i18n_search(cx, key))
+                            .selected(selected)
+                            .aria_selected(selected)
                     }))
-                    .on_click(cx.listener(|this, clicks: &Vec<usize>, _w, cx| {
-                        if let Some(&mode) = clicks
-                            .first()
-                            .and_then(|ix| [SearchMode::Search, SearchMode::Aggregate].get(*ix))
-                        {
+                    .on_click(cx.listener(move |this, clicks: &Vec<usize>, window, cx| {
+                        if let Some(&mode) = clicks.first().and_then(|ix| modes_for_click.get(*ix)) {
                             this.mode = mode;
+                            this.error = None;
+                            this.sync_params(window, cx);
                             cx.notify();
                         }
                     })),
@@ -81,21 +111,26 @@ impl ZedisSearchManager {
                             .w_full()
                             .gap_2()
                             .items_center()
-                            .child(div().flex_1().min_w_0().child(Input::new(&self.query_input)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(self.active_query_input()).id(query_input_id)),
+                            )
                             .child(
                                 Button::new("search-explain")
                                     .outline()
                                     .label(i18n_search(cx, "explain_btn"))
-                                    .tooltip(i18n_search(cx, "explain_tooltip"))
-                                    .disabled(exec_disabled)
+                                    .tooltip(explain_tooltip)
+                                    .disabled(explain_disabled)
                                     .on_click(cx.listener(|this, _, _w, cx| this.run_plan(false, cx))),
                             )
                             .child(
                                 Button::new("search-profile")
                                     .outline()
                                     .label(i18n_search(cx, "profile_btn"))
-                                    .tooltip(i18n_search(cx, "profile_tooltip"))
-                                    .disabled(exec_disabled)
+                                    .tooltip(profile_tooltip)
+                                    .disabled(profile_disabled)
                                     .on_click(cx.listener(|this, _, _w, cx| this.run_plan(true, cx))),
                             )
                             .child(
@@ -126,7 +161,12 @@ impl ZedisSearchManager {
     /// TYPE) and the value input. `None` while the query has no
     /// placeholders, so the bar stays as compact as before.
     pub(super) fn render_params_editor(&self, cx: &mut gpui::Context<Self>) -> Option<gpui::AnyElement> {
-        let query = self.query_input.read(cx).value().to_string();
+        let query = self.active_query_input().read(cx).value().to_string();
+        if self.mode == SearchMode::Hybrid
+            && shlex::split(&query).is_some_and(|args| args.iter().any(|arg| arg.eq_ignore_ascii_case("PARAMS")))
+        {
+            return None;
+        }
         let rows: Vec<(String, ParamKind, Entity<InputState>)> = self
             .active_params(&query)
             .into_iter()
@@ -146,6 +186,7 @@ impl ZedisSearchManager {
                     Button::new(SharedString::from(format!("search-param-{name}-{}", kind.label())))
                         .outline()
                         .selected(active)
+                        .aria_selected(active)
                         .label(kind.label())
                         .tooltip(i18n_search(cx, "params_kind_tooltip"))
                         .on_click(cx.listener(move |this, _, _w, cx| this.set_param_kind(&row_name, kind, cx))),
@@ -154,6 +195,7 @@ impl ZedisSearchManager {
             elements.push(
                 h_flex()
                     .id(SharedString::from(format!("search-param-row-{name}")))
+                    .test_support()
                     .gap_2()
                     .items_center()
                     .child(
@@ -181,10 +223,41 @@ impl ZedisSearchManager {
         )
     }
 
-    pub(super) fn render_options_bar(&self, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+    pub(super) fn render_options_bar(&self, cx: &mut gpui::Context<Self>) -> gpui::AnyElement {
         let muted = cx.theme().muted_foreground;
         let mode = self.mode;
-        // Shared LIMIT row used by both modes.
+        if mode == SearchMode::Hybrid {
+            let supports_profile_hybrid = self.supports_profile_hybrid(cx);
+            return v_flex()
+                .px_3()
+                .py_2()
+                .gap_2()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(Label::new(i18n_search(cx, "hybrid_hint")).text_xs().text_color(muted))
+                        .when(supports_profile_hybrid, |this| {
+                            this.child(
+                                Checkbox::new("search-hybrid-profile-limited")
+                                    .checked(self.hybrid_profile_limited)
+                                    .label(i18n_search(cx, "profile_limited"))
+                                    .tooltip(i18n_search(cx, "profile_limited_tooltip"))
+                                    .on_click(cx.listener(|this, checked: &bool, _w, cx| {
+                                        this.hybrid_profile_limited = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+                .into_any_element();
+        }
+        // Shared LIMIT row used by Search and Aggregate modes.
         let limit_row = h_flex()
             .gap_2()
             .items_center()
@@ -297,6 +370,7 @@ impl ZedisSearchManager {
                     )
                     .into_any_element()
             }
+            SearchMode::Hybrid => unreachable!("handled above"),
         };
 
         v_flex()
@@ -307,5 +381,6 @@ impl ZedisSearchManager {
             .border_color(cx.theme().border)
             .child(limit_row)
             .child(mode_specific)
+            .into_any_element()
     }
 }

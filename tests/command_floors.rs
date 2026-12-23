@@ -54,6 +54,17 @@ const OLDEST_SUPPORTED: (u32, u32, u32) = (6, 2, 0);
 ///   feature simply absent. Only legitimate where nothing depends on it.
 const GATED: &[(&str, &str)] = &[
     ("ACL DRYRUN", "floors::ACL_V2, and probe.rs asks before it dryruns"),
+    ("ARDEL", "floors::ARRAY — Redis 8.8 native array data type"),
+    ("ARDELRANGE", "floors::ARRAY — Redis 8.8 native array data type"),
+    ("ARGET", "floors::ARRAY — Redis 8.8 native array data type"),
+    ("ARGREP", "floors::ARRAY — Redis 8.8 native array data type"),
+    ("ARINFO", "floors::ARRAY — Redis 8.8 native array data type"),
+    ("ARINSERT", "floors::ARRAY — Redis 8.8 native array data type"),
+    ("ARMSET", "floors::ARRAY — Redis 8.8 native array data type"),
+    ("ARRING", "floors::ARRAY — Redis 8.8 native array data type"),
+    ("ARSCAN", "floors::ARRAY — Redis 8.8 native array data type"),
+    ("ARSEEK", "floors::ARRAY — Redis 8.8 native array data type"),
+    ("ARSET", "floors::ARRAY — Redis 8.8 native array data type"),
     (
         "CLIENT NO-EVICT",
         "best-effort: configure_client_connection logs and moves on",
@@ -95,6 +106,10 @@ const GATED: &[(&str, &str)] = &[
     ("LMPOP", "floors::LMPOP — checked in list_mpop"),
     ("SSUBSCRIBE", "floors::SHARDED_PUBSUB"),
     ("XACKDEL", "floors::STREAM_REF_POLICIES"),
+    (
+        "XCFGSET",
+        "floors::STREAM_IDMP — XCFGSET IDMP-DURATION / IDMP-MAXSIZE (Redis 8.6+)",
+    ),
     ("XNACK", "floors::STREAM_NACK"),
     ("ZMPOP", "floors::ZMPOP — checked in zset_mpop"),
 ];

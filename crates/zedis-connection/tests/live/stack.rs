@@ -1136,3 +1136,266 @@ fn stack_module_reserves_and_aggregate_cursor_round_trip() {
         }
     });
 }
+
+/// Redis 8.4+ `FT.HYBRID` and Redis 8.8+ `FT.PROFILE ... HYBRID [LIMITED]`,
+/// plus verifying `is_read_only_command("FT.HYBRID", ...)`.
+#[test]
+#[ignore]
+fn standalone_search_ft_hybrid_and_profile_hybrid() {
+    smol::block_on(async {
+        let id = register(server("it-hybrid", standalone())).await;
+        let mut c = conn(&id, 0).await;
+        if !has_command(&mut c, "FT.HYBRID").await || !supports(&id, floors::FT_HYBRID).await {
+            eprintln!("skipped: FT.HYBRID requires Redis 8.4+ with search module");
+            return;
+        }
+        assert!(is_read_only_command("FT.HYBRID", &["idx", "SEARCH", "*"]));
+
+        let at = ServerDb::new(&id, 0);
+        let index = unique("idx-hyb");
+        let prefix = unique("doc-hyb");
+        cmd("FT.CREATE")
+            .arg(&index)
+            .arg("ON")
+            .arg("HASH")
+            .arg("PREFIX")
+            .arg(1)
+            .arg(format!("{prefix}:"))
+            .arg("SCHEMA")
+            .arg("title")
+            .arg("TEXT")
+            .arg("vec")
+            .arg("VECTOR")
+            .arg("FLAT")
+            .arg(6)
+            .arg("TYPE")
+            .arg("FLOAT32")
+            .arg("DIM")
+            .arg(2)
+            .arg("DISTANCE_METRIC")
+            .arg("COSINE")
+            .exec_async(&mut c)
+            .await
+            .expect("ft.create");
+
+        let v1 = encode_param(ParamKind::Float32, "1, 0").expect("encode v1");
+        let v2 = encode_param(ParamKind::Float32, "0, 1").expect("encode v2");
+        for (name, title, vec) in [("a", "redis hybrid search", &v1), ("b", "redis vector match", &v2)] {
+            cmd("HSET")
+                .arg(format!("{prefix}:{name}"))
+                .arg("title")
+                .arg(title)
+                .arg("vec")
+                .arg(vec.as_slice())
+                .exec_async(&mut c)
+                .await
+                .expect("hset");
+        }
+
+        let ready = wait_until(Duration::from_secs(10), Duration::from_millis(100), async || {
+            let info = ft_info(&at, &index).await.expect("ft.info");
+            !info.indexing && info.num_docs == 2
+        })
+        .await;
+        assert!(ready, "hybrid index ready");
+
+        let clauses: Vec<String> = vec![
+            "SEARCH",
+            "@title:redis",
+            "VSIM",
+            "@vec",
+            "$v",
+            "KNN",
+            "2",
+            "K",
+            "10",
+            "COMBINE",
+            "RRF",
+            "0",
+            "LIMIT",
+            "0",
+            "10",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let params = vec![("v".to_string(), v1.clone())];
+
+        let result = ft_hybrid_with_params(&at, &index, &clauses, &params)
+            .await
+            .expect("ft_hybrid_with_params");
+        assert_eq!(result.total, 2);
+        assert_eq!(result.hits.len(), 2);
+        assert_eq!(result.hits[0].doc_id, format!("{prefix}:a"));
+
+        // Plain `ft_hybrid` with inline ASCII-safe float32 bytes (`[0.125, 0.5]`),
+        // plus RESP3 `FT.HYBRID` and `FT.PROFILE ... HYBRID`.
+        let ascii_vec = String::from_utf8(encode_param(ParamKind::Float32, "0.125, 0.5").expect("ascii vec"))
+            .expect("0.125, 0.5 float32 bytes are pure ASCII");
+        let inline_args: Vec<String> = vec![
+            "SEARCH".to_string(),
+            "@title:hybrid".to_string(),
+            "VSIM".to_string(),
+            "@vec".to_string(),
+            "$v".to_string(),
+            "PARAMS".to_string(),
+            "2".to_string(),
+            "v".to_string(),
+            ascii_vec,
+        ];
+        let inline_res = ft_hybrid(&at, &index, &inline_args).await.expect("ft_hybrid");
+        assert_eq!(inline_res.total, 2);
+        assert_eq!(inline_res.hits[0].doc_id, format!("{prefix}:a"));
+        assert!(ft_hybrid(&at, &index, &[]).await.is_err());
+
+        let resp3_id = register(RedisServer {
+            resp3: Some(true),
+            ..server("it-hybrid-resp3", standalone())
+        })
+        .await;
+        let resp3_at = ServerDb::new(&resp3_id, 0);
+        let resp3_res = ft_hybrid_with_params(&resp3_at, &index, &clauses, &params)
+            .await
+            .expect("ft_hybrid resp3");
+        assert_eq!(resp3_res.total, 2);
+
+        if supports(&id, floors::FT_PROFILE_HYBRID).await {
+            for limited in [false, true] {
+                let (prof_res, tree) = ft_profile_hybrid(&at, &index, limited, &clauses, &params)
+                    .await
+                    .expect("ft_profile_hybrid");
+                assert_eq!(prof_res.total, 2);
+                assert!(
+                    tree.contains("Shards") && tree.contains("Coordinator"),
+                    "unexpected profile tree (limited={limited}): {tree}"
+                );
+            }
+            let (prof3_res, tree3) = ft_profile_hybrid(&resp3_at, &index, false, &clauses, &params)
+                .await
+                .expect("ft_profile_hybrid resp3");
+            assert_eq!(prof3_res.total, 2);
+            assert!(tree3.contains("Shards") && tree3.contains("Coordinator"));
+        }
+
+        drop_index_and_docs(&mut c, &index, &prefix).await;
+    });
+}
+
+/// Redis 8.6+ TimeSeries `NaN` samples, `countnan`/`countall`, and Redis 8.8+
+/// multi-aggregator `TS.RANGE` (`avg,min,max,countnan`).
+#[test]
+#[ignore]
+fn standalone_timeseries_nan_countnan_and_multi_aggregator() {
+    smol::block_on(async {
+        let id = register(server("it-ts-nan", standalone())).await;
+        let mut c = conn(&id, 0).await;
+        if !has_command(&mut c, "TS.CREATE").await {
+            eprintln!("skipped: no TimeSeries module on this server");
+            return;
+        }
+        let at = ServerDb::new(&id, 0);
+        let key = unique("ts-nan");
+
+        ts_create(
+            &at,
+            &key,
+            &TsCreate {
+                retention_ms: Some(0),
+                labels: vec![("suite".to_string(), key.clone())],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("ts_create");
+
+        ts_add(&at, &key, Some(1_000), 10.0).await.expect("add 10");
+        ts_add(&at, &key, Some(2_000), f64::NAN).await.expect("add NaN");
+        ts_add(&at, &key, Some(3_000), 30.0).await.expect("add 30");
+
+        // Narrow unaggregated window preserves raw NaN samples (RESP2 and RESP3).
+        let raw_win = ts_window(&at, &key, Some(2_500), 2_500).await.expect("raw ts_window");
+        assert!(raw_win.samples.iter().any(|(_, v)| v.is_nan()));
+        assert!(raw_win.nan_count >= 1);
+
+        let resp3_id = register(RedisServer {
+            resp3: Some(true),
+            ..server("it-ts-nan-resp3", standalone())
+        })
+        .await;
+        let resp3_at = ServerDb::new(&resp3_id, 0);
+        let raw3 = ts_window(&resp3_at, &key, Some(2_500), 2_500)
+            .await
+            .expect("resp3 raw ts_window");
+        assert!(raw3.samples.iter().any(|(_, v)| v.is_nan()));
+        assert!(raw3.nan_count >= 1);
+
+        // Add a distant finite point so full-span window uses bucket > 1.
+        ts_add(&at, &key, Some(10_000_000), 50.0).await.expect("add 50");
+        if supports(&id, floors::TS_MULTI_AGGREGATION).await {
+            let coarse = ts_window(&at, &key, None, 10).await.expect("multi-agg ts_window");
+            assert!(
+                !coarse.band_min_max.is_empty(),
+                "expected multi-aggregator min/max bands: {coarse:?}"
+            );
+            assert_eq!(coarse.nan_count, 1, "expected 1 NaN in window: {coarse:?}");
+            let (_, min0, max0) = coarse.band_min_max[0];
+            assert!((min0 - 10.0).abs() < 1e-6 && (max0 - 30.0).abs() < 1e-6);
+
+            let coarse3 = ts_window(&resp3_at, &key, None, 10)
+                .await
+                .expect("resp3 multi-agg ts_window");
+            assert!(!coarse3.band_min_max.is_empty());
+            assert_eq!(coarse3.nan_count, 1);
+        }
+
+        if supports(&id, floors::TS_NAN_AGGREGATORS).await {
+            assert!(ts_aggregators(true).ends_with(&["countnan", "countall"]));
+            let count_nan = ts_mrange(
+                &at,
+                &TsMRange {
+                    from_ms: Some(0),
+                    to_ms: Some(20_000_000),
+                    filters: vec![format!("suite={key}")],
+                    aggregation: Some(("countnan".to_string(), 20_000_000)),
+                    count: Some(10),
+                },
+            )
+            .await
+            .expect("ts_mrange countnan");
+            assert_eq!(count_nan.len(), 1);
+            assert_eq!(count_nan[0].samples.first().map(|(_, v)| *v), Some(1.0));
+
+            let count_all = ts_mrange(
+                &at,
+                &TsMRange {
+                    from_ms: Some(0),
+                    to_ms: Some(20_000_000),
+                    filters: vec![format!("suite={key}")],
+                    aggregation: Some(("countall".to_string(), 20_000_000)),
+                    count: Some(10),
+                },
+            )
+            .await
+            .expect("ts_mrange countall");
+            assert_eq!(count_all.len(), 1);
+            assert_eq!(count_all[0].samples.first().map(|(_, v)| *v), Some(4.0));
+
+            let mrange3 = ts_mrange(
+                &resp3_at,
+                &TsMRange {
+                    from_ms: Some(0),
+                    to_ms: Some(20_000_000),
+                    filters: vec![format!("suite={key}")],
+                    aggregation: Some(("countnan".to_string(), 20_000_000)),
+                    count: Some(10),
+                },
+            )
+            .await
+            .expect("resp3 ts_mrange countnan");
+            assert_eq!(mrange3.len(), 1);
+            assert_eq!(mrange3[0].samples.first().map(|(_, v)| *v), Some(1.0));
+        }
+
+        cmd("DEL").arg(&key).exec_async(&mut c).await.expect("cleanup");
+    });
+}

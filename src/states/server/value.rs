@@ -399,7 +399,7 @@ impl ModuleTypeId {
     }
 }
 
-/// Redis key types: string, list, set, zset, hash, stream, and vectorset
+/// Redis key types: string, list, set, zset, hash, stream, array, and vectorset
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum KeyType {
     #[default]
@@ -410,6 +410,7 @@ pub enum KeyType {
     Zset,
     Hash,
     Stream,
+    Array,
     Vectorset,
     Channel,
     Json,
@@ -428,6 +429,7 @@ impl KeyType {
             KeyType::Set => "SET",
             KeyType::Zset => "ZSET",
             KeyType::Stream => "STRM",
+            KeyType::Array => "ARR",
             KeyType::Vectorset => "VEC",
             KeyType::Channel => "CHANNEL",
             KeyType::Json => "JSON",
@@ -473,6 +475,7 @@ impl KeyType {
             KeyType::Zset => Some("zset"),
             KeyType::Hash => Some("hash"),
             KeyType::Stream => Some("stream"),
+            KeyType::Array => Some("array"),
             _ => None,
         }
     }
@@ -488,6 +491,7 @@ impl KeyType {
             KeyType::Zset => "ZADD",
             KeyType::Hash => "HSET",
             KeyType::Stream => "XADD",
+            KeyType::Array => "ARINSERT",
             KeyType::Json => "JSON.SET",
             _ => "",
         }
@@ -502,6 +506,7 @@ impl KeyType {
             KeyType::Zset => vec!["1", "member"],
             KeyType::Hash => vec!["field", "value"],
             KeyType::Stream => vec!["*", "field", "value"],
+            KeyType::Array => vec!["item"],
             KeyType::Json => vec!["$", "{}"],
             _ => vec![],
         }
@@ -528,6 +533,7 @@ impl KeyType {
             KeyType::Set => (0x296b6b, 0x5aafaf),              // Cyan
             KeyType::Zset => (0xb23838, 0xc77575),             // Red
             KeyType::Stream => (0x386f2a, 0x5b9b4b),           // Green
+            KeyType::Array => (0x4b4fb5, 0x8c93e8),            // Indigo
             KeyType::Vectorset => (0x9f3c78, 0xbd75a0),        // Pink
             KeyType::TimeSeries => (0x316981, 0x5a96af),       // Teal
             KeyType::Probabilistic(_) => (0x8b42ae, 0xa879be), // Violet
@@ -733,6 +739,7 @@ impl From<&str> for KeyType {
             "zset" => KeyType::Zset,
             "hash" => KeyType::Hash,
             "stream" => KeyType::Stream,
+            "array" => KeyType::Array,
             "vectorset" => KeyType::Vectorset,
             "string" => KeyType::String,
             "ReJSON-RL" => KeyType::Json,
@@ -1292,6 +1299,7 @@ mod tests {
             KeyType::Zset,
             KeyType::Hash,
             KeyType::Stream,
+            KeyType::Array,
             KeyType::Vectorset,
             KeyType::Channel,
             KeyType::Json,

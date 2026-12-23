@@ -36,12 +36,12 @@ use crate::{
         i18n_status_bar, update_app_state_and_save_quiet,
     },
     views::{
-        BitmapEvent, BytesEditorEvent, CopyDialogPurpose, DiffCloseCallback, GeoMapEvent, ZedisBitmapEditor,
-        ZedisBytesEditor, ZedisCopyKeyDialog, ZedisExpireAtDialog, ZedisGeoMap, ZedisHashEditor, ZedisHllEditor,
-        ZedisListEditor, ZedisProbabilisticEditor, ZedisSetEditor, ZedisStreamEditor, ZedisTimeSeriesEditor,
-        ZedisValueDiff, ZedisVectorSetEditor, ZedisZsetEditor, confirm_delete_key, export_to_file, geo_view_switch,
-        is_bitmap_candidate, key_op_title_key, looks_like_bitmap, looks_like_hll, open_change_log_dialog, open_file,
-        open_key_op_dialog, open_key_timeline_dialog, open_lcs_dialog,
+        BitmapEvent, BytesEditorEvent, CopyDialogPurpose, DiffCloseCallback, GeoMapEvent, ZedisArrayEditor,
+        ZedisBitmapEditor, ZedisBytesEditor, ZedisCopyKeyDialog, ZedisExpireAtDialog, ZedisGeoMap, ZedisHashEditor,
+        ZedisHllEditor, ZedisListEditor, ZedisProbabilisticEditor, ZedisSetEditor, ZedisStreamEditor,
+        ZedisTimeSeriesEditor, ZedisValueDiff, ZedisVectorSetEditor, ZedisZsetEditor, confirm_delete_key,
+        export_to_file, geo_view_switch, is_bitmap_candidate, key_op_title_key, looks_like_bitmap, looks_like_hll,
+        open_change_log_dialog, open_file, open_key_op_dialog, open_key_timeline_dialog, open_lcs_dialog,
     },
 };
 use crate::{states::i18n_servers, views::open_connection_diagnostics};
@@ -177,6 +177,7 @@ pub struct ZedisEditor {
     timeseries_editor: Option<Entity<ZedisTimeSeriesEditor>>,
     probabilistic_editor: Option<Entity<ZedisProbabilisticEditor>>,
     vector_set_editor: Option<Entity<ZedisVectorSetEditor>>,
+    array_editor: Option<Entity<ZedisArrayEditor>>,
 
     /// TTL editing state
     should_enter_ttl_edit_mode: Option<bool>,
@@ -407,8 +408,9 @@ impl ZedisEditor {
                     this.timeseries_editor.take();
                     // Likewise the probabilistic (RedisBloom) editor.
                     this.probabilistic_editor.take();
-                    // ...and the vector set editor.
+                    // ...and the vector set / array editors.
                     this.vector_set_editor.take();
+                    this.array_editor.take();
                     // The HLL card and bitmap grid likewise snapshot the
                     // key + bytes at construction, so recreate them on a
                     // fresh load (else a key switch shows stale counts/bits).
@@ -541,6 +543,7 @@ impl ZedisEditor {
             timeseries_editor: None,
             probabilistic_editor: None,
             vector_set_editor: None,
+            array_editor: None,
             readonly,
             pending_save_conflict: None,
             ttl_edit_mode: false,
@@ -958,6 +961,9 @@ impl ZedisEditor {
         }
         if key_type != KeyType::Vectorset {
             let _ = self.vector_set_editor.take();
+        }
+        if key_type != KeyType::Array {
+            let _ = self.array_editor.take();
         }
     }
 }

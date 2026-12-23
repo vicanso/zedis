@@ -179,6 +179,7 @@ fn on_type_filter(this: &mut ZedisKeyTree, e: &KeyTypeFilter, _window: &mut Wind
         KeyTypeFilter::Zset => Some(KeyType::Zset),
         KeyTypeFilter::Hash => Some(KeyType::Hash),
         KeyTypeFilter::Stream => Some(KeyType::Stream),
+        KeyTypeFilter::Array => Some(KeyType::Array),
         KeyTypeFilter::Json => Some(KeyType::Json),
         KeyTypeFilter::TimeSeries => Some(KeyType::TimeSeries),
         KeyTypeFilter::Vectorset => Some(KeyType::Vectorset),
@@ -891,6 +892,8 @@ mod tests {
 
         send(cx, handle, &tree, KeyTypeFilter::Hash);
         assert_eq!(server_state.read_with(cx, |s, _| s.type_filter()), Some(KeyType::Hash));
+        send(cx, handle, &tree, KeyTypeFilter::Array);
+        assert_eq!(server_state.read_with(cx, |s, _| s.type_filter()), Some(KeyType::Array));
         send(cx, handle, &tree, KeyTypeFilter::Probabilistic);
         assert_eq!(
             server_state.read_with(cx, |s, _| s.type_filter()),

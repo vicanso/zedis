@@ -287,13 +287,27 @@ pub async fn probe_redis(server: &RedisServer) -> RedisProbe {
                     auth: DiagOutcome::skipped(None, None),
                     ping: DiagOutcome::skipped(None, None),
                 },
-                // Unclassified (or TLS-looking without TLS enabled): blame
-                // the Redis handshake stage; TLS truthfully stays unknown.
-                _ => RedisProbe {
-                    tls: DiagOutcome::skipped(None, None),
-                    auth: DiagOutcome::skipped(None, None),
-                    ping: DiagOutcome::failed(message, DiagHint::Redis, elapsed),
-                },
+                // When Redis sent back a protocol error code (such as `-DENIED`
+                // in protected mode), TLS and any configured AUTH already
+                // succeeded; attribute the failure to the Redis stage.
+                _ => {
+                    let got_redis_reply = matches!(&e, Error::Redis { source } if source.code().is_some());
+                    let (tls, auth) = if got_redis_reply {
+                        let auth = if has_credentials {
+                            DiagOutcome::success(None, Duration::ZERO)
+                        } else {
+                            DiagOutcome::skipped(None, Some(DiagHint::AuthNotConfigured))
+                        };
+                        (tls_ok(), auth)
+                    } else {
+                        (DiagOutcome::skipped(None, None), DiagOutcome::skipped(None, None))
+                    };
+                    RedisProbe {
+                        tls,
+                        auth,
+                        ping: DiagOutcome::failed(message, DiagHint::Redis, elapsed),
+                    }
+                }
             }
         }
     }
@@ -510,5 +524,35 @@ mod tests {
         assert_eq!(outcome.status, DiagStatus::Skipped);
         assert_eq!(addrs.len(), 1);
         assert_eq!(addrs[0].port(), 6379);
+    }
+
+    #[test]
+    fn probe_redis_surfaces_denied_when_server_drops_right_after_reply() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(b"-DENIED Redis is running in protected mode\r\n")
+                .expect("write reply");
+            let _ = stream.flush();
+        });
+
+        let target = server("127.0.0.1", port);
+        let probe = smol::block_on(probe_redis(&target));
+        peer.join().expect("server thread");
+
+        assert_eq!(probe.ping.status, DiagStatus::Failed);
+        let err = probe.ping.error.as_deref().unwrap_or_default();
+        assert!(err.contains("DENIED"), "expected DENIED in {err:?}");
+        assert!(err.contains("protected mode"), "expected protected mode in {err:?}");
+        assert!(
+            !err.to_lowercase().contains("broken pipe"),
+            "must not hide DENIED behind broken pipe: {err:?}"
+        );
     }
 }

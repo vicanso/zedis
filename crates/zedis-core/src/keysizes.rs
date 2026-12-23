@@ -13,14 +13,16 @@
 // limitations under the License.
 
 //! `INFO keysizes` parsing — the server-side per-type key-size histogram
-//! (Redis 8+; extended in 8.6).
+//! (Redis 8+; extended in 8.6 and 8.8).
 //!
 //! Section lines look like
 //! `db0_distrib_strings_sizes:2=3,1K=20` — per database, one line per data
-//! type, holding power-of-two buckets as `label=count` pairs. Strings are
-//! bucketed by value **bytes** (`sizes`), containers by **element count**
-//! (`items`). Labels come pre-humanized (`2`, `512`, `1K`, `16M`); they are
-//! kept verbatim for display and ordered by their numeric value.
+//! type and unit, holding power-of-two buckets as `label=count` pairs. Strings
+//! are bucketed by value **bytes** (`sizes`), containers by **element count**
+//! (`items`), and with `key-memory-histograms` enabled (Redis 8.6+)
+//! containers emit `sizes` byte histograms alongside `items`. Labels come
+//! pre-humanized (`2`, `512`, `1K`, `16M`); they are kept verbatim for display
+//! and ordered by their numeric value.
 
 /// What a type's buckets count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,13 +110,16 @@ pub fn parse_keysizes(info: &str, db: usize) -> Vec<KeysizesDist> {
 }
 
 /// Merge per-node distributions (cluster masters) by summing counts for the
-/// same `(type, bucket)`. Type order follows first appearance; buckets are
-/// re-sorted ascending.
+/// same `(type, unit, bucket)`. Type/unit order follows first appearance;
+/// buckets are re-sorted ascending.
 pub fn merge_keysizes(per_node: Vec<Vec<KeysizesDist>>) -> Vec<KeysizesDist> {
     let mut merged: Vec<KeysizesDist> = Vec::new();
     for dists in per_node {
         for dist in dists {
-            match merged.iter_mut().find(|m| m.type_name == dist.type_name) {
+            match merged
+                .iter_mut()
+                .find(|m| m.type_name == dist.type_name && m.unit == dist.unit)
+            {
                 None => merged.push(dist),
                 Some(existing) => {
                     for (label, count) in dist.buckets {
@@ -177,6 +182,57 @@ mod tests {
             vec![("2".to_string(), 8), ("64".to_string(), 1), ("1K".to_string(), 20)]
         );
         assert_eq!(merged[1].type_name, "lists");
+    }
+
+    #[test]
+    fn merge_keeps_items_and_sizes_separate_on_single_and_multi_node() {
+        let node_a = parse_keysizes(
+            "# Keysizes\r\n\
+            db0_distrib_strings_sizes:2=3,1K=20\r\n\
+            db0_distrib_lists_items:8=1,16=2\r\n\
+            db0_distrib_lists_sizes:64=1,256=2\r\n\
+            db0_distrib_arrays_items:4=5\r\n\
+            db0_distrib_arrays_sizes:32=5\r\n",
+            0,
+        );
+        let single = merge_keysizes(vec![node_a.clone()]);
+        assert_eq!(single.len(), 5);
+        assert_eq!(single[1].type_name, "lists");
+        assert_eq!(single[1].unit, KeysizesUnit::Items);
+        assert_eq!(single[1].total(), 3);
+        assert_eq!(single[2].type_name, "lists");
+        assert_eq!(single[2].unit, KeysizesUnit::Bytes);
+        assert_eq!(single[2].total(), 3);
+        assert_eq!(single[3].type_name, "arrays");
+        assert_eq!(single[3].unit, KeysizesUnit::Items);
+        assert_eq!(single[3].buckets, vec![("4".to_string(), 5)]);
+        assert_eq!(single[4].type_name, "arrays");
+        assert_eq!(single[4].unit, KeysizesUnit::Bytes);
+        assert_eq!(single[4].buckets, vec![("32".to_string(), 5)]);
+
+        let node_b = parse_keysizes(
+            "db0_distrib_lists_items:8=4,32=1\n\
+            db0_distrib_lists_sizes:128=2,256=3\n\
+            db0_distrib_arrays_items:4=2,16=1\n\
+            db0_distrib_arrays_sizes:32=2,128=1\n",
+            0,
+        );
+        let merged = merge_keysizes(vec![node_a, node_b]);
+        assert_eq!(merged.len(), 5);
+        assert_eq!(merged[1].unit, KeysizesUnit::Items);
+        assert_eq!(
+            merged[1].buckets,
+            vec![("8".to_string(), 5), ("16".to_string(), 2), ("32".to_string(), 1)]
+        );
+        assert_eq!(merged[2].unit, KeysizesUnit::Bytes);
+        assert_eq!(
+            merged[2].buckets,
+            vec![("64".to_string(), 1), ("128".to_string(), 2), ("256".to_string(), 5)]
+        );
+        assert_eq!(merged[3].unit, KeysizesUnit::Items);
+        assert_eq!(merged[3].buckets, vec![("4".to_string(), 7), ("16".to_string(), 1)]);
+        assert_eq!(merged[4].unit, KeysizesUnit::Bytes);
+        assert_eq!(merged[4].buckets, vec![("32".to_string(), 7), ("128".to_string(), 1)]);
     }
 
     #[test]

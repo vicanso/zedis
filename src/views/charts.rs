@@ -66,7 +66,13 @@ impl ValueLabel {
     }
 
     pub(crate) fn format(self, value: f64) -> String {
-        format!("{value:.decimals$}{}", self.unit, decimals = self.decimals)
+        if value.is_nan() {
+            "NaN".to_string()
+        } else if !value.is_finite() {
+            value.to_string()
+        } else {
+            format!("{value:.decimals$}{}", self.unit, decimals = self.decimals)
+        }
     }
 }
 
@@ -141,8 +147,11 @@ pub(crate) struct ChartSeries {
 /// that is negative (a temperature, a balance) — the axis started at 0 and
 /// drew those under it — to a little above its highest.
 pub(crate) fn value_range(values: &[f64]) -> (f64, f64) {
-    let max = values.iter().copied().fold(0.0_f64, f64::max);
-    let min = values.iter().copied().fold(0.0_f64, f64::min);
+    let mut finite = values.iter().copied().filter(|v| v.is_finite());
+    let Some(first) = finite.next() else {
+        return (0.0, 1.0);
+    };
+    let (min, max) = finite.fold((first.min(0.0), first.max(0.0)), |(lo, hi), v| (lo.min(v), hi.max(v)));
     let y_max = if max <= 0.0 {
         if min < 0.0 { 0.0 } else { 1.0 }
     } else {
@@ -189,9 +198,12 @@ fn value_at(values: Arc<Vec<f64>>) -> impl Fn(&usize) -> f64 + 'static {
 /// chart's own padding above the range used to read "105%".
 pub(crate) fn make_line_chart(params: ChartParams, values: Arc<Vec<f64>>, stroke: Hsla) -> impl IntoElement {
     let len = params.dates.len().min(values.len());
+    let valid_indices: Vec<usize> = (0..len)
+        .filter(|&ix| values.get(ix).is_some_and(|v| v.is_finite()))
+        .collect();
     let label = params.y_label;
     let axis = nice_axis(params.y_min, params.y_max, label.decimals);
-    LineChart::new(0..len)
+    LineChart::new(valid_indices)
         .id(params.id)
         .x(sample_at(&params.dates))
         .y(value_at(values))
@@ -217,7 +229,10 @@ pub(crate) fn make_line_chart(params: ChartParams, values: Arc<Vec<f64>>, stroke
 pub(crate) fn make_series_chart(params: ChartParams, series: Vec<ChartSeries>, step_after: bool) -> impl IntoElement {
     let label = params.y_label;
     let axis = nice_axis(params.y_min, params.y_max, label.decimals);
-    let mut chart = AreaChart::new(0..params.dates.len())
+    let valid_indices: Vec<usize> = (0..params.dates.len())
+        .filter(|&ix| series.iter().all(|s| s.values.get(ix).is_some_and(|v| v.is_finite())))
+        .collect();
+    let mut chart = AreaChart::new(valid_indices)
         .id(params.id)
         .x(sample_at(&params.dates))
         .tick_margin(params.tick_margin)
@@ -344,14 +359,20 @@ pub(crate) fn make_bar_chart(params: ChartParams, values: Arc<Vec<f64>>, fill: H
     let len = params.dates.len().min(values.len());
     let label = params.y_label;
     let drawn = &values[..len];
-    let tallest = drawn.iter().copied().fold(0.0_f64, f64::max);
-    let counts = drawn.iter().all(|value| *value >= 0.0 && value.fract() == 0.0);
+    let valid_indices: Vec<usize> = (0..len)
+        .filter(|&ix| drawn.get(ix).is_some_and(|v| v.is_finite()))
+        .collect();
+    let tallest = drawn.iter().copied().filter(|v| v.is_finite()).fold(0.0_f64, f64::max);
+    let counts = drawn
+        .iter()
+        .filter(|v| v.is_finite())
+        .all(|value| *value >= 0.0 && value.fract() == 0.0);
     let ticks = if counts {
         count_axis_ticks(tallest)
     } else {
         DEFAULT_VALUE_TICKS
     };
-    BarChart::new(0..len)
+    BarChart::new(valid_indices)
         .id(params.id)
         .band(sample_at(&params.dates))
         .value(value_at(values))
@@ -533,6 +554,16 @@ mod tests {
         let (low, high) = value_range(&[-5.0, -1.0]);
         assert!(low < -5.0 && high == 0.0, "{low}..{high}");
         assert_eq!(value_range(&[]), (0.0, 1.0), "nothing to draw still has an axis");
+    }
+
+    #[test]
+    fn non_finite_values_are_excluded_from_value_range_and_formatted_safely() {
+        assert_eq!(value_range(&[f64::NAN, f64::INFINITY, f64::NEG_INFINITY]), (0.0, 1.0));
+        assert_eq!(value_range(&[f64::NAN, 10.0, f64::INFINITY]), (0.0, 11.0));
+        let label = ValueLabel::decimals(2).unit(" ms");
+        assert_eq!(label.format(f64::NAN), "NaN");
+        assert_eq!(label.format(f64::INFINITY), "inf");
+        assert_eq!(label.format(1.5), "1.50 ms");
     }
 
     #[test]

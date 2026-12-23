@@ -201,11 +201,10 @@ pub(crate) async fn new_ssh_session(target: &SshTarget) -> Result<SshSession> {
     // sessions after 60–120s, and a dead session is only noticed (and
     // rebuilt by `get_or_init_ssh_session`) on the next use — the old
     // 5-minute interval meant the first click after a pause always failed.
-    let config = Arc::new(russh::client::Config {
-        keepalive_interval: Some(Duration::from_secs(30)),
-        keepalive_max: 3,
-        ..Default::default()
-    });
+    let mut config = russh::client::Config::default();
+    config.keepalive_interval = Some(Duration::from_secs(30));
+    config.keepalive_max = 3;
+    let config = Arc::new(config);
     let handler = ClientHandler {
         host: target.host.clone(),
         port: target.port,
@@ -409,7 +408,7 @@ async fn open_single_ssh_tunnel_connection_inner(
 
     run_in_tokio(async move {
         let stream = dial.open().await?;
-        let mut info = RedisConnectionInfo::default();
+        let mut info = RedisConnectionInfo::default().set_skip_set_lib_name();
         if let Some(user) = username.filter(|u| !u.trim().is_empty()) {
             info = info.set_username(user);
         }

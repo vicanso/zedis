@@ -17,9 +17,9 @@
 
 use super::ZedisStreamEditor;
 use crate::{
-    connection::Capability,
+    connection::{Capability, floors},
     helpers::{fast_contains_ignore_case, format_duration},
-    states::{StreamInfoData, i18n_stream_editor},
+    states::{StreamInfoData, ZedisGlobalStore, i18n_stream_editor},
 };
 use gpui::{App, Context, SharedString, Window, div, prelude::*, px, rems};
 use gpui_kit::assets::IconName;
@@ -33,6 +33,7 @@ use gpui_kit::component::{
     table::{Column, DataTable, TableDelegate, TableState},
     v_flex,
 };
+use rust_i18n::t;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -291,10 +292,24 @@ impl ZedisStreamEditor {
 
         let mut result = base.child(summary_card);
 
+        let can_mutate = self.server_state.read(cx).can(Capability::MutateContainer);
+        let supports_idmp = self.server_state.read(cx).supports(floors::STREAM_IDMP);
+        let idmp = summary.as_ref().and_then(|s| s.idmp.clone());
+        let idmp_cfg = self.idmp_config.as_ref();
+
         // ── Idempotent producer (IDMP, Redis 8.6+) ───────────────────────────
-        // Presence-gated on the XINFO reply — shown only when the server
-        // reports the counters, so no version check is needed.
-        if let Some(idmp) = summary.as_ref().and_then(|s| s.idmp.clone()) {
+        // Shown whenever the server clears `floors::STREAM_IDMP` or reports
+        // IDMP counters in `XINFO STREAM`.
+        if supports_idmp || idmp.is_some() {
+            let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
+            let duration_text = idmp_cfg.and_then(|cfg| cfg.duration_sec).map(|seconds| {
+                SharedString::from(
+                    t!("stream_editor.idmp_duration_unit", seconds = seconds, locale = locale).to_string(),
+                )
+            });
+            let maxsize_text = idmp_cfg
+                .and_then(|cfg| cfg.maxsize)
+                .map(|size| SharedString::from(size.to_string()));
             result = result.child(
                 v_flex()
                     .w_full()
@@ -304,40 +319,66 @@ impl ZedisStreamEditor {
                     .border_1()
                     .border_color(border)
                     .child(
-                        Label::new(i18n_stream_editor(cx, "idmp_title"))
-                            .text_xs()
-                            .text_color(muted),
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                Label::new(i18n_stream_editor(cx, "idmp_title"))
+                                    .text_xs()
+                                    .text_color(muted),
+                            )
+                            .when(can_mutate && supports_idmp, |this| {
+                                this.child(
+                                    Button::new("stream-configure-idmp")
+                                        .small()
+                                        .outline()
+                                        .icon(IconName::Settings2)
+                                        .label(i18n_stream_editor(cx, "configure_idmp"))
+                                        .tooltip(i18n_stream_editor(cx, "configure_idmp_tooltip"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.configure_idmp_dialog(window, cx);
+                                        })),
+                                )
+                            }),
                     )
                     .child(
                         h_flex()
                             .gap_6()
                             .flex_wrap()
-                            .child(self.render_metric(
-                                i18n_stream_editor(cx, "idmp_pids"),
-                                idmp.pids_tracked.to_string().into(),
-                                muted,
-                            ))
-                            .child(self.render_metric(
-                                i18n_stream_editor(cx, "idmp_iids"),
-                                idmp.iids_tracked.to_string().into(),
-                                muted,
-                            ))
-                            .child(self.render_metric(
-                                i18n_stream_editor(cx, "idmp_added"),
-                                idmp.iids_added.to_string().into(),
-                                muted,
-                            ))
-                            .child(self.render_metric(
-                                i18n_stream_editor(cx, "idmp_duplicates"),
-                                idmp.iids_duplicates.to_string().into(),
-                                muted,
-                            )),
+                            .when_some(duration_text, |this, val| {
+                                this.child(self.render_metric(i18n_stream_editor(cx, "idmp_duration"), val, muted))
+                            })
+                            .when_some(maxsize_text, |this, val| {
+                                this.child(self.render_metric(i18n_stream_editor(cx, "idmp_maxsize"), val, muted))
+                            })
+                            .when_some(idmp, |this, idmp| {
+                                this.child(self.render_metric(
+                                    i18n_stream_editor(cx, "idmp_pids"),
+                                    idmp.pids_tracked.to_string().into(),
+                                    muted,
+                                ))
+                                .child(self.render_metric(
+                                    i18n_stream_editor(cx, "idmp_iids"),
+                                    idmp.iids_tracked.to_string().into(),
+                                    muted,
+                                ))
+                                .child(self.render_metric(
+                                    i18n_stream_editor(cx, "idmp_added"),
+                                    idmp.iids_added.to_string().into(),
+                                    muted,
+                                ))
+                                .child(self.render_metric(
+                                    i18n_stream_editor(cx, "idmp_duplicates"),
+                                    idmp.iids_duplicates.to_string().into(),
+                                    muted,
+                                ))
+                            }),
                     ),
             );
         }
 
         // ── Manage groups: header + create, then per-group actions ───────────
-        let can_mutate = self.server_state.read(cx).can(Capability::MutateContainer);
         if can_mutate || !info.groups.is_empty() {
             result = result.child(
                 h_flex()

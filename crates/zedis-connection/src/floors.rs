@@ -181,6 +181,28 @@ pub const MAXMEMORY_LRM: Floor = Floor::redis_only("8.6.0");
 /// `VSIM … WITHATTRIBS` — neighbour attributes inline (Redis 8.2; vector
 /// sets exist only in Redis).
 pub const VSIM_WITHATTRIBS: Floor = Floor::redis_only("8.2.0");
+/// Redis 8 module/data-structure ACL categories (`@search`, `@json`,
+/// `@timeseries`, `@bloom`, `@cuckoo`, `@topk`, `@cms`, `@tdigest`,
+/// `@vectorset`).
+pub const REDIS8_ACL_CATEGORIES: Floor = Floor::redis_only("8.0.0");
+/// `FT.HYBRID` hybrid full-text + vector search (Redis 8.4; not in Valkey).
+pub const FT_HYBRID: Floor = Floor::redis_only("8.4.0");
+/// Stream idempotent producer configuration and IDs — `XCFGSET` and
+/// `XADD … IDMP / IDMPAUTO` (Redis 8.6; not in Valkey).
+pub const STREAM_IDMP: Floor = Floor::redis_only("8.6.0");
+/// TimeSeries `NaN` counting aggregators — `countnan` / `countall`
+/// (Redis 8.6; not in Valkey).
+pub const TS_NAN_AGGREGATORS: Floor = Floor::redis_only("8.6.0");
+/// Native `array` data type — `AR*` commands and `@array` ACL category
+/// (Redis 8.8; not in Valkey).
+pub const ARRAY: Floor = Floor::redis_only("8.8.0");
+/// Subkey space/event notifications — `notify-keyspace-events` `S/T/I/V`
+/// channels (Redis 8.8; not in Valkey).
+pub const SUBKEY_NOTIFICATIONS: Floor = Floor::redis_only("8.8.0");
+/// `FT.PROFILE index HYBRID …` (Redis 8.8; not in Valkey).
+pub const FT_PROFILE_HYBRID: Floor = Floor::redis_only("8.8.0");
+/// Multi-aggregator `TS.RANGE` / `TS.MRANGE` (Redis 8.8; not in Valkey).
+pub const TS_MULTI_AGGREGATION: Floor = Floor::redis_only("8.8.0");
 /// `SCRIPT SHOW sha` — the source of a cached script (Valkey 8.0; Redis has
 /// no such command, its cache is write-only).
 pub const SCRIPT_SHOW: Floor = Floor::valkey_only("8.0.0");
@@ -343,14 +365,41 @@ mod tests {
     fn redis_only_features_never_clear_on_valkey() {
         for floor in [
             INFO_KEYSIZES,
+            REDIS8_ACL_CATEGORIES,
             STREAM_REF_POLICIES,
             STREAM_NACK,
+            STREAM_IDMP,
             HOTKEYS,
             MAXMEMORY_LRM,
             VSIM_WITHATTRIBS,
+            FT_HYBRID,
+            FT_PROFILE_HYBRID,
+            TS_NAN_AGGREGATORS,
+            TS_MULTI_AGGREGATION,
+            ARRAY,
+            SUBKEY_NOTIFICATIONS,
         ] {
             assert!(!floor.met_by(true, &v("99.0.0")), "{floor:?}");
             assert!(floor.met_by(false, &v("99.0.0")), "{floor:?}");
+        }
+    }
+
+    #[test]
+    fn redis_8_feature_floors_match_expected_versions() {
+        assert!(!REDIS8_ACL_CATEGORIES.met_by(false, &v("7.4.5")));
+        assert!(REDIS8_ACL_CATEGORIES.met_by(false, &v("8.0.0")));
+
+        assert!(!FT_HYBRID.met_by(false, &v("8.2.9")));
+        assert!(FT_HYBRID.met_by(false, &v("8.4.0")));
+
+        for floor in [STREAM_IDMP, TS_NAN_AGGREGATORS] {
+            assert!(!floor.met_by(false, &v("8.4.9")), "{floor:?}");
+            assert!(floor.met_by(false, &v("8.6.0")), "{floor:?}");
+        }
+
+        for floor in [ARRAY, SUBKEY_NOTIFICATIONS, FT_PROFILE_HYBRID, TS_MULTI_AGGREGATION] {
+            assert!(!floor.met_by(false, &v("8.6.9")), "{floor:?}");
+            assert!(floor.met_by(false, &v("8.8.0")), "{floor:?}");
         }
     }
 

@@ -16,7 +16,7 @@
 //! (`TS.CREATE`, `BF.RESERVE`, `CF.RESERVE`).
 
 use super::*;
-use crate::connection::{BfReserve, CfReserve, TS_DUPLICATE_POLICIES, TsCreate};
+use crate::connection::{BfReserve, CfReserve, TS_DUPLICATE_POLICIES, TsCreate, floors};
 use crate::states::ModuleKeyCreateSpec;
 
 /// The Add Key dialog's value field, in lines: how tall it opens, and how
@@ -46,6 +46,7 @@ const ADD_KEY_STATIC_FIELDS: &[&str] = &[
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct AddKeyServerSupport {
+    pub array: bool,
     pub rejson: bool,
     pub field_ttl: bool,
     pub timeseries: bool,
@@ -65,6 +66,9 @@ fn has_invalid_extra_zset_score(values: &IndexMap<SharedString, SharedString>) -
 
 fn build_add_key_categories(support: AddKeyServerSupport) -> Vec<&'static str> {
     let mut list = vec!["String", "List", "Set", "Zset", "Hash", "Stream"];
+    if support.array {
+        list.push("Array");
+    }
     if support.rejson {
         list.push("Json");
     }
@@ -84,10 +88,16 @@ fn build_add_key_form_options(
     category_list: &[&'static str],
     cx: &App,
 ) -> ZedisFormOptions {
+    let array_index = category_list.iter().position(|&s| s == "Array");
     let json_index = category_list.iter().position(|&s| s == "Json");
     let ts_index = category_list.iter().position(|&s| s == "TimeSeries");
     let bf_index = category_list.iter().position(|&s| s == "BloomFilter");
     let cf_index = category_list.iter().position(|&s| s == "CuckooFilter");
+
+    let mut value_visible_indices = vec![0, 1, 2];
+    if let Some(arr_idx) = array_index {
+        value_visible_indices.push(arr_idx);
+    }
 
     let ttl_invalid = i18n_common(cx, "ttl_invalid");
     let field_ttl_invalid = i18n_kv_table(cx, "field_ttl_invalid");
@@ -141,7 +151,7 @@ fn build_add_key_form_options(
             .verbatim()
             .paste_single_lines()
             .required()
-            .visible_on("category", &[0, 1, 2]),
+            .visible_on("category", &value_visible_indices),
         ZedisFormField::new("score", i18n_common(cx, "score"))
             .placeholder(i18n_common(cx, "score_placeholder"))
             .span(5)
@@ -222,6 +232,13 @@ fn build_add_key_form_options(
             5,
             ZedisFormAddFieldsMode::pair(field_placeholder.clone(), value_placeholder.clone(), 1),
         );
+    if let Some(arr_idx) = array_index {
+        form_opts = form_opts.support_add_fields_mode_on(
+            "category",
+            arr_idx,
+            ZedisFormAddFieldsMode::single(value_placeholder.clone(), 0),
+        );
+    }
     if let Some(ts_idx) = ts_index {
         form_opts = form_opts.support_add_fields_mode_on(
             "category",
@@ -350,6 +367,7 @@ impl ZedisKeyTree {
         let support = {
             let s = self.server_state.read(cx);
             AddKeyServerSupport {
+                array: s.supports(floors::ARRAY),
                 rejson: s.supports_rejson(),
                 field_ttl: s.supports_hash_field_ttl(),
                 timeseries: s.supports_timeseries(),
@@ -477,7 +495,7 @@ pub(super) fn build_add_key_args(
     };
     match key_type {
         KeyType::String => vec![get_or_seed("value", 0)],
-        KeyType::List | KeyType::Set => {
+        KeyType::List | KeyType::Set | KeyType::Array => {
             let mut args = vec![get_or_seed("value", 0)];
             for extra in extra_single_rows(values) {
                 if !extra.is_empty() {
@@ -575,6 +593,29 @@ mod tests {
                 SharedString::from("second"),
                 SharedString::from("second"),
             ]
+        );
+
+        assert_eq!(KeyType::Array.create_command(), "ARINSERT");
+        let array_args = build_add_key_args(KeyType::Array, &values);
+        assert_eq!(
+            array_args,
+            vec![
+                SharedString::from("first"),
+                SharedString::from("second"),
+                SharedString::from("second"),
+            ]
+        );
+        assert!(
+            build_add_key_categories(AddKeyServerSupport::default())
+                .iter()
+                .all(|&c| c != "Array")
+        );
+        assert!(
+            build_add_key_categories(AddKeyServerSupport {
+                array: true,
+                ..Default::default()
+            })
+            .contains(&"Array")
         );
     }
 

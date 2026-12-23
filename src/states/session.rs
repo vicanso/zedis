@@ -94,6 +94,7 @@ pub enum KeyTypeFilter {
     Zset,
     Hash,
     Stream,
+    Array,
     Json,
     TimeSeries,
     Vectorset,

@@ -106,10 +106,18 @@ pub fn install_crypto_provider() {
 /// optional mTLS (client certificate + key).
 pub(crate) fn build_tls_connector(config: &RedisServer) -> Result<TlsConnector> {
     install_crypto_provider();
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(ring_crypto_provider()));
+    let config_builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Invalid {
+            message: format!("TLS protocol config failed: {e}"),
+        })?;
     let insecure = config.insecure.unwrap_or(false);
 
     let builder = if insecure {
-        rustls::ClientConfig::builder()
+        config_builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(InsecureServerCertVerifier))
     } else {
@@ -122,7 +130,7 @@ pub(crate) fn build_tls_connector(config: &RedisServer) -> Result<TlsConnector> 
         } else {
             root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         }
-        rustls::ClientConfig::builder().with_root_certificates(root_store)
+        config_builder.with_root_certificates(root_store)
     };
 
     let tls_config = if let Some(client_cert) = config.client_cert_pem()?
@@ -188,7 +196,7 @@ pub async fn open_single_sni_tls_connection(config: &RedisServer, server_name: &
             .map_err(|e| Error::Invalid {
                 message: format!("TLS handshake failed: {e}"),
             })?;
-        let mut info = RedisConnectionInfo::default();
+        let mut info = RedisConnectionInfo::default().set_skip_set_lib_name();
         if let Some(user) = username.filter(|u| !u.trim().is_empty()) {
             info = info.set_username(user);
         }

@@ -925,6 +925,7 @@ fn type_filter_label(key_type: KeyType, cx: &App) -> SharedString {
         KeyType::Set => "Set".into(),
         KeyType::Zset => "Zset".into(),
         KeyType::Stream => "Stream".into(),
+        KeyType::Array => "Array".into(),
         KeyType::Json => "JSON".into(),
         KeyType::TimeSeries => i18n_timeseries(cx, "title"),
         KeyType::Vectorset => i18n_vector_set(cx, "title"),
@@ -1184,7 +1185,8 @@ mod tests {
                 "[-]".to_string(),
                 "[-]".to_string(),
                 "[All, Prefix, Exact]".to_string(),
-                "[All, String, Hash, List, Set, Zset, Stream, Json, TimeSeries, Vectorset, Probabilistic]".to_string(),
+                "[All, String, Hash, List, Set, Zset, Stream, Array, Json, TimeSeries, Vectorset, Probabilistic]"
+                    .to_string(),
                 format!("[{}]", tags.join(", ")),
                 format!("[{}]", ttls.join(", ")),
                 format!("[{}]", sorts.join(", ")),

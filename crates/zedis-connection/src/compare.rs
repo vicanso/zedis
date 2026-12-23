@@ -428,6 +428,7 @@ fn has_replacement(value: &ReadableValue) -> bool {
                 .iter()
                 .flat_map(|(_, fields)| fields.iter().flat_map(|(f, v)| [f, v])),
         ),
+        ReadableValue::Array(items) => marked(items.iter().map(|(_, v)| v)),
     }
 }
 
@@ -488,6 +489,11 @@ mod tests {
         let list_a = ReadableValue::List(vec![text("a"), text("b")]);
         let list_b = ReadableValue::List(vec![text("b"), text("a")]);
         assert!(!values_equal(&list_a, &list_b));
+        let arr_a = ReadableValue::Array(vec![(0, text("a")), (10, text("b"))]);
+        let arr_b = ReadableValue::Array(vec![(0, text("a")), (10, text("b"))]);
+        let arr_shifted = ReadableValue::Array(vec![(0, text("a")), (11, text("b"))]);
+        assert!(values_equal(&arr_a, &arr_b));
+        assert!(!values_equal(&arr_a, &arr_shifted));
         assert!(!values_equal(&set_a, &list_a), "different kinds never match");
         assert!(values_equal(
             &ReadableValue::Text(text("x")),

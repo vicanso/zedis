@@ -1281,3 +1281,115 @@ fn standalone_verify_copied_keys_reports_matched_missing_and_differing() {
             .expect("del c1");
     });
 }
+
+/// Redis 8.8+ native `Array` support across `logical_copy`, `compare_prefix`,
+/// `readable_export`, and `readable_import`.
+#[test]
+#[ignore]
+fn standalone_array_logical_copy_readable_export_import_and_compare() {
+    smol::block_on(async {
+        let id = register(server("it-array-transfer", standalone())).await;
+        if !supports(&id, floors::ARRAY).await {
+            eprintln!("skipped: Redis Array transfer/compare requires Redis 8.8+");
+            return;
+        }
+        let src = ServerDb::new(&id, 0);
+        let dst = ServerDb::new(&id, 1);
+        let mut c0 = conn(&id, 0).await;
+        let mut c1 = conn(&id, 1).await;
+
+        let prefix = unique("arr-xfer");
+        let key = format!("{prefix}:sparse");
+        array_mset(
+            &src,
+            &key,
+            &[
+                (0, b"first".to_vec()),
+                (10, b"tenth".to_vec()),
+                (250, b"sparse-end".to_vec()),
+            ],
+        )
+        .await
+        .expect("armset");
+        array_seek(&src, &key, 300).await.expect("arseek");
+        cmd("PEXPIRE")
+            .arg(&key)
+            .arg(300_000)
+            .exec_async(&mut c0)
+            .await
+            .expect("pexpire");
+
+        // 1. logical_copy recreates sparse array, ARNEXT cursor, and TTL on db 1.
+        let pttl: i64 = cmd("PTTL").arg(&key).query_async(&mut c0).await.expect("pttl");
+        let status = copy_key_logically(&src, &dst, key.as_bytes(), pttl, ConflictMode::Skip)
+            .await
+            .expect("copy_key_logically");
+        assert_eq!(status, RestoreStatus::Recreated);
+
+        let dst_info = array_info(&dst, &key).await.expect("dst arinfo");
+        assert_eq!(dst_info.count, 3);
+        assert_eq!(dst_info.next_insert_index, 300);
+        let dst_pttl: i64 = cmd("PTTL").arg(&key).query_async(&mut c1).await.expect("dst pttl");
+        assert!((1..=300_000).contains(&dst_pttl), "TTL travelled: {dst_pttl}");
+
+        // 2. compare_prefix sees equal sparse arrays, then detects divergence.
+        let side0 = CompareSide {
+            server_id: id.clone(),
+            db: 0,
+        };
+        let side1 = CompareSide {
+            server_id: id.clone(),
+            db: 1,
+        };
+        let opts = CompareOptions {
+            prefix: format!("{prefix}:"),
+            limit: 100,
+        };
+        let cancel = AtomicBool::new(false);
+        let equal_report = compare_prefix(&side0, &side1, &opts, &cancel, |_| {})
+            .await
+            .expect("compare equal");
+        assert_eq!(equal_report.same, 1);
+        assert!(equal_report.differing.is_empty());
+
+        array_set_at(&dst, &key, 10, b"mutated").await.expect("mutate dst");
+        let diff_report = compare_prefix(&side0, &side1, &opts, &cancel, |_| {})
+            .await
+            .expect("compare diff");
+        assert_eq!(diff_report.differing.len(), 1);
+        assert_eq!(diff_report.differing[0].difference, KeyDifference::Value);
+
+        // 3. readable_export + entry_to_json/redis_commands + readable_import.
+        let exported = read_readable_chunk(&src, std::slice::from_ref(&key), ReadLimits::default())
+            .await
+            .expect("read_readable_chunk");
+        assert_eq!(exported.len(), 1);
+        assert_eq!(
+            exported[0].value,
+            Some(ReadableValue::Array(vec![
+                (0, "first".to_string()),
+                (10, "tenth".to_string()),
+                (250, "sparse-end".to_string()),
+            ]))
+        );
+        let cmds = entry_to_redis_commands(&exported[0]);
+        assert!(cmds.contains("ARMSET"), "expected ARMSET script export: {cmds}");
+
+        let json_doc = serde_json::Value::Array(exported.iter().map(entry_to_json).collect()).to_string();
+        let parsed = parse_readable_entries(&json_doc, ImportFormat::Json).expect("parse json");
+        let write_results = write_readable_chunk(&dst, &parsed, ConflictMode::Overwrite)
+            .await
+            .expect("write_readable_chunk");
+        assert_eq!(write_results, vec![ReadableWriteStatus::Written]);
+
+        // Overwrite restored original sparse value on db 1.
+        assert_eq!(array_get(&dst, &key, 10).await.expect("arget"), Some(b"tenth".to_vec()));
+        let after_import = compare_prefix(&side0, &side1, &opts, &cancel, |_| {})
+            .await
+            .expect("compare after import");
+        assert_eq!(after_import.same, 1);
+
+        cmd("DEL").arg(&key).exec_async(&mut c0).await.expect("del c0");
+        cmd("DEL").arg(&key).exec_async(&mut c1).await.expect("del c1");
+    });
+}

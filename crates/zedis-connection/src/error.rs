@@ -147,7 +147,7 @@ impl Error {
                 }
                 match source.code() {
                     Some("NOAUTH" | "WRONGPASS") => return K::Auth,
-                    Some("NOPERM") => return K::Permission,
+                    Some("NOPERM" | "DENIED") => return K::Permission,
                     Some("LOADING") => return K::Loading,
                     Some("BUSY") => return K::Busy,
                     Some("MASTERDOWN") => return K::MasterDown,
@@ -302,6 +302,13 @@ mod tests {
         assert_eq!(kind(S::ReadOnly), ConnectionErrorKind::ReadOnly);
         assert_eq!(kind(S::ClusterDown), ConnectionErrorKind::ClusterDown);
         assert_eq!(kind(S::NoPerm), ConnectionErrorKind::Permission);
+        // `-DENIED` (e.g. protected mode) classifies as Permission too.
+        let denied =
+            match redis::parse_redis_value(b"-DENIED Redis is running in protected mode\r\n").expect("valid RESP") {
+                redis::Value::ServerError(err) => Error::Redis { source: err.into() },
+                other => panic!("expected ServerError, got {other:?}"),
+            };
+        assert_eq!(denied.connection_kind(), ConnectionErrorKind::Permission);
         // Transient vs. topology-change vs. the rest drive the recovery path.
         assert!(ConnectionErrorKind::Loading.is_transient());
         assert!(ConnectionErrorKind::Network.is_transient());

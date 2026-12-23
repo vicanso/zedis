@@ -45,6 +45,13 @@ use zedis_connection::is_read_only_command;
 const WRITES: &[&str] = &[
     // Keyspace writes — the value editors and the key menu.
     "APPEND",
+    "ARDEL",
+    "ARDELRANGE",
+    "ARINSERT",
+    "ARMSET",
+    "ARRING",
+    "ARSEEK",
+    "ARSET",
     "BITFIELD",
     "BITOP",
     "DEL",
@@ -88,6 +95,7 @@ const WRITES: &[&str] = &[
     "XACKDEL",
     "XADD",
     "XAUTOCLAIM",
+    "XCFGSET",
     "XCLAIM",
     "XDEL",
     "XGROUP CREATE",

@@ -162,6 +162,12 @@ impl ZedisServerState {
                             key_type,
                             ..Default::default()
                         }),
+                        // Redis 8.8 Array — classify only; ZedisArrayEditor drives
+                        // its own ARINFO / ARSCAN / ARGREP / AR* operations.
+                        KeyType::Array => Ok(RedisValue {
+                            key_type: KeyType::Array,
+                            ..Default::default()
+                        }),
                         // Redis 8 Vector Set — classify only; the viewer drives
                         // its own VINFO / VCARD / VDIM / VRANDMEMBER / VSIM.
                         KeyType::Vectorset => Ok(RedisValue {

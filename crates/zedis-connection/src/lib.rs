@@ -48,6 +48,7 @@ native_only!(
     ssh_tunnel,
     tls_connection,
 );
+pub mod array_ops;
 mod bitmap;
 mod bridge;
 mod cluster_ops;
@@ -105,6 +106,7 @@ pub use acl::{
     AclDryRun, AclLogEntry, AclSelector, AclUser, acl_del_user, acl_dryrun, acl_file, acl_genpass, acl_get_user,
     acl_list, acl_load, acl_log, acl_log_reset, acl_save, acl_set_user, acl_whoami, split_acl_rules,
 };
+pub use array_ops::*;
 #[cfg(not(target_family = "wasm"))]
 pub use async_connection::{
     DEFAULT_CONNECTION_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT, client_name, open_monitor_connection, open_node_connection,
@@ -211,7 +213,8 @@ pub use manager::{account_is_read_only_on, set_account_read_only_on};
 pub use master_key::disable_keychain;
 pub use module_ops::{
     TS_AGGREGATORS, TS_DUPLICATE_POLICIES, TsAlter, TsCreate, TsInfo, TsMRange, TsRule, TsSeries, TsWindow,
-    has_positive_matcher, ts_add, ts_alter, ts_create, ts_create_rule, ts_delete_rule, ts_mrange, ts_window,
+    has_positive_matcher, ts_add, ts_aggregators, ts_alter, ts_create, ts_create_rule, ts_delete_rule, ts_mrange,
+    ts_window,
 };
 pub use monitor_replay::{
     MAX_REPLAY_IDLE_GAP_MS, MonitorReplayEntry, MonitorReplayReport, MonitorReplaySpeed, parse_monitor_replay_entry,
@@ -267,10 +270,11 @@ pub use slot_stats::{SlotStatMetric, SlotStatRow};
 #[cfg(not(target_family = "wasm"))]
 pub use ssh_tunnel::{HostKeyApprover, HostKeyDecision, HostKeyPrompt, set_host_key_approver};
 pub use stream_ops::{
-    PENDING_PAGE, StreamConsumer, StreamEntry, StreamGroup, StreamIdmp, StreamInfo, StreamPending, StreamRefPolicy,
-    StreamSummary, StreamTrim, consumer_create, consumer_delete, group_create, group_destroy, group_set_id,
-    pending_page, stream_ack, stream_ack_delete, stream_ack_many, stream_add, stream_autoclaim, stream_claim,
-    stream_delete, stream_entry, stream_info, stream_len, stream_nack, stream_page, stream_set_id, stream_trim,
+    IDMP_MAX_DURATION_SEC, IDMP_MAX_SIZE, PENDING_PAGE, StreamConsumer, StreamEntry, StreamGroup, StreamIdmp,
+    StreamIdmpOption, StreamInfo, StreamPending, StreamRefPolicy, StreamSummary, StreamTrim, consumer_create,
+    consumer_delete, group_create, group_destroy, group_set_id, pending_page, stream_ack, stream_ack_delete,
+    stream_ack_many, stream_add, stream_add_with_options, stream_autoclaim, stream_cfgset, stream_claim, stream_delete,
+    stream_entry, stream_idmp_config, stream_info, stream_len, stream_nack, stream_page, stream_set_id, stream_trim,
 };
 pub use stream_tail::{StreamGroupTailSpec, StreamTail, StreamTailEntry};
 pub use string_ops::{
@@ -337,7 +341,8 @@ pub use search::{
     AggregateCursorResult, AggregateOptions, AggregateResult, CreateFieldSpec, CreateIndexOptions, FieldKind,
     FieldSchema, IndexInfo, ReducerFn, ReducerSpec, SearchOptions, SearchResult, SpellingSuggestion, escape_tag_value,
     ft_aggregate, ft_aggregate_cursor, ft_alter_add, ft_create, ft_cursor_del, ft_cursor_read, ft_dropindex,
-    ft_explain, ft_info, ft_list, ft_profile, ft_search, ft_spellcheck, ft_tagvals,
+    ft_explain, ft_hybrid, ft_hybrid_with_params, ft_info, ft_list, ft_profile, ft_profile_hybrid, ft_search,
+    ft_spellcheck, ft_tagvals,
 };
 // The capability matrix is pure logic and lives in `zedis-core`; re-exported
 // here so call sites keep using `crate::connection::Capability` unchanged.

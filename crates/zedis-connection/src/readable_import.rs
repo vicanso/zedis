@@ -21,11 +21,13 @@
 //! human-scale data. The framed binary bundle (`dump_restore.rs`) stays
 //! the streaming, full-fidelity path for big migrations.
 
+use crate::array_ops::write_array_conn;
 use crate::conn::RedisAsyncConn;
 use crate::dump_restore::ConflictMode;
 #[cfg(not(target_family = "wasm"))]
 use crate::dump_restore::{ConflictPreview, keys_exist, preview_dump_conflicts};
 use crate::error::Error;
+use crate::floors;
 #[cfg(not(target_family = "wasm"))]
 use crate::manager::get_connection_manager;
 use crate::readable_export::{ReadableEntry, ReadableValue};
@@ -200,6 +202,23 @@ fn value_from_json(key: &str, key_type: &str, value: &Value) -> Result<Option<Re
             }
             ReadableValue::Stream(entries)
         }
+        "array" => {
+            let items = value.as_array().ok_or_else(|| invalid("an array"))?;
+            let mut entries = Vec::with_capacity(items.len());
+            for item in items {
+                let index = item
+                    .get("index")
+                    .and_then(Value::as_i64)
+                    .filter(|&i| i >= 0)
+                    .ok_or_else(|| invalid("array items of {\"index\" (>= 0), \"value\"}"))?;
+                let raw_val = item
+                    .get("value")
+                    .ok_or_else(|| invalid("array items of {\"index\", \"value\"}"))?;
+                let text = scalar(raw_val, &format!("key `{key}`: array element at index {index}"))?;
+                entries.push((index, text));
+            }
+            ReadableValue::Array(entries)
+        }
         other => {
             return Err(Error::Invalid {
                 message: format!(
@@ -350,13 +369,15 @@ pub async fn write_readable_chunk(
     entries: &[ReadableEntry],
     conflict: ConflictMode,
 ) -> Result<Vec<ReadableWriteStatus>> {
-    let conn = &mut at.connection().await?;
     if entries.is_empty() {
         return Ok(Vec::new());
     }
+    let client = at.client().await?;
+    let supports_array = client.supports(floors::ARRAY);
+    let conn = &mut client.connection();
     let futures = entries.iter().map(|entry| {
         let mut c = conn.clone();
-        async move { write_single_entry(&mut c, entry, conflict).await }
+        async move { write_single_entry(&mut c, entry, conflict, supports_array).await }
     });
     try_join_all(futures).await
 }
@@ -365,6 +386,7 @@ async fn write_single_entry(
     conn: &mut RedisAsyncConn,
     entry: &ReadableEntry,
     conflict: ConflictMode,
+    supports_array: bool,
 ) -> Result<ReadableWriteStatus> {
     let Some(value) = &entry.value else {
         return Ok(ReadableWriteStatus::SkippedUnsupported);
@@ -378,9 +400,15 @@ async fn write_single_entry(
         ReadableValue::Hash(pairs) => pairs.is_empty(),
         ReadableValue::Zset(pairs) => pairs.is_empty(),
         ReadableValue::Stream(items) => items.is_empty(),
+        ReadableValue::Array(items) => items.is_empty(),
     };
     if empty {
         return Ok(ReadableWriteStatus::SkippedEmpty);
+    }
+    if matches!(value, ReadableValue::Array(_)) && !supports_array {
+        return Ok(ReadableWriteStatus::Failed(
+            "Redis Array (AR*) commands require Redis 8.8+".to_string(),
+        ));
     }
 
     // Unlike RESTORE's atomic BUSYKEY, a check-then-write races a
@@ -468,6 +496,9 @@ async fn write_value(conn: &mut RedisAsyncConn, key: &str, value: &ReadableValue
                 }
                 adds.exec_async(conn).await?;
             }
+        }
+        ReadableValue::Array(items) => {
+            write_array_conn(conn, key, items, WRITE_PAGE / 2).await?;
         }
     }
     if pttl_ms > 0 {
@@ -578,6 +609,13 @@ mod tests {
                 truncated: false,
             },
             ReadableEntry {
+                key: "a".into(),
+                key_type: "array".into(),
+                pttl_ms: -1,
+                value: Some(ReadableValue::Array(vec![(0, "first".into()), (100, "sparse".into())])),
+                truncated: false,
+            },
+            ReadableEntry {
                 key: "mod".into(),
                 key_type: "ReJSON-RL".into(),
                 pttl_ms: -1,
@@ -602,6 +640,7 @@ mod tests {
                 (Some(ReadableValue::Hash(x)), Some(ReadableValue::Hash(y))) => assert_eq!(x, y),
                 (Some(ReadableValue::Zset(x)), Some(ReadableValue::Zset(y))) => assert_eq!(x, y),
                 (Some(ReadableValue::Stream(x)), Some(ReadableValue::Stream(y))) => assert_eq!(x, y),
+                (Some(ReadableValue::Array(x)), Some(ReadableValue::Array(y))) => assert_eq!(x, y),
                 other => panic!("value shape mismatch for `{}`: {other:?}", a.key),
             }
         }

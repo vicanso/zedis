@@ -32,6 +32,13 @@ pub(super) fn toggle_rule_token(current: &str, token: &str) -> String {
     tokens.join(" ")
 }
 
+/// Server-version capabilities governing optional ACL category chips.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct AclEditorCapabilities {
+    pub(super) has_redis8_categories: bool,
+    pub(super) has_array_category: bool,
+}
+
 /// The add/edit form for one ACL user, as a **view entity** rather than
 /// elements built inline in the dialog's `child` closure — `InputState` is
 /// itself a view, so it wants a stable host (this is the shape
@@ -47,6 +54,7 @@ pub(super) struct ZedisAclEditor {
     /// Username is the identity of an ACL user, so it is only editable while
     /// creating one.
     is_new: bool,
+    caps: AclEditorCapabilities,
     _genpass_task: Option<Task<()>>,
 }
 
@@ -55,6 +63,7 @@ impl ZedisAclEditor {
         server_state: Entity<ZedisServerState>,
         target: &AclUser,
         is_new: bool,
+        caps: AclEditorCapabilities,
         window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) -> Self {
@@ -74,6 +83,7 @@ impl ZedisAclEditor {
             username_state,
             rules_state,
             is_new,
+            caps,
             _genpass_task: None,
         }
     }
@@ -189,6 +199,24 @@ impl gpui::Render for ZedisAclEditor {
                 self.chip("acl-chip-no-dangerous", "-@dangerous"),
                 self.chip("acl-chip-no-admin", "-@admin"),
             ]))
+            .when(self.caps.has_redis8_categories, |this| {
+                let mut second_row = vec![
+                    self.chip("acl-chip-cuckoo", "+@cuckoo"),
+                    self.chip("acl-chip-topk", "+@topk"),
+                    self.chip("acl-chip-cms", "+@cms"),
+                    self.chip("acl-chip-tdigest", "+@tdigest"),
+                ];
+                if self.caps.has_array_category {
+                    second_row.push(self.chip("acl-chip-array", "+@array"));
+                }
+                this.child(self.chip_row([
+                    self.chip("acl-chip-json", "+@json"),
+                    self.chip("acl-chip-search", "+@search"),
+                    self.chip("acl-chip-timeseries", "+@timeseries"),
+                    self.chip("acl-chip-bloom", "+@bloom"),
+                ]))
+                .child(self.chip_row(second_row))
+            })
             .child(Label::new(i18n_acl(cx, "wildcards")).text_xs())
             .child(self.chip_row([
                 self.chip("acl-chip-allkeys", "~*"),
@@ -337,5 +365,134 @@ impl gpui::Render for ZedisAclDryRun {
                     .whitespace_normal()
                     .font_family(get_mono_font_family())
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, TestAppContext, size};
+    use gpui_kit::component::Root;
+    use gpui_kit::test::TestWindowExt;
+
+    const REDIS8_CHIP_IDS: &[(&str, &str)] = &[
+        ("acl-chip-json", "+@json"),
+        ("acl-chip-search", "+@search"),
+        ("acl-chip-timeseries", "+@timeseries"),
+        ("acl-chip-bloom", "+@bloom"),
+        ("acl-chip-cuckoo", "+@cuckoo"),
+        ("acl-chip-topk", "+@topk"),
+        ("acl-chip-cms", "+@cms"),
+        ("acl-chip-tdigest", "+@tdigest"),
+    ];
+
+    fn open_editor_window(
+        cx: &mut TestAppContext,
+        caps: AclEditorCapabilities,
+    ) -> (gpui::AnyWindowHandle, Entity<ZedisAclEditor>) {
+        let server_state = cx.new(|_| ZedisServerState::new_for_test("acl-editor-test"));
+        let target = AclUser {
+            flags: vec!["on".into()],
+            enabled: true,
+            ..Default::default()
+        };
+        let mut editor_slot = None;
+        let handle = cx.open_window(size(px(700.), px(640.)), |window, cx| {
+            let editor = cx.new(|cx| ZedisAclEditor::new(server_state.clone(), &target, true, caps, window, cx));
+            editor_slot = Some(editor.clone());
+            Root::new(editor, window, cx)
+        });
+        cx.run_until_parked();
+        (handle.into(), editor_slot.expect("editor created"))
+    }
+
+    #[gpui::test]
+    fn acl_editor_hides_redis8_chips_below_floor(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, _) = open_editor_window(cx, AclEditorCapabilities::default());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            for (id, _) in REDIS8_CHIP_IDS {
+                assert!(window.try_find(*id).is_none(), "{id} should be hidden below Redis 8");
+            }
+            assert!(window.try_find("acl-chip-array").is_none());
+        })
+        .expect("window rendered");
+    }
+
+    #[gpui::test]
+    fn acl_editor_toggles_redis8_and_array_chips_by_capability(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, editor) = open_editor_window(
+            cx,
+            AclEditorCapabilities {
+                has_redis8_categories: true,
+                has_array_category: false,
+            },
+        );
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            for (id, token) in REDIS8_CHIP_IDS {
+                assert_eq!(window.find(*id).label(), Some(*token));
+            }
+            assert!(window.try_find("acl-chip-vectorset").is_none());
+            assert!(window.try_find("acl-chip-array").is_none());
+            window.click("acl-chip-json", cx);
+        })
+        .expect("redis8 chips rendered");
+        cx.run_until_parked();
+
+        editor.read_with(cx, |ed, cx| {
+            assert_eq!(
+                ed.rules_state.read(cx).value().as_ref(),
+                "on resetkeys resetchannels +@json"
+            );
+        });
+
+        // Clicking again removes the token while leaving other rules intact.
+        cx.update_window(handle, |_, window, cx| {
+            window.click("acl-chip-json", cx);
+        })
+        .expect("toggle off works");
+        cx.run_until_parked();
+        editor.read_with(cx, |ed, cx| {
+            assert_eq!(ed.rules_state.read(cx).value().as_ref(), "on resetkeys resetchannels");
+        });
+
+        // Verify sibling inputs stay interactive alongside the added chip rows.
+        cx.update_window(handle, |_, window, cx| {
+            let username_id = ("input", editor.read(cx).username_state.entity_id());
+            window.click(username_id, cx);
+            window.input("reader", cx);
+        })
+        .expect("username input interactive");
+        cx.run_until_parked();
+        editor.read_with(cx, |ed, cx| {
+            assert_eq!(ed.username_state.read(cx).value().as_ref(), "reader");
+        });
+
+        let (handle_88, editor_88) = open_editor_window(
+            cx,
+            AclEditorCapabilities {
+                has_redis8_categories: true,
+                has_array_category: true,
+            },
+        );
+        cx.update_window(handle_88, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("acl-chip-array").label(), Some("+@array"));
+            window.click("acl-chip-array", cx);
+            window.click("acl-chip-search", cx);
+        })
+        .expect("redis8.8 chips rendered");
+        cx.run_until_parked();
+
+        editor_88.read_with(cx, |ed, cx| {
+            assert_eq!(
+                ed.rules_state.read(cx).value().as_ref(),
+                "on resetkeys resetchannels +@array +@search"
+            );
+        });
     }
 }

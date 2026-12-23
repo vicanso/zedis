@@ -328,3 +328,84 @@ fn standalone_pubsub_channels_lists_the_subscribed_ones() {
         drop(subscriber);
     });
 }
+
+/// Redis 8.8+ subkey notifications (`notify-keyspace-events` `S/T/I/V` flags)
+/// emit `__subkeyspace@*__`, `__subkeyevent@*__`, `__subkeyspaceitem@*__`, and
+/// `__subkeyspaceevent@*__` messages over `ChannelSubscription`.
+#[test]
+#[ignore]
+fn standalone_subkey_notifications_deliver_subkey_channels() {
+    smol::block_on(async {
+        let id = register(server("it-subkey-notify", standalone())).await;
+        if !supports(&id, floors::SUBKEY_NOTIFICATIONS).await {
+            eprintln!("skipped: subkey notifications require Redis 8.8+");
+            return;
+        }
+        let at = ServerDb::new(&id, 0);
+        let mut c = conn(&id, 0).await;
+        let prev = config_get_one(&at, "notify-keyspace-events")
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+
+        config_set(&at, "notify-keyspace-events", "STIVhs")
+            .await
+            .expect("config set STIVhs");
+
+        let mut sub = ChannelSubscription::open(&at, SubscribeKind::Patterns, &["__subkey*"])
+            .await
+            .expect("psubscribe __subkey*");
+
+        let key = unique("subkey");
+        cmd("HSET")
+            .arg(&key)
+            .arg("f1")
+            .arg("v1")
+            .arg("f,2:x|y")
+            .arg("v2")
+            .exec_async(&mut c)
+            .await
+            .expect("hset");
+
+        let mut seen_subkeyspace = false;
+        let mut seen_subkeyevent = false;
+        let mut seen_subkeyspaceitem = false;
+        let mut seen_subkeyspaceevent = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !(seen_subkeyspace && seen_subkeyevent && seen_subkeyspaceitem && seen_subkeyspaceevent)
+            && Instant::now() < deadline
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let msg = smol::future::or(sub.next_message(), async {
+                smol::Timer::after(remaining).await;
+                None
+            })
+            .await;
+            let Some(msg) = msg else { break };
+            if msg.channel == format!("__subkeyspace@0__:{key}") {
+                assert_eq!(msg.payload, b"hset|2:f1,7:f,2:x|y");
+                seen_subkeyspace = true;
+            } else if msg.channel == "__subkeyevent@0__:hset"
+                && msg.payload.starts_with(format!("{}:{key}|", key.len()).as_bytes())
+            {
+                seen_subkeyevent = true;
+            } else if msg.channel == format!("__subkeyspaceitem@0__:{key}\nf1") {
+                assert_eq!(msg.payload, b"hset");
+                seen_subkeyspaceitem = true;
+            } else if msg.channel == format!("__subkeyspaceevent@0__:hset|{key}") {
+                assert_eq!(msg.payload, b"2:f1,7:f,2:x|y");
+                seen_subkeyspaceevent = true;
+            }
+        }
+
+        drop(sub);
+        let _ = cmd("DEL").arg(&key).exec_async(&mut c).await;
+        let _ = config_set(&at, "notify-keyspace-events", &prev).await;
+
+        assert!(seen_subkeyspace, "missing __subkeyspace@0__ message");
+        assert!(seen_subkeyevent, "missing __subkeyevent@0__ message");
+        assert!(seen_subkeyspaceitem, "missing __subkeyspaceitem@0__ message");
+        assert!(seen_subkeyspaceevent, "missing __subkeyspaceevent@0__ message");
+    });
+}

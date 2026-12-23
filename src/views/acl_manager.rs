@@ -63,7 +63,7 @@ use zedis_ui::{TextColumn, ZedisDialog, ZedisTextTable, fitted_table, panel_head
 mod editor;
 mod render;
 
-use editor::{ZedisAclDryRun, ZedisAclEditor};
+use editor::{AclEditorCapabilities, ZedisAclDryRun, ZedisAclEditor};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -349,7 +349,14 @@ impl ZedisAclManager {
     fn open_editor(&mut self, target: AclUser, is_new: bool, window: &mut Window, cx: &mut gpui::Context<Self>) {
         let entity = cx.entity().downgrade();
         let server_state = self.server_state.clone();
-        let editor = cx.new(|cx| ZedisAclEditor::new(server_state, &target, is_new, window, cx));
+        let caps = {
+            let state = server_state.read(cx);
+            AclEditorCapabilities {
+                has_redis8_categories: state.supports(floors::REDIS8_ACL_CATEGORIES),
+                has_array_category: state.supports(floors::ARRAY),
+            }
+        };
+        let editor = cx.new(|cx| ZedisAclEditor::new(server_state, &target, is_new, caps, window, cx));
 
         let title = if is_new {
             i18n_acl(cx, "add_user_title")

@@ -72,13 +72,26 @@ pub async fn restore_or_recreate_chunk(
     if foreign.is_empty() {
         return Ok(statuses);
     }
-    let source = src.connection().await?;
-    let target = dst.connection().await?;
+    let source_client = src.client().await?;
+    let target_client = dst.client().await?;
+    let supports_array = source_client.supports(floors::ARRAY) && target_client.supports(floors::ARRAY);
+    let source = source_client.connection();
+    let target = target_client.connection();
     let copies = foreign.iter().map(|&index| {
         let mut source = source.clone();
         let mut target = target.clone();
         let entry = &entries[index];
-        async move { copy_one(&mut source, &mut target, &entry.key, entry.pttl_ms, conflict).await }
+        async move {
+            copy_one(
+                &mut source,
+                &mut target,
+                &entry.key,
+                entry.pttl_ms,
+                conflict,
+                supports_array,
+            )
+            .await
+        }
     });
     let recreated = try_join_all(copies).await?;
     for (index, status) in foreign.into_iter().zip(recreated) {
@@ -96,9 +109,12 @@ pub async fn copy_key_logically(
     pttl_ms: i64,
     conflict: ConflictMode,
 ) -> Result<RestoreStatus> {
-    let mut source = src.connection().await?;
-    let mut target = dst.connection().await?;
-    copy_one(&mut source, &mut target, key, pttl_ms, conflict).await
+    let source_client = src.client().await?;
+    let target_client = dst.client().await?;
+    let supports_array = source_client.supports(floors::ARRAY) && target_client.supports(floors::ARRAY);
+    let mut source = source_client.connection();
+    let mut target = target_client.connection();
+    copy_one(&mut source, &mut target, key, pttl_ms, conflict, supports_array).await
 }
 
 /// How many of a hash's fields the field-TTL check reads before it stops
@@ -169,10 +185,12 @@ pub async fn copy_preflight(src: &ServerDb, dst: &ServerDb, key: &str) -> Result
     let recreated = target_refuses(dst, &entry.payload).await?;
     let losses = if recreated {
         let mut source = src.connection().await?;
+        let supports_array = source_client.supports(floors::ARRAY) && target_client.supports(floors::ARRAY);
         what_stays_behind(
             &mut source,
             key.as_bytes(),
             source_client.supports(floors::HASH_FIELD_TTL),
+            supports_array,
         )
         .await?
     } else {
@@ -203,9 +221,14 @@ async fn target_refuses(dst: &ServerDb, payload: &[u8]) -> Result<bool> {
 }
 
 /// What re-creating `key` by type would leave behind.
-async fn what_stays_behind(src: &mut RedisAsyncConn, key: &[u8], field_ttls: bool) -> Result<Vec<CopyLoss>> {
+async fn what_stays_behind(
+    src: &mut RedisAsyncConn,
+    key: &[u8],
+    field_ttls: bool,
+    supports_array: bool,
+) -> Result<Vec<CopyLoss>> {
     let kind: String = cmd("TYPE").arg(key).query_async(src).await?;
-    if !RECREATABLE.contains(&kind.as_str()) {
+    if !RECREATABLE.contains(&kind.as_str()) || (kind == "array" && !supports_array) {
         return Ok(vec![CopyLoss::Uncopyable { key_type: kind }]);
     }
     let mut losses = Vec::new();
@@ -263,7 +286,7 @@ async fn fields_with_ttl(src: &mut RedisAsyncConn, key: &[u8]) -> Result<(usize,
 }
 
 /// The `TYPE` answers `copy_one` can re-create by commands.
-const RECREATABLE: [&str; 7] = ["string", "hash", "list", "set", "zset", "stream", "ReJSON-RL"];
+const RECREATABLE: [&str; 8] = ["string", "hash", "list", "set", "zset", "stream", "ReJSON-RL", "array"];
 
 /// The group `copy_stream` creates an empty stream with and drops again.
 const EMPTY_STREAM_GROUP: &str = "zedis-copy-empty-stream";
@@ -274,6 +297,7 @@ async fn copy_one(
     key: &[u8],
     pttl_ms: i64,
     conflict: ConflictMode,
+    supports_array: bool,
 ) -> Result<RestoreStatus> {
     let kind: String = cmd("TYPE").arg(key).query_async(src).await?;
     if kind == "none" {
@@ -282,7 +306,7 @@ async fn copy_one(
     // Decided before the target is touched: an overwrite that deleted the
     // target's key first and only then found the type cannot be re-created
     // lost that key and wrote nothing in its place.
-    if !RECREATABLE.contains(&kind.as_str()) {
+    if !RECREATABLE.contains(&kind.as_str()) || (kind == "array" && !supports_array) {
         return Ok(RestoreStatus::Failed(format!(
             "the target does not read this server's DUMP payloads, and a {kind} key cannot be re-created by commands"
         )));
@@ -308,6 +332,7 @@ async fn copy_one(
         "set" => copy_set(src, dst, key).await,
         "zset" => copy_zset(src, dst, key).await,
         "stream" => copy_stream(src, dst, key).await,
+        "array" => crate::array_ops::copy_array_conn(src, dst, key, BATCH).await,
         _ => copy_json(src, dst, key).await,
     };
     // A key that could not be read or written is that key's failure, not
