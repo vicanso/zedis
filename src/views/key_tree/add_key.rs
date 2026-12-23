@@ -18,6 +18,7 @@
 use super::*;
 use crate::connection::{BfReserve, CfReserve, TS_DUPLICATE_POLICIES, TsCreate, floors};
 use crate::states::ModuleKeyCreateSpec;
+use gpui::rems;
 
 /// The Add Key dialog's value field, in lines: how tall it opens, and how
 /// tall it grows before it scrolls.
@@ -106,7 +107,7 @@ fn build_add_key_form_options(
 
     let mut fields = vec![
         ZedisFormField::new("category", i18n_key_tree(cx, "category"))
-            .field_type(ZedisFormFieldType::ButtonGroup)
+            .field_type(ZedisFormFieldType::Select)
             .options(category_list.iter().map(|s| (*s).into()).collect()),
         ZedisFormField::new("key", i18n_common(cx, "key"))
             .placeholder(i18n_common(cx, "key_placeholder"))
@@ -190,7 +191,7 @@ fn build_add_key_form_options(
             .default_value("{}")
             .required()
             .field_type(ZedisFormFieldType::Editor)
-            .h(px(90.))
+            .h(rems(6.5))
             .visible_on("category", &json_index.map_or(vec![], |i| vec![i])),
     ]);
     append_module_key_fields(&mut fields, ts_index, bf_index, cf_index, cx);
@@ -282,7 +283,7 @@ fn append_module_key_fields(
         );
         fields.push(
             ZedisFormField::new("ts_duplicate_policy", i18n_key_tree(cx, "ts_duplicate_policy"))
-                .field_type(ZedisFormFieldType::RadioGroup)
+                .field_type(ZedisFormFieldType::Select)
                 .options(policies)
                 .default_value("0")
                 .visible_on("category", &[ts_idx]),
@@ -825,50 +826,125 @@ mod tests {
     }
 
     #[gpui::test]
-    fn add_key_category_uses_segmented_button_group_for_all_six_types(cx: &mut TestAppContext) {
+    fn add_key_category_uses_single_row_select_matching_inputs(cx: &mut TestAppContext) {
         use gpui::{AppContext, ElementId, px, size};
-        use gpui_kit::component::Root;
+        use gpui_kit::component::{Root, Theme, ThemeMode};
         use gpui_kit::test::TestWindowExt;
 
         test_support::init_ui(cx);
-        let support = AddKeyServerSupport::default();
+
+        let support = AddKeyServerSupport {
+            rejson: true,
+            timeseries: true,
+            bf: true,
+            ..Default::default()
+        };
         let categories = build_add_key_categories(support);
+        assert_eq!(
+            categories,
+            vec![
+                "String",
+                "List",
+                "Set",
+                "Zset",
+                "Hash",
+                "Stream",
+                "Json",
+                "TimeSeries",
+                "BloomFilter",
+                "CuckooFilter",
+            ]
+        );
+
         let mut form_entity = None;
-        let handle = cx.open_window(size(px(620.), px(560.)), |window, cx| {
+        let form_id = "test-add-key-select";
+        let handle = cx.open_window(size(px(520.), px(640.)), |window, cx| {
             let opts = build_add_key_form_options(None, support, &categories, cx);
-            let form = cx.new(|cx| ZedisForm::new("test-add-key-segmented", opts, window, cx));
+            let form = cx.new(|cx| ZedisForm::new(form_id, opts, window, cx));
             form_entity = Some(form.clone());
             Root::new(form, window, cx)
         });
         let form = form_entity.expect("add key form created");
         cx.run_until_parked();
 
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            let field_id = ElementId::NamedChild(
-                ElementId::Name("test-add-key-segmented".into()).into(),
-                "field-category".into(),
-            );
-            for (expected_ix, name) in ["string", "list", "set", "zset", "hash", "stream"]
-                .into_iter()
-                .enumerate()
-            {
-                let btn_id = ElementId::NamedChild(field_id.clone().into(), format!("opt-{name}").into());
-                assert!(window.find(btn_id.clone()).visible(), "missing segmented button {name}");
-                window.click(btn_id.clone(), cx);
+        let root_id = ElementId::Name(form_id.into());
+        let category_field_id = ElementId::NamedChild(root_id.clone().into(), "field-category".into());
+        let key_field_id = ElementId::NamedChild(root_id.clone().into(), "field-key".into());
+        let ts_policy_field_id = ElementId::NamedChild(root_id.clone().into(), "field-ts_duplicate_policy".into());
+        let bf_rate_field_id = ElementId::NamedChild(root_id.clone().into(), "field-bf_error_rate".into());
+        let cf_cap_field_id = ElementId::NamedChild(root_id.into(), "field-cf_capacity".into());
+
+        for (mode, rem_px) in [(ThemeMode::Light, px(14.)), (ThemeMode::Dark, px(18.))] {
+            cx.update(|cx| Theme::change(mode, None, cx));
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.set_rem_size(rem_px);
                 window.render_frame(cx);
-                assert_eq!(
-                    form.read(cx).get_field_value("category", cx).as_ref(),
-                    expected_ix.to_string().as_str(),
-                    "clicking {name} must select category index {expected_ix}"
+
+                let select_snap = window.find(category_field_id.clone());
+                assert!(select_snap.visible(), "missing category Select");
+                assert_eq!(select_snap.value(), Some("String"));
+                assert_eq!(form.read(cx).get_field_value("category", cx), "0");
+
+                let select_bounds = select_snap.bounds();
+                let key_bounds = window.find(key_field_id.clone()).bounds();
+                assert!(
+                    (select_bounds.size.height.as_f32() - key_bounds.size.height.as_f32()).abs() <= 1.0,
+                    "category Select height {} should match Key input height {} (mode={mode:?}, rem={rem_px:?})",
+                    select_bounds.size.height.as_f32(),
+                    key_bounds.size.height.as_f32(),
                 );
-                assert_eq!(
-                    window.find(btn_id).selected(),
-                    Some(true),
-                    "clicked segment {name} should show selected state"
+                assert!(
+                    (select_bounds.left().as_f32() - key_bounds.left().as_f32()).abs() <= 1.0,
+                    "category Select left edge {} should align with Key input {} (mode={mode:?}, rem={rem_px:?})",
+                    select_bounds.left().as_f32(),
+                    key_bounds.left().as_f32(),
                 );
-            }
-        })
-        .expect("window open");
+                assert!(
+                    (select_bounds.right().as_f32() - key_bounds.right().as_f32()).abs() <= 1.0,
+                    "category Select right edge {} should align with Key input {} (mode={mode:?}, rem={rem_px:?})",
+                    select_bounds.right().as_f32(),
+                    key_bounds.right().as_f32(),
+                );
+
+                // Open the dropdown and select "List" (index 1) by keyboard.
+                window.click(category_field_id.clone(), cx);
+                window.render_frame(cx);
+                window.press("down", cx);
+                window.press("enter", cx);
+            })
+            .expect("window open");
+            cx.run_until_parked();
+
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(form.read(cx).get_field_value("category", cx), "1");
+                assert_eq!(window.find(category_field_id.clone()).value(), Some("List"));
+
+                for (name, target_field) in [
+                    ("TimeSeries", &ts_policy_field_id),
+                    ("BloomFilter", &bf_rate_field_id),
+                    ("CuckooFilter", &cf_cap_field_id),
+                ] {
+                    let ix = categories.iter().position(|&c| c == name).expect("category present");
+                    form.update(cx, |f, cx| {
+                        f.set_field_value("category", ix.to_string(), window, cx);
+                    });
+                    window.render_frame(cx);
+                    assert_eq!(window.find(category_field_id.clone()).value(), Some(name));
+                    assert!(
+                        window.find(target_field.clone()).visible(),
+                        "selecting {name} should reveal {target_field:?}"
+                    );
+                }
+
+                // Reset back to "String" before the next theme/rem pass.
+                form.update(cx, |f, cx| {
+                    f.set_field_value("category", "0", window, cx);
+                });
+                window.render_frame(cx);
+                assert_eq!(window.find(category_field_id.clone()).value(), Some("String"));
+            })
+            .expect("window open");
+        }
     }
 }

@@ -15,14 +15,16 @@
 mod add_fields;
 mod field;
 
+use crate::select::ZedisSelectOption;
 pub use add_fields::*;
 pub use field::{ZedisFormActionsBuilder, ZedisFormField, ZedisFormFieldType, ZedisFormOptions};
 use field::{ZedisFormCancelHandler, ZedisFormSubmitHandler};
 use gpui::{
     AnyElement, App, ElementId, Entity, FontWeight, Render, SharedString, Subscription, Window, div, prelude::*, rems,
 };
+use gpui_kit::component::IndexPath;
 use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::form::{Field, field, v_form};
 use gpui_kit::component::highlighter::Language;
@@ -33,9 +35,10 @@ use gpui_kit::component::input::{
 use gpui_kit::component::label::Label;
 use gpui_kit::component::radio::RadioGroup;
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::v_flex;
-use gpui_kit::component::{ActiveTheme, Disableable, Selectable, Sizable, StyledExt, h_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, StyledExt, h_flex};
 use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::mem::take;
@@ -65,6 +68,7 @@ enum ZedisFormFieldState {
     Textarea(Entity<TextareaState>),
     Editor(Entity<EditorState>),
     RadioGroup(Entity<usize>),
+    Select(Entity<SelectState<Vec<ZedisSelectOption>>>),
     Checkbox(Entity<bool>),
 }
 
@@ -76,11 +80,12 @@ impl ZedisFormFieldState {
             Self::Textarea(state) => state.read(cx).value(),
             Self::Editor(state) => state.read(cx).value(),
             Self::RadioGroup(state) => state.read(cx).to_string().into(),
+            Self::Select(state) => state.read(cx).selected_value().copied().unwrap_or(0).to_string().into(),
             Self::Checkbox(state) => state.read(cx).to_string().into(),
         }
     }
 
-    /// Writes `value` back into the field, parsing it for the two non-text
+    /// Writes `value` back into the field, parsing it for the non-text
     /// widgets the way [`Self::value`] rendered it.
     fn set_value(&self, value: &SharedString, window: &mut Window, cx: &mut App) {
         match self {
@@ -88,6 +93,10 @@ impl ZedisFormFieldState {
             Self::Textarea(state) => state.update(cx, |state, cx| state.set_value(value.clone(), window, cx)),
             Self::Editor(state) => state.update(cx, |state, cx| state.set_value(value.clone(), window, cx)),
             Self::RadioGroup(state) => state.update(cx, |state, _| *state = value.parse::<usize>().unwrap_or(0)),
+            Self::Select(state) => {
+                let index = value.parse::<usize>().unwrap_or(0);
+                state.update(cx, |state, cx| state.set_selected_value(&index, window, cx));
+            }
             Self::Checkbox(state) => state.update(cx, |state, _| *state = value == "true"),
         }
     }
@@ -100,7 +109,7 @@ impl ZedisFormFieldState {
             Self::Input(state) => state.update(cx, |state, cx| state.set_cursor_position(end, window, cx)),
             Self::Textarea(state) => state.update(cx, |state, cx| state.set_cursor_position(end, window, cx)),
             Self::Editor(state) => state.update(cx, |state, cx| state.set_cursor_position(end, window, cx)),
-            Self::RadioGroup(_) | Self::Checkbox(_) => {}
+            Self::RadioGroup(_) | Self::Select(_) | Self::Checkbox(_) => {}
         }
     }
 }
@@ -275,7 +284,7 @@ impl ZedisForm {
                     let state = cx.new(|_cx| default_value);
                     field_states.push((field.clone(), ZedisFormFieldState::Checkbox(state)));
                 }
-                ZedisFormFieldType::RadioGroup | ZedisFormFieldType::ButtonGroup => {
+                ZedisFormFieldType::RadioGroup => {
                     let default_value = field
                         .default_value
                         .as_ref()
@@ -283,6 +292,36 @@ impl ZedisForm {
                         .unwrap_or(0);
                     let state = cx.new(|_cx| default_value);
                     field_states.push((field.clone(), ZedisFormFieldState::RadioGroup(state)));
+                }
+                ZedisFormFieldType::Select => {
+                    let default_index = field
+                        .default_value
+                        .as_ref()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let options = field
+                        .options
+                        .clone()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, label)| ZedisSelectOption { label, index })
+                        .collect::<Vec<_>>();
+                    let initial = (!options.is_empty()).then(|| IndexPath::new(default_index.min(options.len() - 1)));
+                    let state = cx.new(|cx| SelectState::new(options, initial, window, cx));
+                    let name_clone = name.clone();
+                    subscriptions.push(cx.subscribe_in(
+                        &state,
+                        window,
+                        move |this, _state, event: &SelectEvent<Vec<ZedisSelectOption>>, window, cx| {
+                            let SelectEvent::Confirm(value) = event;
+                            if value.is_some() {
+                                this.sync_add_fields_for_radio(name_clone.as_ref(), window, cx);
+                                this.on_value_change(name_clone.clone(), cx);
+                            }
+                        },
+                    ));
+                    field_states.push((field.clone(), ZedisFormFieldState::Select(state)));
                 }
             }
         }
@@ -356,7 +395,9 @@ impl ZedisForm {
                     && self.should_render_field(field, tab_index, cx)
                     && !matches!(
                         state,
-                        ZedisFormFieldState::RadioGroup(_) | ZedisFormFieldState::Checkbox(_)
+                        ZedisFormFieldState::RadioGroup(_)
+                            | ZedisFormFieldState::Select(_)
+                            | ZedisFormFieldState::Checkbox(_)
                     )
             })
         };
@@ -413,23 +454,27 @@ impl ZedisForm {
                     ZedisFormFieldState::Input(_)
                     | ZedisFormFieldState::Textarea(_)
                     | ZedisFormFieldState::Editor(_) => Some(s.value(cx).to_string()),
-                    ZedisFormFieldState::RadioGroup(_) | ZedisFormFieldState::Checkbox(_) => None,
+                    ZedisFormFieldState::RadioGroup(_)
+                    | ZedisFormFieldState::Select(_)
+                    | ZedisFormFieldState::Checkbox(_) => None,
                 }
             })
             .unwrap_or_default()
     }
 
-    /// Returns the selected index of a RadioGroup field by name.
+    /// Returns the selected index of a RadioGroup or Select field by name.
     fn radio_group_selected(&self, name: &str, cx: &App) -> usize {
         self.field_states
             .iter()
             .find_map(|(f, s)| {
-                if f.name.as_ref() == name
-                    && let ZedisFormFieldState::RadioGroup(state) = s
-                {
-                    return Some(*state.read(cx));
+                if f.name.as_ref() != name {
+                    return None;
                 }
-                None
+                match s {
+                    ZedisFormFieldState::RadioGroup(state) => Some(*state.read(cx)),
+                    ZedisFormFieldState::Select(state) => Some(state.read(cx).selected_value().copied().unwrap_or(0)),
+                    _ => None,
+                }
             })
             .unwrap_or(0)
     }
@@ -593,7 +638,10 @@ impl ZedisForm {
         for (field, state) in &self.field_states {
             if field.name.as_ref() == name {
                 state.set_value(&value, window, cx);
-                if matches!(state, ZedisFormFieldState::RadioGroup(_)) {
+                if matches!(
+                    state,
+                    ZedisFormFieldState::RadioGroup(_) | ZedisFormFieldState::Select(_)
+                ) {
                     synced_radio = Some(field.name.clone());
                 }
                 break;
@@ -892,73 +940,39 @@ impl Render for ZedisForm {
                     let field_name = field.name.clone();
                     let options = field.options.clone().unwrap_or_default();
                     let disabled = field_disabled || self.read_only;
-                    if field.field_type == ZedisFormFieldType::ButtonGroup {
-                        let id = ElementId::NamedChild(parent_id.clone(), format!("field-{}", field.name).into());
-                        let parent_id_arc: std::sync::Arc<ElementId> = id.clone().into();
-                        let mut rows = v_flex().w_full().gap_1p5();
-                        let mut base = 0usize;
-                        for (row_ix, chunk) in options.chunks(6).enumerate() {
-                            let row_id = ElementId::NamedChild(parent_id_arc.clone(), format!("row-{row_ix}").into());
-                            let row_state = state.clone();
-                            let row_form = form_entity.clone();
-                            let row_name = field_name.clone();
-                            let group = ButtonGroup::new(row_id)
-                                .compact()
-                                .small()
-                                .outline()
-                                .disabled(disabled)
-                                .children(chunk.iter().enumerate().map(|(offset, label)| {
-                                    let idx = base + offset;
-                                    let btn_id = ElementId::NamedChild(
-                                        parent_id_arc.clone(),
-                                        format!("opt-{}", label.to_lowercase()).into(),
-                                    );
-                                    Button::new(btn_id)
-                                        .label(label.clone())
-                                        .selected(selected == idx)
-                                        .aria_selected(selected == idx)
-                                }))
-                                .on_click(move |clicks: &Vec<usize>, window, cx| {
-                                    if let Some(&offset) = clicks.first() {
-                                        let next = base + offset;
-                                        row_state.update(cx, |s, _| {
-                                            *s = next;
-                                        });
-                                        let row_name = row_name.clone();
-                                        row_form.update(cx, |this, cx| {
-                                            this.sync_add_fields_for_radio(row_name.as_ref(), window, cx);
-                                            cx.notify();
-                                        });
-                                    }
+                    items.push(FormItem::field(
+                        new_field(field).child(
+                            if field.stacked {
+                                RadioGroup::vertical(id)
+                            } else {
+                                RadioGroup::horizontal(id)
+                            }
+                            .children(options)
+                            .selected_index(Some(selected))
+                            .disabled(disabled)
+                            .on_click(move |index, window, cx| {
+                                state.update(cx, |state, _| {
+                                    *state = *index;
                                 });
-                            rows = rows.child(group);
-                            base += chunk.len();
-                        }
-                        items.push(FormItem::field(new_field(field).child(rows)));
-                    } else {
-                        items.push(FormItem::field(
-                            new_field(field).child(
-                                if field.stacked {
-                                    RadioGroup::vertical(id)
-                                } else {
-                                    RadioGroup::horizontal(id)
-                                }
-                                .children(options)
-                                .selected_index(Some(selected))
-                                .disabled(disabled)
-                                .on_click(move |index, window, cx| {
-                                    state.update(cx, |state, _| {
-                                        *state = *index;
-                                    });
-                                    let radio_name = field_name.clone();
-                                    form_entity.update(cx, |this, cx| {
-                                        this.sync_add_fields_for_radio(radio_name.as_ref(), window, cx);
-                                        cx.notify();
-                                    });
-                                }),
-                            ),
-                        ));
-                    }
+                                let radio_name = field_name.clone();
+                                form_entity.update(cx, |this, cx| {
+                                    this.sync_add_fields_for_radio(radio_name.as_ref(), window, cx);
+                                    cx.notify();
+                                });
+                            }),
+                        ),
+                    ));
+                }
+                ZedisFormFieldState::Select(state) => {
+                    let id = ElementId::NamedChild(parent_id.clone(), format!("field-{}", field.name).into());
+                    items.push(FormItem::field(
+                        new_field(field).child(
+                            Select::new(state)
+                                .id(id)
+                                .accessibility_label(field.label.clone())
+                                .disabled(field_disabled || self.read_only),
+                        ),
+                    ));
                 }
             }
         }
@@ -1136,6 +1150,10 @@ mod tests {
                 ZedisFormField::new("flag", "Flag")
                     .default_value("true")
                     .field_type(ZedisFormFieldType::Checkbox),
+                ZedisFormField::new("kind", "Kind")
+                    .default_value("0")
+                    .options(vec!["One".into(), "Two".into()])
+                    .field_type(ZedisFormFieldType::Select),
             ];
             let opts = ZedisFormOptions::new(fields).read_only().on_submit(move |_, _, _| {
                 submitted_flag.set(true);
@@ -1150,13 +1168,19 @@ mod tests {
         let form = form_holder.borrow().as_ref().expect("form initialized").clone();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            // Single-line input stays full-contrast (not disabled) while checkbox disables.
+            // Single-line input stays full-contrast (not disabled) while checkbox and select disable.
             let parent = Arc::new(ElementId::from("ro-form"));
             let name_id = ElementId::NamedChild(parent.clone(), "field-name".into());
             assert_eq!(window.find(name_id.clone()).disabled(), None);
             assert_eq!(
                 window
-                    .find(ElementId::NamedChild(parent, "field-flag".into()))
+                    .find(ElementId::NamedChild(parent.clone(), "field-flag".into()))
+                    .disabled(),
+                Some(true)
+            );
+            assert_eq!(
+                window
+                    .find(ElementId::NamedChild(parent, "field-kind".into()))
                     .disabled(),
                 Some(true)
             );

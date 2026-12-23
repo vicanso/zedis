@@ -19,9 +19,9 @@ use gpui_kit::component::{
 };
 
 #[derive(Clone)]
-struct ZedisSelectOption {
-    label: SharedString,
-    index: usize,
+pub(crate) struct ZedisSelectOption {
+    pub(crate) label: SharedString,
+    pub(crate) index: usize,
 }
 
 impl SelectItem for ZedisSelectOption {
