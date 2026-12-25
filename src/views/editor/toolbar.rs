@@ -60,11 +60,10 @@ struct KeyFacts {
 }
 
 /// The width a key's name is owed before the chips beside it get any: its
-/// own, up to [`KEY_NAME_PRIORITY_CHARS`]. An estimate — the mono advance,
-/// two columns for a character outside ASCII — which is all it needs to be:
-/// it decides which chips fit on the line, never how the name is drawn.
+/// own, up to [`KEY_NAME_PRIORITY_CHARS`], measured in monospace display
+/// columns (`1` for ASCII/Latin/Cyrillic, `2` for East Asian Wide / CJK).
 fn key_name_priority_width(name: &str, font_size: f32) -> f32 {
-    let columns: f32 = name.chars().map(|c| if c.is_ascii() { 1. } else { 2. }).sum();
+    let columns = crate::helpers::display_width(name) as f32;
     columns.min(KEY_NAME_PRIORITY_CHARS) * font_size * MONO_ADVANCE_EM
 }
 
@@ -312,7 +311,7 @@ impl ZedisEditor {
             div()
                 .id("zedis-editor-ttl-field")
                 .flex_none()
-                .w(px(TTL_INPUT_MAX_WIDTH))
+                .w(rems(8.75))
                 .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
                 .child(
                     Input::new(&self.ttl_input_state).id(TTL_INPUT_ID).suffix(

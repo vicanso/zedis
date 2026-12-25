@@ -34,11 +34,12 @@ use std::collections::{BTreeSet, HashMap};
 /// the bridge does. Favorites keep the desktop's spelling on disk. A proto
 /// viewer is the account's own, as it is the desktop user's: one row each,
 /// its JSON as the row's text.
-const ROW_TABLES: [(&str, &str); 4] = [
+const ROW_TABLES: [(&str, &str); 5] = [
     ("favority", "favorites"),
     ("recent_keys", "recent_keys"),
     ("search_history", "search_history"),
     ("proto", "protos"),
+    ("alert_rules", "alert_rules"),
 ];
 const KEY_METADATA: &str = "key_metadata";
 const LUA_SCRIPTS: &str = "lua_script";
@@ -156,7 +157,8 @@ pub struct PageSeed {
 pub fn seed_page_data(seed: PageSeed) -> crate::Result<()> {
     use crate::key_metadata_manager::entries_document;
     use crate::{
-        FAVORITES_TABLE, KEY_METADATA_TABLE, LUA_SCRIPT_TABLE, PROTO_TABLE, RECENT_KEYS_TABLE, SEARCH_HISTORY_TABLE,
+        ALERT_RULES_TABLE, FAVORITES_TABLE, KEY_METADATA_TABLE, LUA_SCRIPT_TABLE, PROTO_TABLE, RECENT_KEYS_TABLE,
+        SEARCH_HISTORY_TABLE,
     };
     use std::collections::HashMap;
 
@@ -171,6 +173,12 @@ pub fn seed_page_data(seed: PageSeed) -> crate::Result<()> {
                 "protos" => {
                     write_txn
                         .open_table(PROTO_TABLE)?
+                        .insert(key.as_str(), value.as_bytes())?;
+                    continue;
+                }
+                "alert_rules" => {
+                    write_txn
+                        .open_table(ALERT_RULES_TABLE)?
                         .insert(key.as_str(), value.as_bytes())?;
                     continue;
                 }
@@ -225,9 +233,9 @@ pub fn refresh_page_data(seed: PageSeed) -> crate::Result<PageRefreshed> {
     use crate::key_metadata_manager::entries_document;
     use crate::mem_store::ReadableTable;
     use crate::{
-        FAVORITES_TABLE, KEY_METADATA_TABLE, LUA_SCRIPT_TABLE, LuaScriptManager, PROTO_TABLE, ProtoManager,
-        RECENT_KEYS_TABLE, SEARCH_HISTORY_TABLE, get_favorites_manager, get_key_metadata_manager,
-        get_recent_keys_manager, get_search_history_manager,
+        ALERT_RULES_TABLE, FAVORITES_TABLE, KEY_METADATA_TABLE, LUA_SCRIPT_TABLE, LuaScriptManager, PROTO_TABLE,
+        ProtoManager, RECENT_KEYS_TABLE, SEARCH_HISTORY_TABLE, get_alert_rules_manager, get_favorites_manager,
+        get_key_metadata_manager, get_recent_keys_manager, get_search_history_manager,
     };
     use std::collections::BTreeMap;
 
@@ -290,6 +298,31 @@ pub fn refresh_page_data(seed: PageSeed) -> crate::Result<PageRefreshed> {
                     refreshed.protos = true;
                 }
             }
+
+            let wanted_alerts: BTreeMap<&str, &[u8]> = rows
+                .iter()
+                .filter(|(table, _, _)| table == "alert_rules")
+                .map(|(_, key, value)| (key.as_str(), value.as_bytes()))
+                .collect();
+            let mut alerts_table = write_txn.open_table(ALERT_RULES_TABLE)?;
+            let mut current_alerts = BTreeMap::new();
+            for row in alerts_table.iter()? {
+                let (key, value) = row?;
+                current_alerts.insert(key.value().to_string(), value.value().to_vec());
+            }
+            for key in current_alerts
+                .keys()
+                .filter(|key| !wanted_alerts.contains_key(key.as_str()))
+            {
+                alerts_table.remove(key.as_str())?;
+                refreshed.rows = true;
+            }
+            for (key, value) in &wanted_alerts {
+                if current_alerts.get(*key).map(Vec::as_slice) != Some(*value) {
+                    alerts_table.insert(*key, *value)?;
+                    refreshed.rows = true;
+                }
+            }
         }
 
         let mut wanted: HashMap<String, HashMap<String, KeyMetadata>> = HashMap::new();
@@ -347,6 +380,7 @@ pub fn refresh_page_data(seed: PageSeed) -> crate::Result<PageRefreshed> {
         ] {
             manager.forget_cached();
         }
+        get_alert_rules_manager().forget_cached();
     }
     if !refreshed.key_notes_of.is_empty() {
         get_key_metadata_manager().forget_cached();
@@ -387,6 +421,7 @@ mod tests {
         assert_eq!(crate::RECENT_KEYS_TABLE.name(), ROW_TABLES[1].0);
         assert_eq!(crate::SEARCH_HISTORY_TABLE.name(), ROW_TABLES[2].0);
         assert_eq!(crate::PROTO_TABLE.name(), ROW_TABLES[3].0);
+        assert_eq!(crate::ALERT_RULES_TABLE.name(), ROW_TABLES[4].0);
         assert_eq!(crate::KEY_METADATA_TABLE.name(), KEY_METADATA);
         assert_eq!(crate::LUA_SCRIPT_TABLE.name(), LUA_SCRIPTS);
     }
@@ -409,6 +444,14 @@ mod tests {
                 table: "protos",
                 key: "p1".to_string(),
                 value: Some(r#"{"name":"orders"}"#.to_string()),
+            }]
+        );
+        assert_eq!(
+            page_changes("alert_rules", b"srv", None, Some(br#"{"v":1,"enabled":true}"#)),
+            vec![PageChange::Row {
+                table: "alert_rules",
+                key: "srv".to_string(),
+                value: Some(r#"{"v":1,"enabled":true}"#.to_string()),
             }]
         );
     }

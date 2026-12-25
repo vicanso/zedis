@@ -709,15 +709,17 @@ impl TableDelegate for ZedisTextTable {
         };
         let group_name: SharedString = format!("text-td-{row_ix}-{col_ix}").into();
         let copied_message = self.copied_message.clone();
-        let cell_id = row_ix * 100 + col_ix;
-        let mut copy_button = Button::new(("text-td-copy", cell_id))
-            .ghost()
-            .xsmall()
-            .icon(IconName::Copy)
-            .on_click(move |_, window, cx: &mut App| {
-                cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
-                window.push_notification(Notification::info(copied_message.clone()), cx);
-            });
+        let copy_id: SharedString = format!("text-td-copy-{row_ix}-{col_ix}").into();
+        let actions_id: SharedString = format!("text-td-actions-{row_ix}-{col_ix}").into();
+        let mut copy_button =
+            Button::new(copy_id)
+                .ghost()
+                .xsmall()
+                .icon(IconName::Copy)
+                .on_click(move |_, window, cx: &mut App| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
+                    window.push_notification(Notification::info(copied_message.clone()), cx);
+                });
         if !self.copy_tooltip.is_empty() {
             copy_button = copy_button.tooltip(self.copy_tooltip.clone());
         }
@@ -773,7 +775,7 @@ impl TableDelegate for ZedisTextTable {
                 // pointer arrives cost every cell of every table ~32px of
                 // text, and cut "5.4h idle" in a column 130px wide.
                 h_flex()
-                    .id(("text-td-actions", cell_id))
+                    .id(actions_id)
                     .absolute()
                     .top_0()
                     .bottom_0()
@@ -785,8 +787,10 @@ impl TableDelegate for ZedisTextTable {
                     .on_click(|_, _, cx: &mut App| cx.stop_propagation())
                     .children(actions.into_iter().enumerate().map(|(ix, action)| {
                         let on_click = action.on_click.clone();
-                        Button::new(("text-td-action", cell_id * 10 + ix))
+                        let action_id: SharedString = format!("text-td-action-{row_ix}-{col_ix}-{ix}").into();
+                        Button::new(action_id)
                             .ghost()
+                            .xsmall()
                             .icon(action.icon)
                             .tooltip(action.tooltip.clone())
                             .on_click(move |_, window, cx: &mut App| on_click(window, cx))

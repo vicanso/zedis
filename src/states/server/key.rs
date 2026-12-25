@@ -16,7 +16,7 @@ mod mutations;
 mod value_load;
 
 use super::{
-    LoadedKeys, ServerEvent, ServerTask, ZedisServerState,
+    LoadedKeyTtls, LoadedKeys, ServerEvent, ServerTask, ZedisServerState,
     value::{KeyType, RedisValue, RedisValueStatus},
 };
 #[cfg(test)]
@@ -31,7 +31,7 @@ use crate::{
     error::Error,
     helpers::{escape_glob, folder_prefixes, format_ttl_chip, unix_ts, unix_ts_millis},
 };
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashSet;
 use gpui::{SharedString, prelude::*};
 use regex::Regex;
 use std::sync::Arc;
@@ -158,48 +158,55 @@ const SCAN_PREFIX_MAX_PAGES: usize = 15;
 /// full page budget.
 const SCAN_PREFIX_FILL_PERCENT: usize = 80;
 
+/// Collects up to `2000` direct child keys under `prefix` whose [`KeyType`] is
+/// still [`KeyType::Unknown`].
+///
+/// When `prefix` is non-empty, seeks directly into the sorted [`LoadedKeys`]
+/// B-tree via `OrdMap::range` (`O(log N + K_prefix)`) instead of scanning the
+/// entire loaded keyspace on the UI thread.
+fn unknown_keys_at_level(loaded: &LoadedKeys, prefix: &SharedString, separator: &str) -> Vec<SharedString> {
+    if prefix.is_empty() {
+        let count = loaded.len();
+        return loaded
+            .iter()
+            .filter_map(|(key, value)| {
+                if *value != KeyType::Unknown {
+                    return None;
+                }
+                (count < 1000 || !key.contains(separator)).then(|| key.clone())
+            })
+            .take(2000)
+            .collect();
+    }
+
+    let pfx = prefix.as_str();
+    loaded
+        .range(prefix.clone()..)
+        .take_while(|(key, _)| key.starts_with(pfx))
+        .filter_map(|(key, value)| {
+            if *value != KeyType::Unknown {
+                return None;
+            }
+            let suffix = key.strip_prefix(pfx)?;
+            (!suffix.contains(separator)).then(|| key.clone())
+        })
+        .take(2000)
+        .collect()
+}
+
 impl ZedisServerState {
     /// Fills the type of keys that are currently loaded but have an unknown type.
     ///
     /// This is typically used when expanding a directory in the key tree view.
     /// It filters keys based on the prefix and ensures we only query keys at the current level.
     fn fill_key_types(&mut self, prefix: Option<SharedString>, cx: &mut Context<Self>) {
-        // Filter keys that need type resolution
         let binding = prefix.unwrap_or_default();
-        let prefix = binding.as_str();
-        let count = self.scan.keys.len();
-        let separator = self.key_separator();
-        let mut keys = self
-            .scan
-            .keys
-            .iter()
-            .filter_map(|(key, value)| {
-                if *value != KeyType::Unknown {
-                    return None;
-                }
-                if prefix.is_empty() {
-                    // if no prefix, only fill keys that are not in a subdirectory
-                    // or if the count is less than 1000
-                    if count < 1000 || !key.contains(separator) {
-                        return Some(key.clone());
-                    }
-                    return None;
-                };
-                let suffix = key.strip_prefix(prefix)?;
-                // Skip if the key is in a deeper subdirectory (contains delimiter)
-                if suffix.contains(separator) {
-                    return None;
-                }
-                Some(key.clone())
-            })
-            .take(2000)
-            .collect::<Vec<SharedString>>();
-        debug!(prefix, size = keys.len(), "fill key types");
+        let keys = unknown_keys_at_level(&self.scan.keys, &binding, self.key_separator());
+        debug!(prefix = binding.as_str(), size = keys.len(), "fill key types");
         if keys.is_empty() {
             return;
         }
         let at = self.at();
-        keys.sort_unstable();
         // Spawn a background task to fetch types
         self.spawn(
             ServerTask::FillKeyTypes,
@@ -308,7 +315,16 @@ impl ZedisServerState {
                 let mut finished = false;
                 match result {
                     Ok(((cursors, keys), elapsed)) => {
-                        this.scan.adaptive_count.record_round(elapsed);
+                        let baseline_rtt = this
+                            .redis_info()
+                            .map(|info| info.metrics.latency_ms)
+                            .filter(|&ms| ms > 0)
+                            .map(std::time::Duration::from_millis);
+                        // Each non-empty scan page makes 2 round-trips (`SCAN` + `TYPE`/`TTL` pipeline).
+                        let round_trips = if keys.is_empty() { 1 } else { 2 };
+                        this.scan
+                            .adaptive_count
+                            .record_round_with_rtt(elapsed, baseline_rtt, round_trips);
                         should_select_processing_key = keys.iter().any(|(k, _, _)| k == &processing_keyword);
                         debug!("cursors: {cursors:?}, keys count: {}", keys.len());
                         // Check if scan is complete (all cursors returned to 0)
@@ -450,7 +466,7 @@ impl ZedisServerState {
         complete: bool,
         scanned: Vec<(String, String, i64)>,
         loaded: &LoadedKeys,
-        ttls: Option<&AHashMap<SharedString, i64>>,
+        ttls: Option<&LoadedKeyTtls>,
     ) -> AutoRefreshPlan {
         let seen: AHashSet<&str> = scanned.iter().map(|(k, _, _)| k.as_str()).collect();
         let remove = if complete {
@@ -605,7 +621,7 @@ impl ZedisServerState {
                         complete,
                         keys,
                         &this.scan.keys,
-                        with_ttl.then_some(&*this.scan.key_ttls),
+                        with_ttl.then_some(&this.scan.key_ttls),
                     );
 
                     let has_changes = !keys_to_remove.is_empty() || !keys_to_add.is_empty() || !new_ttls.is_empty();
@@ -623,7 +639,7 @@ impl ZedisServerState {
                             this.scan.forget_key(key);
                         }
                         if !new_ttls.is_empty() {
-                            Arc::make_mut(&mut this.scan.key_ttls).extend(new_ttls);
+                            this.scan.key_ttls.extend(new_ttls);
                         }
 
                         // Add new keys
@@ -1229,7 +1245,7 @@ mod auto_refresh_tests {
     /// alone when it would not (or when the tree shows no TTLs).
     #[test]
     fn a_loaded_key_gets_its_new_ttl_when_the_chip_would_change() {
-        let ttls: AHashMap<SharedString, i64> = [("a", 600_i64), ("b", 600), ("c", -1)]
+        let ttls: LoadedKeyTtls = [("a", 600_i64), ("b", 600), ("c", -1)]
             .into_iter()
             .map(|(k, ttl)| (SharedString::from(k), ttl))
             .collect();
@@ -1331,5 +1347,19 @@ mod memory_size_tests {
         // A size the server would not give leaves the one shown.
         ZedisServerState::apply_refreshed_header(&mut value, None, "embstr".into(), HeatMetric::IdleTime(0));
         assert_eq!(value.size, 48);
+    }
+
+    #[test]
+    fn unknown_keys_at_level_seeks_only_direct_children_in_prefix_range() {
+        let mut loaded = LoadedKeys::new();
+        loaded.insert("alpha:1".into(), KeyType::Unknown);
+        loaded.insert("user:1".into(), KeyType::Unknown);
+        loaded.insert("user:2".into(), KeyType::String);
+        loaded.insert("user:3".into(), KeyType::Unknown);
+        loaded.insert("user:nested:9".into(), KeyType::Unknown);
+        loaded.insert("zebra:1".into(), KeyType::Unknown);
+
+        let hits = unknown_keys_at_level(&loaded, &SharedString::from("user:"), ":");
+        assert_eq!(hits, vec![SharedString::from("user:1"), SharedString::from("user:3")]);
     }
 }

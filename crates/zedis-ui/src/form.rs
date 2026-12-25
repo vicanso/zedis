@@ -547,6 +547,26 @@ impl ZedisForm {
             return;
         }
         let Some(values) = self.try_get_values(cx) else {
+            if self.tabs.is_some() {
+                let active_tab = *self.tab_selected_index.read(cx);
+                let active_has_error = self
+                    .field_states
+                    .iter()
+                    .any(|(f, _)| f.tab_index == Some(active_tab) && self.errors.contains_key(&f.name));
+                if !active_has_error
+                    && let Some(target_tab) = self
+                        .field_states
+                        .iter()
+                        .find(|(f, _)| self.errors.contains_key(&f.name))
+                        .and_then(|(f, _)| f.tab_index)
+                {
+                    self.tab_selected_index.update(cx, |state, cx| {
+                        *state = target_tab;
+                        cx.notify();
+                    });
+                    self.focus_first_field_of_tab(target_tab, window, cx);
+                }
+            }
             return;
         };
         let Some(on_submit) = &self.on_submit else {
@@ -772,17 +792,28 @@ impl Render for ZedisForm {
                     });
                     this.focus_first_field_of_tab(*selected_index, window, cx);
                 }));
-            for tab in tabs {
-                tab_bar = tab_bar.child(Tab::new().label(tab.clone()));
+            for (idx, tab) in tabs.iter().enumerate() {
+                let tab_has_error = self
+                    .field_states
+                    .iter()
+                    .any(|(f, _)| f.tab_index == Some(idx) && self.errors.contains_key(&f.name));
+                let label: SharedString = if tab_has_error {
+                    format!("{tab} •").into()
+                } else {
+                    tab.clone()
+                };
+                tab_bar = tab_bar.child(Tab::new().label(label));
             }
             items.push(FormItem::field(row().child(tab_bar)));
         }
 
+        let errors = &self.errors;
         let new_field = |item: &ZedisFormField| {
             field()
                 .col_span(item.span.unwrap_or(FORM_COLUMNS))
                 .required(item.required)
                 .label(item.label.clone())
+                .when_some(errors.get(&item.name), |f, err| f.error(err.clone()))
         };
 
         // Read the active tab index once to avoid repeated entity reads inside the loop.
@@ -985,7 +1016,13 @@ impl Render for ZedisForm {
         // accessibility tree (`TextView::markdown` emits no a11y nodes).
         if !self.errors.is_empty() {
             let alert_id = ElementId::NamedChild(parent_id.clone(), "alert".into());
-            let error_text = format_validation_errors(&self.errors);
+            let labels: IndexMap<SharedString, SharedString> = self
+                .field_states
+                .iter()
+                .filter(|(f, _)| !f.label.is_empty())
+                .map(|(f, _)| (f.name.clone(), f.label.clone()))
+                .collect();
+            let error_text = format_validation_errors_with_labels(&self.errors, &labels);
             items.push(FormItem::field(row().child(Alert::error(alert_id, error_text))));
         }
 
@@ -1085,14 +1122,26 @@ fn fill_field(field: &ZedisFormField, control: AnyElement, cx: &App) -> AnyEleme
         .into_any_element()
 }
 
-/// Formats validation errors as a bulleted plain-text list.
-fn format_validation_errors(errors: &IndexMap<SharedString, SharedString>) -> SharedString {
+/// Formats validation errors as a bulleted plain-text list, preferring localized
+/// display labels over raw field keys when available.
+fn format_validation_errors_with_labels(
+    errors: &IndexMap<SharedString, SharedString>,
+    labels: &IndexMap<SharedString, SharedString>,
+) -> SharedString {
     errors
         .iter()
-        .map(|(name, value)| format!("• {name}: {value}"))
+        .map(|(name, value)| {
+            let label = labels.get(name).unwrap_or(name);
+            format!("• {label}: {value}")
+        })
         .collect::<Vec<_>>()
         .join("\n")
         .into()
+}
+
+#[cfg(test)]
+fn format_validation_errors(errors: &IndexMap<SharedString, SharedString>) -> SharedString {
+    format_validation_errors_with_labels(errors, &IndexMap::new())
 }
 
 /// The text a field submits: trimmed, unless the field is verbatim.
@@ -1269,9 +1318,61 @@ mod tests {
             window.render_frame(cx);
             let tree = window.debug_a11y_tree_json().expect("accessibility tree");
             assert!(
-                tree.contains("• host: Required"),
-                "expected alert error text in accessibility tree, got: {tree}"
+                tree.contains("• Host: Required"),
+                "expected localized field label in alert error text, got: {tree}"
             );
         });
+    }
+
+    #[gpui::test]
+    fn multi_tab_submit_switches_to_first_tab_with_validation_error(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        use gpui::{AppContext, px, size};
+        use gpui_kit::component::Root;
+        use gpui_kit::test::TestWindowExt;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            gpui_kit::component::init(cx);
+            cx.set_reduce_motion(true);
+        });
+
+        let form_holder: Rc<RefCell<Option<Entity<ZedisForm>>>> = Rc::new(RefCell::new(None));
+        let holder_for_window = form_holder.clone();
+
+        let handle = cx.open_window(size(px(700.), px(500.)), |window, cx| {
+            let fields = vec![
+                ZedisFormField::new("name", "Name")
+                    .default_value("Prod")
+                    .tab_index(0)
+                    .field_type(ZedisFormFieldType::Input),
+                ZedisFormField::new("ssh_addr", "SSH Host")
+                    .required()
+                    .tab_index(1)
+                    .field_type(ZedisFormFieldType::Input),
+            ];
+            let opts = ZedisFormOptions::new(fields)
+                .tabs(vec!["General".into(), "SSH".into()])
+                .on_submit(|_, _, _| true);
+            let form = cx.new(|cx| ZedisForm::new("tabbed-form", opts, window, cx));
+            *holder_for_window.borrow_mut() = Some(form.clone());
+            Root::new(form, window, cx)
+        });
+        cx.run_until_parked();
+
+        let form = form_holder.borrow().as_ref().expect("form initialized").clone();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(*form.read(cx).tab_selected_index.read(cx), 0);
+            form.update(cx, |f, cx| f.submit(window, cx));
+            window.render_frame(cx);
+            assert_eq!(
+                *form.read(cx).tab_selected_index.read(cx),
+                1,
+                "submit must switch to the inactive tab holding the invalid field"
+            );
+        })
+        .expect("window open");
     }
 }

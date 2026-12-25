@@ -116,10 +116,13 @@ pub use zedis_core::hex::{
 };
 pub use zedis_core::jsonpath::{
     JsonPathOutcome, is_json_container, jsonpath_completion_prefix, jsonpath_key_suggestions, run_jsonpath,
+    run_jsonpath_value,
 };
-pub use zedis_core::key_segments::{folder_prefixes, single_child_expanded_set, split_key_segments};
+pub use zedis_core::key_segments::{
+    dedup_expanded_prefixes, folder_prefixes, single_child_expanded_set, split_key_segments,
+};
 pub use zedis_core::monogram::unique_monograms;
-pub use zedis_core::string::escape_glob;
+pub use zedis_core::string::{char_display_width, display_width, escape_glob};
 pub use zedis_core::ttl::{TtlChipKind, TtlFilter, TtlJitter, format_ttl_chip, ttl_chip_kind};
 pub use zedis_core::validate::*;
 pub use zedis_core::{format_human_duration, parse_human_duration};

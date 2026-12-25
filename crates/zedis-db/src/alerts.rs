@@ -139,6 +139,46 @@ impl AlertRulesManager {
         self.cache.insert(server_id.to_string(), config.clone());
         self.persist(server_id, &config)
     }
+
+    /// Clear the in-memory cache so the next read reloads from storage (used
+    /// when browser page-data refreshes from `zedis-bridge`).
+    pub fn forget_cached(&self) {
+        self.cache.clear();
+    }
+
+    /// Snapshot all valid stored alert configurations, sorted by `server_id`.
+    /// Unreadable rows are skipped rather than deleted.
+    pub fn all_configs(&self) -> Result<Vec<(String, ServerAlertConfig)>> {
+        let Ok(db) = get_database() else {
+            return Ok(Vec::new());
+        };
+        let read_txn = db.begin_read()?;
+        let table = read_txn.open_table(ALERT_RULES_TABLE)?;
+        let mut out = Vec::new();
+        for row in table.iter()? {
+            let (server_id, raw) = row?;
+            if let Ok(mut parsed) = serde_json::from_slice::<ServerAlertConfig>(raw.value())
+                && parsed.v == ENVELOPE_VERSION
+            {
+                parsed.rules = normalize_alert_rules(&parsed.rules);
+                out.push((server_id.value().to_string(), parsed));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// Upsert a full [`ServerAlertConfig`] (used when restoring a local-data
+    /// backup).
+    pub fn upsert_config(&self, server_id: &str, mut config: ServerAlertConfig) -> Result<()> {
+        if server_id.is_empty() {
+            return Ok(());
+        }
+        config.v = ENVELOPE_VERSION;
+        config.rules = normalize_alert_rules(&config.rules);
+        self.cache.insert(server_id.to_string(), config.clone());
+        self.persist(server_id, &config)
+    }
 }
 
 static ALERT_RULES_MANAGER: LazyLock<AlertRulesManager> = LazyLock::new(AlertRulesManager::new);

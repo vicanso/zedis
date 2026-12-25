@@ -28,7 +28,7 @@ use crate::manager::{ExpireCondition, HeatMetric, HeatProbe};
 use crate::reply::is_cross_slot;
 use crate::server_db::ServerDb;
 use futures::stream::{self, StreamExt};
-use redis::{cmd, pipe};
+use redis::{FromRedisValue, Value, cmd, pipe};
 use regex::Regex;
 use tracing::{debug, warn};
 
@@ -287,25 +287,35 @@ async fn sample_memory(at: &ServerDb, keys: &[String]) -> Option<(u64, u64)> {
     if keys.is_empty() {
         return None;
     }
-    let conn = &mut at.connection().await.ok()?;
+    let client = at.client().await.ok()?;
+    let rows = match client
+        .pipeline_per_key(keys, |key| {
+            let mut p = pipe();
+            p.cmd("MEMORY").arg("USAGE").arg(key);
+            p
+        })
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            debug!(error = %e, "MEMORY USAGE unavailable, the prefix goes unsized");
+            return None;
+        }
+    };
     let (mut asked, mut bytes) = (0u64, 0u64);
-    for key in keys {
-        match cmd("MEMORY")
-            .arg("USAGE")
-            .arg(key)
-            .query_async::<Option<u64>>(conn)
-            .await
-        {
-            Ok(Some(size)) => {
-                asked += 1;
-                bytes += size;
-            }
-            // Gone since the scan listed it.
-            Ok(None) => {}
-            Err(e) => {
-                debug!(key, error = %e, "MEMORY USAGE unavailable, the prefix goes unsized");
-                return None;
-            }
+    for row in rows {
+        match row.first() {
+            Some(Value::Nil) | None => {}
+            Some(value) => match u64::from_redis_value_ref(value) {
+                Ok(size) => {
+                    asked += 1;
+                    bytes += size;
+                }
+                Err(e) => {
+                    debug!(error = %e, "MEMORY USAGE reply unreadable, the prefix goes unsized");
+                    return None;
+                }
+            },
         }
     }
     (asked > 0).then_some((asked, bytes))

@@ -2426,7 +2426,7 @@ mod tests {
             window.render_frame(cx);
             // Split table hides narrow header format tag and occluding copy overlay.
             assert!(window.try_find("kv-header-format").is_none());
-            assert!(window.try_find(("copy-cell", 2usize)).is_none());
+            assert!(window.try_find("copy-cell-0-2").is_none());
             // Inspector keeps mode switcher and copy button, with only one TextInput for Field + one Editor for Value (no duplicate preview editor).
             assert!(window.find("kv-preview-decoded").visible());
             assert!(window.find("kv-preview-tree").visible());

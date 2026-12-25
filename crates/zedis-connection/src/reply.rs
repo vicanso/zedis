@@ -194,7 +194,11 @@ pub fn is_cross_slot(err: &RedisError) -> bool {
 /// CRC16-XMODEM, honoring `{tag}` hash tags when `{` and `}` enclose at
 /// least one byte.
 pub fn cluster_key_slot(key: &str) -> u16 {
-    let bytes = key.as_bytes();
+    cluster_key_slot_bytes(key.as_bytes())
+}
+
+/// Byte-slice variant of [`cluster_key_slot`] for raw binary Redis keys.
+pub fn cluster_key_slot_bytes(bytes: &[u8]) -> u16 {
     let hashed = if let Some(open) = bytes.iter().position(|&b| b == b'{') {
         if let Some(close_rel) = bytes[open + 1..].iter().position(|&b| b == b'}') {
             if close_rel > 0 {

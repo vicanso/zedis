@@ -20,7 +20,6 @@ use crate::connection::{BfReserve, CfReserve, ProbKind, TsCreate, bf_reserve, cf
 use crate::error::Error;
 use crate::helpers::parse_human_duration;
 use gpui::{Context, SharedString};
-use std::sync::Arc;
 
 /// Typed creation payload for a module key.
 #[derive(Debug, Clone, PartialEq)]
@@ -90,7 +89,7 @@ impl ZedisServerState {
             move |this, result, cx| {
                 if result.is_ok() {
                     this.scan.keys.insert(key_clone.clone(), key_type);
-                    Arc::make_mut(&mut this.scan.key_ttls).insert(key_clone.clone(), cached_ttl);
+                    this.scan.key_ttls.insert(key_clone.clone(), cached_ttl);
                     this.scan.renew_tree_id();
                     this.select_key(key_clone, cx);
                     cx.emit(ServerEvent::KeyTreeUpdated);

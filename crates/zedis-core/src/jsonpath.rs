@@ -48,11 +48,17 @@ pub fn run_jsonpath(raw: &str, path: &str) -> JsonPathOutcome {
     let Ok(value) = serde_json::from_str::<Value>(raw) else {
         return JsonPathOutcome::NotJson;
     };
+    run_jsonpath_value(&value, path)
+}
+
+/// Evaluate an RFC 9535 JSONPath against an already-parsed JSON document,
+/// avoiding repeated DOM deserialization across queries on the same key.
+pub fn run_jsonpath_value(value: &Value, path: &str) -> JsonPathOutcome {
     let compiled = match JsonPath::parse(path) {
         Ok(p) => p,
         Err(e) => return JsonPathOutcome::InvalidPath(e.to_string()),
     };
-    let matches = compiled.query(&value).all();
+    let matches = compiled.query(value).all();
     match matches.len() {
         0 => JsonPathOutcome::NoMatch,
         1 => JsonPathOutcome::Single(format_value(matches[0])),
@@ -636,5 +642,18 @@ mod tests {
             JsonPathOutcome::Single(s) => assert!(s.contains('b') || s.contains('c')),
             other => panic!("unexpected outcome {other:?}"),
         }
+    }
+
+    #[test]
+    fn run_jsonpath_value_matches_raw_evaluation() {
+        let parsed: Value = serde_json::from_str(SAMPLE).expect("sample json");
+        assert_eq!(
+            run_jsonpath_value(&parsed, "$.user.email"),
+            run_jsonpath(SAMPLE, "$.user.email")
+        );
+        assert_eq!(
+            run_jsonpath_value(&parsed, "$.does.not.exist"),
+            JsonPathOutcome::NoMatch
+        );
     }
 }

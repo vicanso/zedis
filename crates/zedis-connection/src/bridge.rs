@@ -46,6 +46,9 @@ use crate::command::{command_group, is_known_command};
 use crate::diagnosis::DiagReportRow;
 use crate::script_kill::{KillReply, KillTarget};
 
+mod batch;
+use batch::batch_ranges;
+
 /// Why a bridge call failed, in terms the UI can act on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BridgeErrorKind {
@@ -1189,6 +1192,21 @@ impl BridgeConn {
         commands: Vec<Vec<u8>>,
         nodes: Vec<String>,
     ) -> Result<(Vec<String>, Vec<Value>), BridgeError> {
+        if commands.len() == nodes.len() && commands.len() > 1 {
+            let ranges = batch_ranges(&commands, |i| nodes[i].len());
+            if ranges.len() > 1 {
+                let mut all_nodes = Vec::with_capacity(commands.len());
+                let mut all_values = Vec::with_capacity(commands.len());
+                for range in ranges {
+                    let (chunk_nodes, chunk_values) = self
+                        .fanout(commands[range.clone()].to_vec(), nodes[range].to_vec())
+                        .await?;
+                    all_nodes.extend(chunk_nodes);
+                    all_values.extend(chunk_values);
+                }
+                return Ok((all_nodes, all_values));
+            }
+        }
         self.fanout(commands, nodes).await
     }
 
@@ -1268,14 +1286,42 @@ impl BridgeConn {
         // at pack time from `is_transaction`, so the bridge rebuilds the same
         // pipeline from the same parts and the offset stays meaningful.
         let commands: Vec<Vec<u8>> = pipeline.cmd_iter().map(|c| c.get_packed_command()).collect();
-        let request = self.request(
-            commands,
-            Some(PipelineSpec {
-                offset,
-                count,
-                atomic: pipeline.is_transaction(),
-            }),
-        );
+        let atomic = pipeline.is_transaction();
+        if !atomic && offset == 0 && count == commands.len() && commands.len() > 1 {
+            let pinned_node_len = self.node.as_ref().map_or(0, String::len);
+            let ranges = batch_ranges(&commands, |_| pinned_node_len);
+            if ranges.len() > 1 {
+                let mut all_values = Vec::with_capacity(count);
+                for range in ranges {
+                    let chunk_len = range.len();
+                    let request = self.request(
+                        commands[range].to_vec(),
+                        Some(PipelineSpec {
+                            offset: 0,
+                            count: chunk_len,
+                            atomic: false,
+                        }),
+                    );
+                    let reply = self.transport.send(request).await.map_err(RedisError::from)?;
+                    if reply.frames.len() != chunk_len {
+                        return Err(RedisError::from((
+                            ErrorKind::Parse,
+                            "redis bridge",
+                            format!(
+                                "expected {chunk_len} replies from the bridge, got {}",
+                                reply.frames.len()
+                            ),
+                        )));
+                    }
+                    let base = all_values.len();
+                    for (idx, frame) in reply.frames.iter().enumerate() {
+                        all_values.push(parse_frame(base + idx, frame)?);
+                    }
+                }
+                return Ok(all_values);
+            }
+        }
+        let request = self.request(commands, Some(PipelineSpec { offset, count, atomic }));
         let reply = self.transport.send(request).await.map_err(RedisError::from)?;
         let frames = reply.frames;
         if frames.len() != count {
@@ -1805,5 +1851,111 @@ mod tests {
         let err =
             smol::block_on(conn.req_packed_command(&Cmd::new().arg("PING").clone())).expect_err("must not succeed");
         assert!(err.to_string().contains("not RESP"), "got {err}");
+    }
+
+    struct EchoBatchTransport {
+        seen_sizes: Mutex<Vec<usize>>,
+    }
+
+    impl BridgeTransport for EchoBatchTransport {
+        fn send(&self, request: BridgeRequest) -> BoxFuture<'static, Result<BridgeReply, BridgeError>> {
+            let n = request.commands.len();
+            self.seen_sizes.lock().expect("lock").push(n);
+            let nodes = request.fanout_nodes.clone();
+            let frames = (0..n).map(|i| format!(":{i}\r\n").into_bytes()).collect();
+            Box::pin(async move { Ok(BridgeReply { frames, nodes }) })
+        }
+
+        fn open_session(&self, _server_id: String, _db: usize) -> BoxFuture<'static, Result<String, BridgeError>> {
+            Box::pin(async { Ok("test-session".to_string()) })
+        }
+
+        fn close_session(&self, _session: String) -> BoxFuture<'static, Result<(), BridgeError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn unlock_writes(&self, _server_id: String, _confirm: String) -> BoxFuture<'static, Result<(), BridgeError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn lock_writes(&self, _server_id: String) -> BoxFuture<'static, Result<(), BridgeError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn sign_out(&self) -> BoxFuture<'static, Result<(), BridgeError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn open_watch(
+            &self,
+            _server_id: String,
+            _db: usize,
+            _kind: WatchKind,
+            _channels: Vec<String>,
+            _confirm: Option<String>,
+        ) -> BoxFuture<'static, Result<WatchOpened, BridgeError>> {
+            Box::pin(async { Err(BridgeError::transport("no watches here")) })
+        }
+
+        fn poll_watch(&self, _token: String) -> BoxFuture<'static, Result<WatchBatch, BridgeError>> {
+            Box::pin(async { Ok(WatchBatch::default()) })
+        }
+
+        fn release_watch(&self, _token: String) {}
+
+        fn diagnose(
+            &self,
+            _server: crate::config::RedisServer,
+        ) -> BoxFuture<'static, Result<Vec<DiagReportRow>, BridgeError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn kill_running(
+            &self,
+            _server_id: String,
+            _target: KillTarget,
+        ) -> BoxFuture<'static, Result<Vec<KillReply>, BridgeError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[test]
+    fn large_fanout_nodes_and_non_atomic_pipelines_split_across_requests() {
+        let transport = Arc::new(EchoBatchTransport {
+            seen_sizes: Mutex::new(Vec::new()),
+        });
+        let conn = BridgeConn::new(transport.clone(), "srv", 0);
+
+        let payload = vec![b'k'; 200];
+        let total = 8_000;
+        let cmds: Vec<Vec<u8>> = (0..total)
+            .map(|_| Cmd::new().arg("TYPE").arg(&payload).get_packed_command())
+            .collect();
+        let nodes: Vec<String> = (0..total).map(|i| format!("10.0.0.{}:6379", i % 3)).collect();
+
+        let (reply_nodes, values) = smol::block_on(conn.fanout_nodes(cmds, nodes.clone())).expect("chunked fanout");
+        assert_eq!(reply_nodes, nodes);
+        assert_eq!(values.len(), total);
+
+        let fanout_chunks = transport.seen_sizes.lock().expect("lock").clone();
+        assert!(
+            fanout_chunks.len() >= 2,
+            "expected multiple chunks, got {fanout_chunks:?}"
+        );
+        assert_eq!(fanout_chunks.iter().sum::<usize>(), total);
+
+        transport.seen_sizes.lock().expect("lock").clear();
+        let mut pipe = Pipeline::new();
+        for _ in 0..total {
+            pipe.cmd("TYPE").arg(&payload);
+        }
+        let replies: Vec<i64> = smol::block_on(conn.query_pipeline(&pipe)).expect("chunked pipeline");
+        assert_eq!(replies.len(), total);
+        let pipe_chunks = transport.seen_sizes.lock().expect("lock").clone();
+        assert!(
+            pipe_chunks.len() >= 2,
+            "expected multiple pipeline chunks, got {pipe_chunks:?}"
+        );
+        assert_eq!(pipe_chunks.iter().sum::<usize>(), total);
     }
 }

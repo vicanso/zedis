@@ -29,7 +29,7 @@ use crate::error::Error;
 use crate::helpers::channel;
 use crate::helpers::get_mono_font_family;
 #[cfg(not(target_family = "wasm"))]
-use crate::helpers::with_app_identity;
+use crate::helpers::{apply_font_fallbacks, with_app_identity};
 use crate::states::{ZedisGlobalStore, i18n_common, i18n_compare, i18n_copy};
 use crate::views::{CopyPreset, open_key_copy};
 use gpui::{
@@ -865,7 +865,7 @@ fn open_compare_window(server_id: SharedString, server_name: SharedString, db: u
     });
     cx.open_window(options, move |window, cx| {
         let view = cx.new(|cx| ZedisCompareWindow::new(server_id.clone(), server_name.clone(), db, window, cx));
-        cx.new(|cx| Root::new(view, window, cx))
+        cx.new(|cx| apply_font_fallbacks(Root::new(view, window, cx)))
     })
     .detach_and_log_err(cx);
 }
@@ -900,7 +900,7 @@ pub fn open_compare_for_key(
             compare.preset_and_run(target_id.clone(), target_db, key_prefix.clone(), window, cx);
             compare
         });
-        cx.new(|cx| Root::new(view, window, cx))
+        cx.new(|cx| apply_font_fallbacks(Root::new(view, window, cx)))
     })
     .detach_and_log_err(cx);
 }

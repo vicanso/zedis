@@ -26,7 +26,7 @@
 use crate::error::Error;
 use crate::{
     KeyMetadata, LuaScript, LuaScriptManager, ProtoConfig, ProtoManager, ScriptConfig, ScriptManager,
-    get_favorites_manager, get_key_metadata_manager,
+    ServerAlertConfig, get_alert_rules_manager, get_favorites_manager, get_key_metadata_manager,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -50,6 +50,7 @@ pub struct LocalDataBackup {
     pub script_viewers: Vec<Stored<ScriptConfig>>,
     pub lua_scripts: Vec<Stored<LuaScript>>,
     pub protos: Vec<Stored<ProtoConfig>>,
+    pub alert_rules: Vec<Stored<ServerAlertConfig>>,
 }
 
 /// One server's tags and notes, keyed by Redis key.
@@ -85,6 +86,7 @@ pub struct ImportSummary {
     pub script_viewers: usize,
     pub lua_scripts: usize,
     pub protos: usize,
+    pub alert_rules: usize,
     /// Rows the store rejected (a proto that no longer compiles, …); logged
     /// individually.
     pub skipped: usize,
@@ -92,7 +94,7 @@ pub struct ImportSummary {
 
 impl ImportSummary {
     pub fn total(&self) -> usize {
-        self.key_metadata + self.favorites + self.script_viewers + self.lua_scripts + self.protos
+        self.key_metadata + self.favorites + self.script_viewers + self.lua_scripts + self.protos + self.alert_rules
     }
 }
 
@@ -129,6 +131,11 @@ pub fn export_local_data(app_version: &str, exported_at: i64) -> Result<LocalDat
         protos.push(Stored { id, value });
     }
     protos.sort_by(|a, b| a.id.cmp(&b.id));
+    let alert_rules = get_alert_rules_manager()
+        .all_configs()?
+        .into_iter()
+        .map(|(id, value)| Stored { id, value })
+        .collect();
     Ok(LocalDataBackup {
         format: BACKUP_FORMAT,
         exported_at,
@@ -138,6 +145,7 @@ pub fn export_local_data(app_version: &str, exported_at: i64) -> Result<LocalDat
         script_viewers,
         lua_scripts,
         protos,
+        alert_rules,
     })
 }
 
@@ -202,6 +210,11 @@ pub fn import_local_data(backup: &LocalDataBackup) -> Result<ImportSummary> {
                 summary.skipped += 1;
             }
         }
+    }
+    let alert_manager = get_alert_rules_manager();
+    for item in &backup.alert_rules {
+        alert_manager.upsert_config(&item.id, item.value.clone())?;
+        summary.alert_rules += 1;
     }
     Ok(summary)
 }
@@ -268,6 +281,11 @@ mod tests {
             },
         )
         .expect("proto");
+        let mut custom_rules = get_alert_rules_manager().rules_for(server);
+        custom_rules[0].threshold = 88.5;
+        get_alert_rules_manager()
+            .save_config(server, true, custom_rules)
+            .expect("alert rules");
 
         let backup = export_local_data("0.0.0-test", 42).expect("export");
         assert_eq!(backup.format, BACKUP_FORMAT);
@@ -305,12 +323,17 @@ mod tests {
         parsed.script_viewers.retain(|item| item.value.server_id == server);
         parsed.lua_scripts.retain(|item| item.id == "backup-lua");
         parsed.protos.retain(|item| item.value.server_id == server);
+        parsed.alert_rules.retain(|item| item.id == server);
+        get_alert_rules_manager().set_enabled(server, false).expect("disable");
         let summary = import_local_data(&parsed).expect("import");
         assert_eq!(summary.key_metadata, 1);
         assert_eq!(summary.favorites, 2);
         assert_eq!(summary.script_viewers, 1);
         assert_eq!(summary.lua_scripts, 1);
+        assert_eq!(summary.alert_rules, 1);
         assert_eq!(summary.skipped, 0);
+        assert!(get_alert_rules_manager().is_enabled(server, None));
+        assert!((get_alert_rules_manager().rules_for(server)[0].threshold - 88.5).abs() < f64::EPSILON);
         assert_eq!(
             ProtoManager::get_proto("backup-proto")
                 .expect("proto")

@@ -110,12 +110,12 @@ impl ZedisTrashDialog {
         this
     }
 
-    /// Entries matching the current substring filter (all when empty).
+    /// Entries matching the current case-insensitive substring filter (all when empty).
     fn filtered_entries(&self, cx: &Context<Self>) -> Vec<TrashMeta> {
-        let keyword = self.filter_state.read(cx).value().to_string();
+        let keyword = self.filter_state.read(cx).value().to_lowercase();
         self.entries
             .iter()
-            .filter(|e| keyword.is_empty() || e.key.contains(keyword.as_str()))
+            .filter(|e| keyword.is_empty() || zedis_core::string::fast_contains_ignore_case(&e.key, &keyword))
             .cloned()
             .collect()
     }
@@ -323,12 +323,15 @@ impl Render for ZedisTrashDialog {
         } else if entries.is_empty() {
             list = list.child(Label::new(i18n_trash(cx, "empty")).text_sm().text_color(muted));
         }
-        for (index, entry) in entries.iter().enumerate() {
+        for entry in &entries {
             let restore_id = entry.id.clone();
             let remove_id = entry.id.clone();
+            let row_id: SharedString = format!("trash-row-{}", entry.id).into();
+            let restore_btn_id: SharedString = format!("trash-restore-{}", entry.id).into();
+            let remove_btn_id: SharedString = format!("trash-remove-{}", entry.id).into();
             list = list.child(
                 h_flex()
-                    .id(("trash-row", index))
+                    .id(row_id)
                     .w_full()
                     .gap_2()
                     .items_center()
@@ -340,7 +343,9 @@ impl Render for ZedisTrashDialog {
                             .child(
                                 Label::new(entry.key.clone())
                                     .text_sm()
-                                    .font_family(get_mono_font_family()),
+                                    .font_family(get_mono_font_family())
+                                    .whitespace_nowrap()
+                                    .text_ellipsis(),
                             )
                             .child({
                                 let mut meta = format!("DB {} · {}", entry.db, format_deleted_at(entry.deleted_at_ms));
@@ -357,7 +362,7 @@ impl Render for ZedisTrashDialog {
                             }),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("trash-restore-{index}")))
+                        Button::new(restore_btn_id)
                             .xsmall()
                             .outline()
                             .label(i18n_trash(cx, "restore"))
@@ -367,7 +372,7 @@ impl Render for ZedisTrashDialog {
                             })),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("trash-remove-{index}")))
+                        Button::new(remove_btn_id)
                             .xsmall()
                             .ghost()
                             .label(i18n_trash(cx, "remove"))

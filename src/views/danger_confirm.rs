@@ -334,17 +334,15 @@ impl Render for TypedConfirmFooter {
         let on_ok = self.on_ok.clone();
         let ok = Button::new("danger-typed-ok").label(self.confirm_label.clone());
         let ok = if self.destructive { ok.danger() } else { ok.primary() };
-        DialogFooter::new()
-            .child(
-                Button::new("danger-typed-cancel")
-                    .label(self.cancel_label.clone())
-                    .outline()
-                    .on_click(|_, window, cx| window.close_dialog(cx)),
-            )
-            .child(ok.disabled(!ready).on_click(move |_, window, cx| {
-                on_ok(window, cx);
-                window.close_dialog(cx);
-            }))
+        let cancel = Button::new("danger-typed-cancel")
+            .label(self.cancel_label.clone())
+            .outline()
+            .on_click(|_, window, cx| window.close_dialog(cx));
+        let confirm = ok.disabled(!ready).on_click(move |_, window, cx| {
+            on_ok(window, cx);
+            window.close_dialog(cx);
+        });
+        DialogFooter::new().children(zedis_ui::platform_buttons(vec![cancel, confirm]))
     }
 }
 

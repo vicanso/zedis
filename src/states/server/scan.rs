@@ -85,17 +85,11 @@ pub(super) struct KeyScan {
     /// them. Written by the tree after each build — `set_listed_keys`.
     pub(super) listed_keys: Option<usize>,
 
-    /// Parallel map of per-key TTL in seconds, populated alongside `keys`
-    /// during SCAN. `-1` = no expiry, `-2` = missing (key vanished between
-    /// SCAN and the TTL pipeline).
-    ///
-    /// Behind an `Arc` so the key tree's background build snapshots it with
-    /// an Arc clone instead of a structural copy (with 500k keys that copy
-    /// was ~20MB resident, twice). Writers go through `Arc::make_mut`: the
-    /// map is copied only when a write lands while a build holds it. Keep it
-    /// that way — a reader that keeps the `Arc` between builds turns every
-    /// write into a copy of the whole map (the key tree once did).
-    pub(super) key_ttls: Arc<AHashMap<SharedString, i64>>,
+    /// Parallel persistent HAMT of per-key TTL in seconds, populated alongside
+    /// `keys` during `SCAN`. `-1` = no expiry, `-2` = missing. Cloning a
+    /// snapshot for the background key-tree build is `O(1)` and concurrent
+    /// `SCAN` writes path-copy only touched HAMT nodes.
+    pub(super) key_ttls: LoadedKeyTtls,
 
     /// Set by [`Self::begin_refresh_scan`]: the rows currently on screen are
     /// the *previous* answer to the question the new scan is asking, kept so
@@ -139,7 +133,7 @@ impl KeyScan {
     pub(super) fn forget_server(&mut self) {
         self.keys.clear();
         self.listed_keys = None;
-        self.key_ttls = Arc::new(AHashMap::new());
+        self.key_ttls = LoadedKeyTtls::default();
         self.key_tree_id = SharedString::default();
         // Cleared on server switch (but NOT in reset_scan, which a filter
         // change triggers and must preserve the just-set filter).
@@ -159,10 +153,7 @@ impl KeyScan {
         if !keep_rows {
             self.keys.clear();
             self.listed_keys = None;
-            // Fresh Arc instead of `make_mut(..).clear()` — when a build still
-            // holds the old snapshot, `make_mut` would copy the whole map just
-            // to empty it.
-            self.key_ttls = Arc::new(AHashMap::new());
+            self.key_ttls = LoadedKeyTtls::default();
             // The rows changed (to none); a refresh leaves them as they are,
             // so re-identifying the tree would only cost a rebuild of the
             // same rows. `extend` renews it when the new batch lands.
@@ -219,10 +210,8 @@ impl KeyScan {
         };
         if superseded {
             self.keys.clear();
-            self.key_ttls = Arc::new(AHashMap::new());
+            self.key_ttls = LoadedKeyTtls::default();
         }
-        let key_ttls = Arc::make_mut(&mut self.key_ttls);
-        key_ttls.reserve(keys.len());
         let mut insert_count = 0;
 
         for (key, key_type, ttl_secs) in keys {
@@ -240,7 +229,7 @@ impl KeyScan {
             }
             // Always update the freshest TTL (it counts down) — replace
             // existing rather than insert_with.
-            key_ttls.insert(key, ttl_secs);
+            self.key_ttls.insert(key, ttl_secs);
         }
 
         // Update tree ID only if new keys were added — or if a refresh just
@@ -255,9 +244,7 @@ impl KeyScan {
     /// must not stay behind in the TTL map the tree's filters read.
     pub(super) fn forget_key(&mut self, key: &SharedString) {
         self.keys.remove(key);
-        if self.key_ttls.contains_key(key) {
-            Arc::make_mut(&mut self.key_ttls).remove(key);
-        }
+        self.key_ttls.remove(key);
     }
 
     /// [`Self::forget_key`] for every loaded key `gone` accepts.
@@ -265,9 +252,7 @@ impl KeyScan {
         let doomed: Vec<SharedString> = self.keys.keys().filter(|key| gone(key)).cloned().collect();
         for key in &doomed {
             self.keys.remove(key);
-        }
-        if self.key_ttls.keys().any(&gone) {
-            Arc::make_mut(&mut self.key_ttls).retain(|key, _| !gone(key));
+            self.key_ttls.remove(key);
         }
     }
 

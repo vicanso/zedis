@@ -129,6 +129,7 @@ struct Watch {
     buffer: Mutex<Buffer>,
     notify: Notify,
     last_polled: Mutex<Instant>,
+    last_flushed: Mutex<Option<Instant>>,
     /// When `MONITOR` is stopped, whoever is polling.
     ends_at: Option<Instant>,
     /// The readers; aborted when the watch goes, which drops the
@@ -156,6 +157,19 @@ impl Watch {
             buffer.closed.get_or_insert_with(|| reason.to_string());
         }
         self.notify.notify_waiters();
+    }
+
+    /// Whether at least one item or state change is waiting in the buffer.
+    fn has_pending(&self) -> bool {
+        let buffer = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
+        !buffer.items.is_empty() || buffer.dropped > 0 || buffer.closed.is_some()
+    }
+
+    /// Whether the buffer has reached a full batch or closed, so coalescing
+    /// should stop waiting immediately.
+    fn ready_to_flush(&self) -> bool {
+        let buffer = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
+        buffer.items.len() >= MAX_BATCH || buffer.closed.is_some()
     }
 
     /// Up to [`MAX_BATCH`] items, when there is anything to say.
@@ -247,6 +261,7 @@ impl Watches {
             buffer: Mutex::default(),
             notify: Notify::new(),
             last_polled: Mutex::new(now),
+            last_flushed: Mutex::new(None),
             ends_at: (kind == WatchKind::Monitor).then(|| now + MONITOR_LIMIT),
             readers: Mutex::default(),
         });
@@ -303,9 +318,13 @@ impl Watches {
     /// What has arrived on `token` since the last poll, waiting up to `wait`
     /// (at most [`MAX_WAIT`]) for something to.
     pub async fn poll(&self, token: &str, account: &str, wait: Duration) -> Result<Batch, WatchError> {
+        const COALESCE_WINDOW: Duration = Duration::from_millis(15);
+        const COALESCE_MIN_WAIT: Duration = Duration::from_millis(50);
+
         let watch = self.find(token, account)?;
         *watch.last_polled.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
         let deadline = Instant::now() + wait.min(MAX_WAIT);
+        let min_next_flush = *watch.last_flushed.lock().unwrap_or_else(PoisonError::into_inner);
         let batch = loop {
             // Registered before the buffer is looked at, so an item that
             // lands in between still wakes this poll.
@@ -316,15 +335,37 @@ impl Watches {
                 watch.end(reason);
                 watch.abort();
             }
-            if let Some(batch) = watch.take() {
-                break batch;
+            if watch.has_pending() {
+                // Leading edge of a quiet stream flushes in 0ms; rapid
+                // back-to-back flushes within `COALESCE_WINDOW` coalesce
+                // follow-up messages into a single HTTP reply.
+                if wait >= COALESCE_MIN_WAIT
+                    && !watch.ready_to_flush()
+                    && let Some(prev) = min_next_flush
+                {
+                    let coalesce_until = (prev + COALESCE_WINDOW).min(deadline);
+                    let coalesce_until = watch.ends_at.map_or(coalesce_until, |at| at.min(coalesce_until));
+                    while !watch.ready_to_flush() && Instant::now() < coalesce_until {
+                        let more = watch.notify.notified();
+                        if tokio::time::timeout_at(coalesce_until, more).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                if let Some(batch) = watch.take() {
+                    break batch;
+                }
             }
             let until = watch.ends_at.map_or(deadline, |at| at.min(deadline));
             if tokio::time::timeout_at(until, notified).await.is_err() && Instant::now() >= deadline {
                 break Batch::default();
             }
         };
-        *watch.last_polled.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+        let now = Instant::now();
+        *watch.last_polled.lock().unwrap_or_else(PoisonError::into_inner) = now;
+        if !batch.items.is_empty() || batch.dropped > 0 {
+            *watch.last_flushed.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
+        }
         if batch.closed.is_some() {
             self.remove(token);
         }
@@ -479,6 +520,7 @@ mod tests {
             buffer: Mutex::default(),
             notify: Notify::new(),
             last_polled: Mutex::new(Instant::now()),
+            last_flushed: Mutex::new(None),
             ends_at: (kind == WatchKind::Monitor).then(|| Instant::now() + MONITOR_LIMIT),
             readers: Mutex::default(),
         })
@@ -522,6 +564,19 @@ mod tests {
             Duration::from_secs(2),
             "woken by the push, not the timeout"
         );
+
+        // Rapid follow-up pushes within 15ms of that flush coalesce into one reply.
+        let pusher2 = w.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            pusher2.push(line(1));
+            tokio::time::sleep(Duration::from_millis(4)).await;
+            pusher2.push(line(2));
+        });
+        let follow_started = Instant::now();
+        let coalesced = watches.poll("t", "alice", MAX_WAIT).await.expect("coalesced poll");
+        assert_eq!(coalesced.items.len(), 2);
+        assert_eq!(follow_started.elapsed(), Duration::from_millis(15));
     }
 
     /// A watch is its account's alone.
@@ -626,6 +681,7 @@ mod tests {
             buffer: Mutex::default(),
             notify: Notify::new(),
             last_polled: Mutex::new(Instant::now()),
+            last_flushed: Mutex::new(None),
             ends_at: None,
             readers: Mutex::default(),
         });

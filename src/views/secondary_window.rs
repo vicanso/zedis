@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::helpers::{MemuAction, with_app_identity};
+use crate::helpers::{MemuAction, apply_font_fallbacks, with_app_identity};
 #[cfg(target_os = "macos")]
 use gpui::WindowBounds;
 use gpui::{
@@ -237,7 +237,7 @@ pub fn open_secondary_window<V, F>(
     let opened = cx.open_window(options, move |window, cx| {
         let content = build(window, cx);
         let wrapper = cx.new(|cx| SecondaryWindow::new(content, title, draws_title_strip, window, cx));
-        cx.new(|cx| Root::new(wrapper, window, cx))
+        cx.new(|cx| apply_font_fallbacks(Root::new(wrapper, window, cx)))
     });
     cx.spawn(async move |cx| {
         let result = opened.await;

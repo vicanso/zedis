@@ -815,13 +815,15 @@ impl<T: ZedisKvFetcher + 'static> TableDelegate for ZedisKvDelegate<T> {
                     .min_w_0(),
             )
             .when(show_hover_copy, |this| {
+                let wrapper_id: SharedString = format!("copy-wrapper-{row_ix}-{col_ix}").into();
+                let cell_copy_id: SharedString = format!("copy-cell-{row_ix}-{col_ix}").into();
                 this.child(
                     // Drawn over the end of the cell, not beside the label (as
                     // `ZedisTextTable` does): its width, reserved for the moment
                     // the pointer arrives, was 32px of every cell's text — a
                     // third of a column beside the entry panel (#182).
                     h_flex()
-                        .id(("copy-wrapper", row_ix * 100 + col_ix))
+                        .id(wrapper_id)
                         .absolute()
                         .top_0()
                         .bottom_0()
@@ -831,7 +833,7 @@ impl<T: ZedisKvFetcher + 'static> TableDelegate for ZedisKvDelegate<T> {
                         .group_hover(group_name, |style| style.visible())
                         .on_click(|_, _, cx: &mut App| cx.stop_propagation())
                         .child(
-                            Button::new(("copy-cell", row_ix * 100 + col_ix))
+                            Button::new(cell_copy_id)
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Copy)
@@ -1474,7 +1476,7 @@ mod tests {
                     .value(),
                 Some("json")
             );
-            assert!(window.try_find(("copy-cell", 2usize)).is_some());
+            assert!(window.try_find("copy-cell-0-2").is_some());
         })
         .expect("wide render");
 
@@ -1496,7 +1498,7 @@ mod tests {
                 .collect();
             assert_eq!(header_labels, vec![Some("Value".to_string())]);
             assert!(window.try_find(HEADER_FORMAT_CHIP_ID).is_none());
-            assert!(window.try_find(("copy-cell", 2usize)).is_none());
+            assert!(window.try_find("copy-cell-0-2").is_none());
         })
         .expect("split render");
 
@@ -1519,7 +1521,7 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find(HEADER_FORMAT_CHIP_ID).is_none());
-            assert!(window.try_find(("copy-cell", 2usize)).is_none());
+            assert!(window.try_find("copy-cell-0-2").is_none());
         })
         .expect("narrow render");
     }

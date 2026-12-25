@@ -71,6 +71,22 @@ impl AdaptiveScanCount {
     /// Updates the paced `COUNT` from the observed `SCAN` round duration and
     /// returns the count to use on the next round.
     pub fn record_round(&mut self, elapsed: Duration) -> u64 {
+        self.record_round_with_rtt(elapsed, None, 0)
+    }
+
+    /// Like [`Self::record_round`], subtracting estimated wire transit time
+    /// (`baseline_rtt * round_trips`) so high-RTT WAN/SSH/Web links do not
+    /// mistake network round-trip latency for Redis server CPU saturation.
+    pub fn record_round_with_rtt(
+        &mut self,
+        elapsed: Duration,
+        baseline_rtt: Option<Duration>,
+        round_trips: u32,
+    ) -> u64 {
+        let server_elapsed = match baseline_rtt {
+            Some(rtt) if round_trips > 0 => elapsed.saturating_sub(rtt.saturating_mul(round_trips)),
+            _ => elapsed,
+        };
         let (low_water_us, high_water_us) = match self.slowlog_threshold_us {
             Some(threshold_us) => (
                 (threshold_us * 30 / 100).clamp(1_000, 8_000),
@@ -78,7 +94,7 @@ impl AdaptiveScanCount {
             ),
             None => (FALLBACK_LOW_WATER_US, FALLBACK_HIGH_WATER_US),
         };
-        let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        let elapsed_us = u64::try_from(server_elapsed.as_micros()).unwrap_or(u64::MAX);
         if elapsed_us >= high_water_us {
             self.current = (self.current / 2).max(self.min_count);
         } else if elapsed_us <= low_water_us {
@@ -133,5 +149,14 @@ mod tests {
 
         pace.set_slowlog_threshold_us(Some(0));
         assert_eq!(pace.record_round(Duration::from_millis(7)), 500);
+    }
+
+    #[test]
+    fn high_rtt_link_ramps_up_once_network_transit_is_discounted() {
+        let mut pace = AdaptiveScanCount::new(5_000, Some(10_000));
+        let rtt = Some(Duration::from_millis(25));
+        assert_eq!(pace.record_round_with_rtt(Duration::from_millis(52), rtt, 2), 1_500);
+        assert_eq!(pace.record_round_with_rtt(Duration::from_millis(52), rtt, 2), 2_250);
+        assert_eq!(pace.record_round_with_rtt(Duration::from_millis(60), rtt, 2), 1_125);
     }
 }

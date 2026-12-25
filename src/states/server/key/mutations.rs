@@ -151,7 +151,7 @@ impl ZedisServerState {
             move |this, result, cx| {
                 if result.is_ok() {
                     this.scan.keys.clear();
-                    this.scan.key_ttls = Arc::new(AHashMap::new());
+                    this.scan.key_ttls = crate::states::LoadedKeyTtls::default();
                     this.open.histories.clear();
                     this.open.close();
                     // The open database is empty now; and the next beat
@@ -256,9 +256,8 @@ impl ZedisServerState {
                         // The key tree renders each key's TTL state from this
                         // cache (no entry → the TTL icon goes missing), so move
                         // it across too. RENAME preserves the TTL server-side.
-                        let key_ttls = Arc::make_mut(&mut this.scan.key_ttls);
-                        if let Some(ttl) = key_ttls.remove(&old_done) {
-                            key_ttls.insert(new_done.clone(), ttl);
+                        if let Some(ttl) = this.scan.key_ttls.remove(&old_done) {
+                            this.scan.key_ttls.insert(new_done.clone(), ttl);
                         }
                         this.open.histories.rename(&old_done, new_done.clone());
                         this.scan.renew_tree_id();
@@ -309,7 +308,7 @@ impl ZedisServerState {
         if !changed {
             return false;
         }
-        Arc::make_mut(&mut self.scan.key_ttls).insert(key.clone(), ttl_secs);
+        self.scan.key_ttls.insert(key.clone(), ttl_secs);
         true
     }
 
@@ -508,12 +507,11 @@ impl ZedisServerState {
             },
             move |this, result, cx| {
                 if let Ok(applied) = result {
-                    let key_ttls = Arc::make_mut(&mut this.scan.key_ttls);
                     let mut changed = 0usize;
                     let mut open_key_ttl = None;
                     for (key, outcome) in affected.iter().zip(&applied) {
                         if let Some(new_ttl) = outcome {
-                            key_ttls.insert(key.clone(), *new_ttl);
+                            this.scan.key_ttls.insert(key.clone(), *new_ttl);
                             changed += 1;
                             if this.open.key.as_ref() == Some(key) {
                                 open_key_ttl = Some((*new_ttl >= 0).then_some(*new_ttl as u64));
@@ -578,13 +576,17 @@ impl ZedisServerState {
             move |this, result, cx| {
                 if let Ok((changed, skipped)) = result {
                     let changed_count = changed.len();
-                    let changed_map: AHashMap<String, i64> = changed.into_iter().collect();
-                    for (k, v) in Arc::make_mut(&mut this.scan.key_ttls).iter_mut() {
-                        if let Some(&new_ttl) = changed_map.get(k.as_ref()) {
-                            *v = new_ttl;
+                    let open_key_name = this.open.key.clone();
+                    let mut open_new_ttl = None;
+                    for (k, new_ttl) in changed {
+                        if open_key_name.as_ref().is_some_and(|open| open.as_ref() == k) {
+                            open_new_ttl = Some(new_ttl);
+                        }
+                        if this.scan.key_ttls.contains_key(k.as_str()) {
+                            this.scan.key_ttls.insert(SharedString::from(k), new_ttl);
                         }
                     }
-                    if let Some(&new_ttl) = this.open.key.as_ref().and_then(|key| changed_map.get(key.as_ref())) {
+                    if let Some(new_ttl) = open_new_ttl {
                         this.follow_batch_ttl((new_ttl >= 0).then_some(new_ttl as u64));
                     }
                     this.scan.renew_tree_id();
@@ -770,7 +772,7 @@ impl ZedisServerState {
             move |this, result, cx| {
                 if result.is_ok() {
                     this.scan.keys.insert(key_clone.clone(), key_type);
-                    Arc::make_mut(&mut this.scan.key_ttls).insert(key_clone.clone(), ttl_secs);
+                    this.scan.key_ttls.insert(key_clone.clone(), ttl_secs);
                     this.scan.renew_tree_id();
                     this.select_key(key_clone, cx);
                     // Rebuild the tree from `keys` so the new row actually

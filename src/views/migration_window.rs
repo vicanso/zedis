@@ -29,7 +29,7 @@ use crate::connection::{
     ServerDb, SubscribeKind, config_set, copy_keys_batch, delete_keys, get_keyspace_events_config, get_server,
     get_servers, preview_import_conflicts, preview_key_conflicts, verify_copied_keys,
 };
-use crate::helpers::with_app_identity;
+use crate::helpers::{apply_font_fallbacks, with_app_identity};
 use crate::states::{
     ExportFormat, KeySource, LogStatus, MigrationCheckpoint, MigrationCheckpointJob, MigrationEvent, MigrationJob,
     MigrationPhase, MigrationState, MigrationThrottle, ZedisGlobalStore, delete_migration_checkpoint, i18n_copy,
@@ -928,7 +928,7 @@ fn open_migration_window(mode: MigrationWindowMode, title: SharedString, cx: &mu
     });
     cx.open_window(options, move |window, cx| {
         let view = cx.new(|cx| ZedisMigrationWindow::new(mode.clone(), window, cx));
-        cx.new(|cx| Root::new(view, window, cx))
+        cx.new(|cx| apply_font_fallbacks(Root::new(view, window, cx)))
     })
     .detach_and_log_err(cx);
 }

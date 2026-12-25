@@ -607,17 +607,11 @@ fn depth_guides(depth: usize, guide_color: Hsla, compact: bool) -> Vec<AnyElemen
         .collect()
 }
 
+use crate::helpers::{char_display_width, display_width};
+
 const MIDDLE_TRUNCATE_MIN_COLS: usize = 8;
 const MIDDLE_TRUNCATE_MAX_COLS: usize = 64;
 const ROW_RIGHT_PADDING_PX: f32 = 12.0;
-
-fn char_display_width(c: char) -> usize {
-    if c.is_ascii() || c == '…' { 1 } else { 2 }
-}
-
-fn display_width(s: &str) -> usize {
-    s.chars().map(char_display_width).sum()
-}
 
 struct LeafLabelLayout {
     pane_width_px: f32,

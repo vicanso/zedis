@@ -105,6 +105,7 @@ pub use server::ConnectionHealth;
 pub use server::ErrorMessage;
 pub use server::InfoSnapshot;
 pub use server::LinkProblem;
+pub use server::LoadedKeyTtls;
 pub use server::LoadedKeys;
 pub use server::WriteGate;
 pub use server::ZedisServerState;

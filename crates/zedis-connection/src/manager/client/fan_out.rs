@@ -17,7 +17,9 @@
 
 use super::*;
 use crate::keyspace::TtlTarget;
+use crate::reply::cluster_key_slot_bytes;
 use rand::RngExt;
+use std::collections::HashMap;
 
 fn sample_per_key_ttls(count: usize, range: Option<(u64, u64)>) -> Vec<i64> {
     let Some((min, max)) = range else {
@@ -49,6 +51,15 @@ fn node_label_server(label: &str) -> RedisServer {
 }
 
 impl RedisClient {
+    /// Owning master index (`0..self.master_nodes.len()`) for `slot` when slot
+    /// ownership is known and `slot` is not mid-migration.
+    fn master_for_slot(&self, slot: u16) -> Option<usize> {
+        self.master_nodes.iter().position(|node| {
+            node.slots.iter().any(|&(start, end)| start <= slot && slot <= end)
+                && !node.migrations.iter().any(|m| m.slot == slot)
+        })
+    }
+
     /// The verb bulk deletes send: `UNLINK` frees the value off the main
     /// thread but only exists from Redis 4.0 ([`floors::UNLINK`]); before
     /// that — the Windows 3.0 port a user still runs — it is `DEL`, which
@@ -245,6 +256,59 @@ impl RedisClient {
                 .map(|pipeline| replies.by_ref().take(pipeline.len()).collect())
                 .collect());
         }
+
+        // Fast path on Redis Cluster: group per-key pipelines by CRC16 hash
+        // slot into one pipeline per owning master (`1` parallel RTT across
+        // masters, and `1` `/v1/exec` call on Web instead of `N` individual
+        // requests). Falls back seamlessly to `ClusterConnection` per-key
+        // routing if any slot is mid-migration or returns a server error/redirect.
+        let master_count = self.master_nodes.len();
+        if master_count > 0 {
+            let mut master_pipes: Vec<Option<Pipeline>> = vec![None; master_count];
+            let mut master_key_indices: Vec<Vec<(usize, usize)>> = vec![Vec::new(); master_count];
+            let mut all_mapped = true;
+
+            for (key_idx, (key, pipeline)) in keys.iter().zip(pipelines.iter()).enumerate() {
+                let slot = cluster_key_slot_bytes(key.as_ref());
+                let Some(m) = self.master_for_slot(slot) else {
+                    all_mapped = false;
+                    break;
+                };
+                let target = master_pipes[m].get_or_insert_with(redis::pipe);
+                for command in pipeline.cmd_iter() {
+                    target.add_command(command.clone());
+                }
+                master_key_indices[m].push((key_idx, pipeline.len()));
+            }
+
+            if all_mapped && let Ok(master_replies) = self.query_async_masters_pipelines(master_pipes).await {
+                let mut grouped_answers: Vec<Option<Vec<Value>>> = vec![None; pipelines.len()];
+                let mut clean = true;
+                for (m, key_entries) in master_key_indices.iter().enumerate() {
+                    if key_entries.is_empty() {
+                        continue;
+                    }
+                    let expected_total: usize = key_entries.iter().map(|&(_, len)| len).sum();
+                    let Some(Some(flat)) = master_replies.get(m) else {
+                        clean = false;
+                        break;
+                    };
+                    if flat.len() != expected_total || flat.iter().any(|v| matches!(v, Value::ServerError(_))) {
+                        clean = false;
+                        break;
+                    }
+                    let mut cursor = 0usize;
+                    for &(key_idx, len) in key_entries {
+                        grouped_answers[key_idx] = Some(flat[cursor..cursor + len].to_vec());
+                        cursor += len;
+                    }
+                }
+                if clean {
+                    return Ok(grouped_answers.into_iter().map(|opt| opt.unwrap_or_default()).collect());
+                }
+            }
+        }
+
         let conn = self.connection();
         let mut answers = Vec::with_capacity(pipelines.len());
         for chunk in pipelines.chunks(1000) {
@@ -391,9 +455,11 @@ impl RedisClient {
         if let Some(conn) = self.connection.as_bridge() {
             let mut labels = Vec::new();
             let mut packed = Vec::new();
-            for (server, pipe) in addrs.iter().zip(pipes.iter()) {
-                let Some(pipe) = pipe else { continue };
+            let mut index_by_label = HashMap::with_capacity(addrs.len());
+            for (idx, (server, pipe)) in addrs.iter().zip(pipes.iter()).enumerate() {
                 let label = format!("{}:{}", server.host, server.port);
+                index_by_label.entry(label.clone()).or_insert(idx);
+                let Some(pipe) = pipe else { continue };
                 for cmd in pipe.cmd_iter() {
                     packed.push(cmd.get_packed_command());
                     labels.push(label.clone());
@@ -408,10 +474,7 @@ impl RedisClient {
                 .map_err(|e| Error::Invalid { message: e.to_string() })?;
             let mut answers: Vec<Option<Vec<Value>>> = (0..addrs.len()).map(|_| None).collect();
             for (label, value) in reply_labels.iter().zip(values) {
-                let Some(index) = addrs
-                    .iter()
-                    .position(|server| format!("{}:{}", server.host, server.port) == *label)
-                else {
+                let Some(&index) = index_by_label.get(label.as_str()) else {
                     // A master this caller has never heard of: the topology
                     // moved between the two discoveries. Dropped rather than
                     // guessed at, so the caller sees a missing batch.

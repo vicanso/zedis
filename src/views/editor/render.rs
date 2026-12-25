@@ -21,6 +21,7 @@ use crate::connection::Capability;
 use crate::helpers::value_write_limit;
 use crate::views::{open_zmpop_dialog, past_write_limit};
 use gpui::{TextAlign, rems};
+use gpui_kit::base::SelectableText;
 use rust_i18n::t;
 
 /// Above this a "load anyway" is warned about in plainer words: the wait is
@@ -834,15 +835,17 @@ impl ZedisEditor {
                 let text = detail.clone();
                 this.child(
                     h_flex()
-                        .max_w(px(560.))
+                        .max_w(rems(40.0))
                         .items_start()
                         .gap_1()
                         .child(
-                            Label::new(detail)
+                            div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_xs()
                                 .font_family(get_mono_font_family())
                                 .text_color(muted)
-                                .whitespace_normal(),
+                                .child(SelectableText::new("editor-link-down-detail", detail)),
                         )
                         .child(
                             Button::new("link-down-copy")

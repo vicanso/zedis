@@ -166,18 +166,29 @@ impl ServerView {
     }
 
     /// Whether the panel is kept when the route leaves it, for as long as
-    /// its tab stays on the same server.
+    /// its tab stays on the same `(server, db)`.
     ///
-    /// A tool panel is dropped on the way out by default: most of them show
-    /// what the server says now, and a fresh one is a re-read. A memory
-    /// analysis is not — it is something the user ran, minutes of `SCAN` and
-    /// `MEMORY USAGE` on a large keyspace, and it was gone the moment they
-    /// opened one of the keys it had found (#175). A value search is the
-    /// same thing in small: a scan of the keyspace whose hits each lead to
-    /// the editor, and opening the first one threw the rest away. Such a
-    /// panel resets itself when the server or database under it changes.
+    /// Long-running scans (`MemoryAnalysis`, `ValueSearch`) and passive
+    /// form/draft/query panels (`Search`, `LuaScripts`, `Functions`,
+    /// `TimeSeriesExplorer`, `Config`, `Acl`, `Clients` — zero background
+    /// polling timers) survive hops to `Keys` so unsaved drafts and complex
+    /// queries are not wiped. Background-polling (`Metrics`, `Slowlog`,
+    /// `Hotkeys`, `Topology`, `Persistence`) and live server-push (`Monitor`,
+    /// `KeyspaceNotifications`) panels drop on leave so hidden views never
+    /// issue background Redis traffic.
     pub const fn survives_navigation(self) -> bool {
-        matches!(self, ServerView::MemoryAnalysis | ServerView::ValueSearch)
+        matches!(
+            self,
+            ServerView::MemoryAnalysis
+                | ServerView::ValueSearch
+                | ServerView::Search
+                | ServerView::LuaScripts
+                | ServerView::Functions
+                | ServerView::TimeSeriesExplorer
+                | ServerView::Config
+                | ServerView::Acl
+                | ServerView::Clients
+        )
     }
 
     /// Whether this build has the panel.
@@ -251,10 +262,21 @@ mod tests {
             let view = ServerView::from_name(name).expect(name);
             assert_eq!(view.as_str(), name);
             assert!(view.in_this_build(), "{name}");
-            // A result the user ran is kept across navigation; a panel that
-            // only shows what the server says now is rebuilt.
-            let ran_by_the_user = matches!(name, "memoryanalysis" | "valuesearch");
-            assert_eq!(view.survives_navigation(), ran_by_the_user, "{name}");
+            // Scan results and passive draft/query panels survive navigation;
+            // background-polling and live stream panels are rebuilt.
+            let kept_across_hops = matches!(
+                name,
+                "memoryanalysis"
+                    | "valuesearch"
+                    | "search"
+                    | "luascripts"
+                    | "functions"
+                    | "timeseriesexplorer"
+                    | "config"
+                    | "acl"
+                    | "clients"
+            );
+            assert_eq!(view.survives_navigation(), kept_across_hops, "{name}");
         }
         assert_eq!(
             ServerView::from_name_with_metrics_tab("serverload"),

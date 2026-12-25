@@ -46,8 +46,8 @@ use crate::views::overlay_handoff::{
 };
 use crate::views::placeholders::Placeholders;
 use gpui::{
-    ClipboardItem, Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent, ScrollStrategy, SharedString,
-    Subscription, Task, UniformListScrollHandle, Window, div, prelude::*, px, rems, uniform_list,
+    ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyDownEvent, ScrollStrategy, SharedString, Subscription,
+    Task, UniformListScrollHandle, Window, div, prelude::*, px, rems, uniform_list,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -728,15 +728,6 @@ impl ZedisMultiSearch {
         let radius = cx.theme().radius;
         let font_size = cx.theme().font_size;
         let selected_global = self.selected;
-        // Same recipe as the key tree's leaf zebra (`key_tree/delegate.rs`):
-        // faint white-on-dark / black-on-light on odd indices so dense
-        // result lists stay scannable. Dark needs a higher alpha.
-        let is_dark = cx.theme().is_dark();
-        let stripe_bg = if is_dark {
-            Hsla::white().alpha(0.06)
-        } else {
-            Hsla::black().alpha(0.03)
-        };
         // Two-line hit rows; definite `h` only (never `max_h` — CLAUDE.md),
         // scaled with rem_size so 20px UI font never clips the second line.
         let row_h = (font_size * (40.0 / 14.0)).max(px(40.)).round();
@@ -759,8 +750,6 @@ impl ZedisMultiSearch {
                 let copy_group: SharedString = format!("{row_prefix}-copy-{ix}").into();
                 let copy_key = row.key.clone();
                 let copy_tip = copy_tooltip.clone();
-                // 2nd, 4th, … within this section (same leaf banding as key tree).
-                let is_stripe = ix % 2 == 1;
                 let is_selected = selected_global == Some(base_offset + ix);
                 out.push(
                     h_flex()
@@ -773,7 +762,6 @@ impl ZedisMultiSearch {
                         .rounded(radius)
                         .group(copy_group.clone())
                         .when(is_selected, |this| this.bg(active))
-                        .when(!is_selected && is_stripe, |this| this.bg(stripe_bg))
                         .when(!is_selected, |this| this.hover(move |s| s.bg(hover)))
                         // Pressed shows on mouse-down; the jump happens on
                         // the click (down and up on this row).

@@ -15,9 +15,10 @@
 use gpui::{AnyElement, App, ClickEvent, ElementId, Fill, Hsla, SharedString, Window, div, prelude::*, px, rems};
 use gpui_kit::TestSupportExt;
 use gpui_kit::component::{
-    ActiveTheme, Colorize, Icon, Sizable, StyledExt, Theme, button::Button, h_flex, label::Label, tooltip::Tooltip,
-    v_flex,
+    ActiveTheme, Colorize, Icon, Sizable, StyledExt, Theme, ThemeStyled, button::Button, h_flex, label::Label,
+    tooltip::Tooltip, v_flex,
 };
+use std::rc::Rc;
 
 /// Hover/pressed fill and border tokens derived from the active theme for [`ZedisCard`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,7 +43,7 @@ pub fn card_hover_colors(theme: &Theme, base_bg: Option<Hsla>) -> CardHoverColor
 }
 
 /// Type alias for the click handler closure.
-type ZedisCardOnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+type ZedisCardOnClick = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
 /// A customizable Card component used to display grouped content.
 ///
@@ -174,8 +175,8 @@ impl ZedisCard {
     }
 
     /// Sets the click event handler for the card.
-    pub fn on_click(mut self, handler: ZedisCardOnClick) -> Self {
-        self.on_click = Some(handler);
+    pub fn on_click(mut self, handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.on_click = Some(Rc::new(handler));
         self
     }
 
@@ -206,7 +207,7 @@ impl ZedisCard {
 }
 
 impl RenderOnce for ZedisCard {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         // Shared name across every card. Hover detection finds the
         // nearest matching ancestor, which is always the containing
         // card's outer ListItem (cards never nest), so cards do not
@@ -338,8 +339,18 @@ impl RenderOnce for ZedisCard {
                 row.child(Label::new("\u{a0}").text_xs())
             });
 
+        let active_handler = self.on_click.filter(|_| !self.disabled);
+        let interactive = active_handler.is_some();
+        let focus_state = interactive.then(|| {
+            let focus_key: SharedString = format!("{}-focus", self.id).into();
+            let handle = window
+                .use_keyed_state(focus_key, cx, |_, cx| cx.focus_handle().tab_index(0).tab_stop(true))
+                .read(cx)
+                .clone();
+            let is_focused = handle.is_focused(window);
+            (handle, is_focused)
+        });
         let theme = cx.theme();
-        let interactive = !self.disabled && self.on_click.is_some();
         let base_hsla = self
             .bg
             .as_ref()
@@ -350,6 +361,10 @@ impl RenderOnce for ZedisCard {
         let card = h_flex()
             .id(self.id)
             .test_support()
+            .when_some(focus_state, |this, (handle, is_focused)| {
+                this.track_focus(&handle)
+                    .when(is_focused, |el| el.focus_ring_style(window, cx))
+            })
             .relative()
             .w_full()
             .items_center()
@@ -364,7 +379,7 @@ impl RenderOnce for ZedisCard {
                 this.hover(move |s| s.bg(hover_colors.background).border_color(hover_colors.border))
                     .active(move |s| s.bg(hover_colors.active_background).border_color(hover_colors.border))
             })
-            .when_some(self.on_click.filter(|_| !self.disabled), |this, handler| {
+            .when_some(active_handler, |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
             })
             .child(
@@ -570,5 +585,63 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn interactive_card_activates_via_keyboard_enter_without_hijacking_child_buttons(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+
+        let card_clicks = Rc::new(Cell::new(0usize));
+        let edit_clicks = Rc::new(Cell::new(0usize));
+        let card_clicks_render = card_clicks.clone();
+        let edit_clicks_render = edit_clicks.clone();
+
+        struct KeyboardCardHarness {
+            card_clicks: Rc<Cell<usize>>,
+            edit_clicks: Rc<Cell<usize>>,
+        }
+
+        impl Render for KeyboardCardHarness {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let card_clicks = self.card_clicks.clone();
+                let edit_clicks = self.edit_clicks.clone();
+                ZedisCard::new("kb-card")
+                    .title("Keyboard Server")
+                    .actions(vec![
+                        Button::new("kb-card-edit")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::FilePenLine)
+                            .tooltip("Edit")
+                            .on_click(move |_, _, _| edit_clicks.set(edit_clicks.get() + 1)),
+                    ])
+                    .on_click(move |_, _, _| card_clicks.set(card_clicks.get() + 1))
+            }
+        }
+
+        cx.update(gpui_kit::component::init);
+        let handle = cx.open_window(size(px(480.), px(240.)), |window, cx| {
+            let view = cx.new(|_| KeyboardCardHarness {
+                card_clicks: card_clicks_render,
+                edit_clicks: edit_clicks_render,
+            });
+            Root::new(view, window, cx)
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("tab", cx);
+            window.render_frame(cx);
+            window.press("enter", cx);
+            assert_eq!(card_clicks.get(), 1, "Enter on focused card must activate on_click");
+            assert_eq!(edit_clicks.get(), 0);
+
+            window.press("tab", cx);
+            window.render_frame(cx);
+            window.press("enter", cx);
+            assert_eq!(edit_clicks.get(), 1, "Enter on child Edit button must activate child");
+            assert_eq!(card_clicks.get(), 1, "Enter on child button must not fire parent card");
+        })
+        .expect("window open");
     }
 }

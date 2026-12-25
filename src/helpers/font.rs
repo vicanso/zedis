@@ -159,7 +159,12 @@ fn fallback_font_names() -> &'static [&'static str] {
 
 #[cfg(target_os = "linux")]
 fn fallback_font_names() -> &'static [&'static str] {
-    &["Noto Sans CJK SC", "Noto Sans CJK JP", "WenQuanYi Micro Hei"]
+    &[
+        "Noto Sans CJK SC",
+        "Noto Sans CJK JP",
+        "Noto Sans CJK KR",
+        "WenQuanYi Micro Hei",
+    ]
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]

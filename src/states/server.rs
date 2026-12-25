@@ -39,7 +39,7 @@ use bytes::Bytes;
 use facts::ServerFacts;
 use gpui::prelude::*;
 use gpui::{SharedString, Task};
-use imbl::OrdMap;
+use imbl::{GenericHashMap, OrdMap, shared_ptr::DefaultSharedPtr};
 use link::Link;
 use open_key::OpenKey;
 use parking_lot::RwLock;
@@ -170,6 +170,13 @@ pub enum ConnectionHealth {
 /// do: a scan page landing while a build holds the snapshot would copy the
 /// whole map right there, on the UI thread.
 pub type LoadedKeys = OrdMap<SharedString, KeyType>;
+
+/// Persistent HAMT of per-key TTLs (`-1` = persistent, `-2` = missing), paired
+/// with [`LoadedKeys`]. Cloning a snapshot for a background tree build is an
+/// `O(1)` root-pointer copy, and a `SCAN` page landing while a build is still
+/// running path-copies only the touched HAMT nodes (`O(B log_32 N)`) instead of
+/// `Arc::make_mut`-cloning a 1M-entry `AHashMap` on the UI thread.
+pub type LoadedKeyTtls = GenericHashMap<SharedString, i64, ahash::RandomState, DefaultSharedPtr>;
 
 /// One connection's state: which server and database it is, and what is
 /// known about it, a group a sub-struct of its own module, each with the
@@ -1363,10 +1370,10 @@ impl ZedisServerState {
     pub fn key(&self) -> Option<SharedString> {
         self.open.key.clone()
     }
-    /// Shared handle to the TTL map for background snapshots (the key-tree
-    /// build) — an Arc clone instead of copying the whole map.
-    pub fn key_ttls_arc(&self) -> Arc<AHashMap<SharedString, i64>> {
-        Arc::clone(&self.scan.key_ttls)
+    /// Cheap `O(1)` persistent snapshot of the per-key TTL map for background
+    /// key-tree builds.
+    pub fn key_ttls(&self) -> &LoadedKeyTtls {
+        &self.scan.key_ttls
     }
     /// The loaded keys. A clone is a pointer copy (see [`LoadedKeys`]),
     /// which is how a background build should take them.

@@ -14,7 +14,7 @@
 
 use crate::helpers::{
     EditorAction, JsonPathAction, JsonPathOutcome, ValueEditorAction, bytes_to_hex_text, bytes_to_readable_text,
-    is_json_container, parse_hex_text, run_jsonpath, value_write_limit,
+    is_json_container, parse_hex_text, run_jsonpath, run_jsonpath_value, value_write_limit,
 };
 #[cfg(not(target_family = "wasm"))]
 use crate::states::MAX_INLINE_VALUE_SIZE;
@@ -86,6 +86,21 @@ const PLAIN_LANGUAGE: &str = "text";
 const HIGHLIGHT_MAX_BYTES: u64 = MAX_INLINE_VALUE_SIZE;
 #[cfg(target_family = "wasm")]
 const HIGHLIGHT_MAX_BYTES: u64 = 512 * 1024;
+/// Maximum byte length for keeping JSON syntax highlighting on malformed/draft
+/// `{` / `[` / `"` text when `is_json_value` is false. Larger non-JSON text
+/// falls back to `PLAIN_LANGUAGE` to avoid multi-MB error-recovery CSTs.
+const BROKEN_JSON_HIGHLIGHT_MAX_BYTES: usize = 64 * 1024;
+
+fn should_use_plain_highlighter(value: &str, is_json_value: bool, is_hex_text: bool) -> bool {
+    if is_hex_text || value.len() as u64 > HIGHLIGHT_MAX_BYTES {
+        return true;
+    }
+    if is_json_value {
+        return false;
+    }
+    value.len() > BROKEN_JSON_HIGHLIGHT_MAX_BYTES
+        || !matches!(value.trim_start().as_bytes().first(), Some(b'{' | b'[' | b'"'))
+}
 // JSONPath result box: rows to size it to before it starts scrolling.
 const JSONPATH_RESULT_MIN_ROWS: usize = 2;
 const JSONPATH_RESULT_MAX_ROWS: usize = 13;
@@ -578,8 +593,16 @@ impl ZedisBytesEditor {
             cx.notify();
             return;
         }
-        let raw = self.data.to_string().unwrap_or_default();
-        let outcome = run_jsonpath(raw.as_str(), path.trim());
+        let trimmed = path.trim();
+        let outcome = if self.value_modified {
+            let edited = self.editor.read(cx).text().to_string();
+            run_jsonpath(edited.as_str(), trimmed)
+        } else if let Some(doc) = self.jsonpath_doc.borrow_mut().value() {
+            run_jsonpath_value(&doc, trimmed)
+        } else {
+            let raw = self.data.to_string().unwrap_or_default();
+            run_jsonpath(raw.as_str(), trimmed)
+        };
         // Push the matched payload into the read-only result editor when
         // there's something multi-line to scroll through. Status outcomes
         // (NoMatch / errors) render as a single label, not the editor.
@@ -781,12 +804,10 @@ impl ZedisBytesEditor {
         // back on only after a small one has replaced it.
         self.wrap_fits = soft_wrap_fits(value.len());
         let wrap = self.soft_wrap && self.wrap_fits;
-        // Past `HIGHLIGHT_MAX_BYTES` the text is shown plain.
-        // Every value is highlighted as JSON, and for 22 MB of
-        // anything else the parser's error-recovery tree was 2.3
-        // million nodes, some 220 MB. Up to the cap a document
-        // keeps its colours and its folding.
-        let plain = value.len() as u64 > HIGHLIGHT_MAX_BYTES;
+        // Past `HIGHLIGHT_MAX_BYTES` — or on plain logs, CSV, XML, hex dumps
+        // and large non-JSON text — the text is shown plain so the JSON parser
+        // never builds an error-recovery CST over megabytes of prose.
+        let plain = should_use_plain_highlighter(value.as_ref(), self.is_json_value, self.is_hex_text);
         let language = (plain != self.plain_text).then_some(if plain { PLAIN_LANGUAGE } else { DEFAULT_LANGUAGE });
         self.plain_text = plain;
         self.editor.update(cx, move |this, cx| {
@@ -2171,5 +2192,34 @@ mod tests {
                 "Fold all should collapse nested containers in ZedisJsonTree"
             );
         });
+    }
+
+    #[test]
+    fn plain_highlighter_skips_non_json_prose_and_hex_text() {
+        assert!(
+            !should_use_plain_highlighter(r#"{"ok":true}"#, true, false),
+            "valid JSON under HIGHLIGHT_MAX_BYTES keeps JSON highlighting"
+        );
+        assert!(
+            !should_use_plain_highlighter(r#"{"draft": "#, false, false),
+            "small in-progress JSON drafts keep JSON highlighting"
+        );
+        assert!(
+            should_use_plain_highlighter("2026-12-25 INFO server started", false, false),
+            "plain log text skips JSON highlighting"
+        );
+        assert!(
+            should_use_plain_highlighter("<root><item>1</item></root>", false, false),
+            "XML text skips JSON highlighting"
+        );
+        assert!(
+            should_use_plain_highlighter(r#"{"ok":true}"#, true, true),
+            "editable hex text always uses plain highlighting"
+        );
+        let huge_broken = format!("{{{}", "a".repeat(BROKEN_JSON_HIGHLIGHT_MAX_BYTES + 16));
+        assert!(
+            should_use_plain_highlighter(&huge_broken, false, false),
+            "large non-JSON text past 64 KiB drops to plain highlighting"
+        );
     }
 }

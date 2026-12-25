@@ -59,6 +59,57 @@ pub fn fast_contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
     // Fallback for Unicode strings: full lowercase conversion
     haystack.to_lowercase().contains(needle_lower)
 }
+
+/// Approximate monospace column advance of `c` (`0`, `1`, or `2` columns).
+///
+/// Single-width non-ASCII scripts (Cyrillic, Latin Extended, Greek, etc.) take
+/// `1` column, whereas East Asian Wide/Fullwidth blocks (CJK, Hangul, Kana,
+/// fullwidth forms) and astral emoji take `2` columns.
+pub fn char_display_width(c: char) -> usize {
+    if c.is_ascii() {
+        return usize::from(!c.is_ascii_control());
+    }
+    let u = c as u32;
+    if matches!(
+        u,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xFEFF
+    ) {
+        return 0;
+    }
+    if matches!(
+        u,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0x33BF
+            | 0x33C0..=0xA4CF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F000..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Approximate monospace column width of `s`.
+pub fn display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
 /// Compact, human-readable duration with **floor** to one decimal place:
 /// `1.9y`, `6.9d`, `23.4h`, `4.5m`, `12s`. We deliberately avoid `{:.1}` rounding
 /// because it can carry e.g. 6.99 days up to `7.0d`, contradicting the
@@ -395,7 +446,7 @@ mod host_port_tests {
 
 #[cfg(test)]
 mod natural_cmp_tests {
-    use super::natural_cmp;
+    use super::{char_display_width, display_width, natural_cmp};
     use std::cmp::Ordering;
 
     #[test]
@@ -435,6 +486,16 @@ mod natural_cmp_tests {
         let bigger = "99999999999999999999999999999999999999999999999992";
         assert_eq!(natural_cmp(big, bigger), Ordering::Less);
         assert_eq!(natural_cmp("用户:2", "用户:10"), Ordering::Less);
+    }
+
+    #[test]
+    fn display_width_distinguishes_single_width_european_and_double_width_cjk() {
+        assert_eq!(display_width("user:123"), 8);
+        assert_eq!(display_width("сессия:42"), 9, "Cyrillic glyphs are 1 column wide");
+        assert_eq!(display_width("café:über"), 9, "Accented Latin glyphs are 1 column wide");
+        assert_eq!(display_width("用户:1"), 6, "CJK ideographs are 2 columns wide");
+        assert_eq!(display_width("세션:1"), 6, "Hangul syllables are 2 columns wide");
+        assert_eq!(char_display_width('…'), 1);
     }
 
     #[test]

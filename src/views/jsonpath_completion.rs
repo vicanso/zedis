@@ -62,7 +62,7 @@ impl JsonDoc {
 
     /// Lazily parse + cache the document. Returns `None` when there is
     /// no value or it isn't valid JSON.
-    fn value(&mut self) -> Option<Rc<Value>> {
+    pub(crate) fn value(&mut self) -> Option<Rc<Value>> {
         if self.parsed.is_none() && !self.tried {
             self.tried = true;
             if let Some(raw) = &self.raw

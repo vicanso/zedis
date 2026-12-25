@@ -118,6 +118,11 @@ impl ZedisContent {
         self.terminal.take();
     }
 
+    fn drop_tool_views(&mut self) {
+        self.tool_views.clear();
+        self.placeholders.clear();
+    }
+
     fn clear_views(&mut self) {
         let route = self.current_route.clone();
         if route != Route::Home {
@@ -258,9 +263,10 @@ impl ZedisContent {
                         return;
                     }
                     if server_id.is_empty() {
-                        // Disconnect / Home: drop the suite so a later
-                        // reconnect never reuses another server's tree.
+                        // Disconnect / Home: drop the suite and any cached
+                        // tool views so a later reconnect starts clean.
                         this.drop_editor_suite();
+                        this.drop_tool_views();
                         this.was_busy = this.server_state.read(cx).is_busy();
                         cx.notify();
                         return;
@@ -274,10 +280,11 @@ impl ZedisContent {
                     this.server_state.update(cx, |state, cx| {
                         state.select(server_id.clone(), *db, cx);
                     });
-                    // Fresh connection ⇒ fresh editor suite (keyword /
-                    // multi-select / scroll must not carry over).
+                    // Fresh `(server, db)` ⇒ fresh editor suite and tool views
+                    // so kept panels never leak state across servers or DBs.
                     if connection_changed {
                         this.drop_editor_suite();
+                        this.drop_tool_views();
                     }
                     // Multi-database search handoff: if the palette queued a
                     // key for exactly this connection, select it now —

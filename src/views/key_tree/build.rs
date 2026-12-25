@@ -101,6 +101,30 @@ impl<'a> KeyTreeSource<'a> {
             KeyTreeSource::Filtered(keys) => KeyTreeSourceIter::Filtered(keys.iter()),
         }
     }
+
+    /// Yields only keys starting with one of the sorted, mutually disjoint
+    /// `prefixes`, using `O(log N)` range seeks instead of a full keyspace walk.
+    fn iter_under_prefixes<'b>(&'a self, prefixes: &'b [String]) -> Vec<&'a str> {
+        let mut out = Vec::new();
+        for pfx in prefixes {
+            let pfx_str = pfx.as_str();
+            match self {
+                KeyTreeSource::Snapshot(keys) => {
+                    let start_key = SharedString::from(pfx.clone());
+                    for (k, _) in keys.range(start_key..).take_while(|(k, _)| k.starts_with(pfx_str)) {
+                        out.push(k.as_ref());
+                    }
+                }
+                KeyTreeSource::Filtered(keys) => {
+                    let start = keys.partition_point(|(k, _)| k.as_ref() < pfx_str);
+                    for (k, _) in keys[start..].iter().take_while(|(k, _)| k.starts_with(pfx_str)) {
+                        out.push(k.as_ref());
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 impl From<Vec<(SharedString, KeyType)>> for KeyTreeSource<'_> {
@@ -115,7 +139,7 @@ fn matches_local_filters(
     type_filter: Option<KeyType>,
     tag_filter: Option<TagColor>,
     ttl_filter: TtlFilter,
-    key_ttls: &AHashMap<SharedString, i64>,
+    key_ttls: &LoadedKeyTtls,
     metadata: &std::collections::HashMap<String, KeyMetadata>,
 ) -> bool {
     if let Some(want) = type_filter
@@ -146,7 +170,7 @@ pub(super) fn build_key_tree_source<'a>(
     type_filter: Option<KeyType>,
     tag_filter: Option<TagColor>,
     ttl_filter: TtlFilter,
-    key_ttls: &AHashMap<SharedString, i64>,
+    key_ttls: &LoadedKeyTtls,
     metadata: &std::collections::HashMap<String, KeyMetadata>,
 ) -> KeyTreeSource<'a> {
     if let Some(color) = tag_filter {
@@ -187,7 +211,7 @@ pub(super) fn apply_local_key_filters(
     type_filter: Option<KeyType>,
     tag_filter: Option<TagColor>,
     ttl_filter: TtlFilter,
-    key_ttls: &AHashMap<SharedString, i64>,
+    key_ttls: &LoadedKeyTtls,
     metadata: &std::collections::HashMap<String, KeyMetadata>,
 ) -> Vec<(SharedString, KeyType)> {
     if type_filter.is_none() && tag_filter.is_none() && matches!(ttl_filter, TtlFilter::All) {
@@ -410,7 +434,7 @@ pub(super) struct KeyTreeBuildInput<'a> {
     pub suppressed: AHashSet<SharedString>,
     pub separator: &'a str,
     pub max_key_tree_depth: usize,
-    pub key_ttls: &'a AHashMap<SharedString, i64>,
+    pub key_ttls: &'a LoadedKeyTtls,
     /// Pre-loaded client-side annotations for the current server.
     /// Looked up by exact key name when building leaf items so each
     /// row carries its own tag/note copy and `render_item` doesn't
@@ -457,14 +481,21 @@ pub(super) fn new_key_tree_items(input: KeyTreeBuildInput<'_>) -> (Vec<KeyTreeIt
     // one click instead of one click per level.
     // The pass itself is pure `&str` work and lives in `zedis-core`, where
     // it is benched and tested; this is the `SharedString` boundary.
-    let effective_expanded = single_child_expanded_set(
-        keys.iter().map(|(key, _)| key.as_ref()),
-        expanded_items.iter().map(SharedString::as_ref),
-        suppressed.iter().map(SharedString::as_ref),
-        &keyword_substring,
-        separator,
-        max_key_tree_depth,
-    );
+    let effective_expanded = if expanded_items.is_empty() || max_key_tree_depth <= 1 || separator.is_empty() {
+        AHashSet::new()
+    } else {
+        let root_prefixes =
+            crate::helpers::dedup_expanded_prefixes(expanded_items.iter().map(SharedString::as_ref), separator);
+        let scoped_keys = keys.iter_under_prefixes(&root_prefixes);
+        single_child_expanded_set(
+            scoped_keys,
+            expanded_items.iter().map(SharedString::as_ref),
+            suppressed.iter().map(SharedString::as_ref),
+            &keyword_substring,
+            separator,
+            max_key_tree_depth,
+        )
+    };
     let expanded_items_set = effective_expanded
         .iter()
         .map(|s| s.as_str())
@@ -667,7 +698,7 @@ fn flat_key_items(
     keys: KeyTreeSource<'_>,
     keyword: &KeywordMatch,
     sort: KeySort,
-    key_ttls: &AHashMap<SharedString, i64>,
+    key_ttls: &LoadedKeyTtls,
     metadata: &std::collections::HashMap<String, KeyMetadata>,
 ) -> Vec<KeyTreeItem> {
     let mut items: Vec<KeyTreeItem> = keys
@@ -1004,7 +1035,7 @@ mod sort_and_flat_tests {
                 suppressed: AHashSet::new(),
                 separator: ":",
                 max_key_tree_depth: 5,
-                key_ttls: &AHashMap::new(),
+                key_ttls: &LoadedKeyTtls::default(),
                 metadata: &std::collections::HashMap::new(),
             });
             items
@@ -1084,7 +1115,7 @@ mod sort_and_flat_tests {
             ("user:2".into(), KeyType::String),
             ("order:9".into(), KeyType::Hash),
         ];
-        let mut ttls: AHashMap<SharedString, i64> = AHashMap::new();
+        let mut ttls = LoadedKeyTtls::default();
         ttls.insert("user:2".into(), 5);
         let metadata = std::collections::HashMap::new();
         let items = flat_key_items(keys.into(), &KeywordMatch::All, KeySort::NameAsc, &ttls, &metadata);
@@ -1205,7 +1236,7 @@ mod local_filter_tests {
             Some(KeyType::String),
             None,
             TtlFilter::All,
-            &AHashMap::new(),
+            &LoadedKeyTtls::default(),
             &std::collections::HashMap::new(),
         );
         assert_eq!(out.len(), 1);
@@ -1228,7 +1259,7 @@ mod local_filter_tests {
             Some(KeyType::Probabilistic(ProbKind::Bloom)),
             None,
             TtlFilter::All,
-            &AHashMap::new(),
+            &LoadedKeyTtls::default(),
             &std::collections::HashMap::new(),
         );
         let names: Vec<&str> = out.iter().map(|(k, _)| k.as_ref()).collect();
@@ -1244,7 +1275,7 @@ mod local_filter_tests {
             ("red-hash-perm", KeyType::Hash),
             ("red-hash-expiring", KeyType::Hash),
         ]);
-        let mut ttls = AHashMap::new();
+        let mut ttls = LoadedKeyTtls::default();
         ttls.insert("red-hash-live".into(), 3600);
         ttls.insert("red-str-live".into(), 3600);
         ttls.insert("blue-hash-live".into(), 3600);
@@ -1294,7 +1325,7 @@ mod local_filter_tests {
             None,
             None,
             TtlFilter::NoTtl,
-            &AHashMap::new(),
+            &LoadedKeyTtls::default(),
             &std::collections::HashMap::new(),
         );
         assert!(out.is_empty());
@@ -1325,7 +1356,7 @@ mod listed_count_tests {
                 suppressed: AHashSet::new(),
                 separator: ":",
                 max_key_tree_depth: 5,
-                key_ttls: &AHashMap::new(),
+                key_ttls: &LoadedKeyTtls::default(),
                 metadata: &std::collections::HashMap::new(),
             })
         };

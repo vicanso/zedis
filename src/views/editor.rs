@@ -90,7 +90,6 @@ const RECENTLY_SELECTED_THRESHOLD_MS: u64 = 300;
 fn pending_load_shows_skeleton(recently_selected: bool) -> bool {
     !recently_selected
 }
-const TTL_INPUT_MAX_WIDTH: f32 = 120.0;
 /// What the empty TTL field shows: a duration as it is typed, in every
 /// locale. The sentence around it (`ttl_duration_hint`) does not fit
 /// a field this wide and is the field's tooltip instead.

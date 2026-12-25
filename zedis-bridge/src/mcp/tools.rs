@@ -230,24 +230,49 @@ pub(super) async fn inspect_key(state: &AppState, server: &RedisServer, args: Ke
             Some(vec!["XLEN", key]),
             Some(vec!["XRANGE", key, "-", "+", "COUNT", "20"]),
         ),
-        "ReJSON-RL" => (None, Some(vec!["JSON.GET", key])),
+        "array" => (Some(vec!["ARLEN", key]), Some(vec!["ARGETRANGE", key, "0", &last])),
+        "vectorset" => (Some(vec!["VCARD", key]), Some(vec!["VINFO", key])),
+        "ReJSON-RL" | "json" => (None, Some(vec!["JSON.GET", key])),
+        "TSDB-TYPE" => (None, Some(vec!["TS.INFO", key])),
+        "MBbloom--" => (None, Some(vec!["BF.INFO", key])),
+        "MBbloomCF" => (None, Some(vec!["CF.INFO", key])),
+        "CMSk-TYPE" | "CMSk--" => (None, Some(vec!["CMS.INFO", key])),
+        "TopK-TYPE" => (None, Some(vec!["TOPK.INFO", key])),
+        "TDIS-TYPE" => (None, Some(vec!["TDIGEST.INFO", key])),
         _ => (None, None),
     };
     let length = match length_cmd {
-        Some(cmd) => int(&one(state, server, db, words(&cmd)).await?),
+        Some(cmd) => one(state, server, db, words(&cmd)).await.ok().and_then(|v| int(&v)),
         None => None,
     };
     let preview = match preview_cmd {
-        Some(cmd) => Some(render(&one(state, server, db, words(&cmd)).await?)),
+        Some(cmd) => one(state, server, db, words(&cmd)).await.ok().map(|v| render(&v)),
         None => None,
     };
     // A scan's preview is `[cursor, [items]]`: the items alone, as pairs
-    // for a hash.
+    // for a hash, vector set, time series, or probabilistic sketch info reply.
     let preview = preview.map(|p| match kind.as_str() {
         "hash" | "set" => p.get(1).cloned().unwrap_or(p),
         _ => p,
     });
-    let preview = preview.map(|p| if kind == "hash" { pairs(p) } else { p });
+    let preview = preview.map(|p| {
+        if matches!(
+            kind.as_str(),
+            "hash"
+                | "vectorset"
+                | "TSDB-TYPE"
+                | "MBbloom--"
+                | "MBbloomCF"
+                | "CMSk-TYPE"
+                | "CMSk--"
+                | "TopK-TYPE"
+                | "TDIS-TYPE"
+        ) {
+            pairs(p)
+        } else {
+            p
+        }
+    });
     let partial = match (kind.as_str(), length) {
         ("string", Some(len)) => len as usize > MAX_STRING_CHARS,
         ("stream", Some(len)) => len > 20,

@@ -30,10 +30,10 @@ use crate::{
         validate_long_string, with_hot_key,
     },
     states::{
-        GlobalEvent, KeyType, KeyTypeFilter, LoadedKeys, ProbKind, QueryMode, RowDensity, ServerEvent, ServerView,
-        ZedisGlobalStore, ZedisServerState, dialog_button_props, escalate_dangerous_body, get_session_option,
-        i18n_common, i18n_editor, i18n_features, i18n_key_tag, i18n_key_tree, i18n_kv_table, i18n_shortcuts,
-        i18n_timeseries, i18n_vector_set, key_tree_no_scan_body, save_session_option,
+        GlobalEvent, KeyType, KeyTypeFilter, LoadedKeyTtls, LoadedKeys, ProbKind, QueryMode, RowDensity, ServerEvent,
+        ServerView, ZedisGlobalStore, ZedisServerState, dialog_button_props, escalate_dangerous_body,
+        get_session_option, i18n_common, i18n_editor, i18n_features, i18n_key_tag, i18n_key_tree, i18n_kv_table,
+        i18n_shortcuts, i18n_timeseries, i18n_vector_set, key_tree_no_scan_body, save_session_option,
     },
     views::{
         OnTagDialogDone, confirm_delete_key, focus_button, open_batch_key_tag_dialog, open_batch_ttl_dialog,
@@ -914,16 +914,10 @@ impl ZedisKeyTree {
         // in the build; with a scan rebuilding every ~100ms, that was the
         // cost of a large keyspace.
         let keys_snapshot = server_state.keys().clone();
-        // The TTLs as they are now, shared rather than copied, and held by
-        // the build alone. The server side writes through `Arc::make_mut`,
-        // which copies the whole map whenever anyone else holds it — and
-        // this view used to keep it between builds, so every single write
-        // (a scan page, a rename, a new key, a batch TTL) copied every TTL
-        // of every loaded key. The rows carry their TTL once built, so the
-        // map is needed only while one is being built; a rebuild from the
-        // cached keys looks them up in the current map, which is the fresher
-        // one anyway.
-        let key_ttls_snapshot = server_state.key_ttls_arc();
+        // Persistent HAMT pointer copy (`O(1)`): concurrent `SCAN` writes on
+        // the UI thread path-copy only touched HAMT nodes instead of cloning
+        // the whole TTL map.
+        let key_ttls_snapshot = server_state.key_ttls().clone();
         let readonly = server_state.readonly();
         let scan_completed = server_state.scan_completed();
         let query_mode = server_state.keyword_query_mode();

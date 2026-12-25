@@ -363,6 +363,32 @@ pub fn folder_prefixes(key: &str, separator: &str, max_key_tree_depth: usize) ->
 /// than left in the view: it takes `&str`s and answers `String`s, so the
 /// caller converts its `SharedString`s at the boundary and no gpui type
 /// reaches this crate.
+/// Deduplicates `expanded` folder names into sorted, mutually disjoint byte
+/// prefixes (`"{folder}{separator}"`).
+///
+/// Used to range-seek sorted key containers so `single_child_expanded_set` only
+/// visits keys underneath expanded folders rather than re-scanning the entire
+/// loaded keyspace.
+pub fn dedup_expanded_prefixes<'a>(expanded: impl IntoIterator<Item = &'a str>, separator: &str) -> Vec<String> {
+    if separator.is_empty() {
+        return Vec::new();
+    }
+    let mut prefixes: Vec<String> = expanded
+        .into_iter()
+        .filter(|folder| !folder.is_empty())
+        .map(|folder| format!("{folder}{separator}"))
+        .collect();
+    prefixes.sort_unstable();
+    let mut disjoint: Vec<String> = Vec::with_capacity(prefixes.len());
+    for pfx in prefixes {
+        if disjoint.last().is_some_and(|prev| pfx.starts_with(prev.as_str())) {
+            continue;
+        }
+        disjoint.push(pfx);
+    }
+    disjoint
+}
+
 pub fn single_child_expanded_set<'a>(
     keys: impl IntoIterator<Item = &'a str>,
     expanded: impl IntoIterator<Item = &'a str>,
@@ -375,13 +401,26 @@ pub fn single_child_expanded_set<'a>(
     if effective.is_empty() || max_depth <= 1 || separator.is_empty() {
         return effective;
     }
+    let root_prefixes = dedup_expanded_prefixes(effective.iter().map(String::as_str), separator);
     // Per folder prefix: (sole-child id, whether that child is itself a
     // folder, whether more than one distinct child was seen). Slices borrow
     // directly from `keys`, eliminating per-key heap `String` allocations.
     let mut child_info: AHashMap<&'a str, (&'a str, bool, bool)> = AHashMap::new();
     let sep_len = separator.len();
     for key in keys {
-        if !key.contains(separator) || (!keyword.is_empty() && !key.contains(keyword)) {
+        if !keyword.is_empty() && !key.contains(keyword) {
+            continue;
+        }
+        let under_expanded = root_prefixes
+            .binary_search_by(|pfx| {
+                if key.starts_with(pfx.as_str()) {
+                    std::cmp::Ordering::Equal
+                } else {
+                    pfx.as_str().cmp(key)
+                }
+            })
+            .is_ok();
+        if !under_expanded {
             continue;
         }
         let segments = split_key_segments(key, separator, max_depth);

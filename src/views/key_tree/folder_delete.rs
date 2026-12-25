@@ -45,13 +45,16 @@ impl FolderDeletePreview {
         let folder = self.folder.clone();
         let text = match &self.impact {
             None => t!("key_tree.delete_folder_counting", folder = folder, locale = &locale).to_string(),
-            Some(Err(error)) => t!(
-                "key_tree.delete_folder_count_failed",
-                folder = folder,
-                error = error,
-                locale = &locale
-            )
-            .to_string(),
+            Some(Err(error)) => {
+                let prompt = t!(
+                    "key_tree.delete_folder_count_failed",
+                    folder = folder,
+                    error = error,
+                    locale = &locale
+                );
+                let permanent = t!("danger.delete_key_body", locale = &locale);
+                format!("{prompt}\n\n{permanent}")
+            }
             Some(Ok(impact)) if impact.keys == 0 && impact.complete => {
                 t!("key_tree.delete_folder_impact_none", folder = folder, locale = &locale).to_string()
             }
@@ -83,6 +86,8 @@ impl FolderDeletePreview {
                         locale = &locale
                     ));
                 }
+                text.push_str("\n\n");
+                text.push_str(&t!("danger.delete_key_body", locale = &locale));
                 text
             }
         };
