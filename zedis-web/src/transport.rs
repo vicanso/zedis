@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The browser's carrier for `zedis-connection`'s [`BridgeTransport`].
+//! The browser's carrier for `zedis-connection`'s bridge seams.
 //!
 //! It lives here, not in `zedis-connection`, because that crate deliberately
 //! has no HTTP client and no gpui (ADR 9). GPUI's own [`HttpClient`] is what
@@ -20,31 +20,38 @@
 //! host it is the native client — which is why this module is not itself
 //! browser-only, and its tests run in an ordinary `cargo test`.
 //!
-//! It carries five of that crate's seams, one submodule each — `commands`
-//! ([`BridgeTransport`]), `storage` ([`BridgeStorage`]), `servers`
-//! ([`BridgeServerStore`]), `accounts` ([`BridgeAccounts`]) and `page_data`
-//! ([`BridgePageData`]) — over the requests this file makes for all of them.
+//! It carries six of that crate's seams, across five submodules — `commands`
+//! ([`RespCarrier`], [`BridgeWatch`], [`BridgeControl`]), `storage`
+//! ([`BridgeStorage`]), `servers` ([`BridgeServerStore`]), `accounts`
+//! ([`BridgeAccounts`]) and `page_data` ([`BridgePageData`]) — over the
+//! requests this file makes for all of them.
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use futures::AsyncReadExt as _;
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::future::BoxFuture;
 use gpui::http_client::{AsyncBody, HttpClient, http::Request};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use zedis_connection::bridge_wire::{
+    ApproveSignupWireRequest, AuditPageWire, ClientsWireResponse, CreateInviteWireRequest, DiagnoseWireRequest,
+    DiagnoseWireResponse, ErrorWireBody, ExecWireRequest, ExecWireResponse, HandoverWireRequest, IssueTokenWireRequest,
+    IssueTokenWireResponse, KillWireRequest, KillWireResponse, MetricsWireResponse, PageDataWire, PasswordWireRequest,
+    PutKeyNoteWireRequest, PutMetricsWireRequest, PutPageRowWireRequest, PutScriptWireRequest, PutTrashWireRequest,
+    ServerEntryWire, SessionWireRequest, SessionWireResponse, UnlockWireRequest, WatchPollWireRequest,
+    WatchWireRequest,
+};
 use zedis_connection::{
     BRIDGE_MAX_REQUEST_BYTES, BridgeAccount, BridgeAccountChange, BridgeAccountError, BridgeAccountErrorKind,
-    BridgeAccountResult, BridgeAccounts, BridgeAuditPage, BridgeAuditQuery, BridgeClient, BridgeClients,
-    BridgeDisposition, BridgeError, BridgeErrorKind, BridgeInvite, BridgeInviteKind, BridgeKeyNote, BridgeNewInvite,
-    BridgeOrphans, BridgeOwnAccount, BridgeOwned, BridgeOwnedItem, BridgePageData, BridgePageRow, BridgePageSeed,
-    BridgeReply, BridgeRequest, BridgeRole, BridgeScript, BridgeServerStore, BridgeSignup, BridgeStorage, BridgeToken,
-    BridgeTransport, BridgeTrashEntry, DiagReportRow, KillReply, KillTarget, RedisServer, WatchBatch, WatchItem,
-    WatchKind, WatchOpened, describe_commands, get_server, get_servers, set_account_read_only_on,
+    BridgeAccountResult, BridgeAccounts, BridgeAuditPage, BridgeAuditQuery, BridgeClient, BridgeClients, BridgeControl,
+    BridgeDisposition, BridgeError, BridgeErrorKind, BridgeInvite, BridgeNewInvite, BridgeOrphans, BridgeOwnAccount,
+    BridgeOwned, BridgePageData, BridgePageSeed, BridgeReply, BridgeRequest, BridgeRole, BridgeScript,
+    BridgeServerStore, BridgeSignup, BridgeStorage, BridgeTrashEntry, BridgeWatch, DiagReportRow, KillReply,
+    KillTarget, RedisServer, RespCarrier, WatchBatch, WatchKind, WatchOpened, get_server, get_servers,
+    set_account_read_only_on,
 };
 
 mod accounts;
@@ -210,18 +217,7 @@ fn too_large(bytes: usize) -> BridgeError {
 /// The status is the authority on the kind, because it is the one thing a
 /// proxy in front of the bridge cannot quietly reshape into something else.
 fn failure(status: u16, bytes: &[u8]) -> BridgeError {
-    #[derive(Deserialize, Default)]
-    struct Body {
-        #[serde(default)]
-        error: String,
-        #[serde(default)]
-        message: String,
-        #[serde(default)]
-        kind: Option<String>,
-        #[serde(default)]
-        strictness: Option<String>,
-    }
-    let body = serde_json::from_slice::<Body>(bytes).unwrap_or_default();
+    let body = serde_json::from_slice::<ErrorWireBody>(bytes).unwrap_or_default();
     let message = if !body.message.is_empty() {
         body.message
     } else if !body.error.is_empty() {
@@ -275,13 +271,21 @@ fn segment(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::accounts::account_failure;
-    use super::commands::{WATCH_WAIT_MS, exec_payload, watch_batch};
+    use super::commands::WATCH_WAIT_MS;
     use super::servers::{STORED_SECRET, show_stored_secrets, split_stored_secrets};
-    use super::storage::TrashBody;
     use super::*;
     use gpui::http_client::FakeHttpClient;
     use std::time::{Duration, Instant};
-    use zedis_connection::{KillOutcome, set_servers_cache};
+    use zedis_connection::{BridgeInviteKind, KillOutcome, WatchItem, set_servers_cache};
+
+    fn exec_payload(request: &BridgeRequest) -> serde_json::Value {
+        serde_json::to_value(ExecWireRequest::from_bridge_request(request)).expect("exec payload json")
+    }
+
+    fn watch_batch(bytes: &[u8]) -> Result<WatchBatch, BridgeError> {
+        serde_json::from_slice(bytes)
+            .map_err(|e| BridgeError::transport(format!("the bridge's poll reply is not JSON: {e}")))
+    }
 
     /// Poll `done` until it returns `true` or `timeout` elapses.
     fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
@@ -751,6 +755,7 @@ mod tests {
             session: None,
             commands: vec![b"*1\r\n$4\r\nPING\r\n".to_vec()],
             pipeline: None,
+            node: None,
             fanout_masters: false,
             fanout_nodes: Vec::new(),
             confirm: None,
@@ -1072,18 +1077,18 @@ mod tests {
     /// A bin entry: listed without its payload, fetched with it.
     #[test]
     fn a_bin_entry_is_read_with_or_without_its_payload() {
-        let listed: TrashBody = serde_json::from_str(
+        let entry: BridgeTrashEntry = serde_json::from_str(
             r#"{"id":"a1","key":"k","db":2,"pttl_ms":-1,"deleted_at_ms":7,"deleted_by":"alice","size":3}"#,
         )
         .expect("listed");
-        let entry = listed.into_entry().expect("entry");
         assert_eq!(
             (entry.id.as_str(), entry.db, entry.deleted_by.as_str()),
             ("a1", 2, "alice")
         );
         assert!(entry.payload.is_empty());
-        let fetched: TrashBody = serde_json::from_str(r#"{"id":"a1","key":"k","payload":"AAEC"}"#).expect("fetched");
-        assert_eq!(fetched.into_entry().expect("entry").payload, [0, 1, 2]);
+        let fetched: BridgeTrashEntry =
+            serde_json::from_str(r#"{"id":"a1","key":"k","payload":"AAEC"}"#).expect("fetched");
+        assert_eq!(fetched.payload, [0, 1, 2]);
     }
 
     /// The bridge's address for each request a fake bridge was sent, and

@@ -16,6 +16,7 @@
 //! is it alive, is its store answering, who is using it.
 
 use super::*;
+use zedis_connection::bridge_wire::{ClientServerWire, ClientWire, ClientsWireResponse};
 
 /// Unauthenticated, and says only that the bridge is up: liveness. It does
 /// not ask the database — restarting a bridge whose database is away mends
@@ -71,18 +72,6 @@ pub(super) async fn ready(State(state): State<AppState>) -> Response {
 /// nothing. Passwords, keys and passphrases still never leave this process —
 /// a caller learns that one is stored, not what it is (ADR 9).
 ///
-/// What `GET /v1/clients` answers.
-#[derive(Serialize)]
-pub(super) struct ClientsReply {
-    /// The bridge process that answers: each counts its own clients, and
-    /// several share a database store (ADR 18).
-    process: &'static str,
-    /// How many clients made a request within the window.
-    online: usize,
-    window_secs: u64,
-    clients: Vec<Client>,
-}
-
 /// Who is using the bridge now: every client that made a request within
 /// `presence::ONLINE_WINDOW`, the most recently seen first. An
 /// administrator's question, like the account list: the answer names other
@@ -93,7 +82,7 @@ pub(super) async fn clients(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-) -> ApiResult<Json<ClientsReply>> {
+) -> ApiResult<Json<ClientsWireResponse>> {
     let mut origin = Origin::new(peer, &headers);
     let account = account_api::authorize_admin(&state, &headers, &mut origin, "list clients").await?;
     let mut clients = state.presence.online();
@@ -108,8 +97,26 @@ pub(super) async fn clients(
             _ => false,
         });
     }
-    Ok(Json(ClientsReply {
-        process: crate::store::process_id(),
+    let clients: Vec<ClientWire> = clients
+        .into_iter()
+        .map(|c| ClientWire {
+            account: c.account,
+            kind: c.kind.to_string(),
+            token: c.token,
+            peer: c.peer,
+            forwarded_for: c.forwarded_for,
+            last_seen: c.last_seen,
+            seen_at: c.seen_at,
+            idle_secs: c.idle_secs,
+            servers: c
+                .servers
+                .into_iter()
+                .map(|s| ClientServerWire { id: s.id, name: s.name })
+                .collect(),
+        })
+        .collect();
+    Ok(Json(ClientsWireResponse {
+        process: crate::store::process_id().to_string(),
         online: clients.len(),
         window_secs: ONLINE_WINDOW.as_secs(),
         clients,
@@ -281,7 +288,11 @@ mod online_servers_tests {
             panic!("an administrator reads the list");
         };
         assert_eq!(reply.online, 3);
-        let mut seen: Vec<(&str, &str)> = reply.clients.iter().map(|c| (c.account.as_str(), c.kind)).collect();
+        let mut seen: Vec<(&str, &str)> = reply
+            .clients
+            .iter()
+            .map(|c| (c.account.as_str(), c.kind.as_str()))
+            .collect();
         seen.sort();
         assert_eq!(seen, [("ops", "browser"), ("root", "browser"), ("viewer", "basic")]);
         assert!(reply.clients.iter().all(|c| c.peer.as_deref() == Some("10.0.0.7")));

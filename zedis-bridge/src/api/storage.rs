@@ -16,13 +16,8 @@
 //! metrics history.
 
 use super::*;
-
-#[derive(Deserialize)]
-pub(super) struct PutMetricsRequest {
-    ts_ms: i64,
-    /// The sample as the page holds it — JSON the bridge keeps unread.
-    sample: Box<serde_json::value::RawValue>,
-}
+use serde_json::value::RawValue;
+use zedis_connection::bridge_wire::{MetricsWireResponse, PutMetricsWireRequest, PutTrashWireRequest};
 
 #[derive(Deserialize)]
 pub(super) struct MetricsQuery {
@@ -35,11 +30,6 @@ fn default_points() -> usize {
     crate::metrics::MAX_POINTS
 }
 
-#[derive(Serialize)]
-pub(super) struct MetricsResponse {
-    samples: Vec<Box<serde_json::value::RawValue>>,
-}
-
 /// Keep a page's metrics sample: one a minute per server, whichever page
 /// sent it (`metrics.rs`). Any account that may see the server sends them —
 /// a read-only one's page beats like any other.
@@ -48,7 +38,7 @@ pub(super) async fn put_metrics(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(req): Json<PutMetricsRequest>,
+    Json(req): Json<PutMetricsWireRequest<Box<RawValue>>>,
 ) -> ApiResult<StatusCode> {
     let account = authorize(&state, &headers, &mut Origin::new(peer, &headers)).await?;
     let server = visible_server(&state.accounts, &id, &account)?;
@@ -76,7 +66,7 @@ pub(super) async fn metrics_since(
     headers: HeaderMap,
     Path(id): Path<String>,
     Query(query): Query<MetricsQuery>,
-) -> ApiResult<Json<MetricsResponse>> {
+) -> ApiResult<Json<MetricsWireResponse<Box<RawValue>>>> {
     let account = authorize(&state, &headers, &mut Origin::new(peer, &headers)).await?;
     let server = visible_server(&state.accounts, &id, &account)?;
     let samples = state
@@ -84,18 +74,7 @@ pub(super) async fn metrics_since(
         .since(server.id, query.from_ms, query.max_points)
         .await
         .map_err(|e| ApiError::Upstream(e.to_string()))?;
-    Ok(Json(MetricsResponse { samples }))
-}
-
-#[derive(Deserialize)]
-pub(super) struct PutTrashRequest {
-    key: String,
-    #[serde(default)]
-    db: usize,
-    #[serde(default)]
-    pttl_ms: i64,
-    /// The key's `DUMP`, base64.
-    payload: String,
+    Ok(Json(MetricsWireResponse { samples }))
 }
 
 #[derive(Serialize)]
@@ -144,7 +123,7 @@ pub(super) async fn put_trash(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(req): Json<PutTrashRequest>,
+    Json(req): Json<PutTrashWireRequest>,
 ) -> ApiResult<Json<TrashEntryBody>> {
     let mut origin = Origin::new(peer, &headers);
     let account = authorize_write(&state, &headers, &mut origin, "trash").await?;
@@ -316,7 +295,7 @@ mod bin_tests {
                 ConnectInfo(peer),
                 headers.clone(),
                 Path("bin-srv".to_string()),
-                Json(PutTrashRequest {
+                Json(PutTrashWireRequest {
                     key: key.to_string(),
                     db: 3,
                     pttl_ms: 0,

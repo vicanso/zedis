@@ -23,7 +23,7 @@
 //! tells the bridge to let go — and if the page is gone before it can, the
 //! bridge lets go of a watch nobody polls by itself.
 
-use crate::bridge::{BridgeTransport, WatchBatch, WatchItem, WatchKind, bridge_transport};
+use crate::bridge::{BridgeWatch, WatchBatch, WatchItem, WatchKind, bridge_watch};
 use crate::error::Error;
 use crate::server_db::ServerDb;
 use futures::StreamExt;
@@ -64,25 +64,25 @@ impl SubscribeKind {
     }
 }
 
-fn transport() -> Result<Arc<dyn BridgeTransport>> {
-    bridge_transport().ok_or_else(|| Error::Invalid {
-        message: "no bridge transport".to_string(),
+fn watch_client() -> Result<Arc<dyn BridgeWatch>> {
+    bridge_watch().ok_or_else(|| Error::Invalid {
+        message: "no bridge watch transport".to_string(),
     })
 }
 
 fn bridge_error(e: crate::bridge::BridgeError) -> Error {
-    Error::Redis { source: e.into() }
+    Error::from(redis::RedisError::from(e))
 }
 
 /// The bridge's watch, let go of when the last holder is dropped.
 struct Watch {
-    transport: Arc<dyn BridgeTransport>,
+    watch: Arc<dyn BridgeWatch>,
     token: String,
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        self.transport.release_watch(self.token.clone());
+        self.watch.release_watch(self.token.clone());
     }
 }
 
@@ -97,8 +97,8 @@ impl ChannelSubscription {
     /// Have the bridge subscribe for this page. Pub/Sub has no databases;
     /// `at` names the server.
     pub async fn open(at: &ServerDb, kind: SubscribeKind, channels: &[&str]) -> Result<Self> {
-        let transport = transport()?;
-        let opened = transport
+        let watch = watch_client()?;
+        let opened = watch
             .open_watch(
                 at.server_id().to_string(),
                 at.db(),
@@ -110,7 +110,7 @@ impl ChannelSubscription {
             .map_err(bridge_error)?;
         Ok(Self {
             watch: Watch {
-                transport,
+                watch,
                 token: opened.token,
             },
             pending: VecDeque::new(),
@@ -129,7 +129,7 @@ impl ChannelSubscription {
             }
             // A poll the bridge could not answer is a link that went: the
             // panel ends its loop, as it does when a socket closes.
-            let batch = self.watch.transport.poll_watch(self.watch.token.clone()).await.ok()?;
+            let batch = self.watch.watch.poll_watch(self.watch.token.clone()).await.ok()?;
             self.ended = batch.closed.is_some();
             self.pending
                 .extend(batch.items.into_iter().filter_map(|item| match item {
@@ -204,7 +204,7 @@ impl MonitorFeed {
             let batch = self
                 .lines
                 .watch
-                .transport
+                .watch
                 .poll_watch(self.lines.watch.token.clone())
                 .await
                 .ok();
@@ -221,8 +221,8 @@ pub struct MonitorFeeds {
 
 /// Have the bridge start `MONITOR` on every master of the server.
 pub async fn open_monitor_feeds(at: &ServerDb) -> Result<MonitorFeeds> {
-    let transport = transport()?;
-    let opened = transport
+    let watch = watch_client()?;
+    let opened = watch
         .open_watch(
             at.server_id().to_string(),
             at.db(),
@@ -241,7 +241,7 @@ pub async fn open_monitor_feeds(at: &ServerDb) -> Result<MonitorFeeds> {
     }
     let lines = Arc::new(Lines {
         watch: Watch {
-            transport,
+            watch,
             token: opened.token,
         },
         by_node: std::sync::Mutex::new(by_node),

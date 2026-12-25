@@ -17,6 +17,7 @@
 //! with a role and rules, or reject it, and signs nobody in until then.
 
 use super::*;
+pub use zedis_connection::BridgeSignup as SignupView;
 
 /// Whether the bridge takes requests for an account (`--signup`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -43,29 +44,15 @@ impl Signup {
     }
 }
 
-/// A request for an account as the administrators' list shows it — never
-/// its password's hash.
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-pub struct SignupView {
-    pub id: String,
-    pub name: String,
-    pub note: String,
-    pub peer: Option<String>,
-    pub requested_at: u64,
-    pub expires_at: u64,
-    /// An account has this name now: approving it is refused.
-    pub name_taken: bool,
-}
-
-impl SignupView {
-    fn of(request: &SignupRecord, name_taken: bool) -> Self {
-        Self {
-            id: request.id.clone(),
-            name: request.name.clone(),
-            note: request.note.clone(),
-            peer: request.peer.clone(),
-            requested_at: request.requested_at,
-            expires_at: request.expires_at,
+impl SignupRecord {
+    pub(super) fn to_view(&self, name_taken: bool) -> SignupView {
+        SignupView {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            note: self.note.clone(),
+            peer: self.peer.clone(),
+            requested_at: self.requested_at,
+            expires_at: self.expires_at,
             name_taken,
         }
     }
@@ -81,7 +68,7 @@ impl Accounts {
             .signups
             .values()
             .filter(|request| request.expires_at > now)
-            .map(|request| SignupView::of(request, state.accounts.contains_key(&request.name)))
+            .map(|request| request.to_view(state.accounts.contains_key(&request.name)))
             .collect();
         views.sort_by(|a, b| a.requested_at.cmp(&b.requested_at).then_with(|| a.id.cmp(&b.id)));
         views
@@ -154,7 +141,7 @@ impl Accounts {
                 created_at: now_secs(),
                 ..Default::default()
             };
-            let view = AccountView::from(&record);
+            let view = record.to_view();
             Ok((
                 vec![AccountOp::PutAccount(record), AccountOp::RemoveSignup(id.to_string())],
                 view,

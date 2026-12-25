@@ -352,12 +352,10 @@ async fn rename_key_cross_slot(conn: &mut RedisAsyncConn, old: &str, new: &str, 
         .query_async(conn)
         .await?;
     let Some(payload) = payload else {
-        return Err(Error::Redis {
-            source: redis::RedisError::from((
-                redis::ErrorKind::Server(redis::ServerErrorKind::ResponseError),
-                "ERR no such key",
-            )),
-        });
+        return Err(Error::from(redis::RedisError::from((
+            redis::ErrorKind::Server(redis::ServerErrorKind::ResponseError),
+            "ERR no such key",
+        ))));
     };
     let mut restore = cmd("RESTORE");
     restore.arg(new).arg(pttl_ms.max(0)).arg(&payload);

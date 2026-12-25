@@ -110,7 +110,7 @@ async fn save(state: &AppState, pair: &str, id: &str, name: &str, shared: bool) 
             peer(),
             as_account(pair),
             Path(id.to_string()),
-            Json(ScriptRequest {
+            Json(PutScriptWireRequest {
                 script: script(name),
                 shared,
             }),
@@ -130,7 +130,7 @@ async fn rows_are_the_account_s_own() {
             State(state.clone()),
             peer(),
             as_account(pair),
-            Json(RowRequest {
+            Json(PutPageRowWireRequest {
                 table: table.to_string(),
                 key: "srv:0".to_string(),
                 value: value.map(str::to_string),
@@ -191,7 +191,7 @@ async fn a_locked_account_keeps_no_rows() {
             State(state.clone()),
             peer(),
             as_account("ro:ro-password"),
-            Json(RowRequest {
+            Json(PutPageRowWireRequest {
                 table: "favorites".to_string(),
                 key: "srv:0".to_string(),
                 value: Some(value.to_string()),
@@ -233,7 +233,7 @@ async fn key_notes_follow_the_server() {
             peer(),
             as_account(pair),
             Path(server.id.clone()),
-            Json(KeyNoteRequest {
+            Json(PutKeyNoteWireRequest {
                 key: key.to_string(),
                 tag: tag.map(str::to_string),
                 note: String::new(),
@@ -265,8 +265,8 @@ async fn key_notes_follow_the_server() {
     let notes_of = |data: &PageData, server: &RedisServer| -> Vec<(String, String)> {
         data.key_notes
             .iter()
-            .filter(|n| n.server == server.id)
-            .map(|n| (n.key.clone(), n.note.by.clone()))
+            .filter(|n| n.server_id == server.id)
+            .map(|n| (n.key.clone(), n.by.clone()))
             .collect()
     };
     let ro = data(&state, "ro:ro-password").await;
@@ -438,7 +438,7 @@ async fn an_unchanged_answer_is_not_sent_again() {
         State(state.clone()),
         peer(),
         as_account("alice:alice-password"),
-        Json(RowRequest {
+        Json(PutPageRowWireRequest {
             table: "favorites".to_string(),
             key: "srv:0".to_string(),
             value: Some("[\"k\"]".to_string()),

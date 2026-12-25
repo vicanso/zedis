@@ -13,144 +13,110 @@
 // limitations under the License.
 
 //! Maps technical Redis/driver errors to user-facing summaries with actionable
-//! recovery steps while retaining stripped raw detail for diagnostics/copy.
+//! recovery steps while retaining cleaned detail for diagnostics/copy.
 
 use crate::error::{ConnectionErrorKind, Error};
 use crate::states::{i18n_common, i18n_status_bar};
 use gpui::{App, SharedString};
 
-const DRIVER_PREFIXES: [&str; 4] = ["Redis error: ", "IO error: ", "Invalid: ", "Ssh error: "];
-
-/// Strips internal snafu/driver error prefixes so user-facing error summaries
-/// do not leak enum wrappers.
-pub(super) fn strip_driver_prefix(mut raw: &str) -> &str {
-    raw = raw.trim();
-    loop {
-        let mut stripped = false;
-        for prefix in DRIVER_PREFIXES {
-            if let Some(rest) = raw.strip_prefix(prefix) {
-                raw = rest.trim_start();
-                stripped = true;
-                break;
-            }
-        }
-        if !stripped {
-            break;
-        }
-    }
-    raw
-}
-
-/// Maps common Redis server errors and connection kinds to localized `common.*`
-/// summary + next-step guidance keys.
-pub(super) fn classify_error_code(raw: &str, kind: ConnectionErrorKind) -> Option<&'static str> {
-    if raw.contains("WRONGTYPE") {
-        Some("err_wrongtype")
-    } else if raw.contains("OOM ") || raw.contains("maxmemory") {
-        Some("err_oom")
-    } else if raw.contains("MISCONF") {
-        Some("err_misconf")
-    } else if raw.contains("CROSSSLOT") {
-        Some("err_crossslot")
-    } else if raw.contains("NOSCRIPT") {
-        Some("err_noscript")
-    } else if raw.contains("max number of clients reached") || raw.contains("maxclients") {
-        Some("err_maxclients")
-    } else if kind == ConnectionErrorKind::ReadOnly || raw.contains("READONLY") {
-        Some("err_readonly_replica")
-    } else {
-        None
-    }
-}
-
 /// Formats an application [`Error`] into `(summary, detail)` for UI display.
 ///
-/// When the error matches a known Redis error class or [`ConnectionErrorKind`],
-/// `summary` holds plain-language guidance and `detail` holds the stripped raw
+/// When the error matches a known Redis reply class or [`ConnectionErrorKind`],
+/// `summary` holds plain-language guidance and `detail` holds the cleaned raw
 /// message. Unknown errors use the cleaned message directly with an empty
 /// `detail`.
 pub(super) fn format_user_error(err: &Error, cx: &App) -> (SharedString, SharedString) {
-    let raw = err.to_string();
-    let clean = strip_driver_prefix(&raw);
+    let clean = err.clean_detail();
     let kind = err.connection_kind();
-    if let Some(key) = classify_error_code(clean, kind) {
-        (i18n_common(cx, key), SharedString::from(clean.to_string()))
+    if let Some(reply_kind) = err.server_reply_kind() {
+        (i18n_common(cx, reply_kind.i18n_key()), SharedString::from(clean))
     } else if kind != ConnectionErrorKind::Unknown {
-        (
-            i18n_status_bar(cx, kind.reason_key()),
-            SharedString::from(clean.to_string()),
-        )
+        (i18n_status_bar(cx, kind.reason_key()), SharedString::from(clean))
     } else {
-        (SharedString::from(clean.to_string()), SharedString::default())
+        (SharedString::from(clean), SharedString::default())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnectionErrorKind, classify_error_code, strip_driver_prefix};
+    use super::{format_user_error, i18n_common, i18n_status_bar};
+    use crate::error::{ConnectionErrorKind, Error, ServerReplyErrorKind};
+    use crate::test_support::init_ui;
+    use gpui::TestAppContext;
+    use zedis_connection::error::Error as ConnectionError;
 
     #[test]
-    fn strip_driver_prefix_removes_internal_wrappers() {
-        assert_eq!(
-            strip_driver_prefix("Redis error: WRONGTYPE Operation against a key"),
-            "WRONGTYPE Operation against a key"
-        );
-        assert_eq!(strip_driver_prefix("IO error: Connection reset"), "Connection reset");
-        assert_eq!(strip_driver_prefix("Invalid: bad argument"), "bad argument");
-        assert_eq!(
-            strip_driver_prefix("Ssh error: Redis error: handshake failed"),
-            "handshake failed"
-        );
+    fn cleans_nested_driver_prefixes_and_classifies_server_replies() {
+        let nested = Error::Invalid {
+            message: "Ssh error: Redis error: handshake failed".to_string(),
+        };
+        assert_eq!(nested.clean_detail(), "handshake failed");
+
+        for (code, detail, expected) in [
+            (
+                "WRONGTYPE",
+                "Operation against a key holding the wrong kind of value",
+                ServerReplyErrorKind::WrongType,
+            ),
+            (
+                "OOM",
+                "command not allowed when used memory > 'maxmemory'.",
+                ServerReplyErrorKind::Oom,
+            ),
+            (
+                "MISCONF",
+                "Redis is configured to save RDB snapshots",
+                ServerReplyErrorKind::Misconf,
+            ),
+            (
+                "CROSSSLOT",
+                "Keys in request don't hash to the same slot",
+                ServerReplyErrorKind::CrossSlot,
+            ),
+            ("NOSCRIPT", "No matching script", ServerReplyErrorKind::NoScript),
+            ("ERR", "max number of clients reached", ServerReplyErrorKind::MaxClients),
+            (
+                "READONLY",
+                "You can't write against a read only replica.",
+                ServerReplyErrorKind::ReadOnlyReplica,
+            ),
+        ] {
+            let err = Error::Connection {
+                source: ConnectionError::server_reply(code, detail),
+            };
+            assert_eq!(err.server_reply_kind(), Some(expected), "{code}");
+            assert!(!err.clean_detail().starts_with("Redis error:"));
+        }
+
+        let syntax = Error::Connection {
+            source: ConnectionError::server_reply("ERR", "syntax error"),
+        };
+        assert_eq!(syntax.server_reply_kind(), None);
+        assert_eq!(syntax.connection_kind(), ConnectionErrorKind::Unknown);
     }
 
-    #[test]
-    fn classify_error_code_maps_common_redis_errors() {
-        assert_eq!(
-            classify_error_code(
-                "WRONGTYPE Operation against a key holding the wrong kind of value",
-                ConnectionErrorKind::Unknown
-            ),
-            Some("err_wrongtype")
-        );
-        assert_eq!(
-            classify_error_code(
-                "OOM command not allowed when used memory > 'maxmemory'.",
-                ConnectionErrorKind::Unknown
-            ),
-            Some("err_oom")
-        );
-        assert_eq!(
-            classify_error_code(
-                "MISCONF Redis is configured to save RDB snapshots",
-                ConnectionErrorKind::Unknown
-            ),
-            Some("err_misconf")
-        );
-        assert_eq!(
-            classify_error_code(
-                "CROSSSLOT Keys in request don't hash to the same slot",
-                ConnectionErrorKind::Unknown
-            ),
-            Some("err_crossslot")
-        );
-        assert_eq!(
-            classify_error_code("NOSCRIPT No matching script", ConnectionErrorKind::Unknown),
-            Some("err_noscript")
-        );
-        assert_eq!(
-            classify_error_code("ERR max number of clients reached", ConnectionErrorKind::Unknown),
-            Some("err_maxclients")
-        );
-        assert_eq!(
-            classify_error_code(
-                "READONLY You can't write against a read only replica.",
-                ConnectionErrorKind::ReadOnly
-            ),
-            Some("err_readonly_replica")
-        );
-        assert_eq!(
-            classify_error_code("ERR syntax error", ConnectionErrorKind::Unknown),
-            None
-        );
+    #[gpui::test]
+    fn formats_user_error_from_structured_server_replies(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| {
+            let noperm = Error::Connection {
+                source: ConnectionError::server_reply("NOPERM", "no permissions to run 'get'"),
+            };
+            let (summary, detail) = format_user_error(&noperm, cx);
+            assert_eq!(
+                summary,
+                i18n_status_bar(cx, ConnectionErrorKind::Permission.reason_key())
+            );
+            assert!(detail.contains("no permissions to run 'get'"), "{detail}");
+            assert!(!detail.starts_with("Redis error:"), "{detail}");
+
+            let wrongtype = Error::Connection {
+                source: ConnectionError::server_reply("WRONGTYPE", "Operation against a key"),
+            };
+            let (summary, detail) = format_user_error(&wrongtype, cx);
+            assert_eq!(summary, i18n_common(cx, ServerReplyErrorKind::WrongType.i18n_key()));
+            assert!(detail.contains("Operation against a key"), "{detail}");
+            assert!(!detail.starts_with("Redis error:"), "{detail}");
+        });
     }
 }

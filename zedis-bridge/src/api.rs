@@ -20,7 +20,7 @@
 
 use crate::accounts::{Accounts, Basic, Setup, Signup};
 use crate::audit::{self, Audit, Event, Origin, ServerRef};
-use crate::presence::{Client, ClientKey, ONLINE_WINDOW, Presence};
+use crate::presence::{ClientKey, ONLINE_WINDOW, Presence};
 use crate::static_files::{Representation, WebBuild};
 use crate::store::{KeyNoteStore, MetricsStore, PageRowStore, ScriptStore, ServerStore, StoreVersions, TrashStore};
 use crate::trash::{NewEntry, PutError};
@@ -52,9 +52,10 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 use tower_http::compression::{CompressionLayer, predicate::SizeAbove};
 use uuid::Uuid;
+use zedis_connection::bridge_wire::ErrorWireBody;
 use zedis_connection::string::{decrypt_bytes, encrypt_bytes};
 use zedis_connection::{
-    BRIDGE_MAX_REQUEST_BYTES, DiagReportRow, DiagStage, DiagStatus, KillReply, KillTarget, PipelineSpec, RedisServer,
+    BRIDGE_MAX_REQUEST_BYTES, DiagReportRow, DiagStage, DiagStatus, KillTarget, PipelineSpec, RedisServer,
     get_connection_manager, get_server, get_servers, kill_running, run_diagnostics,
 };
 
@@ -266,19 +267,6 @@ pub enum ApiError {
     Upstream(String),
 }
 
-#[derive(Serialize)]
-struct ErrorBody {
-    error: &'static str,
-    message: String,
-    /// The `danger.*` i18n key, so the web client renders the same wording
-    /// the desktop confirm dialog uses.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    kind: Option<String>,
-    /// `click` or `type_name`: how the caller must confirm to proceed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    strictness: Option<&'static str>,
-}
-
 impl ApiError {
     /// The status, the machine-readable `error` and the message the caller
     /// is sent — and the confirmation details, for the one error that has
@@ -334,11 +322,11 @@ impl IntoResponse for ApiError {
         tracing::warn!(status = status.as_u16(), error, message = %message, "request refused");
         (
             status,
-            Json(ErrorBody {
-                error,
+            Json(ErrorWireBody {
+                error: error.to_string(),
                 message,
                 kind,
-                strictness,
+                strictness: strictness.map(str::to_string),
             }),
         )
             .into_response()

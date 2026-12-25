@@ -115,16 +115,20 @@ pub use async_connection::{
 };
 pub use audit::{is_administration_command, redact_command_line, redact_secrets};
 pub use bitmap::{BitOpKind, BitmapInfo, bit_field, bit_op, bitmap_info, set_bit};
+#[cfg(not(target_family = "wasm"))]
+pub use bridge::test_carrier::{ScriptedRespCarrier, TestServerGuard, register_test_server, resp_array, resp_bulk};
+pub use bridge::wire as bridge_wire;
 pub use bridge::{
     BRIDGE_MAX_REQUEST_BYTES, BRIDGE_MAX_VALUE_BYTES, BridgeAccount, BridgeAccountChange, BridgeAccountError,
     BridgeAccountErrorKind, BridgeAccountResult, BridgeAccounts, BridgeAuditPage, BridgeAuditQuery, BridgeClient,
-    BridgeClients, BridgeConn, BridgeDisposition, BridgeError, BridgeErrorKind, BridgeInvite, BridgeInviteKind,
-    BridgeKeyNote, BridgeNewInvite, BridgeOrphans, BridgeOwnAccount, BridgeOwned, BridgeOwnedItem, BridgePageData,
-    BridgePageRow, BridgePageSeed, BridgeReply, BridgeRequest, BridgeRole, BridgeScript, BridgeServerStore,
-    BridgeSignup, BridgeStorage, BridgeToken, BridgeTransport, BridgeTrashEntry, DESCRIBED_COMMANDS, PipelineSpec,
-    WatchBatch, WatchItem, WatchKind, WatchOpened, bridge_accounts, bridge_page_data, bridge_server_store,
-    bridge_storage, bridge_transport, describe_commands, describe_packed_command, diagnose_on_bridge, kill_on_bridge,
-    set_bridge_accounts, set_bridge_page_data, set_bridge_server_store, set_bridge_storage, set_bridge_transport,
+    BridgeClients, BridgeConn, BridgeControl, BridgeDisposition, BridgeError, BridgeErrorKind, BridgeInvite,
+    BridgeInviteKind, BridgeKeyNote, BridgeNewInvite, BridgeOrphans, BridgeOwnAccount, BridgeOwned, BridgeOwnedItem,
+    BridgePageData, BridgePageRow, BridgePageSeed, BridgeReply, BridgeRequest, BridgeRole, BridgeScript,
+    BridgeServerStore, BridgeSignup, BridgeStorage, BridgeToken, BridgeTrashEntry, BridgeWatch, DESCRIBED_COMMANDS,
+    PipelineSpec, RespCarrier, WatchBatch, WatchItem, WatchKind, WatchOpened, bridge_accounts, bridge_control,
+    bridge_page_data, bridge_server_store, bridge_storage, bridge_watch, describe_commands, describe_packed_command,
+    diagnose_on_bridge, kill_on_bridge, resp_carrier, set_bridge_accounts, set_bridge_control, set_bridge_page_data,
+    set_bridge_server_store, set_bridge_storage, set_bridge_transport, set_bridge_watch, set_resp_carrier,
     sign_out_of_bridge, signed_in_to_bridge,
 };
 /// What stands in for redis-rs's `Cmd::query_async` / `Pipeline::query_async`
@@ -230,8 +234,8 @@ pub use probabilistic::{
     BfReserve, CfReserve, ProbInfo, ProbKind, ProbeOutcome, bf_reserve, cf_reserve, prob_info, prob_probe,
 };
 pub use probe::{
-    get_server_features, get_server_heat_probe, invalidate_server_features, note_server_command_error,
-    probe_server_features,
+    CommandErrorVerdict, classify_server_command_error, get_server_features, get_server_heat_probe,
+    invalidate_server_features, note_server_command_error, probe_server_features,
 };
 pub use read_only::{is_read_only_command, reveals_secrets};
 pub use readable_export::{

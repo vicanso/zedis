@@ -16,25 +16,16 @@
 //! terminal keeps, and the forwarding the MCP tools share.
 
 use super::*;
+use zedis_connection::bridge_wire::{ExecWireRequest, ExecWireResponse, SessionWireRequest, SessionWireResponse};
 
-#[derive(Deserialize)]
-pub(super) struct SessionRequest {
-    server: String,
-    #[serde(default)]
-    db: usize,
-}
-
-#[derive(Serialize)]
-pub(super) struct SessionResponse {
-    session: String,
-}
+pub(crate) type ExecRequest = ExecWireRequest;
 
 pub(super) async fn open_session(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(req): Json<SessionRequest>,
-) -> ApiResult<Json<SessionResponse>> {
+    Json(req): Json<SessionWireRequest>,
+) -> ApiResult<Json<SessionWireResponse>> {
     let mut origin = Origin::new(peer, &headers);
     let account = authorize(&state, &headers, &mut origin).await?;
     visible_server(&state.accounts, &req.server, &account)?;
@@ -47,7 +38,7 @@ pub(super) async fn open_session(
             SessionError::TooMany(msg) => ApiError::BadRequest(msg.to_string()),
             SessionError::Upstream(msg) => ApiError::Upstream(msg),
         })?;
-    Ok(Json(SessionResponse { session }))
+    Ok(Json(SessionWireResponse { session }))
 }
 
 pub(super) async fn close_session(
@@ -60,81 +51,6 @@ pub(super) async fn close_session(
     state.sessions.close(&token, &account).await;
     // Idempotent: closing a session that has already expired is not an error.
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Default, Deserialize)]
-pub(crate) struct PipelineSpecDto {
-    offset: usize,
-    count: usize,
-    #[serde(default)]
-    atomic: bool,
-}
-
-#[derive(Deserialize, Default)]
-pub(crate) struct ExecRequest {
-    server: String,
-    #[serde(default)]
-    db: usize,
-    /// The packed commands, base64 of what `Cmd::get_packed_command()` made.
-    /// One entry is a plain command; several are a pipeline.
-    ///
-    /// The page also sends `desc`, a readable label per command for its own
-    /// network panel. It is deliberately not a field here: a label is the
-    /// caller's claim about the commands, and the policy judges the commands.
-    commands: Vec<String>,
-    /// Present only for a pipeline, carrying the framing redis-rs asks a
-    /// connection for. `MULTI`/`EXEC` are added here from `atomic`, exactly
-    /// as redis-rs adds them when it packs a transaction, so the caller's
-    /// `offset` still counts the replies it expects to skip.
-    #[serde(default)]
-    pipeline: Option<PipelineSpecDto>,
-    /// Run the commands on every master of the server instead of on one
-    /// connection. The bridge owns the topology, so it does the fan-out and
-    /// the caller never holds a dialable node address.
-    #[serde(default)]
-    fanout: Option<String>,
-    /// Which node each command is for, as a `host:port` label. Empty means
-    /// every master, padding with the first command. When set, `commands[i]`
-    /// is for `fanout_nodes[i]` and unlisted nodes are not asked.
-    ///
-    /// A label may repeat: the commands carrying it run as one pipeline on
-    /// that node, in the order given. That is what the key tree's `TYPE` /
-    /// `TTL` round needs, and it cannot be done as a single pipeline over one
-    /// connection — redis-rs refuses a cluster pipeline whose commands span
-    /// slots, which a page of scanned keys always does.
-    #[serde(default)]
-    fanout_nodes: Vec<String>,
-    /// Pin the commands to a session's own connection.
-    #[serde(default)]
-    session: Option<String>,
-    /// What the caller sends after being refused once.
-    #[serde(default)]
-    confirm: Option<String>,
-}
-
-impl ExecRequest {
-    /// The request an MCP tool makes (`mcp.rs`), whose commands arrive
-    /// already decoded — so no frames — for one routed connection, every
-    /// master, or the masters `fanout_nodes` names, one command each.
-    pub(crate) fn decoded(server: &str, db: usize, fanout_nodes: Vec<String>, every_master: bool) -> Self {
-        Self {
-            server: server.to_string(),
-            db,
-            fanout: (every_master || !fanout_nodes.is_empty()).then(|| "masters".to_string()),
-            fanout_nodes,
-            ..Default::default()
-        }
-    }
-}
-
-#[derive(Serialize)]
-pub(super) struct ExecResponse {
-    /// One base64 RESP frame per reply, for `parse_redis_value`.
-    replies: Vec<String>,
-    /// For a fan-out, the `host:port` of the node behind each reply. A label
-    /// for the caller to print; the connection details stay here.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    nodes: Vec<String>,
 }
 
 /// Which commands each master is being asked for, by label.
@@ -159,8 +75,8 @@ pub(super) async fn exec(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(req): Json<ExecRequest>,
-) -> ApiResult<Json<ExecResponse>> {
+    Json(req): Json<ExecWireRequest>,
+) -> ApiResult<Json<ExecWireResponse>> {
     let mut origin = Origin::new(peer, &headers);
     let account = authorize(&state, &headers, &mut origin).await?;
     if req.commands.is_empty() {
@@ -239,9 +155,9 @@ pub(super) async fn exec(
 async fn forward(
     state: &AppState,
     account: &str,
-    req: &ExecRequest,
+    req: &ExecWireRequest,
     decoded: &[Vec<Vec<u8>>],
-) -> ApiResult<ExecResponse> {
+) -> ApiResult<ExecWireResponse> {
     let (values, nodes) = forward_values(state, account, req, decoded).await?;
     let replies = values
         .iter()
@@ -251,22 +167,61 @@ async fn forward(
                 .map_err(|e| ApiError::Upstream(e.to_string()))
         })
         .collect::<ApiResult<Vec<String>>>()?;
-    Ok(ExecResponse { replies, nodes })
+    Ok(ExecWireResponse { replies, nodes })
+}
+
+async fn exec_on_connection(
+    conn: &mut impl ConnectionLike,
+    pipeline: Option<PipelineSpec>,
+    decoded: &[Vec<Vec<u8>>],
+) -> ApiResult<Vec<redis::Value>> {
+    match pipeline {
+        None => {
+            if decoded.len() != 1 {
+                return Err(ApiError::BadRequest(
+                    "several commands are a pipeline; send them with its framing".to_string(),
+                ));
+            }
+            let cmd = resp::command_from_args(&decoded[0]);
+            Ok(vec![
+                conn.req_packed_command(&cmd)
+                    .await
+                    .map_err(|e| ApiError::Upstream(e.to_string()))?,
+            ])
+        }
+        Some(spec) => {
+            let expected = PipelineSpec::for_pipeline(decoded.len(), spec.atomic);
+            if (spec.offset, spec.count) != (expected.offset, expected.count) {
+                return Err(ApiError::BadRequest(format!(
+                    "a pipeline of {} commands{} is framed as offset {}, count {}",
+                    decoded.len(),
+                    if spec.atomic { " in a transaction" } else { "" },
+                    expected.offset,
+                    expected.count
+                )));
+            }
+            let mut pipe = redis::Pipeline::with_capacity(decoded.len());
+            if spec.atomic {
+                pipe.atomic();
+            }
+            for args in decoded {
+                pipe.add_command(resp::command_from_args(args));
+            }
+            conn.req_packed_commands(&pipe, spec.offset, spec.count)
+                .await
+                .map_err(|e| ApiError::Upstream(e.to_string()))
+        }
+    }
 }
 
 /// Send the judged commands of `req` and collect the replies as values,
-/// with the `host:port` of the node behind each one for a fan-out. The
-/// page's route encodes them as frames; the MCP tools (`mcp.rs`) read them.
+/// with the `host:port` of the node behind each one for a fan-out.
 pub(crate) async fn forward_values(
     state: &AppState,
     account: &str,
-    req: &ExecRequest,
+    req: &ExecWireRequest,
     decoded: &[Vec<Vec<u8>>],
 ) -> ApiResult<(Vec<redis::Value>, Vec<String>)> {
-    // Without a session — and always for a fan-out, which ignores one — the
-    // commands run on a connection other callers share. What would change or
-    // hold it is refused here, the one path both the exec route and the MCP
-    // tools take, whatever the allowlist thinks of it (`policy::holds_connection`).
     if (req.session.is_none() || req.fanout.is_some())
         && let Some(args) = decoded.iter().find(|args| policy::holds_connection(args))
     {
@@ -274,6 +229,26 @@ pub(crate) async fn forward_values(
             "{} changes or holds the connection it runs on, which other callers share; open a session for it",
             policy::command_name(args)
         )));
+    }
+    if let Some(target_addr) = &req.node {
+        if req.fanout.is_some() {
+            return Err(ApiError::BadRequest(
+                "a single-node call cannot also fan out".to_string(),
+            ));
+        }
+        let client = get_connection_manager()
+            .get_client(&req.server, req.db)
+            .await
+            .map_err(|e| ApiError::Upstream(e.to_string()))?;
+        if !client.node_addrs().iter().any(|addr| addr == target_addr) {
+            return Err(ApiError::BadRequest(format!("unknown node {target_addr:?}")));
+        }
+        let mut conn = zedis_connection::open_node_connection_cached(&req.server, target_addr)
+            .await
+            .map_err(|e| ApiError::Upstream(e.to_string()))?;
+        let values = exec_on_connection(&mut conn, req.pipeline, decoded).await?;
+        let nodes = vec![target_addr.clone(); values.len()];
+        return Ok((values, nodes));
     }
     // Fan-out is its own path: it needs the client, not a connection, because
     // reaching every master is topology knowledge this process owns.
@@ -374,50 +349,7 @@ pub(crate) async fn forward_values(
             .map_err(|e| ApiError::Upstream(e.to_string()))?,
     };
 
-    let values = match &req.pipeline {
-        None => {
-            // One command. More without a pipeline would have been judged and
-            // audited in full and then sent as only the first.
-            if decoded.len() != 1 {
-                return Err(ApiError::BadRequest(
-                    "several commands are a pipeline; send them with its framing".to_string(),
-                ));
-            }
-            let cmd = resp::command_from_args(&decoded[0]);
-            vec![
-                conn.req_packed_command(&cmd)
-                    .await
-                    .map_err(|e| ApiError::Upstream(e.to_string()))?,
-            ]
-        }
-        Some(spec) => {
-            // The framing is checked, not trusted: on a multiplexed connection
-            // `count` is how replies are dealt out, so a count these commands
-            // do not produce hands another caller's replies to this one, or
-            // this one's to the next.
-            let expected = PipelineSpec::for_pipeline(decoded.len(), spec.atomic);
-            if (spec.offset, spec.count) != (expected.offset, expected.count) {
-                return Err(ApiError::BadRequest(format!(
-                    "a pipeline of {} commands{} is framed as offset {}, count {}",
-                    decoded.len(),
-                    if spec.atomic { " in a transaction" } else { "" },
-                    expected.offset,
-                    expected.count
-                )));
-            }
-            let mut pipe = redis::Pipeline::with_capacity(decoded.len());
-            if spec.atomic {
-                pipe.atomic();
-            }
-            for args in decoded {
-                pipe.add_command(resp::command_from_args(args));
-            }
-            conn.req_packed_commands(&pipe, spec.offset, spec.count)
-                .await
-                .map_err(|e| ApiError::Upstream(e.to_string()))?
-        }
-    };
-
+    let values = exec_on_connection(&mut conn, req.pipeline, decoded).await?;
     Ok((values, Vec::new()))
 }
 

@@ -203,11 +203,11 @@ pub async fn unlock_writes(_at: &ServerDb) -> Result<()> {
 /// it answered.
 #[cfg(target_family = "wasm")]
 pub async fn unlock_writes(at: &ServerDb) -> Result<()> {
-    let transport = crate::bridge::bridge_transport().ok_or_else(|| Error::Invalid {
+    let control = crate::bridge::bridge_control().ok_or_else(|| Error::Invalid {
         message: "no bridge transport".to_string(),
     })?;
     let name = crate::config::get_server(at.server_id())?.name;
-    transport
+    control
         .unlock_writes(at.server_id().to_string(), name)
         .await
         .map_err(|e| Error::Invalid { message: e.to_string() })
@@ -222,10 +222,10 @@ pub async fn lock_writes(_at: &ServerDb) -> Result<()> {
 
 #[cfg(target_family = "wasm")]
 pub async fn lock_writes(at: &ServerDb) -> Result<()> {
-    let transport = crate::bridge::bridge_transport().ok_or_else(|| Error::Invalid {
+    let control = crate::bridge::bridge_control().ok_or_else(|| Error::Invalid {
         message: "no bridge transport".to_string(),
     })?;
-    transport
+    control
         .lock_writes(at.server_id().to_string())
         .await
         .map_err(|e| Error::Invalid { message: e.to_string() })

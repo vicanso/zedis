@@ -31,8 +31,6 @@
 //! [`MONITOR_LIMIT`]. What it holds is bounded ([`MAX_BUFFERED`]): past it
 //! the oldest is dropped and counted, and the next poll says how many.
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -40,6 +38,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use zedis_connection::{ChannelSubscription, ServerDb, SubscribeKind, open_monitor_feeds};
+pub use zedis_connection::{WatchBatch as Batch, WatchItem as Item, WatchKind, WatchOpened as Opened};
 
 /// The longest a poll waits for something to arrive. Under the 60 seconds
 /// a reverse proxy commonly allows an idle request, with room to spare.
@@ -59,60 +58,13 @@ pub const MAX_PER_ACCOUNT: usize = 8;
 pub const MAX_CHANNELS: usize = 64;
 pub const MAX_CHANNEL_LEN: usize = 512;
 
-/// What a watch watches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WatchKind {
-    /// `PSUBSCRIBE` patterns.
-    Patterns,
-    /// `SSUBSCRIBE` channels (Redis 7+).
-    Sharded,
-    /// Keyspace notifications, on every master.
-    KeyspaceEvents,
-    /// `MONITOR`, on every master.
-    Monitor,
-}
-
-impl WatchKind {
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "patterns" => Some(Self::Patterns),
-            "sharded" => Some(Self::Sharded),
-            "keyspace_events" => Some(Self::KeyspaceEvents),
-            "monitor" => Some(Self::Monitor),
-            _ => None,
-        }
+fn subscribe_kind(kind: WatchKind) -> Option<SubscribeKind> {
+    match kind {
+        WatchKind::Patterns => Some(SubscribeKind::Patterns),
+        WatchKind::Sharded => Some(SubscribeKind::Sharded),
+        WatchKind::KeyspaceEvents => Some(SubscribeKind::KeyspaceEvents),
+        WatchKind::Monitor => None,
     }
-
-    fn subscribe_kind(self) -> Option<SubscribeKind> {
-        match self {
-            Self::Patterns => Some(SubscribeKind::Patterns),
-            Self::Sharded => Some(SubscribeKind::Sharded),
-            Self::KeyspaceEvents => Some(SubscribeKind::KeyspaceEvents),
-            Self::Monitor => None,
-        }
-    }
-}
-
-/// One thing that arrived.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(untagged)]
-pub enum Item {
-    /// A Pub/Sub message: its channel, and its payload in base64 — a
-    /// payload is bytes, and JSON has no other way to carry them.
-    Message { channel: String, payload: String },
-    /// A `MONITOR` line, and the node that wrote it.
-    Line { node: String, line: String },
-}
-
-/// What a poll answers.
-#[derive(Debug, Default, PartialEq, Eq, Serialize)]
-pub struct Batch {
-    pub items: Vec<Item>,
-    /// Dropped since the last poll because the buffer was full.
-    pub dropped: u64,
-    /// Why the watch has ended, once it has. The page stops asking.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub closed: Option<String>,
 }
 
 #[derive(Default)]
@@ -208,15 +160,6 @@ impl Drop for Watch {
     }
 }
 
-/// A watch that was opened, as the route answers it.
-pub struct Opened {
-    pub token: String,
-    /// The nodes a `MONITOR` is reading, as `host:port`.
-    pub nodes: Vec<String>,
-    /// The nodes it could not start on, and why.
-    pub failures: Vec<(String, String)>,
-}
-
 /// Why a watch could not be opened or polled.
 #[derive(Debug, PartialEq, Eq)]
 pub enum WatchError {
@@ -265,7 +208,7 @@ impl Watches {
             ends_at: (kind == WatchKind::Monitor).then(|| now + MONITOR_LIMIT),
             readers: Mutex::default(),
         });
-        let (nodes, failures) = match kind.subscribe_kind() {
+        let (nodes, failures) = match subscribe_kind(kind) {
             Some(subscribe) => {
                 check_channels(channels)?;
                 let names: Vec<&str> = channels.iter().map(String::as_str).collect();
@@ -476,7 +419,7 @@ async fn read_messages(mut subscription: ChannelSubscription, watch: std::sync::
         };
         watch.push(Item::Message {
             channel: message.channel,
-            payload: B64.encode(&message.payload),
+            payload: message.payload,
         });
     }
     if let Some(watch) = watch.upgrade() {
@@ -553,7 +496,7 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(2)).await;
             pusher.push(Item::Message {
                 channel: "news".to_string(),
-                payload: "aGk=".to_string(),
+                payload: b"hi".to_vec(),
             });
         });
         let started = Instant::now();

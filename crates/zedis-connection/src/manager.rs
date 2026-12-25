@@ -339,6 +339,7 @@ enum RClient {
     Single(Box<RedisServer>),
     Cluster(cluster::ClusterClient),
     SshCluster(cluster::ClusterClient),
+    Bridge(crate::bridge::BridgeConn),
 }
 
 // Node roles in a Redis setup
@@ -509,6 +510,17 @@ async fn get_async_connection(client: &RClient, db: usize, use_cache: bool) -> R
                 client.get_async_generic_connection().await?;
             configure_client_connection(&mut conn).await?;
             Ok(RedisAsyncConn::SshCluster(conn))
+        }
+        RClient::Bridge(conn) => {
+            if use_cache {
+                return Ok(RedisAsyncConn::Bridge(conn.clone()));
+            }
+            let session = conn
+                .carrier()
+                .open_session(conn.server_id().to_string(), db)
+                .await
+                .map_err(|e| Error::Invalid { message: e.to_string() })?;
+            Ok(RedisAsyncConn::Bridge(conn.clone().with_session(session)))
         }
     }
 }

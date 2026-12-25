@@ -24,13 +24,8 @@ impl BridgeStorage for HttpBridgeTransport {
         let client = self.client.clone();
         let url = format!("{}/v1/servers/{server_id}/trash", self.base_url);
         Box::pin(async move {
-            let body = serde_json::json!({
-                "key": entry.key,
-                "db": entry.db,
-                "pttl_ms": entry.pttl_ms,
-                "payload": B64.encode(&entry.payload),
-            })
-            .to_string();
+            let body = serde_json::to_string(&PutTrashWireRequest::from_entry(&entry))
+                .map_err(|e| BridgeError::transport(format!("could not encode trash entry: {e}")))?;
             let (status, bytes) = Self::post(client, url, body).await?;
             if status != 200 {
                 return Err(failure(status, &bytes));
@@ -47,9 +42,8 @@ impl BridgeStorage for HttpBridgeTransport {
             if status != 200 {
                 return Err(failure(status, &bytes));
             }
-            let entries = serde_json::from_slice::<Vec<TrashBody>>(&bytes)
-                .map_err(|e| BridgeError::transport(format!("the bin's listing is not JSON: {e}")))?;
-            entries.into_iter().map(TrashBody::into_entry).collect()
+            serde_json::from_slice::<Vec<BridgeTrashEntry>>(&bytes)
+                .map_err(|e| BridgeError::transport(format!("the bin's listing is not JSON: {e}")))
         })
     }
 
@@ -65,9 +59,8 @@ impl BridgeStorage for HttpBridgeTransport {
             if status != 200 {
                 return Err(failure(status, &bytes));
             }
-            let entry = serde_json::from_slice::<Option<TrashBody>>(&bytes)
-                .map_err(|e| BridgeError::transport(format!("the bin's entry is not JSON: {e}")))?;
-            entry.map(TrashBody::into_entry).transpose()
+            serde_json::from_slice::<Option<BridgeTrashEntry>>(&bytes)
+                .map_err(|e| BridgeError::transport(format!("the bin's entry is not JSON: {e}")))
         })
     }
 
@@ -94,7 +87,8 @@ impl BridgeStorage for HttpBridgeTransport {
         Box::pin(async move {
             let sample = serde_json::from_slice::<serde_json::Value>(&sample)
                 .map_err(|e| BridgeError::transport(format!("the sample is not JSON: {e}")))?;
-            let body = serde_json::json!({ "ts_ms": ts_ms, "sample": sample }).to_string();
+            let body = serde_json::to_string(&PutMetricsWireRequest { ts_ms, sample })
+                .map_err(|e| BridgeError::transport(format!("could not encode metrics sample: {e}")))?;
             let (status, bytes) = Self::post(client, url, body).await?;
             if status != 204 && status != 200 {
                 return Err(failure(status, &bytes));
@@ -119,53 +113,12 @@ impl BridgeStorage for HttpBridgeTransport {
             if status != 200 {
                 return Err(failure(status, &bytes));
             }
-            #[derive(Deserialize)]
-            struct Body {
-                samples: Vec<serde_json::Value>,
-            }
-            let body = serde_json::from_slice::<Body>(&bytes)
+            let body = serde_json::from_slice::<MetricsWireResponse<serde_json::Value>>(&bytes)
                 .map_err(|e| BridgeError::transport(format!("the metrics history is not JSON: {e}")))?;
             body.samples
                 .iter()
                 .map(|sample| serde_json::to_vec(sample).map_err(|e| BridgeError::transport(format!("a sample: {e}"))))
                 .collect()
-        })
-    }
-}
-
-/// A bin entry as the bridge answers it.
-#[derive(Deserialize)]
-pub(super) struct TrashBody {
-    id: String,
-    key: String,
-    #[serde(default)]
-    db: usize,
-    #[serde(default)]
-    pttl_ms: i64,
-    #[serde(default)]
-    deleted_at_ms: i64,
-    #[serde(default)]
-    deleted_by: String,
-    #[serde(default)]
-    payload: Option<String>,
-}
-
-impl TrashBody {
-    pub(super) fn into_entry(self) -> Result<BridgeTrashEntry, BridgeError> {
-        let payload = match self.payload {
-            Some(payload) => B64
-                .decode(payload)
-                .map_err(|e| BridgeError::transport(format!("a bin payload is not base64: {e}")))?,
-            None => Vec::new(),
-        };
-        Ok(BridgeTrashEntry {
-            id: self.id,
-            key: self.key,
-            db: self.db,
-            pttl_ms: self.pttl_ms,
-            deleted_at_ms: self.deleted_at_ms,
-            deleted_by: self.deleted_by,
-            payload,
         })
     }
 }

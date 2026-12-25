@@ -55,7 +55,10 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use zedis_connection::get_servers;
+use zedis_connection::bridge_wire::{
+    PageDataWire, PageScriptWire, PutKeyNoteWireRequest, PutPageRowWireRequest, PutScriptWireRequest,
+};
+use zedis_connection::{BridgeKeyNote, BridgePageRow, get_servers};
 use zedis_core::fs::write_file_atomic;
 
 /// The tables an account keeps rows in, as the page names them. `protos` is
@@ -445,43 +448,8 @@ fn store_error(e: io::Error) -> ApiError {
     ApiError::Upstream(format!("the bridge could not keep it: {e}"))
 }
 
-#[derive(Serialize)]
-struct Row {
-    table: String,
-    key: String,
-    value: String,
-}
-
-#[derive(Serialize)]
-struct ServerNote {
-    server: String,
-    key: String,
-    #[serde(flatten)]
-    note: KeyNote,
-}
-
-#[derive(Serialize)]
-struct PageScript {
-    id: String,
-    shared: bool,
-    /// Who it belongs to, or who last saved a shared one.
-    owner: Option<String>,
-    updated_by: String,
-    updated_at: u64,
-    script: Box<RawValue>,
-}
-
-#[derive(Serialize)]
-struct PageData {
-    account: String,
-    read_only: bool,
-    /// Whether the bridge keeps this account's own rows: not for a locked
-    /// one, whose favorites, history and preferences stay in each browser.
-    rows_kept: bool,
-    rows: Vec<Row>,
-    key_notes: Vec<ServerNote>,
-    scripts: Vec<PageScript>,
-}
+type PageScript = PageScriptWire<Box<RawValue>>;
+type PageData = PageDataWire<Box<RawValue>>;
 
 /// Everything the page keeps for this account, before it starts: its own
 /// rows, the notes on every server it sees, and the scripts it may use.
@@ -525,7 +493,7 @@ async fn gather(state: &AppState, headers: &HeaderMap, peer: SocketAddr) -> ApiR
     let rows = rows
         .into_iter()
         .flat_map(|(table, rows)| {
-            rows.into_iter().map(move |(key, value)| Row {
+            rows.into_iter().map(move |(key, value)| BridgePageRow {
                 table: table.clone(),
                 key,
                 value,
@@ -538,10 +506,13 @@ async fn gather(state: &AppState, headers: &HeaderMap, peer: SocketAddr) -> ApiR
             continue;
         }
         let notes = state.key_notes.list(server.id.clone()).await.map_err(store_error)?;
-        key_notes.extend(notes.into_iter().map(|(key, note)| ServerNote {
-            server: server.id.clone(),
+        key_notes.extend(notes.into_iter().map(|(key, note)| BridgeKeyNote {
+            server_id: server.id.clone(),
             key,
-            note,
+            tag: note.tag,
+            note: note.note,
+            by: note.by,
+            at: note.at,
         }));
     }
     let scripts = state
@@ -570,23 +541,11 @@ async fn gather(state: &AppState, headers: &HeaderMap, peer: SocketAddr) -> ApiR
     })
 }
 
-#[derive(Deserialize)]
-struct RowRequest {
-    table: String,
-    key: String,
-    /// The row, or `null` to forget it.
-    #[serde(default)]
-    value: Option<String>,
-}
-
-/// One of the account's own rows. A read-only account keeps its own too:
-/// they change nothing anybody else sees. A locked one keeps none: everyone
-/// who signs in to it would share them.
 async fn put_row(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(req): Json<RowRequest>,
+    Json(req): Json<PutPageRowWireRequest>,
 ) -> ApiResult<StatusCode> {
     let account = authorize(&state, &headers, &mut Origin::new(peer, &headers)).await?;
     if state.accounts.is_locked(&account) {
@@ -610,15 +569,6 @@ async fn put_row(
     }
 }
 
-#[derive(Deserialize)]
-struct KeyNoteRequest {
-    key: String,
-    #[serde(default)]
-    tag: Option<String>,
-    #[serde(default)]
-    note: String,
-}
-
 /// A key's tag and note, or neither: what an account that may write on the
 /// server leaves for everyone who sees it (ADR 17). Not audited — the note
 /// carries who wrote it and when.
@@ -627,7 +577,7 @@ async fn put_key_note(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(req): Json<KeyNoteRequest>,
+    Json(req): Json<PutKeyNoteWireRequest>,
 ) -> ApiResult<StatusCode> {
     let mut origin = Origin::new(peer, &headers);
     let account = authorize(&state, &headers, &mut origin).await?;
@@ -660,13 +610,6 @@ async fn put_key_note(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
-struct ScriptRequest {
-    script: Box<RawValue>,
-    #[serde(default)]
-    shared: bool,
-}
-
 /// A saved script, new or changed, private or shared — settled the way a
 /// server entry's owner is: by who is signed in, never by the request.
 /// Making someone else's shared script private makes it the saver's.
@@ -675,7 +618,7 @@ async fn put_script(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(req): Json<ScriptRequest>,
+    Json(req): Json<PutScriptWireRequest<Box<RawValue>>>,
 ) -> ApiResult<StatusCode> {
     let mut origin = Origin::new(peer, &headers);
     let account = authorize_write(&state, &headers, &mut origin, "script_save").await?;

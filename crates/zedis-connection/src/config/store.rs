@@ -316,6 +316,10 @@ pub(super) fn redact_servers(mut servers: Vec<RedisServer>) -> Result<String> {
 
 /// Retrieves a single server configuration by name.
 pub fn get_server(id: &str) -> Result<RedisServer> {
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(server) = crate::bridge::test_carrier::lookup_test_server(id) {
+        return Ok(server);
+    }
     if let Some(server) = SERVER_CONFIG_MAP.load().get(id) {
         return Ok(server.clone());
     }

@@ -26,13 +26,13 @@
 //! same whatever was wrong about it.
 
 use crate::accounts::{
-    AccountChange, AccountError, AccountView, INVITE_DAYS, InviteKind, InviteView, Role, SignupView, check_new_name,
+    AccountChange, AccountError, AccountView, INVITE_DAYS, InviteKind, InviteView, SignupView, check_new_name,
     check_password, hash_password,
 };
 use crate::api::{ApiError, ApiResult, AppState, MAX_TRIED_NAME, authorize};
 use crate::audit::{Change, Event, Origin};
 use crate::auth::{self, attempt_key, parse_expiry};
-use crate::handover::{self, Disposition, Owned};
+use crate::handover::{self, Disposition};
 use crate::store::{AuditPage, AuditQuery};
 use axum::{
     Json, Router,
@@ -41,9 +41,14 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
 };
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use zedis_connection::bridge_wire::{
+    ApproveSignupWireRequest, CreateInviteWireRequest, HandoverWireRequest, IssueTokenWireRequest,
+    IssueTokenWireResponse, PasswordWireRequest, ResetDaysWireRequest,
+};
+use zedis_connection::{BridgeNewInvite, BridgeOrphans, BridgeOwnAccount};
 
 /// The routes, at `at(path)` — the same mounting as every other.
 pub(crate) fn routes(router: Router<AppState>, at: &impl Fn(&str) -> String) -> Router<AppState> {
@@ -407,39 +412,21 @@ async fn signup(
 
 // ---- one's own account -----------------------------------------------------
 
-#[derive(Serialize)]
-struct OwnAccount {
-    #[serde(flatten)]
-    account: AccountView,
-    /// Whether this bridge believes a reverse proxy: the page then does not
-    /// offer a password to an account that has none.
-    proxy: bool,
-    /// Whether it takes requests for an account: an administrator's page
-    /// then has them to answer.
-    signup: bool,
-}
-
 async fn own_account(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-) -> ApiResult<Json<OwnAccount>> {
+) -> ApiResult<Json<BridgeOwnAccount>> {
     let account = authorize(&state, &headers, &mut Origin::new(peer, &headers)).await?;
     let view = state
         .accounts
         .view(&account)
         .ok_or_else(|| ApiError::NotFound(account.clone()))?;
-    Ok(Json(OwnAccount {
+    Ok(Json(BridgeOwnAccount {
         account: view,
         proxy: state.trusted.is_some(),
         signup: state.signup.is_open(),
     }))
-}
-
-#[derive(Deserialize)]
-struct PasswordRequest {
-    current: String,
-    new: String,
 }
 
 /// A new password, given the current one. It ends every login the account
@@ -448,7 +435,7 @@ async fn change_password(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(req): Json<PasswordRequest>,
+    Json(req): Json<PasswordWireRequest>,
 ) -> ApiResult<Response> {
     let mut origin = Origin::new(peer, &headers);
     let account = authorize(&state, &headers, &mut origin).await?;
@@ -488,27 +475,13 @@ async fn change_password(
     signed_in(&state, &account, remember, &origin).await
 }
 
-#[derive(Deserialize)]
-struct TokenRequest {
-    name: String,
-    /// `"2027-01-01"`, or nothing for a token that does not expire.
-    #[serde(default)]
-    expires: Option<String>,
-}
-
-#[derive(Serialize)]
-struct NewToken {
-    /// Shown once: the bridge keeps only its hash.
-    token: String,
-}
-
 async fn issue_token(
     state: &AppState,
     by: &str,
     target: &str,
-    req: TokenRequest,
+    req: IssueTokenWireRequest,
     origin: &Origin,
-) -> ApiResult<Json<NewToken>> {
+) -> ApiResult<Json<IssueTokenWireResponse>> {
     let expires_at = expiry(req.expires.as_deref())?;
     let token = state.accounts.issue_token(target, &req.name, expires_at).await?;
     state.audit.record(
@@ -520,7 +493,7 @@ async fn issue_token(
             expires_at,
         },
     );
-    Ok(Json(NewToken { token }))
+    Ok(Json(IssueTokenWireResponse { token }))
 }
 
 async fn revoke_token(
@@ -547,8 +520,8 @@ async fn issue_own_token(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(req): Json<TokenRequest>,
-) -> ApiResult<Json<NewToken>> {
+    Json(req): Json<IssueTokenWireRequest>,
+) -> ApiResult<Json<IssueTokenWireResponse>> {
     let mut origin = Origin::new(peer, &headers);
     let account = authorize(&state, &headers, &mut origin).await?;
     refuse_locked(&state, &account, &origin, "token_issue")?;
@@ -578,45 +551,16 @@ async fn list_accounts(
     Ok(Json(state.accounts.list()))
 }
 
-/// `null` and absent are different answers: absent leaves the rules as
-/// they are, `null` clears them (every shared entry).
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<Option<T>>, D::Error> {
-    Option::<T>::deserialize(deserializer).map(Some)
-}
-
-#[derive(Deserialize)]
-struct UpdateRequest {
-    #[serde(default)]
-    role: Option<Role>,
-    #[serde(default, deserialize_with = "present")]
-    servers: Option<Option<Vec<String>>>,
-    #[serde(default)]
-    disabled: Option<bool>,
-    #[serde(default)]
-    locked: Option<bool>,
-}
-
 async fn update_account(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Json(req): Json<UpdateRequest>,
+    Json(change): Json<AccountChange>,
 ) -> ApiResult<Json<AccountView>> {
     let mut origin = Origin::new(peer, &headers);
     let admin = authorize_admin(&state, &headers, &mut origin, "account_update").await?;
-    let changed = state
-        .accounts
-        .update(
-            &name,
-            AccountChange {
-                role: req.role,
-                servers: req.servers,
-                disabled: req.disabled,
-                locked: req.locked,
-            },
-        )
-        .await?;
+    let changed = state.accounts.update(&name, change).await?;
     if !changed.is_empty() {
         let changed: BTreeMap<String, Change> = changed
             .into_iter()
@@ -642,19 +586,13 @@ async fn update_account(
     state.accounts.view(&name).map(Json).ok_or(ApiError::NotFound(name))
 }
 
-/// What happens to what the account kept to itself (ADR 17).
-#[derive(Deserialize)]
-struct HandoverRequest {
-    private: Disposition,
-}
-
 /// What `name` keeps to itself, for the question its deletion asks.
 async fn owned_of(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> ApiResult<Json<Owned>> {
+) -> ApiResult<Json<handover::Owned>> {
     authorize_admin(&state, &headers, &mut Origin::new(peer, &headers), "accounts").await?;
     if !state.accounts.exists(&name) {
         return Err(AccountError::NotFound.into());
@@ -671,7 +609,7 @@ async fn delete_account(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    body: Option<Json<HandoverRequest>>,
+    body: Option<Json<HandoverWireRequest>>,
 ) -> ApiResult<axum::http::StatusCode> {
     let mut origin = Origin::new(peer, &headers);
     let admin = authorize_admin(&state, &headers, &mut origin, "account_delete").await?;
@@ -685,7 +623,7 @@ async fn delete_account(
     }
     let private = body
         .map(|Json(request)| request.private)
-        .unwrap_or_else(|| Disposition::HandTo { account: admin.clone() });
+        .unwrap_or_else(|| Disposition::HandTo(admin.clone()));
     let owned = handover::settle(&state, &admin, &origin, &name, &private).await?;
     state.accounts.delete(&name).await?;
     // What it kept for itself alone — its favorites, its settings — goes
@@ -698,18 +636,11 @@ async fn delete_account(
         &origin,
         Event::AccountDeleted {
             target: name.clone(),
-            private: (!owned.is_empty()).then(|| owned.handover(&private)),
+            private: (!owned.is_empty()).then(|| handover::handover_audit(&owned, &private)),
         },
     );
     tracing::info!(account = name, by = admin, "account deleted");
     Ok(axum::http::StatusCode::NO_CONTENT)
-}
-
-#[derive(Serialize)]
-struct Orphans {
-    owner: String,
-    #[serde(flatten)]
-    owned: Owned,
 }
 
 /// What accounts deleted before handovers existed left behind: owned by a
@@ -718,13 +649,13 @@ async fn list_orphans(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-) -> ApiResult<Json<Vec<Orphans>>> {
+) -> ApiResult<Json<Vec<BridgeOrphans>>> {
     authorize_admin(&state, &headers, &mut Origin::new(peer, &headers), "accounts").await?;
     let orphans = handover::orphans(&state).await?;
     Ok(Json(
         orphans
             .into_iter()
-            .map(|(owner, owned)| Orphans { owner, owned })
+            .map(|(owner, owned)| BridgeOrphans { owner, owned })
             .collect(),
     ))
 }
@@ -734,7 +665,7 @@ async fn settle_orphans(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(owner): Path<String>,
-    Json(request): Json<HandoverRequest>,
+    Json(request): Json<HandoverWireRequest>,
 ) -> ApiResult<axum::http::StatusCode> {
     let mut origin = Origin::new(peer, &headers);
     let admin = authorize_admin(&state, &headers, &mut origin, "orphans_settle").await?;
@@ -753,24 +684,10 @@ async fn settle_orphans(
         &origin,
         Event::OrphansSettled {
             owner,
-            private: owned.handover(&request.private),
+            private: handover::handover_audit(&owned, &request.private),
         },
     );
     Ok(axum::http::StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct DaysRequest {
-    days: Option<u64>,
-}
-
-#[derive(Serialize)]
-struct NewInvite {
-    #[serde(flatten)]
-    invite: InviteView,
-    /// Shown once: what the link carries. The bridge keeps only its hash.
-    code: String,
 }
 
 /// A link that sets a new password on `name` — an administrator never types
@@ -780,8 +697,8 @@ async fn reset_link(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    body: Option<Json<DaysRequest>>,
-) -> ApiResult<Json<NewInvite>> {
+    body: Option<Json<ResetDaysWireRequest>>,
+) -> ApiResult<Json<BridgeNewInvite>> {
     let mut origin = Origin::new(peer, &headers);
     let admin = authorize_admin(&state, &headers, &mut origin, "password_reset").await?;
     let days = body.and_then(|Json(b)| b.days).unwrap_or(INVITE_DAYS);
@@ -801,7 +718,7 @@ async fn reset_link(
             expires_at: invite.expires_at,
         },
     );
-    Ok(Json(NewInvite { invite, code }))
+    Ok(Json(BridgeNewInvite { invite, code }))
 }
 
 async fn issue_token_for(
@@ -809,8 +726,8 @@ async fn issue_token_for(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Json(req): Json<TokenRequest>,
-) -> ApiResult<Json<NewToken>> {
+    Json(req): Json<IssueTokenWireRequest>,
+) -> ApiResult<Json<IssueTokenWireResponse>> {
     let mut origin = Origin::new(peer, &headers);
     let admin = authorize_admin(&state, &headers, &mut origin, "token_issue").await?;
     issue_token(&state, &admin, &name, req, &origin).await
@@ -857,23 +774,12 @@ async fn list_invites(
     Ok(Json(state.accounts.invites()))
 }
 
-#[derive(Deserialize)]
-struct InviteRequest {
-    role: Role,
-    #[serde(default)]
-    servers: Option<Vec<String>>,
-    #[serde(default)]
-    proxy: bool,
-    #[serde(default)]
-    days: Option<u64>,
-}
-
 async fn create_invite(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(req): Json<InviteRequest>,
-) -> ApiResult<Json<NewInvite>> {
+    Json(req): Json<CreateInviteWireRequest>,
+) -> ApiResult<Json<BridgeNewInvite>> {
     let mut origin = Origin::new(peer, &headers);
     let admin = authorize_admin(&state, &headers, &mut origin, "invite_create").await?;
     if req.proxy && state.trusted.is_none() {
@@ -902,7 +808,7 @@ async fn create_invite(
             expires_at: invite.expires_at,
         },
     );
-    Ok(Json(NewInvite { invite, code }))
+    Ok(Json(BridgeNewInvite { invite, code }))
 }
 
 async fn revoke_invite(
@@ -927,13 +833,6 @@ async fn list_signups(
     Ok(Json(state.accounts.signups()))
 }
 
-#[derive(Deserialize)]
-struct ApproveRequest {
-    role: Role,
-    #[serde(default)]
-    servers: Option<Vec<String>>,
-}
-
 /// Make the account a request asked for, with the role and rules the
 /// administrator gives it and the password it was asked with.
 async fn approve_signup(
@@ -941,7 +840,7 @@ async fn approve_signup(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(req): Json<ApproveRequest>,
+    Json(req): Json<ApproveSignupWireRequest>,
 ) -> ApiResult<Json<AccountView>> {
     let mut origin = Origin::new(peer, &headers);
     let admin = authorize_admin(&state, &headers, &mut origin, "signup_approve").await?;
@@ -987,7 +886,7 @@ async fn reject_signup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accounts::{Accounts, Signup};
+    use crate::accounts::{Accounts, Role, Signup};
     use crate::api::authorize_mcp;
     use crate::audit::Audit;
     use axum::http::StatusCode;
@@ -1097,7 +996,7 @@ mod tests {
             State(state.clone()),
             peer(),
             root.clone(),
-            Json(InviteRequest {
+            Json(CreateInviteWireRequest {
                 role: Role::ReadOnly,
                 servers: None,
                 proxy: false,
@@ -1162,7 +1061,7 @@ mod tests {
             State(state.clone()),
             peer(),
             ai.clone(),
-            Json(TokenRequest {
+            Json(IssueTokenWireRequest {
                 name: "claude".to_string(),
                 expires: None,
             }),
@@ -1185,7 +1084,7 @@ mod tests {
             peer(),
             root.clone(),
             Path("root".to_string()),
-            Json(UpdateRequest {
+            Json(AccountChange {
                 role: Some(Role::Full),
                 servers: None,
                 disabled: None,
@@ -1377,7 +1276,7 @@ mod tests {
                 peer(),
                 basic("alice:alice-password"),
                 Path(name.to_string()),
-                private.map(|private| Json(HandoverRequest { private })),
+                private.map(|private| Json(HandoverWireRequest { private })),
             )
             .await,
         )
@@ -1457,9 +1356,7 @@ mod tests {
         let carols = entry(Some(&names.carol)).await;
         script(&state, "carol-private", Some(&names.carol)).await;
 
-        let to_ro = Disposition::HandTo {
-            account: names.ro.clone(),
-        };
+        let to_ro = Disposition::HandTo(names.ro.clone());
         assert_eq!(delete(&state, &names.bob, Some(to_ro)).await, StatusCode::BAD_REQUEST);
         assert!(state.accounts.exists(&names.bob), "nothing happened");
         assert_eq!(owner_of(&bobs.id), Some(Some(names.bob.clone())));
@@ -1503,7 +1400,7 @@ mod tests {
                 peer(),
                 basic("alice:alice-password"),
                 Path(owner),
-                Json(HandoverRequest { private }),
+                Json(HandoverWireRequest { private }),
             )
         };
         assert_eq!(
@@ -1511,9 +1408,7 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         assert_eq!(owner_of(&bobs.id), Some(Some(names.bob.clone())));
-        let to_carol = Disposition::HandTo {
-            account: names.carol.clone(),
-        };
+        let to_carol = Disposition::HandTo(names.carol.clone());
         assert_eq!(status(settle(ghost.clone(), to_carol).await), StatusCode::NO_CONTENT);
         assert_eq!(owner_of(&left.id), Some(Some(names.carol.clone())));
         let log = std::fs::read_to_string(dir.join("audit.log")).expect("audit");
@@ -1588,7 +1483,7 @@ mod tests {
                 peer(),
                 admin(),
                 Path(id.to_string()),
-                Json(ApproveRequest {
+                Json(ApproveSignupWireRequest {
                     role,
                     servers: Some(vec!["staging".to_string()]),
                 }),
@@ -1660,7 +1555,7 @@ mod tests {
                 peer(),
                 admin(),
                 Path(name.to_string()),
-                Json(UpdateRequest {
+                Json(AccountChange {
                     role: None,
                     servers: None,
                     disabled: None,
@@ -1681,7 +1576,7 @@ mod tests {
             State(state.clone()),
             peer(),
             demo(),
-            Json(PasswordRequest {
+            Json(PasswordWireRequest {
                 current: "demo-password".to_string(),
                 new: "mine-now-1".to_string(),
             }),
@@ -1689,7 +1584,7 @@ mod tests {
         .await;
         assert_eq!(status(changed), StatusCode::FORBIDDEN);
         assert!(state.accounts.accepts_password("demo", "demo-password"), "unchanged");
-        let token = |name: &str| TokenRequest {
+        let token = |name: &str| IssueTokenWireRequest {
             name: name.to_string(),
             expires: None,
         };

@@ -63,11 +63,18 @@ const CONNECTION_SOURCES: [&str; 8] = [
     "get_sharded_pubsub(",
 ];
 
-/// Names that are Redis by another spelling: the connection type itself, and
+/// Names that are Redis by another spelling: the connection type itself,
 /// the two traits a file imports in the browser build for the sole purpose of
-/// running a command (`CLAUDE.md`, *The one tolerated repeat*). Counted with
+/// running a command (`CLAUDE.md`, *The one tolerated repeat*), and raw driver
+/// error types that must stay sealed behind `zedis-connection`. Counted with
 /// the `redis::` paths.
-const REDIS_BY_ANOTHER_NAME: [&str; 3] = ["RedisAsyncConn", "BridgeQuery", "BridgePipeline"];
+const REDIS_BY_ANOTHER_NAME: [&str; 5] = [
+    "RedisAsyncConn",
+    "BridgeQuery",
+    "BridgePipeline",
+    "ConnectionError::Redis",
+    "DriverError",
+];
 
 /// `[cmd, exec, conn, redis]` for one file.
 type Counts = [usize; 4];

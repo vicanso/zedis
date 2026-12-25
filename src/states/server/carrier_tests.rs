@@ -1,0 +1,307 @@
+// Copyright 2026 Tree xie.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::element::KvElement;
+use super::value::RedisValueStatus;
+use super::*;
+use crate::connection::{
+    RedisServer, SERVER_TYPE_SENTINEL, ScriptedRespCarrier, register_test_server, resp_array, resp_bulk,
+};
+use crate::test_support::{init_ui, record_events, take_events};
+use gpui::TestAppContext;
+use std::net::TcpListener;
+use std::time::{Duration, Instant as WallInstant};
+use zedis_connection::error::Error as ConnectionError;
+
+fn unused_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("bind ephemeral port")
+        .port()
+}
+
+fn test_server_config(server_type: Option<usize>) -> RedisServer {
+    RedisServer {
+        port: unused_port(),
+        server_type,
+        ..Default::default()
+    }
+}
+
+fn wait_until(cx: &mut TestAppContext, mut predicate: impl FnMut(&mut TestAppContext) -> bool) {
+    let deadline = WallInstant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        if predicate(cx) || WallInstant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(predicate(cx), "timed out waiting for server state condition");
+}
+
+fn count_commands(carrier: &ScriptedRespCarrier, cmd_word: &str) -> usize {
+    carrier
+        .recorded_commands()
+        .iter()
+        .filter(|args| args.first().map(String::as_str) == Some(cmd_word))
+        .count()
+}
+
+#[gpui::test]
+fn note_command_error_degrades_feature_matrix_once_and_ignores_unrelated_errors(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let server_id = format!("carrier-cmd-err-{}", std::process::id());
+    invalidate_server_features(&server_id);
+    let state = cx.new(|_| ZedisServerState::new_for_test(server_id.as_str()));
+    let log = record_events(cx, &state);
+
+    let unknown_slowlog = Error::Connection {
+        source: ConnectionError::server_reply("ERR", "unknown command 'SLOWLOG'"),
+    };
+    state.update(cx, |state, cx| {
+        assert!(state.note_command_error(&unknown_slowlog, cx));
+        assert_eq!(
+            state.features().status(ServerCommand::SlowlogGet),
+            CommandStatus::Missing
+        );
+    });
+    let events = take_events(&log);
+    assert!(events.iter().any(|e| e.starts_with("notice Warning:")), "{events:?}");
+    assert!(events.iter().any(|e| e == "FeaturesProbed"), "{events:?}");
+
+    state.update(cx, |state, cx| {
+        assert!(state.note_command_error(&unknown_slowlog, cx));
+    });
+    assert!(
+        take_events(&log).is_empty(),
+        "already-explained command errors must not toast twice"
+    );
+
+    let wrongtype = Error::Connection {
+        source: ConnectionError::server_reply("WRONGTYPE", "Operation against a key holding the wrong kind of value"),
+    };
+    state.update(cx, |state, cx| {
+        assert!(!state.note_command_error(&wrongtype, cx));
+    });
+    assert!(take_events(&log).is_empty());
+
+    invalidate_server_features(&server_id);
+}
+
+#[gpui::test]
+fn select_connects_probes_and_scans_keys_over_scripted_resp_carrier(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+
+    let rw_carrier = ScriptedRespCarrier::standalone("7.2.4");
+    rw_carrier.on_command(&["DBSIZE"], b":2\r\n".to_vec());
+    rw_carrier.on_command(
+        &["SCAN"],
+        resp_array(&[
+            &resp_bulk(b"0"),
+            &resp_array(&[&resp_bulk(b"user:1"), &resp_bulk(b"cart:1")]),
+        ]),
+    );
+    rw_carrier.on_command(&["TYPE", "user:1"], b"+string\r\n".to_vec());
+    rw_carrier.on_command(&["TYPE", "cart:1"], b"+hash\r\n".to_vec());
+    let _rw_guard = register_test_server(test_server_config(None), rw_carrier);
+
+    let state = cx.new(|_| ZedisServerState::default());
+    let rw_id: SharedString = _rw_guard.server_id().to_string().into();
+    state.update(cx, |state, cx| state.select(rw_id, 0, cx));
+
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state.link.server_status == RedisServerStatus::Idle && !state.scanning() && state.features().probed
+        })
+    });
+
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.version(), "7.2.4");
+        assert_eq!(state.lock.access_mode(), AccessMode::ReadWrite);
+        assert!(state.can(Capability::CreateKey));
+        assert_eq!(state.dbsize(), Some(2));
+        assert_eq!(state.keys().get("user:1"), Some(&KeyType::String));
+        assert_eq!(state.keys().get("cart:1"), Some(&KeyType::Hash));
+    });
+
+    let ro_carrier = ScriptedRespCarrier::standalone("7.2.4").with_read_only_user(true);
+    let _ro_guard = register_test_server(test_server_config(None), ro_carrier);
+    let ro_id: SharedString = _ro_guard.server_id().to_string().into();
+    state.update(cx, |state, cx| state.select(ro_id, 0, cx));
+
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state.link.server_status == RedisServerStatus::Idle && !state.scanning() && state.features().probed
+        })
+    });
+
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.lock.access_mode(), AccessMode::StrictReadOnly);
+        assert!(state.strict_readonly());
+        assert!(state.can(Capability::RefreshKeys));
+        assert!(!state.can(Capability::CreateKey));
+    });
+}
+
+#[gpui::test]
+fn sentinel_readonly_error_evicts_stale_client_and_reconnects_on_next_call(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+
+    let carrier = ScriptedRespCarrier::standalone("7.2.4").with_server_type(SERVER_TYPE_SENTINEL);
+    carrier.on_command(&["TYPE", "user:1"], b"+string\r\n".to_vec());
+    carrier.on_command(&["TTL", "user:1"], b":60\r\n".to_vec());
+    carrier.on_command(&["GET", "user:1"], resp_bulk(b"alice"));
+    carrier.on_command(&["EXPIRE"], b":1\r\n".to_vec());
+
+    let _guard = register_test_server(test_server_config(Some(SERVER_TYPE_SENTINEL)), carrier.clone());
+    let server_id: SharedString = _guard.server_id().to_string().into();
+    let state = cx.new(|_| ZedisServerState::default());
+    state.update(cx, |state, cx| state.select(server_id, 0, cx));
+
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state.link.server_status == RedisServerStatus::Idle && !state.scanning() && state.features().probed
+        })
+    });
+
+    state.update(cx, |state, cx| state.select_key("user:1".into(), cx));
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state
+                .value()
+                .is_some_and(|v| v.status == RedisValueStatus::Idle && v.data.is_some())
+        })
+    });
+
+    let log = record_events(cx, &state);
+    let infos_before = count_commands(&carrier, "INFO");
+    carrier.enqueue_reply(
+        &["EXPIRE"],
+        b"-READONLY You can't write against a read only replica.\r\n".to_vec(),
+    );
+
+    state.update(cx, |state, cx| {
+        state.update_key_ttl("user:1".into(), "120s".into(), cx);
+    });
+    wait_until(cx, |cx| {
+        count_commands(&carrier, "EXPIRE") >= 1
+            && state.read_with(cx, |state, _| {
+                state.value().is_some_and(|v| v.status == RedisValueStatus::Idle)
+            })
+    });
+
+    let events = take_events(&log);
+    let expected_notice = cx.update(|cx| i18n_status_bar(cx, "conn_master_changed"));
+    assert!(
+        events
+            .iter()
+            .any(|e| e == &format!("notice Warning: {expected_notice}")),
+        "expected failover notice in {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| e.starts_with("ErrorOccurred(")),
+        "failover notice should replace raw error event: {events:?}"
+    );
+
+    state.update(cx, |state, cx| {
+        state.update_key_ttl("user:1".into(), "120s".into(), cx);
+    });
+    wait_until(cx, |cx| {
+        count_commands(&carrier, "EXPIRE") >= 2
+            && state.read_with(cx, |state, _| {
+                state.value().is_some_and(|v| v.status == RedisValueStatus::Idle)
+            })
+    });
+
+    let infos_after = count_commands(&carrier, "INFO");
+    assert!(
+        infos_after > infos_before,
+        "evicted client must reconnect and re-run INFO (before={infos_before}, after={infos_after})"
+    );
+
+    state.update(cx, |state, _| state.stop_sentinel_watch());
+}
+
+#[gpui::test]
+fn failed_collection_write_rolls_back_optimistic_mutation_by_reloading_server_value(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+
+    let carrier = ScriptedRespCarrier::standalone("7.2.4");
+    carrier.on_command(&["TYPE", "cart:1"], b"+hash\r\n".to_vec());
+    carrier.on_command(&["HLEN", "cart:1"], b":2\r\n".to_vec());
+    carrier.on_command(
+        &["HSCAN", "cart:1"],
+        resp_array(&[
+            &resp_bulk(b"0"),
+            &resp_array(&[
+                &resp_bulk(b"sku-1"),
+                &resp_bulk(b"2"),
+                &resp_bulk(b"sku-2"),
+                &resp_bulk(b"1"),
+            ]),
+        ]),
+    );
+
+    let _guard = register_test_server(test_server_config(None), carrier.clone());
+    let server_id: SharedString = _guard.server_id().to_string().into();
+    let state = cx.new(|_| ZedisServerState::default());
+    state.update(cx, |state, cx| state.select(server_id, 0, cx));
+
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state.link.server_status == RedisServerStatus::Idle && !state.scanning() && state.features().probed
+        })
+    });
+
+    state.update(cx, |state, cx| state.select_key("cart:1".into(), cx));
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state.value().is_some_and(|v| {
+                v.status == RedisValueStatus::Idle && v.hash_value().is_some_and(|h| h.values.len() == 2)
+            })
+        })
+    });
+
+    let log = record_events(cx, &state);
+    carrier.enqueue_reply(
+        &["HDEL"],
+        b"-OOM command not allowed when used memory > 'maxmemory'.\r\n".to_vec(),
+    );
+
+    state.update(cx, |state, cx| {
+        state.remove_hash_value(KvElement::from_text("sku-1"), cx);
+        assert_eq!(
+            state.value().and_then(|v| v.hash_value()).map(|h| h.values.len()),
+            Some(1),
+            "optimistic update should remove field immediately before background write completes"
+        );
+    });
+
+    wait_until(cx, |cx| {
+        count_commands(&carrier, "HDEL") >= 1
+            && state.read_with(cx, |state, _| {
+                state.value().is_some_and(|v| {
+                    v.status == RedisValueStatus::Idle && v.hash_value().is_some_and(|h| h.values.len() == 2)
+                })
+            })
+    });
+
+    let events = take_events(&log);
+    assert!(events.iter().any(|e| e.starts_with("notice Error:")), "{events:?}");
+    assert!(events.iter().any(|e| e.starts_with("ErrorOccurred(")), "{events:?}");
+}

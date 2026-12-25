@@ -85,7 +85,11 @@ impl BridgeServerStore for HttpBridgeTransport {
                     // keeps those secrets, and clears or replaces the rest.
                     Some(_) => {
                         let (edited, keep_secrets) = split_stored_secrets(server.clone());
-                        let body = serde_json::json!({ "server": edited, "keep_secrets": keep_secrets });
+                        let body = serde_json::to_string(&DiagnoseWireRequest {
+                            server: edited,
+                            keep_secrets: keep_secrets.into_iter().map(str::to_string).collect(),
+                        })
+                        .map_err(|e| BridgeError::transport(format!("could not encode server edit: {e}")))?;
                         ("PUT", format!("{base_url}/v1/servers/{}", server.id), body)
                     }
                     // A new entry, whole, for the bridge to stamp an id on and
@@ -95,11 +99,11 @@ impl BridgeServerStore for HttpBridgeTransport {
                     // password of eight bullets failing later.
                     None => {
                         let (created, _) = split_stored_secrets(server.clone());
-                        let body = serde_json::json!({ "server": created });
+                        let body = serde_json::json!({ "server": created }).to_string();
                         ("POST", format!("{base_url}/v1/servers"), body)
                     }
                 };
-                let (status, bytes) = Self::call(client.clone(), method, url, body.to_string()).await?;
+                let (status, bytes) = Self::call(client.clone(), method, url, body).await?;
                 if status != 200 {
                     return Err(failure(status, &bytes));
                 }
@@ -134,19 +138,7 @@ impl HttpBridgeTransport {
         if status != 200 {
             return Err(failure(status, &bytes));
         }
-        #[derive(Deserialize)]
-        struct Entry {
-            #[serde(flatten)]
-            server: RedisServer,
-            #[serde(default)]
-            secrets_set: Vec<String>,
-            /// Whether the signed-in account is read-only *on this entry*:
-            /// on every entry for a read-only account, on the entries its
-            /// `servers` rules grant as `:ro` otherwise.
-            #[serde(default)]
-            account_read_only: bool,
-        }
-        let list = serde_json::from_slice::<Vec<Entry>>(&bytes)
+        let list = serde_json::from_slice::<Vec<ServerEntryWire>>(&bytes)
             .map_err(|e| BridgeError::transport(format!("the bridge's server list is not JSON: {e}")))?;
         // Before anything is connected, so the first `get_client` already
         // knows: on these entries the connection is StrictReadOnly, which is

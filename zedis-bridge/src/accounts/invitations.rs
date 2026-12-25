@@ -17,26 +17,17 @@
 //! used once, revoked or expired.
 
 use super::*;
+pub use zedis_connection::BridgeInvite as InviteView;
 
-/// An invitation as the administrators' list shows it — never its code.
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-pub struct InviteView {
-    pub id: String,
-    #[serde(flatten)]
-    pub kind: InviteKind,
-    pub expires_at: u64,
-    pub created_by: String,
-    pub created_at: u64,
-}
-
-impl From<&InviteRecord> for InviteView {
-    fn from(invite: &InviteRecord) -> Self {
-        Self {
-            id: invite.id.clone(),
-            kind: invite.kind.clone(),
-            expires_at: invite.expires_at,
-            created_by: invite.created_by.clone(),
-            created_at: invite.created_at,
+impl InviteRecord {
+    /// Projects this stored invitation into the public API view (omitting code hash).
+    pub(super) fn to_view(&self) -> InviteView {
+        InviteView {
+            id: self.id.clone(),
+            kind: self.kind.clone(),
+            expires_at: self.expires_at,
+            created_by: self.created_by.clone(),
+            created_at: self.created_at,
         }
     }
 }
@@ -50,7 +41,7 @@ impl Accounts {
             .invites
             .values()
             .filter(|invite| invite.expires_at > now)
-            .map(InviteView::from)
+            .map(InviteRecord::to_view)
             .collect();
         views.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
         views
@@ -60,11 +51,11 @@ impl Accounts {
     /// its form — read again once if it is not here, since another process
     /// may have just made it (ADR 18).
     pub async fn invite(&self, code: &str) -> Option<InviteView> {
-        if let Some(found) = self.read().invite_by_code(code, now_secs()).map(InviteView::from) {
+        if let Some(found) = self.read().invite_by_code(code, now_secs()).map(InviteRecord::to_view) {
             return Some(found);
         }
         self.catch_up().await;
-        self.read().invite_by_code(code, now_secs()).map(InviteView::from)
+        self.read().invite_by_code(code, now_secs()).map(InviteRecord::to_view)
     }
 
     /// Register `name` with the invitation behind `code`: with
@@ -100,7 +91,7 @@ impl Accounts {
                 created_at: now_secs(),
                 ..Default::default()
             };
-            let view = AccountView::from(&record);
+            let view = record.to_view();
             let id = invite.id.clone();
             Ok((
                 vec![AccountOp::PutAccount(record), AccountOp::RemoveInvite(id.clone())],
@@ -160,7 +151,7 @@ impl Accounts {
                 created_by: by.to_string(),
                 created_at: now,
             };
-            let view = InviteView::from(&invite);
+            let view = invite.to_view();
             Ok((vec![AccountOp::PutInvite(invite)], (view, code)))
         })
         .await

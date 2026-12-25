@@ -14,7 +14,7 @@
 
 use snafu::Snafu;
 
-pub use zedis_connection::error::ConnectionErrorKind;
+pub use zedis_connection::error::{ConnectionErrorKind, ServerReplyErrorKind, strip_driver_prefix};
 
 type ConnectionError = zedis_connection::error::Error;
 
@@ -47,6 +47,23 @@ impl Error {
         match self {
             Error::Connection { source } => source.connection_kind_tls_aware(tls_enabled),
             _ => ConnectionErrorKind::Unknown,
+        }
+    }
+
+    /// Error text without internal Snafu or driver enum prefixes.
+    pub fn clean_detail(&self) -> String {
+        match self {
+            Error::Connection { source } => source.clean_detail(),
+            Error::Db { source } => strip_driver_prefix(&source.to_string()).to_string(),
+            Error::Invalid { message } => strip_driver_prefix(message).to_string(),
+        }
+    }
+
+    /// Semantic classification for common Redis server reply errors.
+    pub fn server_reply_kind(&self) -> Option<ServerReplyErrorKind> {
+        match self {
+            Error::Connection { source } => source.server_reply_kind(),
+            _ => None,
         }
     }
 }

@@ -15,12 +15,31 @@
 use redis::ErrorKind;
 use snafu::Snafu;
 
+const DRIVER_PREFIXES: [&str; 4] = ["Redis error: ", "IO error: ", "Invalid: ", "Ssh error: "];
+
+/// Opaque wrapper around `redis::RedisError` so callers outside
+/// `zedis-connection` cannot inspect or depend on driver internals (ADR 10).
+#[derive(Debug)]
+pub struct DriverError(pub(crate) redis::RedisError);
+
+impl std::fmt::Display for DriverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for DriverError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
 #[derive(Debug, Snafu)]
 pub enum Error {
     #[snafu(display("Invalid: {message}"))]
     Invalid { message: String },
     #[snafu(display("Redis error: {source}"))]
-    Redis { source: redis::RedisError },
+    Redis { source: DriverError },
     #[snafu(display("IO error: {source}"))]
     Io { source: std::io::Error },
     #[snafu(display("Serde json error: {source}"))]
@@ -130,7 +149,128 @@ impl ConnectionErrorKind {
     }
 }
 
+/// Semantic server-reply error classes used to render user-facing recovery
+/// guidance without scraping driver display prefixes outside `zedis-connection`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerReplyErrorKind {
+    WrongType,
+    Oom,
+    Misconf,
+    CrossSlot,
+    NoScript,
+    MaxClients,
+    ReadOnlyReplica,
+}
+
+impl ServerReplyErrorKind {
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::WrongType => "err_wrongtype",
+            Self::Oom => "err_oom",
+            Self::Misconf => "err_misconf",
+            Self::CrossSlot => "err_crossslot",
+            Self::NoScript => "err_noscript",
+            Self::MaxClients => "err_maxclients",
+            Self::ReadOnlyReplica => "err_readonly_replica",
+        }
+    }
+}
+
+/// Strips internal snafu/driver prefixes so error summaries stay readable.
+pub fn strip_driver_prefix(mut raw: &str) -> &str {
+    raw = raw.trim();
+    loop {
+        let mut stripped = false;
+        for prefix in DRIVER_PREFIXES {
+            if let Some(rest) = raw.strip_prefix(prefix) {
+                raw = rest.trim_start();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    raw
+}
+
 impl Error {
+    /// Builds an [`Error::Redis`] from a raw RESP error frame (e.g. `b"-NOPERM ...\r\n"`).
+    pub fn from_resp_error(frame: &[u8]) -> Self {
+        match redis::parse_redis_value(frame) {
+            Ok(redis::Value::ServerError(err)) => Self::from(redis::RedisError::from(err)),
+            _ => Self::Invalid {
+                message: "not a RESP server error frame".to_string(),
+            },
+        }
+    }
+
+    /// Builds an [`Error::Redis`] from a Redis error code and detail message.
+    pub fn server_reply(code: &str, detail: &str) -> Self {
+        let sanitize = |s: &str| s.replace(['\r', '\n'], " ");
+        let code = sanitize(code.trim());
+        let detail = sanitize(detail.trim());
+        let frame = if detail.is_empty() {
+            format!("-{code}\r\n")
+        } else {
+            format!("-{code} {detail}\r\n")
+        };
+        Self::from_resp_error(frame.as_bytes())
+    }
+
+    /// Error text without internal Snafu/driver enum prefixes.
+    pub fn clean_detail(&self) -> String {
+        let raw = match self {
+            Error::Invalid { message } => message.clone(),
+            Error::Redis { source } => source.to_string(),
+            Error::Io { source } => source.to_string(),
+            Error::SerdeJson { source } => source.to_string(),
+            Error::TomlDe { source } => source.to_string(),
+            Error::TomlSe { source } => source.to_string(),
+            #[cfg(not(target_family = "wasm"))]
+            Error::Ssh { source } => source.to_string(),
+            #[cfg(not(target_family = "wasm"))]
+            Error::SshForward { route, source } => format!("{source}: {route}"),
+            #[cfg(not(target_family = "wasm"))]
+            Error::Key { source } => source.to_string(),
+        };
+        strip_driver_prefix(&raw).to_string()
+    }
+
+    /// Structured classification for common Redis reply errors.
+    pub fn server_reply_kind(&self) -> Option<ServerReplyErrorKind> {
+        if let Error::Redis { source } = self {
+            match source.0.code() {
+                Some("WRONGTYPE") => return Some(ServerReplyErrorKind::WrongType),
+                Some("OOM") => return Some(ServerReplyErrorKind::Oom),
+                Some("MISCONF") => return Some(ServerReplyErrorKind::Misconf),
+                Some("CROSSSLOT") => return Some(ServerReplyErrorKind::CrossSlot),
+                Some("NOSCRIPT") => return Some(ServerReplyErrorKind::NoScript),
+                Some("READONLY") => return Some(ServerReplyErrorKind::ReadOnlyReplica),
+                _ => {}
+            }
+        }
+        let detail = self.clean_detail();
+        if detail.contains("WRONGTYPE") {
+            Some(ServerReplyErrorKind::WrongType)
+        } else if detail.contains("OOM ") || detail.contains("maxmemory") {
+            Some(ServerReplyErrorKind::Oom)
+        } else if detail.contains("MISCONF") {
+            Some(ServerReplyErrorKind::Misconf)
+        } else if detail.contains("CROSSSLOT") {
+            Some(ServerReplyErrorKind::CrossSlot)
+        } else if detail.contains("NOSCRIPT") {
+            Some(ServerReplyErrorKind::NoScript)
+        } else if detail.contains("max number of clients reached") || detail.contains("maxclients") {
+            Some(ServerReplyErrorKind::MaxClients)
+        } else if self.connection_kind() == ConnectionErrorKind::ReadOnly || detail.contains("READONLY") {
+            Some(ServerReplyErrorKind::ReadOnlyReplica)
+        } else {
+            None
+        }
+    }
+
     /// Best-effort semantic classification of a connection/command failure,
     /// used to tell the user *why* a link went down rather than surfacing a
     /// raw driver string. Order matters: timeouts also report as IO errors, so
@@ -139,6 +279,7 @@ impl Error {
         use ConnectionErrorKind as K;
         match self {
             Error::Redis { source } => {
+                let source = &source.0;
                 if source.is_timeout() {
                     return K::Timeout;
                 }
@@ -191,7 +332,7 @@ impl Error {
             // a port nobody listens on does not want TLS: without the second
             // test a server that was simply not running was reported as
             // "TLS may be required".
-            Error::Redis { source } => source.is_connection_dropped() && !source.is_connection_refusal(),
+            Error::Redis { source } => source.0.is_connection_dropped() && !source.0.is_connection_refusal(),
             Error::Io { source } => matches!(
                 source.kind(),
                 std::io::ErrorKind::BrokenPipe
@@ -205,7 +346,9 @@ impl Error {
 
 impl From<redis::RedisError> for Error {
     fn from(source: redis::RedisError) -> Self {
-        Error::Redis { source }
+        Error::Redis {
+            source: DriverError(source),
+        }
     }
 }
 
@@ -266,9 +409,8 @@ mod tests {
         // The TLS hint is for a link that was accepted and then dropped on a
         // plaintext connection — never for one that was refused: nothing is
         // listening there, with TLS or without.
-        let through_redis = |kind: std::io::ErrorKind| Error::Redis {
-            source: redis::RedisError::from(std::io::Error::new(kind, "io")),
-        };
+        let through_redis =
+            |kind: std::io::ErrorKind| Error::from(redis::RedisError::from(std::io::Error::new(kind, "io")));
         let refused = through_redis(std::io::ErrorKind::ConnectionRefused);
         assert_eq!(refused.connection_kind(), ConnectionErrorKind::Network);
         assert_eq!(refused.connection_kind_tls_aware(false), ConnectionErrorKind::Network);
@@ -277,9 +419,10 @@ mod tests {
         assert_eq!(reset.connection_kind_tls_aware(true), ConnectionErrorKind::Network);
 
         // A redis auth-kind error maps to Auth.
-        let auth = Error::Redis {
-            source: redis::RedisError::from((ErrorKind::AuthenticationFailed, "auth failed")),
-        };
+        let auth = Error::from(redis::RedisError::from((
+            ErrorKind::AuthenticationFailed,
+            "auth failed",
+        )));
         assert_eq!(auth.connection_kind(), ConnectionErrorKind::Auth);
 
         // Anything that isn't a connection/command failure stays Unknown so
@@ -292,10 +435,7 @@ mod tests {
     fn classifies_server_state_replies() {
         use redis::ServerErrorKind as S;
         let kind = |server: S| {
-            Error::Redis {
-                source: redis::RedisError::from((ErrorKind::Server(server), "server state")),
-            }
-            .connection_kind()
+            Error::from(redis::RedisError::from((ErrorKind::Server(server), "server state"))).connection_kind()
         };
         assert_eq!(kind(S::BusyLoading), ConnectionErrorKind::Loading);
         assert_eq!(kind(S::MasterDown), ConnectionErrorKind::MasterDown);
@@ -303,11 +443,7 @@ mod tests {
         assert_eq!(kind(S::ClusterDown), ConnectionErrorKind::ClusterDown);
         assert_eq!(kind(S::NoPerm), ConnectionErrorKind::Permission);
         // `-DENIED` (e.g. protected mode) classifies as Permission too.
-        let denied =
-            match redis::parse_redis_value(b"-DENIED Redis is running in protected mode\r\n").expect("valid RESP") {
-                redis::Value::ServerError(err) => Error::Redis { source: err.into() },
-                other => panic!("expected ServerError, got {other:?}"),
-            };
+        let denied = Error::from_resp_error(b"-DENIED Redis is running in protected mode\r\n");
         assert_eq!(denied.connection_kind(), ConnectionErrorKind::Permission);
         // Transient vs. topology-change vs. the rest drive the recovery path.
         assert!(ConnectionErrorKind::Loading.is_transient());
@@ -325,5 +461,25 @@ mod tests {
         ] {
             assert!(k.reason_key().starts_with("conn_reason_"), "{k:?}");
         }
+    }
+
+    #[test]
+    fn builds_and_classifies_server_reply_errors() {
+        let wrongtype = Error::server_reply("WRONGTYPE", "Operation against a key holding the wrong kind of value");
+        assert_eq!(wrongtype.server_reply_kind(), Some(ServerReplyErrorKind::WrongType));
+        assert!(wrongtype.clean_detail().contains("WRONGTYPE"));
+        assert!(!wrongtype.clean_detail().starts_with("Redis error:"));
+
+        let oom = Error::server_reply("OOM", "command not allowed when used memory > 'maxmemory'.");
+        assert_eq!(oom.server_reply_kind(), Some(ServerReplyErrorKind::Oom));
+
+        let noperm = Error::server_reply("NOPERM", "User u has no permissions to run 'get'");
+        assert_eq!(noperm.connection_kind(), ConnectionErrorKind::Permission);
+        assert_eq!(noperm.server_reply_kind(), None);
+
+        let nested = Error::Invalid {
+            message: "Ssh error: Redis error: handshake failed".to_string(),
+        };
+        assert_eq!(nested.clean_detail(), "handshake failed");
     }
 }

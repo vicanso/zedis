@@ -94,6 +94,20 @@ fn store(server_id: &str, features: ServerFeatures) -> Arc<ServerFeatures> {
     features
 }
 
+/// Result of feeding a failed command reply into a server's feature matrix.
+#[derive(Debug, Clone)]
+pub enum CommandErrorVerdict {
+    /// One or more commands flipped to Denied / Missing.
+    Updated {
+        changed: Vec<(ServerCommand, CommandStatus)>,
+        features: Arc<ServerFeatures>,
+    },
+    /// Already accounted for by the existing feature matrix.
+    AlreadyExplained,
+    /// Not a command-availability / permission error.
+    Unrelated,
+}
+
 /// Feeds a runtime failure back into the matrix: a `NOPERM` / `unknown
 /// command` reply for a command the probe thought usable flips it, so the
 /// panel that hit it degrades from then on. Returns the commands that
@@ -106,7 +120,7 @@ pub fn note_server_command_error(
         return (Vec::new(), get_server_features(server_id));
     };
     let mut features = (*get_server_features(server_id)).clone();
-    let changed = features.note_reply_error(source.code(), source.detail().unwrap_or_default());
+    let changed = features.note_reply_error(source.0.code(), source.0.detail().unwrap_or_default());
     if changed.is_empty() {
         return (changed, get_server_features(server_id));
     }
@@ -116,6 +130,24 @@ pub fn note_server_command_error(
         "server feature matrix updated from a command error"
     );
     (changed, store(server_id, features))
+}
+
+/// Evaluates whether a command failure degrades the feature matrix, is already
+/// explained by `current`, or is unrelated — without exposing driver internals.
+pub fn classify_server_command_error(server_id: &str, current: &ServerFeatures, error: &Error) -> CommandErrorVerdict {
+    let Error::Redis { source } = error else {
+        return CommandErrorVerdict::Unrelated;
+    };
+    let (changed, features) = note_server_command_error(server_id, error);
+    if !changed.is_empty() {
+        return CommandErrorVerdict::Updated { changed, features };
+    }
+    let detail = source.0.detail().unwrap_or_default();
+    if current.already_explains(source.0.code(), detail) || features.already_explains(source.0.code(), detail) {
+        CommandErrorVerdict::AlreadyExplained
+    } else {
+        CommandErrorVerdict::Unrelated
+    }
 }
 
 /// Probes `server_id` (through database `db`) and caches the result.
@@ -708,13 +740,11 @@ mod tests {
         assert!(get_server_features(&id).probed);
 
         // A NOPERM reply from a real command flips the matrix.
-        let err = Error::Redis {
-            source: RedisError::from((
-                redis::ErrorKind::Server(redis::ServerErrorKind::ResponseError),
-                "NOPERM",
-                "NOPERM User u has no permissions to run the 'config|get' command".to_string(),
-            )),
-        };
+        let err = Error::from(RedisError::from((
+            redis::ErrorKind::Server(redis::ServerErrorKind::ResponseError),
+            "NOPERM",
+            "NOPERM User u has no permissions to run the 'config|get' command".to_string(),
+        )));
         let (changed, features) = note_server_command_error(&id, &err);
         // Constructed errors carry no server code; the message alone is
         // enough for classification.

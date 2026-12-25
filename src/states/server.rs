@@ -14,13 +14,13 @@
 
 #[cfg(not(target_family = "wasm"))]
 use crate::connection::SentinelMaster;
-use crate::connection::error::Error as ConnectionError;
 use crate::connection::floors::{self, Floor};
 use crate::connection::{
-    AccessMode, Capability, CommandStatus, DEFAULT_KEY_SCAN_COUNT, MAX_KEY_SCAN_COUNT, MIN_KEY_SCAN_COUNT, PauseMode,
-    RedisClientDescription, ServerCommand, ServerDb, ServerFeatures, ServerSummary, SlowLogEntry, WRITE_UNLOCK_SECS,
-    client_unpause, forget_client, get_server, get_server_features, get_servers, invalidate_server_features,
-    is_zedis_client_name, lock_writes, note_server_command_error, probe_server_features, server_summary, unlock_writes,
+    AccessMode, Capability, CommandErrorVerdict, CommandStatus, DEFAULT_KEY_SCAN_COUNT, MAX_KEY_SCAN_COUNT,
+    MIN_KEY_SCAN_COUNT, PauseMode, RedisClientDescription, ServerCommand, ServerDb, ServerFeatures, ServerSummary,
+    SlowLogEntry, WRITE_UNLOCK_SECS, classify_server_command_error, client_unpause, forget_client, get_server,
+    get_server_features, get_servers, invalidate_server_features, is_zedis_client_name, lock_writes,
+    probe_server_features, server_summary, unlock_writes,
 };
 use crate::db::get_search_history_manager;
 use crate::error::{ConnectionErrorKind, Error};
@@ -869,24 +869,20 @@ impl ZedisServerState {
         let Error::Connection { source } = error else {
             return false;
         };
-        let (changed, features) = note_server_command_error(self.server_id.as_str(), source);
-        if changed.is_empty() {
-            return match source {
-                ConnectionError::Redis { source } => self
-                    .facts
-                    .feature_matrix()
-                    .already_explains(source.code(), source.detail().unwrap_or_default()),
-                _ => false,
-            };
+        match classify_server_command_error(self.server_id.as_str(), self.facts.feature_matrix(), source) {
+            CommandErrorVerdict::Updated { changed, features } => {
+                self.facts.set_features(features);
+                for (command, status) in changed {
+                    let message = command_unavailable_message(cx, command, status);
+                    self.emit_warning_notification(message, cx);
+                }
+                cx.emit(ServerEvent::FeaturesProbed);
+                cx.notify();
+                true
+            }
+            CommandErrorVerdict::AlreadyExplained => true,
+            CommandErrorVerdict::Unrelated => false,
         }
-        self.facts.set_features(features);
-        for (command, status) in changed {
-            let message = command_unavailable_message(cx, command, status);
-            self.emit_warning_notification(message, cx);
-        }
-        cx.emit(ServerEvent::FeaturesProbed);
-        cx.notify();
-        true
     }
 
     /// Whether this entry's writes are locked by default (ADR 14): its own
@@ -2100,3 +2096,6 @@ mod tests {
         assert_eq!(take_events(&log), ["ServerRedisInfoUpdated"]);
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod carrier_tests;

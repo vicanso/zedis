@@ -72,13 +72,13 @@ impl RedisClient {
                 message: "not a bridge connection".to_string(),
             });
         };
-        let transport = conn.transport();
-        let session = transport
+        let carrier = conn.carrier();
+        let session = carrier
             .open_session(conn.server_id().to_string(), self.db)
             .await
             .map_err(|e| Error::Invalid { message: e.to_string() })?;
         Ok(RedisAsyncConn::Bridge(
-            BridgeConn::new(transport, conn.server_id(), self.db).with_session(session),
+            BridgeConn::new(carrier, conn.server_id(), self.db).with_session(session),
         ))
     }
 

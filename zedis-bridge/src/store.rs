@@ -233,15 +233,7 @@ impl AuditQuery {
 }
 
 /// A page of the audit, newest first.
-#[derive(Debug, Default, serde::Serialize)]
-pub struct AuditPage {
-    pub lines: Vec<Box<RawValue>>,
-    /// Where the next, older page starts; `None` when there is none.
-    pub next: Option<String>,
-    /// The local file was not read to its start for this page — it reads a
-    /// bounded part per page — so `next` may find older lines that match.
-    pub stopped_early: bool,
-}
+pub type AuditPage = zedis_connection::bridge_wire::AuditPageWire<Box<RawValue>>;
 
 /// The audit log (ADR 11): appended to, one JSON line at a time, and read
 /// back by an administrator (ADR 18).

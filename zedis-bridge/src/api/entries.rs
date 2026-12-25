@@ -16,6 +16,10 @@
 //! entries, the write lock's window, and diagnosing a saved entry.
 
 use super::*;
+use zedis_connection::bridge_wire::{
+    DiagnoseWireRequest, DiagnoseWireResponse, KillWireRequest, KillWireResponse, ServerEntryWire, UnlockWireRequest,
+    UnlockWireResponse,
+};
 
 /// Settle who owns `server`: nobody (shared) or `account`. Never what the
 /// request wrote in `owner` — a caller can say *private* or *shared* and
@@ -36,37 +40,6 @@ fn assign_owner(server: &mut RedisServer, account: &str, shared: Option<bool>, s
     server.owner = (!shared).then(|| account.to_string());
 }
 
-/// One entry as a caller sees it: every setting, no secret.
-#[derive(Serialize)]
-pub(super) struct ServerEntry {
-    /// The entry with its secrets taken out (`RedisServer::take_secrets`).
-    #[serde(flatten)]
-    server: RedisServer,
-    /// Which secrets hold a value here — enough for a form to show that a
-    /// password is stored, and for an edit to ask that it be kept.
-    secrets_set: Vec<&'static str>,
-    /// Whether the *account* asking is read-only, as opposed to the entry
-    /// being marked read-only — which `readonly` says, and which the page
-    /// lets the user switch off. The page cannot switch this one off.
-    ///
-    /// A fact about the caller, repeated on every entry, because the list is
-    /// a bare array and a caller reads it one entry at a time. An account
-    /// with no entries needs no answer: there is nothing to grey out.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    account_read_only: bool,
-}
-
-impl ServerEntry {
-    fn new(mut server: RedisServer, account_read_only: bool) -> Self {
-        let secrets_set = server.take_secrets();
-        Self {
-            server,
-            secrets_set,
-            account_read_only,
-        }
-    }
-}
-
 /// Only the entries the caller may see: its own, and the shared ones its
 /// rules admit. `owner` comes back as stored — the caller's own name or
 /// nothing — which is how the page knows whether its form's *shared* box
@@ -75,7 +48,7 @@ pub(super) async fn servers(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-) -> ApiResult<Json<Vec<ServerEntry>>> {
+) -> ApiResult<Json<Vec<ServerEntryWire>>> {
     let mut origin = Origin::new(peer, &headers);
     let account = authorize(&state, &headers, &mut origin).await?;
     // An entry the account may not write to is marked read-only, which is
@@ -94,7 +67,7 @@ pub(super) async fn servers(
                 if read_only {
                     server.readonly = Some(true);
                 }
-                ServerEntry::new(server, read_only)
+                ServerEntryWire::new(server, read_only)
             })
             .collect(),
     ))
@@ -433,22 +406,6 @@ pub(super) async fn delete_server(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
-pub(super) struct UnlockRequest {
-    /// The answer to the lock's question: anything for a plain entry, the
-    /// entry's name for production — the same rule `policy::check` applies
-    /// to a script that confirms one command.
-    confirm: String,
-}
-
-#[derive(Serialize)]
-pub(super) struct UnlockResponse {
-    /// How long the window is, so the page's countdown says what the
-    /// bridge will do.
-    seconds: u64,
-}
-
 /// Open the caller's write window on a locked entry (ADR 14). Refused for
 /// an account that may not write there at all, and for an entry that is
 /// not locked — there is nothing to open — and asked again, with the
@@ -458,8 +415,8 @@ pub(super) async fn unlock_writes(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(req): Json<UnlockRequest>,
-) -> ApiResult<Json<UnlockResponse>> {
+    Json(req): Json<UnlockWireRequest>,
+) -> ApiResult<Json<UnlockWireResponse>> {
     let mut origin = Origin::new(peer, &headers);
     let account = authorize(&state, &headers, &mut origin).await?;
     let server = visible_server(&state.accounts, &id, &account)?;
@@ -490,7 +447,7 @@ pub(super) async fn unlock_writes(
             seconds,
         },
     );
-    Ok(Json(UnlockResponse { seconds }))
+    Ok(Json(UnlockWireResponse { seconds }))
 }
 
 /// Close the caller's window early. Idempotent: closing one that has ended
@@ -516,19 +473,7 @@ pub(super) async fn lock_writes(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
-pub(super) struct DiagnoseDraftRequest {
-    server: RedisServer,
-    #[serde(default)]
-    keep_secrets: Vec<String>,
-}
-
-#[derive(Serialize)]
-pub(super) struct DiagnoseReply {
-    stages: Vec<DiagReportRow>,
-}
-
-async fn run_diagnostics_for(server: &RedisServer, account: &str) -> DiagnoseReply {
+async fn run_diagnostics_for(server: &RedisServer, account: &str) -> DiagnoseWireResponse {
     let mut stages = Vec::new();
     run_diagnostics(server, |stage, outcome| {
         if let Some(outcome) = outcome {
@@ -549,7 +494,7 @@ async fn run_diagnostics_for(server: &RedisServer, account: &str) -> DiagnoseRep
         .find(|row| row.status == DiagStatus::Failed)
         .map(|row| row.stage);
     tracing::info!(account, server = %server.id, host = %server.host, ?failed, "diagnosed");
-    DiagnoseReply { stages }
+    DiagnoseWireResponse { stages }
 }
 
 /// Diagnose an unsaved server configuration from the Add Connection form
@@ -559,8 +504,8 @@ pub(super) async fn diagnose_draft_server(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(req): Json<DiagnoseDraftRequest>,
-) -> ApiResult<Json<DiagnoseReply>> {
+    Json(req): Json<DiagnoseWireRequest>,
+) -> ApiResult<Json<DiagnoseWireResponse>> {
     let mut origin = Origin::new(peer, &headers);
     let account = authorize_write(&state, &headers, &mut origin, "server_diagnose").await?;
     if req.server.host.trim().is_empty() {
@@ -584,7 +529,7 @@ pub(super) async fn diagnose_server(
     headers: HeaderMap,
     Path(id): Path<String>,
     body: Bytes,
-) -> ApiResult<Json<DiagnoseReply>> {
+) -> ApiResult<Json<DiagnoseWireResponse>> {
     let mut origin = Origin::new(peer, &headers);
     let account = authorize(&state, &headers, &mut origin).await?;
     let stored = visible_server(&state.accounts, &id, &account)?;
@@ -592,22 +537,11 @@ pub(super) async fn diagnose_server(
         stored
     } else {
         refuse_read_only_on(&state, &account, &stored, &origin, "server_diagnose")?;
-        let req: DiagnoseDraftRequest =
+        let req: DiagnoseWireRequest =
             serde_json::from_slice(&body).map_err(|e| ApiError::BadRequest(format!("invalid JSON body: {e}")))?;
         merge_update(&stored, req.server, &req.keep_secrets).map_err(ApiError::BadRequest)?
     };
     Ok(Json(run_diagnostics_for(&server, &account).await))
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-pub(super) struct KillScriptRequest {
-    target: KillTarget,
-}
-
-#[derive(Serialize)]
-pub(super) struct KillScriptReply {
-    replies: Vec<KillReply>,
 }
 
 /// Send `SCRIPT KILL` / `FUNCTION KILL` to every data node of `server` over
@@ -619,8 +553,8 @@ pub(super) async fn kill_script(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(req): Json<KillScriptRequest>,
-) -> ApiResult<Json<KillScriptReply>> {
+    Json(req): Json<KillWireRequest>,
+) -> ApiResult<Json<KillWireResponse>> {
     let mut origin = Origin::new(peer, &headers);
     let account = authorize(&state, &headers, &mut origin).await?;
     let server = visible_server(&state.accounts, &id, &account)?;
@@ -648,7 +582,7 @@ pub(super) async fn kill_script(
     );
     let replies = result.map_err(|e| ApiError::Upstream(e.to_string()))?;
     tracing::info!(account, server = %server.id, command = req.target.command(), "kill script");
-    Ok(Json(KillScriptReply { replies }))
+    Ok(Json(KillWireResponse { replies }))
 }
 
 #[cfg(test)]
@@ -669,7 +603,7 @@ mod id_tests {
 
 #[cfg(test)]
 mod server_tests {
-    use super::{Accounts, RedisServer, ServerEntry, assign_owner, merge_update, visible_to};
+    use super::{Accounts, RedisServer, ServerEntryWire, assign_owner, merge_update, visible_to};
 
     fn owned_by(owner: Option<&str>) -> RedisServer {
         RedisServer {
@@ -779,7 +713,7 @@ mod server_tests {
 
     #[test]
     fn a_listed_entry_carries_its_settings_and_no_secret() {
-        let json = serde_json::to_value(ServerEntry::new(stored(), false)).expect("json");
+        let json = serde_json::to_value(ServerEntryWire::new(stored(), false)).expect("json");
         assert_eq!(json["host"], "10.0.0.5");
         assert_eq!(json["port"], 6379);
         assert_eq!(json["username"], "app");
@@ -793,10 +727,10 @@ mod server_tests {
     /// exactly what it saw before.
     #[test]
     fn a_read_only_account_is_told_so_on_every_entry() {
-        let full = serde_json::to_value(ServerEntry::new(stored(), false)).expect("json");
+        let full = serde_json::to_value(ServerEntryWire::new(stored(), false)).expect("json");
         assert!(full.get("account_read_only").is_none(), "absent for a full account");
 
-        let limited = serde_json::to_value(ServerEntry::new(stored(), true)).expect("json");
+        let limited = serde_json::to_value(ServerEntryWire::new(stored(), true)).expect("json");
         assert_eq!(limited["account_read_only"], true);
     }
 
@@ -955,7 +889,7 @@ mod diagnose_tests {
         assert!(matches!(diagnose("diag-bobs").await, Err(ApiError::UnknownServer(_))));
 
         // Diagnosing an unsaved draft requires a write-capable account.
-        let draft = DiagnoseDraftRequest {
+        let draft = DiagnoseWireRequest {
             server: entry("", None),
             keep_secrets: Vec::new(),
         };
@@ -967,7 +901,7 @@ mod diagnose_tests {
         let mut bob_headers = HeaderMap::new();
         let bob_basic = format!("Basic {}", B64.encode("bob:bobs-password"));
         bob_headers.insert("authorization", bob_basic.parse().expect("header"));
-        let draft = DiagnoseDraftRequest {
+        let draft = DiagnoseWireRequest {
             server: entry("", None),
             keep_secrets: Vec::new(),
         };
@@ -1015,7 +949,7 @@ mod diagnose_tests {
                 ConnectInfo(peer),
                 headers,
                 Path(id.to_string()),
-                Json(KillScriptRequest {
+                Json(KillWireRequest {
                     target: KillTarget::Script,
                 }),
             )

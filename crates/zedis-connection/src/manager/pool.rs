@@ -18,13 +18,12 @@
 use super::*;
 #[cfg(not(target_family = "wasm"))]
 use crate::async_connection::open_single_client;
+use crate::bridge::{BridgeConn, RespCarrier};
 #[cfg(target_family = "wasm")]
-use crate::bridge::BridgeConn;
-#[cfg(target_family = "wasm")]
-use crate::bridge::{BridgeQuery as _, bridge_transport};
+use crate::bridge::{BridgeQuery as _, resp_carrier};
+use std::sync::Arc;
 use tracing::warn;
 use uuid::Uuid;
-#[cfg(target_family = "wasm")]
 use zedis_core::string::split_label;
 
 /// Detects the type of Redis server (Sentinel, Cluster, or Standalone).
@@ -454,11 +453,10 @@ struct Reached {
     rclient: RClient,
 }
 
-/// The cluster's masters, as the labels the bridge answers a fan-out with.
+/// The cluster's masters, as the labels the carrier answers a fan-out with.
 ///
 /// A `PING` is the cheapest command that reaches every master, and the reply
 /// is thrown away — only the `nodes` list beside it is wanted.
-#[cfg(target_family = "wasm")]
 async fn bridge_master_nodes(connection: &RedisAsyncConn) -> Vec<RedisNode> {
     let Some(conn) = connection.as_bridge() else {
         return Vec::new();
@@ -489,7 +487,6 @@ async fn bridge_master_nodes(connection: &RedisAsyncConn) -> Vec<RedisNode> {
 /// The cluster's full topology (masters, replicas, slot ranges, migrations)
 /// from `CLUSTER NODES` over a bridge fan-out, with the bridge's `nodes`
 /// labels as the fallback when `CLUSTER NODES` is refused.
-#[cfg(target_family = "wasm")]
 async fn bridge_cluster_nodes(connection: &RedisAsyncConn, config: &RedisServer) -> (Vec<RedisNode>, Vec<RedisNode>) {
     if let Some(conn) = connection.as_bridge()
         && let Ok((labels, values)) = conn
@@ -919,9 +916,14 @@ impl ConnectionManager {
     }
 
     /// Reach the server the desktop way: discover the topology, build the
-    /// redis-rs client for it, and open a connection.
+    /// redis-rs client for it, and open a connection. Test-registered servers
+    /// fast-path onto [`Self::reach_via_bridge`] with zero impact on real dials.
     #[cfg(not(target_family = "wasm"))]
     async fn reach(&self, server_id: &str, db: usize) -> Result<Reached> {
+        if let Some(carrier) = crate::bridge::test_carrier::lookup_test_carrier(server_id) {
+            let config = get_server(server_id)?;
+            return self.reach_via_bridge(carrier, server_id, &config, db).await;
+        }
         let NodeDiscovery {
             nodes,
             server_type,
@@ -1004,11 +1006,22 @@ impl ConnectionManager {
     /// connection is a bridge request and the questions that follow are the
     /// commands `get_client_without_cache` was going to ask anyway.
     #[cfg(target_family = "wasm")]
-    async fn reach(&self, server_id: &str, config: &RedisServer, _db: usize) -> Result<Reached> {
-        let transport = bridge_transport().ok_or_else(|| Error::Invalid {
+    async fn reach(&self, server_id: &str, config: &RedisServer, db: usize) -> Result<Reached> {
+        let carrier = resp_carrier().ok_or_else(|| Error::Invalid {
             message: "no bridge transport is installed".to_string(),
         })?;
-        let mut connection = RedisAsyncConn::Bridge(BridgeConn::new(transport, server_id, _db));
+        self.reach_via_bridge(carrier, server_id, config, db).await
+    }
+
+    async fn reach_via_bridge(
+        &self,
+        carrier: Arc<dyn RespCarrier>,
+        server_id: &str,
+        config: &RedisServer,
+        db: usize,
+    ) -> Result<Reached> {
+        let bridge_conn = BridgeConn::new(carrier, server_id, db);
+        let mut connection = RedisAsyncConn::Bridge(bridge_conn.clone());
         // What kind of server the bridge reached is still answered by
         // commands, so this is the desktop's own detection, unchanged.
         let server_type = match config.server_type {
@@ -1044,6 +1057,8 @@ impl ConnectionManager {
             // Sentinel administration dials the sentinels themselves, which
             // is server-side work the web build does not offer.
             sentinel_master_names: Vec::new(),
+            #[cfg(not(target_family = "wasm"))]
+            rclient: RClient::Bridge(bridge_conn),
         })
     }
 

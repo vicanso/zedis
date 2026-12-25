@@ -16,46 +16,8 @@
 //! asked and polled for (`crate::watch` does the holding).
 
 use super::*;
-
-#[derive(Deserialize)]
-pub(super) struct WatchRequest {
-    server: String,
-    #[serde(default)]
-    db: usize,
-    /// `patterns`, `sharded`, `keyspace_events` or `monitor`.
-    kind: String,
-    /// The patterns or channels, for a subscription.
-    #[serde(default)]
-    channels: Vec<String>,
-    /// The answer to the lock's question, for `MONITOR` on an entry whose
-    /// writes are locked: the entry's name on production.
-    #[serde(default)]
-    confirm: Option<String>,
-}
-
-#[derive(Serialize)]
-pub(super) struct WatchResponse {
-    token: String,
-    /// The nodes a `MONITOR` reads, as `host:port`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    nodes: Vec<String>,
-    /// The nodes it could not start on.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    failures: Vec<WatchFailure>,
-}
-
-#[derive(Serialize)]
-struct WatchFailure {
-    node: String,
-    error: String,
-}
-
-#[derive(Deserialize, Default)]
-pub(super) struct PollRequest {
-    /// How long to wait for something to arrive, capped at `watch::MAX_WAIT`.
-    #[serde(default)]
-    wait_ms: u64,
-}
+use crate::watch::Opened;
+use zedis_connection::bridge_wire::{WatchPollWireRequest, WatchWireRequest};
 
 fn watch_error(e: WatchError) -> ApiError {
     match e {
@@ -84,8 +46,8 @@ pub(super) async fn open_watch(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(req): Json<WatchRequest>,
-) -> ApiResult<Json<WatchResponse>> {
+    Json(req): Json<WatchWireRequest>,
+) -> ApiResult<Json<Opened>> {
     let mut origin = Origin::new(peer, &headers);
     let account = authorize(&state, &headers, &mut origin).await?;
     let kind = WatchKind::from_name(&req.kind)
@@ -142,15 +104,7 @@ pub(super) async fn open_watch(
     }
     let opened = opened.map_err(watch_error)?;
     tracing::info!(account, kind = req.kind, server = server.name, "watch opened");
-    Ok(Json(WatchResponse {
-        token: opened.token,
-        nodes: opened.nodes,
-        failures: opened
-            .failures
-            .into_iter()
-            .map(|(node, error)| WatchFailure { node, error })
-            .collect(),
-    }))
+    Ok(Json(opened))
 }
 
 fn verify_watch_access(
@@ -173,7 +127,7 @@ pub(super) async fn poll_watch(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(token): Path<String>,
-    body: Option<Json<PollRequest>>,
+    body: Option<Json<WatchPollWireRequest>>,
 ) -> ApiResult<Json<Batch>> {
     let mut origin = Origin::new(peer, &headers);
     let account = authorize(&state, &headers, &mut origin).await?;

@@ -579,17 +579,12 @@ impl Accounts {
     // ---- what the pages show ---------------------------------------------
 
     pub fn view(&self, name: &str) -> Option<AccountView> {
-        self.read().accounts.get(name).map(|e| AccountView::from(&e.record))
+        self.read().accounts.get(name).map(|e| e.record.to_view())
     }
 
     /// Every account, by name.
     pub fn list(&self) -> Vec<AccountView> {
-        let mut views: Vec<AccountView> = self
-            .read()
-            .accounts
-            .values()
-            .map(|e| AccountView::from(&e.record))
-            .collect();
+        let mut views: Vec<AccountView> = self.read().accounts.values().map(|e| e.record.to_view()).collect();
         views.sort_by(|a, b| a.name.cmp(&b.name));
         views
     }

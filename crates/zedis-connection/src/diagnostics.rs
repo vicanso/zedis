@@ -268,7 +268,7 @@ pub async fn probe_redis(server: &RedisServer) -> RedisProbe {
         Err(e) => {
             let message = e.to_string();
             let is_auth_kind =
-                matches!(&e, Error::Redis { source } if source.kind() == ErrorKind::AuthenticationFailed);
+                matches!(&e, Error::Redis { source } if source.0.kind() == ErrorKind::AuthenticationFailed);
             match classify_redis_failure(&message, is_auth_kind) {
                 FailureClass::Auth => {
                     let hint = if has_credentials {
@@ -291,7 +291,7 @@ pub async fn probe_redis(server: &RedisServer) -> RedisProbe {
                 // in protected mode), TLS and any configured AUTH already
                 // succeeded; attribute the failure to the Redis stage.
                 _ => {
-                    let got_redis_reply = matches!(&e, Error::Redis { source } if source.code().is_some());
+                    let got_redis_reply = matches!(&e, Error::Redis { source } if source.0.code().is_some());
                     let (tls, auth) = if got_redis_reply {
                         let auth = if has_credentials {
                             DiagOutcome::success(None, Duration::ZERO)

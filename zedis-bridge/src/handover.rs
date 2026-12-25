@@ -26,67 +26,35 @@
 
 use crate::api::{ApiError, ApiResult, AppState};
 use crate::audit::{Change, Event, Handover, Origin, ServerRef};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use zedis_connection::get_servers;
+pub(crate) use zedis_connection::{
+    BridgeDisposition as Disposition, BridgeOwned as Owned, BridgeOwnedItem as OwnedItem,
+};
 
-/// What becomes of what an account kept to itself.
-#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub(crate) enum Disposition {
-    /// It becomes `account`'s.
-    HandTo { account: String },
-    /// It becomes every account's.
-    Share,
-    /// It goes with the account.
-    Delete,
-}
-
-impl Disposition {
-    fn action(&self) -> &'static str {
-        match self {
-            Self::HandTo { .. } => "handed_to",
-            Self::Share => "shared",
-            Self::Delete => "deleted",
-        }
-    }
-
-    /// The owner what is kept passes to: an account, or nobody (shared).
-    fn new_owner(&self) -> Option<String> {
-        match self {
-            Self::HandTo { account } => Some(account.clone()),
-            Self::Share | Self::Delete => None,
-        }
+fn disposition_action(disposition: &Disposition) -> &'static str {
+    match disposition {
+        Disposition::HandTo(_) => "handed_to",
+        Disposition::Share => "shared",
+        Disposition::Delete => "deleted",
     }
 }
 
-/// One thing an account kept to itself, by id and by the name people know.
-#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct OwnedItem {
-    pub id: String,
-    pub name: String,
-}
-
-/// What an account keeps to itself on the bridge.
-#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Owned {
-    pub servers: Vec<OwnedItem>,
-    pub scripts: Vec<OwnedItem>,
-}
-
-impl Owned {
-    pub fn is_empty(&self) -> bool {
-        self.servers.is_empty() && self.scripts.is_empty()
+/// The owner what is kept passes to: an account, or nobody (shared).
+fn disposition_new_owner(disposition: &Disposition) -> Option<String> {
+    match disposition {
+        Disposition::HandTo(account) => Some(account.clone()),
+        Disposition::Share | Disposition::Delete => None,
     }
+}
 
-    /// The audit's account of where it went.
-    pub fn handover(&self, disposition: &Disposition) -> Handover {
-        Handover {
-            action: disposition.action(),
-            to: disposition.new_owner(),
-            servers: self.servers.len(),
-            scripts: self.scripts.len(),
-        }
+/// The audit's account of where it went.
+pub(crate) fn handover_audit(owned: &Owned, disposition: &Disposition) -> Handover {
+    Handover {
+        action: disposition_action(disposition),
+        to: disposition_new_owner(disposition),
+        servers: owned.servers.len(),
+        scripts: owned.scripts.len(),
     }
 }
 
@@ -147,7 +115,7 @@ pub(crate) async fn settle(
     owner: &str,
     disposition: &Disposition,
 ) -> ApiResult<Owned> {
-    if let Disposition::HandTo { account } = disposition {
+    if let Disposition::HandTo(account) = disposition {
         if account == owner {
             return Err(ApiError::BadRequest("hand it to another account".to_string()));
         }
@@ -163,7 +131,7 @@ pub(crate) async fn settle(
         }
     }
     let owned = owned_by(state, owner).await?;
-    let new_owner = disposition.new_owner();
+    let new_owner = disposition_new_owner(disposition);
 
     for server in get_servers()
         .unwrap_or_default()

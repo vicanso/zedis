@@ -28,7 +28,7 @@
 #[cfg(not(target_family = "wasm"))]
 use crate::async_connection::{open_node_connection, open_node_connection_cached};
 #[cfg(target_family = "wasm")]
-use crate::bridge::{BridgeConn, BridgeQuery as _, bridge_transport};
+use crate::bridge::{BridgeConn, BridgeQuery as _, resp_carrier};
 use crate::config::get_server;
 #[cfg(target_family = "wasm")]
 use crate::conn::RedisAsyncConn;
@@ -100,12 +100,12 @@ impl ClusterNode {
 
     #[cfg(target_family = "wasm")]
     async fn cached_connection(&self) -> Result<RedisAsyncConn> {
-        let transport = bridge_transport().ok_or_else(|| Error::Invalid {
+        let carrier = resp_carrier().ok_or_else(|| Error::Invalid {
             message: "no bridge transport is installed".to_string(),
         })?;
         let confirm = get_server(&self.server_id).ok().map(|s| s.name);
         Ok(RedisAsyncConn::Bridge(
-            BridgeConn::new(transport, &self.server_id, 0)
+            BridgeConn::new(carrier, &self.server_id, 0)
                 .with_node(&self.addr)
                 .with_confirmation(confirm),
         ))

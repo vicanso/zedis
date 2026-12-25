@@ -18,57 +18,6 @@
 
 use super::*;
 
-/// The bridge's `GET /v1/page-data`.
-#[derive(Deserialize)]
-struct PageDataBody {
-    account: String,
-    #[serde(default)]
-    read_only: bool,
-    /// Absent from a bridge older than locked accounts: it keeps every
-    /// account's rows.
-    #[serde(default = "rows_kept_by_default")]
-    rows_kept: bool,
-    #[serde(default)]
-    rows: Vec<PageRowBody>,
-    #[serde(default)]
-    key_notes: Vec<KeyNoteBody>,
-    #[serde(default)]
-    scripts: Vec<ScriptBody>,
-}
-
-#[derive(Deserialize)]
-struct PageRowBody {
-    table: String,
-    key: String,
-    value: String,
-}
-
-#[derive(Deserialize)]
-struct KeyNoteBody {
-    server: String,
-    key: String,
-    #[serde(default)]
-    tag: Option<String>,
-    #[serde(default)]
-    note: String,
-    #[serde(default)]
-    by: String,
-    #[serde(default)]
-    at: u64,
-}
-
-#[derive(Deserialize)]
-struct ScriptBody {
-    id: String,
-    #[serde(default)]
-    shared: bool,
-    script: serde_json::Value,
-}
-
-fn rows_kept_by_default() -> bool {
-    true
-}
-
 /// The page data as the bridge answered it again, with its tag for the next
 /// ask.
 pub struct PageData {
@@ -79,32 +28,13 @@ pub struct PageData {
 /// What the page keeps on the bridge, from the `GET /v1/page-data` the page
 /// made before it started the application (`index.html`).
 pub fn page_seed(json: &str) -> Result<BridgePageSeed, String> {
-    let body: PageDataBody = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let body: PageDataWire<serde_json::Value> = serde_json::from_str(json).map_err(|e| e.to_string())?;
     Ok(BridgePageSeed {
         account: body.account,
         read_only: body.read_only,
         rows_kept: body.rows_kept,
-        rows: body
-            .rows
-            .into_iter()
-            .map(|row| BridgePageRow {
-                table: row.table,
-                key: row.key,
-                value: row.value,
-            })
-            .collect(),
-        key_notes: body
-            .key_notes
-            .into_iter()
-            .map(|note| BridgeKeyNote {
-                server_id: note.server,
-                key: note.key,
-                tag: note.tag,
-                note: note.note,
-                by: note.by,
-                at: note.at,
-            })
-            .collect(),
+        rows: body.rows,
+        key_notes: body.key_notes,
         scripts: body
             .scripts
             .into_iter()
@@ -128,14 +58,16 @@ impl Drop for Answered<'_> {
 
 impl BridgePageData for HttpBridgeTransport {
     fn put_row(&self, table: String, key: String, value: Option<String>) {
-        let body = serde_json::json!({ "table": table, "key": key, "value": value });
-        self.send_page_write("PUT", "/v1/page-data/rows".to_string(), body.to_string());
+        if let Ok(body) = serde_json::to_string(&PutPageRowWireRequest { table, key, value }) {
+            self.send_page_write("PUT", "/v1/page-data/rows".to_string(), body);
+        }
     }
 
     fn put_key_note(&self, server_id: String, key: String, tag: Option<String>, note: String) {
-        let body = serde_json::json!({ "key": key, "tag": tag, "note": note });
-        let path = format!("/v1/servers/{}/key-notes", segment(&server_id));
-        self.send_page_write("PUT", path, body.to_string());
+        if let Ok(body) = serde_json::to_string(&PutKeyNoteWireRequest { key, tag, note }) {
+            let path = format!("/v1/servers/{}/key-notes", segment(&server_id));
+            self.send_page_write("PUT", path, body);
+        }
     }
 
     fn put_script(&self, script: BridgeScript) {
@@ -146,9 +78,13 @@ impl BridgePageData for HttpBridgeTransport {
                 return;
             }
         };
-        let body = serde_json::json!({ "script": parsed, "shared": script.shared });
-        let path = format!("/v1/scripts/{}", segment(&script.id));
-        self.send_page_write("PUT", path, body.to_string());
+        if let Ok(body) = serde_json::to_string(&PutScriptWireRequest {
+            script: parsed,
+            shared: script.shared,
+        }) {
+            let path = format!("/v1/scripts/{}", segment(&script.id));
+            self.send_page_write("PUT", path, body);
+        }
     }
 
     fn delete_script(&self, id: String) {
@@ -166,9 +102,7 @@ impl BridgePageData for HttpBridgeTransport {
 }
 
 impl HttpBridgeTransport {
-    /// `GET /v1/page-data` again, for what other accounts changed: `None`
-    /// when the bridge says it is what `etag` names (a `304`), else the
-    /// answer and its tag.
+    /// `GET /v1/page-data` again, for what other accounts changed.
     pub fn fetch_page_data(&self, etag: Option<String>) -> BoxFuture<'static, Result<Option<PageData>, BridgeError>> {
         let client = self.client.clone();
         let url = format!("{}/v1/page-data", self.base_url);
@@ -211,10 +145,6 @@ impl HttpBridgeTransport {
         })
     }
 
-    /// Queue a change of the page's data. The queue is drained by one task,
-    /// one request at a time, so two quick changes to one row land in the
-    /// order they were made — two requests in flight at once could arrive
-    /// the other way round, and the older list would be the one kept.
     fn send_page_write(&self, method: &'static str, path: String, body: String) {
         let queue = self.page_writes.get_or_init(|| {
             let (queue, mut writes) = unbounded::<PageWrite>();

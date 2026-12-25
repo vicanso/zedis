@@ -93,6 +93,9 @@ Architecture and conventions live in `CLAUDE.md`; decisions in `docs/adr/`.
 - **Bridge** (`zedis-bridge`) — the HTTP server the browser build talks to: it
   serves the page and forwards RESP frames (ADR 9). Nothing in the browser
   speaks to Redis directly.
+- **RESP carrier** (`RespCarrier`) — the narrow seam a `BridgeConn` sends
+  packed RESP frames and dedicated session tokens across: HTTP to the bridge
+  in the browser, a scripted stand-in in headless tests.
 - **Account** — a sign-in on the bridge, *registered* there and kept by its
   account store, never configured (ADR 17). Its **role** is administrator,
   full or read-only. The first account is the **administrator**, made with
