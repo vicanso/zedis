@@ -102,6 +102,7 @@ impl ZedisKeyTree {
         // regex keyword is scanned whatever the box was left on.
         let query = server_state.query_spec();
         let is_exact = query.effective_mode() == QueryMode::Exact;
+        let scan_incomplete = !is_exact && self.state.last_scan.is_some() && !server_state.scan_completed();
         let text = if is_exact {
             match server_state.value() {
                 Some(value) if value.is_expired() => i18n_key_tree(cx, "key_not_exists"),
@@ -142,40 +143,68 @@ impl ZedisKeyTree {
                     ),
                 ),
         );
-        if !is_exact && has_active_filter {
+        let actions = self.empty_status_actions(is_exact, scan_incomplete, has_active_filter, can_create, cx);
+        if !actions.is_empty() {
             empty = empty.content(
-                EmptyContent::new().child(
-                    Button::new("key-tree-empty-clear-filters")
-                        .outline()
-                        .small()
-                        .label(i18n_key_tree(cx, "clear_all_filters"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if !this.server_state.read(cx).keyword().is_empty() {
-                                this.keyword_state.update(cx, |s, cx| s.set_value("", window, cx));
-                                this.clear_all_filters(cx);
-                                this.handle_filter(false, cx);
-                            } else {
-                                this.clear_all_filters(cx);
-                            }
-                        })),
-                ),
-            );
-        } else if !is_exact && can_create {
-            empty = empty.content(
-                EmptyContent::new().child(
-                    Button::new("key-tree-empty-new-key")
-                        .outline()
-                        .small()
-                        .icon(IconName::Plus)
-                        .label(i18n_shortcuts(cx, "new_key"))
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.server_state
-                                .update(cx, |state, cx| state.emit_editor_action(EditorAction::Create, cx));
-                        })),
-                ),
+                EmptyContent::new().child(h_flex().w_full().flex_wrap().justify_center().gap_2().children(actions)),
             );
         }
         Some(empty.into_any_element())
+    }
+
+    fn empty_status_actions(
+        &self,
+        is_exact: bool,
+        scan_incomplete: bool,
+        has_active_filter: bool,
+        can_create: bool,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut actions = Vec::new();
+        if scan_incomplete {
+            actions.push(
+                Button::new("key-tree-empty-load-more")
+                    .outline()
+                    .small()
+                    .label(i18n_key_tree(cx, "load_more"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.server_state.update(cx, |state, cx| state.scan_next(cx));
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if !is_exact && has_active_filter {
+            actions.push(
+                Button::new("key-tree-empty-clear-filters")
+                    .outline()
+                    .small()
+                    .label(i18n_key_tree(cx, "clear_all_filters"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if !this.server_state.read(cx).keyword().is_empty() {
+                            this.keyword_state.update(cx, |s, cx| s.set_value("", window, cx));
+                            this.clear_all_filters(cx);
+                            this.handle_filter(false, cx);
+                        } else {
+                            this.clear_all_filters(cx);
+                        }
+                    }))
+                    .into_any_element(),
+            );
+        } else if !is_exact && can_create {
+            actions.push(
+                Button::new("key-tree-empty-new-key")
+                    .outline()
+                    .small()
+                    .icon(IconName::Plus)
+                    .label(i18n_shortcuts(cx, "new_key"))
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.server_state
+                            .update(cx, |state, cx| state.emit_editor_action(EditorAction::Create, cx));
+                    }))
+                    .into_any_element(),
+            );
+        }
+        actions
     }
 
     /// Ancestor-folder chain of the first visible row — `(item index, label,
@@ -577,7 +606,7 @@ impl ZedisKeyTree {
         let (loaded, total, scanning) = {
             let server_state = self.server_state.read(cx);
             if server_state.scan_completed()
-                || server_state.keys().is_empty()
+                || (server_state.keys().is_empty() && self.state.last_scan.is_none())
                 || server_state.keyword_query_mode() == QueryMode::Exact
                 || server_state.command_block(ServerCommand::Scan).is_some()
             {
@@ -1684,5 +1713,171 @@ mod tests {
                 "expected deep sticky segment in a11y tree: {a11y}"
             );
         });
+    }
+
+    #[gpui::test]
+    fn filtered_empty_partial_scan_exposes_load_more_and_advances_past_page_15(cx: &mut TestAppContext) {
+        use crate::connection::{RedisServer, ScriptedRespCarrier, register_test_server, resp_array, resp_bulk};
+        use std::net::TcpListener;
+
+        init_ui(cx);
+        cx.executor().allow_parking();
+
+        let port = TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("bind ephemeral port")
+            .port();
+        let carrier = ScriptedRespCarrier::standalone("7.2.4");
+        carrier.on_command(&["DBSIZE"], b":500\r\n".to_vec());
+        carrier.on_command(&["SCAN"], resp_array(&[&resp_bulk(b"0"), &resp_array(&[])]));
+        carrier.on_command(&["TYPE", "user:16"], b"+string\r\n".to_vec());
+
+        let guard = register_test_server(
+            RedisServer {
+                port,
+                ..Default::default()
+            },
+            carrier.clone(),
+        );
+        let server_id: SharedString = guard.server_id().to_string().into();
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| state.select(server_id, 0, cx));
+
+        let wait_until = |cx: &mut TestAppContext, mut predicate: Box<dyn FnMut(&mut TestAppContext) -> bool>| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                cx.run_until_parked();
+                if predicate(cx) || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(predicate(cx), "timed out waiting for server state condition");
+        };
+
+        let server_for_wait = server_state.clone();
+        wait_until(
+            cx,
+            Box::new(move |cx| {
+                server_for_wait.read_with(cx, |state, _| {
+                    state.link_problem().is_none()
+                        && !state.scanning()
+                        && state.scan_completed()
+                        && state.features().probed
+                })
+            }),
+        );
+
+        let mut tree_slot = None;
+        let window_handle = cx.open_window(size(px(330.), px(600.)), |window, cx| {
+            let view = cx.new(|cx| ZedisKeyTree::new(server_state.clone(), window, cx));
+            tree_slot = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let handle: AnyWindowHandle = window_handle.into();
+        let tree = tree_slot.expect("tree built");
+        cx.run_until_parked();
+
+        let scan_count = |c: &ScriptedRespCarrier| {
+            c.recorded_commands()
+                .into_iter()
+                .filter(|args| args.first().map(String::as_str) == Some("SCAN"))
+                .count()
+        };
+        let scans_before = scan_count(&carrier);
+        for cursor in 1..=15 {
+            let next = cursor.to_string();
+            carrier.enqueue_reply(&["SCAN"], resp_array(&[&resp_bulk(next.as_bytes()), &resp_array(&[])]));
+        }
+
+        cx.update_window(handle, |_, window, cx| {
+            server_state.update(cx, |state, cx| {
+                state.set_query_mode(QueryMode::Prefix, cx);
+            });
+            tree.update(cx, |tree, cx| {
+                tree.keyword_state
+                    .update(cx, |input, cx| input.set_value("user:", window, cx));
+                tree.handle_filter(true, cx);
+            });
+        })
+        .expect("window open");
+
+        let carrier_wait = carrier.clone();
+        let state_wait = server_state.clone();
+        wait_until(
+            cx,
+            Box::new(move |cx| {
+                scan_count(&carrier_wait) == scans_before + 15 && state_wait.read_with(cx, |s, _| !s.scanning())
+            }),
+        );
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(server_state.read(cx).keys().is_empty());
+            assert!(!server_state.read(cx).scan_completed());
+            assert!(window.try_find("key-tree-scan-progress").is_some());
+            assert_eq!(window.find("key-tree-scan-load-more").disabled(), None);
+            assert!(window.try_find("key-tree-empty-load-more").is_some());
+            assert!(window.try_find("key-tree-empty-clear-filters").is_some());
+            assert!(window.find("key-tree-empty-load-more").bounds().right() <= px(330.));
+            assert!(window.find("key-tree-empty-clear-filters").bounds().right() <= px(330.));
+        })
+        .expect("empty partial scan renders Load more");
+
+        // Verify dark theme and enlarged 20px UI font stay within the 330px pane.
+        cx.update(|cx| {
+            use gpui_kit::component::{Theme, ThemeMode};
+            Theme::change(ThemeMode::Dark, None, cx);
+            Theme::update(cx, |theme| theme.font_size = px(20.));
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("key-tree-scan-progress").visible());
+            assert!(window.find("key-tree-empty-load-more").bounds().right() <= px(330.));
+            assert!(window.find("key-tree-empty-clear-filters").bounds().right() <= px(330.));
+        })
+        .expect("dark 20px empty partial scan fits");
+
+        // Enqueue page 16 returning a matching key and click empty-state "Load more".
+        carrier.enqueue_reply(
+            &["SCAN"],
+            resp_array(&[&resp_bulk(b"0"), &resp_array(&[&resp_bulk(b"user:16")])]),
+        );
+        cx.update_window(handle, |_, window, cx| {
+            window.click("key-tree-empty-load-more", cx);
+        })
+        .expect("click empty load more");
+
+        let carrier_wait2 = carrier.clone();
+        let state_wait2 = server_state.clone();
+        wait_until(
+            cx,
+            Box::new(move |cx| {
+                scan_count(&carrier_wait2) == scans_before + 16
+                    && state_wait2.read_with(cx, |s, _| !s.scanning() && s.scan_completed())
+            }),
+        );
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(server_state.read(cx).keys().get("user:16"), Some(&KeyType::String));
+            assert!(window.try_find("key-tree-empty-load-more").is_none());
+            assert!(window.try_find("key-tree-scan-progress").is_none());
+            let items = &tree.read(cx).key_tree_list_state.read(cx).delegate().items;
+            assert!(items.iter().any(|item| item.id.as_ref() == "user:16"), "{items:?}");
+        })
+        .expect("page 16 match appears");
+
+        let scan_cmds: Vec<Vec<String>> = carrier
+            .recorded_commands()
+            .into_iter()
+            .filter(|args| args.first().map(String::as_str) == Some("SCAN"))
+            .skip(scans_before)
+            .collect();
+        assert_eq!(scan_cmds.len(), 16);
+        assert_eq!(scan_cmds[15].get(1).map(String::as_str), Some("15"));
     }
 }

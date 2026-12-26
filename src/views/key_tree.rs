@@ -492,9 +492,12 @@ impl ZedisKeyTree {
                 }
                 ServerEvent::KeyScanReset if !this.state.preserve_expand_on_scan => {
                     // New query / server switch: collapse + scroll to
-                    // top. A same-target refresh keeps the flag set
-                    // (cleared on KeyScanFinished) so this arm is
-                    // skipped and the expanded folders survive.
+                    // top, and drop `last_scan` until the new scan settles
+                    // so an in-flight empty query does not show stale
+                    // partial-scan controls. A same-target refresh keeps
+                    // the flag set (cleared on KeyScanFinished) so this
+                    // arm is skipped and the expanded folders survive.
+                    this.state.last_scan = None;
                     this.reset_expand(cx);
                 }
                 ServerEvent::KeyScanFinished => {
