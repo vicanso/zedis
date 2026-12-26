@@ -321,21 +321,74 @@ redis.call('HSET', KEYS[1], field, val)
 return 1
 "#;
 
-/// Atomic prune of audit entries older than `before_ms`.
+pub(crate) const AUDIT_PRUNE_BATCH: usize = 256;
+pub(crate) const AUDIT_PRUNE_MAX_INSPECTED: usize = 4096;
+pub(crate) const AUDIT_PRUNE_SLACK_MS: i64 = 5_000;
+
+/// Atomic bounded prune of audit entries older than `before_ms`.
+///
+/// Scans from the head of the score-ordered audit sorted set in bounded batches
+/// up to `max_inspected` entries per call, removing entries with `at_ms < cutoff`
+/// and stopping early once entries exceed `cutoff + slack_ms`.
 ///
 /// KEYS: `[audit_zset]`
-/// ARGV: `[before_ms]`
+/// ARGV: `[before_ms, batch_size, max_inspected, slack_ms]`
 const AUDIT_PRUNE_LUA: &str = r#"
 local cutoff = tonumber(ARGV[1])
-local members = redis.call('ZRANGE', KEYS[1], 0, -1)
+local batch_size = tonumber(ARGV[2]) or 256
+local max_inspected = tonumber(ARGV[3]) or 4096
+local slack_ms = tonumber(ARGV[4]) or 5000
+if batch_size < 1 then batch_size = 1 end
+if max_inspected < 1 then return 0 end
+if slack_ms < 0 then slack_ms = 0 end
+
+local stop_after = cutoff + slack_ms
 local removed = 0
-for _, m in ipairs(members) do
-    local ok, parsed = pcall(cjson.decode, m)
-    if ok and type(parsed) == 'table' and tonumber(parsed.at_ms or 0) < cutoff then
-        redis.call('ZREM', KEYS[1], m)
-        removed = removed + 1
+local inspected = 0
+local cursor = 0
+
+while inspected < max_inspected do
+    local remaining = max_inspected - inspected
+    local take = math.min(batch_size, remaining)
+    local members = redis.call('ZRANGE', KEYS[1], cursor, cursor + take - 1)
+    if #members == 0 then
+        break
     end
+
+    local kept = 0
+    local stop = false
+    for _, m in ipairs(members) do
+        inspected = inspected + 1
+        local ok, parsed = pcall(cjson.decode, m)
+        local at_ms = nil
+        if ok and type(parsed) == 'table' and parsed.at_ms ~= nil then
+            at_ms = tonumber(parsed.at_ms)
+        end
+        if at_ms ~= nil then
+            if at_ms < cutoff then
+                local n = redis.call('ZREM', KEYS[1], m)
+                if n > 0 then
+                    removed = removed + n
+                else
+                    kept = kept + 1
+                end
+            elseif at_ms > stop_after then
+                stop = true
+                break
+            else
+                kept = kept + 1
+            end
+        else
+            kept = kept + 1
+        end
+    end
+
+    if stop or #members < take then
+        break
+    end
+    cursor = cursor + kept
 end
+
 return removed
 "#;
 
@@ -681,6 +734,49 @@ mod tests {
         assert_eq!(audit_ttl_secs(0), None, "zero disables expiry (ADR 18)");
         assert_eq!(audit_ttl_secs(1), Some(2 * 86_400));
         assert_eq!(audit_ttl_secs(365), Some(366 * 86_400));
+    }
+
+    #[test]
+    fn audit_prune_lua_uses_bounded_head_batches_and_early_stop() {
+        assert!(!AUDIT_PRUNE_LUA.contains("0, -1"), "must not scan the full zset");
+        assert!(AUDIT_PRUNE_LUA.contains("max_inspected"));
+        assert!(AUDIT_PRUNE_LUA.contains("stop_after"));
+        const {
+            assert!(AUDIT_PRUNE_BATCH > 0 && AUDIT_PRUNE_BATCH <= 256);
+            assert!(AUDIT_PRUNE_MAX_INSPECTED >= AUDIT_PRUNE_BATCH);
+            assert!(AUDIT_PRUNE_SLACK_MS > 0);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn audit_prune_chunks_batches_caps_inspection_and_respects_slack() {
+        let store = test_store().await;
+        let log = store.clone().stores().audit.expect("audit");
+
+        let mut entries = Vec::new();
+        // 5 expired entries, then 1 within slack, then 1 out-of-order expired inside slack,
+        // then 2 fresh entries well past cutoff + slack, and a trailing expired entry after fresh ones.
+        let timestamps = [100, 200, 300, 400, 500, 1_100, 950, 5_000, 6_000, 50];
+        for (i, at_ms) in timestamps.into_iter().enumerate() {
+            entries.push(AuditEntry {
+                at_ms,
+                account: "auditor".to_string(),
+                event: "login".to_string(),
+                server: None,
+                line: format!(r#"{{"i":{i},"at_ms":{at_ms}}}"#).into_bytes(),
+            });
+        }
+        store.write_audit_batch(entries).await.expect("write batch");
+
+        // Cap of 4 removes only the first 4 expired entries in one call.
+        assert_eq!(store.prune_audit_bounded(1_000, 2, 4, 200).await.expect("prune 1"), 4);
+        // Next call prunes entry 500, skips 1_100 (within slack 1_000..=1_200), prunes 950,
+        // and stops at 5_000 (> 1_200) without removing trailing 50.
+        assert_eq!(store.prune_audit_bounded(1_000, 2, 100, 200).await.expect("prune 2"), 2);
+
+        let page = log.query(AuditQuery::default()).await.expect("query");
+        assert_eq!(page.lines.len(), 4);
     }
 
     fn unique(prefix: &str) -> String {

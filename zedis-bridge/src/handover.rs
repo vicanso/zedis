@@ -132,26 +132,38 @@ pub(crate) async fn settle(
     settle_assets(state, admin, origin, owner, disposition).await
 }
 
+/// Outcome of [`delete_account_and_settle`] after account deletion commits.
+pub(crate) struct DeleteAccountOutcome {
+    pub settled: Owned,
+    pub settle_error: Option<ApiError>,
+}
+
 /// Commits account deletion (including `LastAdmin` and recipient checks inside
 /// the CAS transaction) *before* settling private entries, scripts, and
 /// personal rows so a refused deletion touches zero private assets.
+///
+/// Once the account removal commits, private `page_rows` are always forgotten
+/// before propagating any error from asset settlement.
 pub(crate) async fn delete_account_and_settle(
     state: &AppState,
     admin: &str,
     origin: &Origin,
     name: &str,
     disposition: &Disposition,
-) -> ApiResult<Owned> {
+) -> ApiResult<DeleteAccountOutcome> {
     let hand_to = match disposition {
         Disposition::HandTo(to) => Some(to.as_str()),
         Disposition::Share | Disposition::Delete => None,
     };
     state.accounts.delete_with_handover(name, hand_to).await?;
-    let owned = settle_assets(state, admin, origin, name, disposition).await?;
     if let Err(e) = state.page_data.forget_account(name).await {
         tracing::error!(error = %e, account = name, "the deleted account's own rows could not be removed");
     }
-    Ok(owned)
+    let mut settled = Owned::default();
+    let settle_error = settle_assets_into(state, admin, origin, name, disposition, &mut settled)
+        .await
+        .err();
+    Ok(DeleteAccountOutcome { settled, settle_error })
 }
 
 async fn settle_assets(
@@ -161,7 +173,19 @@ async fn settle_assets(
     owner: &str,
     disposition: &Disposition,
 ) -> ApiResult<Owned> {
-    let owned = owned_by(state, owner).await?;
+    let mut settled = Owned::default();
+    settle_assets_into(state, admin, origin, owner, disposition, &mut settled).await?;
+    Ok(settled)
+}
+
+async fn settle_assets_into(
+    state: &AppState,
+    admin: &str,
+    origin: &Origin,
+    owner: &str,
+    disposition: &Disposition,
+    settled: &mut Owned,
+) -> ApiResult<()> {
     let new_owner = disposition_new_owner(disposition);
 
     for server in state
@@ -172,6 +196,10 @@ async fn settle_assets(
         .into_iter()
         .filter(|server| server.owner.as_deref() == Some(owner))
     {
+        let item = OwnedItem {
+            id: server.id.clone(),
+            name: server.name.clone(),
+        };
         let reference = ServerRef::from(&server);
         if *disposition == Disposition::Delete {
             if state.servers.swap(server.clone(), None).await.map_err(store_error)? {
@@ -179,6 +207,7 @@ async fn settle_assets(
                 state
                     .audit
                     .record(admin, origin, Event::ServerDeleted { server: reference });
+                settled.servers.push(item);
             }
             continue;
         }
@@ -213,6 +242,7 @@ async fn settle_assets(
                 error: None,
             },
         );
+        settled.servers.push(item);
     }
 
     for mut script in state
@@ -224,6 +254,10 @@ async fn settle_assets(
         .filter(|script| script.owner.as_deref() == Some(owner))
     {
         let (id, name) = (script.id.clone(), script.name());
+        let item = OwnedItem {
+            id: id.clone(),
+            name: name.clone(),
+        };
         if *disposition == Disposition::Delete {
             if state
                 .page_data
@@ -233,6 +267,7 @@ async fn settle_assets(
                 .is_some()
             {
                 state.audit.record(admin, origin, Event::ScriptDeleted { id, name });
+                settled.scripts.push(item);
             }
             continue;
         }
@@ -248,6 +283,7 @@ async fn settle_assets(
                 created: false,
             },
         );
+        settled.scripts.push(item);
     }
-    Ok(owned)
+    Ok(())
 }

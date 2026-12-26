@@ -267,6 +267,10 @@ pub(super) struct UpdateServerRequest {
     shared: Option<bool>,
 }
 
+fn normalized_group(group: Option<&str>) -> Option<&str> {
+    group.map(str::trim).filter(|g| !g.is_empty())
+}
+
 /// The entry an edit produces: `incoming`'s settings under `stored`'s id,
 /// with each secret in `keep` carried over from `stored`.
 ///
@@ -274,7 +278,9 @@ pub(super) struct UpdateServerRequest {
 /// secret is saying it does not know it.
 fn merge_update(stored: &RedisServer, mut incoming: RedisServer, keep: &[String]) -> Result<RedisServer, String> {
     incoming.id = stored.id.clone();
-    if incoming.sort_order.is_none() {
+    if incoming.sort_order.is_none()
+        && normalized_group(incoming.group.as_deref()) == normalized_group(stored.group.as_deref())
+    {
         incoming.sort_order = stored.sort_order;
     }
     // A kept secret goes only where it went before. The bridge dials an edit
@@ -815,6 +821,87 @@ mod server_tests {
         assert!(err.contains("`host`"), "{err}");
         let err = merge_update(&stored(), RedisServer::default(), &[]).expect_err("no host");
         assert!(err.contains("no host"), "{err}");
+    }
+
+    #[test]
+    fn an_edit_preserves_sort_order_only_when_normalized_group_is_unchanged() {
+        let grouped = RedisServer {
+            group: Some("prod".to_string()),
+            sort_order: Some(3),
+            ..stored()
+        };
+        // Same group (including surrounding whitespace) preserves stored sort_order.
+        let same_group = RedisServer {
+            group: Some(" prod ".to_string()),
+            sort_order: None,
+            ..stored()
+        };
+        let merged = merge_update(&grouped, same_group, &[]).expect("same group");
+        assert_eq!(merged.sort_order, Some(3));
+
+        // Moving to another group or clearing the group drops stored sort_order.
+        let other_group = RedisServer {
+            group: Some("staging".to_string()),
+            sort_order: None,
+            ..stored()
+        };
+        assert_eq!(
+            merge_update(&grouped, other_group, &[]).expect("moved").sort_order,
+            None
+        );
+
+        let cleared_group = RedisServer {
+            group: Some("  ".to_string()),
+            sort_order: None,
+            ..stored()
+        };
+        assert_eq!(
+            merge_update(&grouped, cleared_group, &[])
+                .expect("ungrouped")
+                .sort_order,
+            None
+        );
+
+        // Blank/empty group and None both normalize to None (unchanged).
+        let ungrouped = RedisServer {
+            group: None,
+            sort_order: Some(5),
+            ..stored()
+        };
+        let blank_group = RedisServer {
+            group: Some("   ".to_string()),
+            sort_order: None,
+            ..stored()
+        };
+        assert_eq!(
+            merge_update(&ungrouped, blank_group, &[])
+                .expect("still ungrouped")
+                .sort_order,
+            Some(5)
+        );
+
+        // Moving from ungrouped into a group clears sort_order unless explicitly supplied.
+        let into_group = RedisServer {
+            group: Some("prod".to_string()),
+            sort_order: None,
+            ..stored()
+        };
+        assert_eq!(
+            merge_update(&ungrouped, into_group, &[]).expect("grouped").sort_order,
+            None
+        );
+
+        let explicit_order = RedisServer {
+            group: Some("staging".to_string()),
+            sort_order: Some(7),
+            ..stored()
+        };
+        assert_eq!(
+            merge_update(&grouped, explicit_order, &[])
+                .expect("explicit order")
+                .sort_order,
+            Some(7)
+        );
     }
 }
 

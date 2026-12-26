@@ -862,21 +862,47 @@ impl AuditBackend for RedisStore {
     fn prune(&self, before_ms: i64) -> StoreFuture<u64> {
         let store = self.clone();
         Box::pin(async move {
-            let audit_key = store.key("audit");
-            let script = redis::Script::new(AUDIT_PRUNE_LUA);
-            let removed: u64 = store
-                .run(|mut conn| {
-                    let script = script.clone();
-                    let audit_key = audit_key.clone();
-                    async move { script.key(&audit_key).arg(before_ms).invoke_async(&mut conn).await }
-                })
-                .await?;
-            Ok(removed)
+            store
+                .prune_audit_bounded(
+                    before_ms,
+                    AUDIT_PRUNE_BATCH,
+                    AUDIT_PRUNE_MAX_INSPECTED,
+                    AUDIT_PRUNE_SLACK_MS,
+                )
+                .await
         })
     }
 }
 
 impl RedisStore {
+    /// Prunes expired audit entries in bounded batches up to `max_inspected`
+    /// items per call, stopping once entries exceed `before_ms + slack_ms`.
+    pub(crate) async fn prune_audit_bounded(
+        &self,
+        before_ms: i64,
+        batch_size: usize,
+        max_inspected: usize,
+        slack_ms: i64,
+    ) -> io::Result<u64> {
+        let audit_key = self.key("audit");
+        let script = redis::Script::new(AUDIT_PRUNE_LUA);
+        self.run(|mut conn| {
+            let script = script.clone();
+            let audit_key = audit_key.clone();
+            async move {
+                script
+                    .key(&audit_key)
+                    .arg(before_ms)
+                    .arg(batch_size)
+                    .arg(max_inspected)
+                    .arg(slack_ms)
+                    .invoke_async(&mut conn)
+                    .await
+            }
+        })
+        .await
+    }
+
     /// Append a batch of audit entries directly into `{prefix}:audit`.
     pub(crate) async fn write_audit_batch(&self, batch: Vec<AuditEntry>) -> io::Result<()> {
         if batch.is_empty() {

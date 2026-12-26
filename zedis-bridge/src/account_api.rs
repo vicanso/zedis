@@ -617,16 +617,19 @@ async fn delete_account(
     let private = body
         .map(|Json(request)| request.private)
         .unwrap_or_else(|| Disposition::HandTo(admin.clone()));
-    let owned = handover::delete_account_and_settle(&state, &admin, &origin, &name, &private).await?;
+    let outcome = handover::delete_account_and_settle(&state, &admin, &origin, &name, &private).await?;
     state.audit.record(
         &admin,
         &origin,
         Event::AccountDeleted {
             target: name.clone(),
-            private: (!owned.is_empty()).then(|| handover::handover_audit(&owned, &private)),
+            private: (!outcome.settled.is_empty()).then(|| handover::handover_audit(&outcome.settled, &private)),
         },
     );
     tracing::info!(account = name, by = admin, "account deleted");
+    if let Some(err) = outcome.settle_error {
+        return Err(err);
+    }
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -876,8 +879,13 @@ mod tests {
     use crate::accounts::{Accounts, Role, Signup};
     use crate::api::authorize_mcp;
     use crate::audit::Audit;
+    use crate::store::servers::MemServerBackend;
+    use crate::store::{ServerBackend, Servers, StoreFuture};
     use axum::http::StatusCode;
     use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+    use std::sync::Arc;
+    use zedis_connection::{RedisServer, disable_keychain, install_crypto_provider};
+    use zedis_core::fs::override_config_dir;
 
     fn state(dir: &std::path::Path) -> AppState {
         AppState {
@@ -1692,6 +1700,115 @@ mod tests {
             script_owner(&state_a, deleted_script).await,
             Some(Some(survivor.to_string()))
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct FailingSwapServerBackend {
+        inner: Arc<MemServerBackend>,
+        fail_id: String,
+    }
+
+    impl ServerBackend for FailingSwapServerBackend {
+        fn load_all(&self) -> StoreFuture<Vec<RedisServer>> {
+            self.inner.load_all()
+        }
+
+        fn put_entry(&self, server: RedisServer) -> StoreFuture<()> {
+            self.inner.put_entry(server)
+        }
+
+        fn swap_entry(&self, expected: RedisServer, replacement: Option<RedisServer>) -> StoreFuture<bool> {
+            if expected.id == self.fail_id {
+                return Box::pin(async { Ok(false) });
+            }
+            self.inner.swap_entry(expected, replacement)
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_handover_conflict_still_forgets_page_rows_and_records_account_deleted() {
+        let cfg = std::env::temp_dir().join(format!("zedis-handover-fail-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&cfg).expect("cfg dir");
+        override_config_dir(cfg);
+        install_crypto_provider();
+        disable_keychain();
+
+        let dir = scratch_dir();
+        let backend = Arc::new(FailingSwapServerBackend {
+            inner: Arc::new(MemServerBackend::default()),
+            fail_id: "srv-conflict".to_string(),
+        });
+        let (mut state, names) = handover_state(&dir);
+        state.servers = Servers::new_isolated_for_test(backend);
+        seat_alice(&state).await;
+
+        let ok_srv = RedisServer {
+            id: "srv-a-ok".to_string(),
+            name: "first".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 6379,
+            owner: Some(names.bob.clone()),
+            ..Default::default()
+        };
+        let conflict_srv = RedisServer {
+            id: "srv-conflict".to_string(),
+            name: "second".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 6380,
+            owner: Some(names.bob.clone()),
+            ..Default::default()
+        };
+        state.servers.put(ok_srv.clone()).await.expect("put ok");
+        state.servers.put(conflict_srv.clone()).await.expect("put conflict");
+
+        state
+            .page_data
+            .put_row_raw(
+                names.bob.clone(),
+                "favorites".to_string(),
+                ok_srv.id.clone(),
+                Some(r#"["secret-key"]"#.to_string()),
+            )
+            .await
+            .expect("bob private row");
+        assert!(
+            !state
+                .page_data
+                .rows_for(&names.bob, false)
+                .await
+                .expect("rows before")
+                .is_empty()
+        );
+
+        assert_eq!(delete(&state, &names.bob, None).await, StatusCode::CONFLICT);
+
+        assert!(!state.accounts.exists(&names.bob), "account deletion committed");
+        assert!(
+            state
+                .page_data
+                .rows_for(&names.bob, false)
+                .await
+                .expect("rows after")
+                .is_empty(),
+            "private page_rows must be purged even when handover errors"
+        );
+        assert_eq!(owner_of(&state, &ok_srv.id).await, Some(Some("alice".to_string())));
+        assert_eq!(
+            owner_of(&state, &conflict_srv.id).await,
+            Some(Some(names.bob.clone())),
+            "failed server remains unsettled for orphan recovery"
+        );
+
+        let log = std::fs::read_to_string(dir.join("audit.log")).expect("audit");
+        let deleted = log
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json"))
+            .find(|line| line["event"] == "account_deleted" && line["target"] == names.bob)
+            .expect("account_deleted audit event must be recorded despite handover failure");
+        assert_eq!(deleted["private"]["action"], "handed_to");
+        assert_eq!(deleted["private"]["to"], "alice");
+        assert_eq!(deleted["private"]["servers"], 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
