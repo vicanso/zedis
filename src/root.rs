@@ -659,6 +659,11 @@ impl Zedis {
                 } else {
                     self.project_active_tab(cx);
                 }
+            } else if self.tabs.len() >= MAX_TABS {
+                // `pending_session_restore` just expanded the strip, so enforce
+                // the tab cap before appending another tab and open in place.
+                window.push_notification(Self::tab_limit_notification(cx), cx);
+                self.open_target_in_active_tab(pending.server_id, pending.db, pending.view, cx);
             } else {
                 // Build the new tab's content now that we have the `Window`, make
                 // it the active tab, then project the connection — the fresh
@@ -672,17 +677,7 @@ impl Zedis {
                     .push(ContentTab::new(pending.server_id.clone(), pending.db, content, cx));
                 self.active_tab = self.tabs.len() - 1;
                 self.rebind_palettes(cx);
-                cx.global::<ZedisGlobalStore>().clone().update(cx, |state, cx| {
-                    // An empty server id is a Home tab: route to Home instead of
-                    // connecting (matches the sidebar Home button's new-tab path).
-                    if pending.server_id.is_empty() {
-                        state.clear_selected_server(cx);
-                    } else if pending.view == ServerView::Metrics {
-                        state.open_server_metrics_at(pending.server_id, pending.db, cx);
-                    } else {
-                        state.connect_server(pending.server_id, pending.db, cx);
-                    }
-                });
+                self.open_target_in_active_tab(pending.server_id, pending.db, pending.view, cx);
             }
         }
     }
@@ -1403,6 +1398,276 @@ mod ui_tests {
         assert!(!stored(cx, |s| s.has_pending_server_restore()));
         assert_eq!(strip(cx, &root2), (owned(&[("", 0)]), 0));
         assert_eq!(stored(cx, |s| s.route()), Route::Home);
+
+        set_servers_cache(before);
+    }
+
+    #[gpui::test]
+    fn deferred_restore_keeps_open_tabs_when_navigating_to_protos_or_home_before_servers_load(cx: &mut TestAppContext) {
+        use crate::states::{UserPreferences, WorkspaceSession};
+
+        init_ui(cx);
+        let _list = hold_the_server_list();
+        let before = get_servers().unwrap_or_default();
+        let entry = |id: &str| RedisServer {
+            id: id.to_string(),
+            name: id.to_string(),
+            ..Default::default()
+        };
+
+        // Case A: Navigate to Route::Protos before /v1/servers resolves.
+        set_servers_cache(Vec::new());
+        let mut session = WorkspaceSession::default();
+        session.set_route_and_selection_for_test(
+            "config",
+            Some(("srv-b".to_string(), 2)),
+            owned(&[("srv-a", 0), ("srv-b", 2)]),
+        );
+        let state = cx.new(|_| ZedisAppState::from_parts(UserPreferences::default(), session, false));
+        cx.update(|cx| {
+            cx.set_global(ZedisGlobalStore::new(state.clone()));
+            state.update(cx, |state, cx| state.activate_deferred_boot(cx));
+        });
+        let (handle, root) = open_root(cx);
+
+        cx.update(|cx| state.update(cx, |state, cx| state.go_to(Route::Protos, cx)));
+        cx.run_until_parked();
+        assert!(stored(cx, |s| s.has_pending_server_restore()));
+        assert_eq!(stored(cx, |s| s.route()), Route::Protos);
+
+        set_servers_cache(vec![entry("srv-a"), entry("srv-b")]);
+        cx.update(|cx| state.update(cx, |state, cx| state.on_initial_server_list_loaded(cx)));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("the window is open");
+        cx.run_until_parked();
+
+        assert!(!stored(cx, |s| s.has_pending_server_restore()));
+        assert_eq!(stored(cx, |s| s.route()), Route::Protos);
+        assert_eq!(strip(cx, &root), (owned(&[("srv-a", 0), ("srv-b", 2)]), 1));
+
+        // Case B: Explicitly navigate to Route::Home while already on the boot Home route.
+        set_servers_cache(Vec::new());
+        let mut home_session = WorkspaceSession::default();
+        home_session.set_route_and_selection_for_test(
+            "config",
+            Some(("srv-b".to_string(), 2)),
+            owned(&[("srv-a", 0), ("srv-b", 2)]),
+        );
+        let home_state = cx.new(|_| ZedisAppState::from_parts(UserPreferences::default(), home_session, false));
+        cx.update(|cx| {
+            cx.set_global(ZedisGlobalStore::new(home_state.clone()));
+            home_state.update(cx, |state, cx| state.activate_deferred_boot(cx));
+        });
+        let (handle_home, root_home) = open_root(cx);
+
+        cx.update(|cx| home_state.update(cx, |state, cx| state.go_to(Route::Home, cx)));
+        cx.run_until_parked();
+        assert!(stored(cx, |s| s.has_pending_server_restore()));
+
+        set_servers_cache(vec![entry("srv-a"), entry("srv-b")]);
+        cx.update(|cx| home_state.update(cx, |state, cx| state.on_initial_server_list_loaded(cx)));
+        cx.run_until_parked();
+        cx.update_window(handle_home, |_, window, cx| window.render_frame(cx))
+            .expect("the window is open");
+        cx.run_until_parked();
+
+        assert_eq!(stored(cx, |s| s.route()), Route::Home);
+        assert_eq!(stored(cx, |s| s.selected_server().cloned()), None);
+        assert_eq!(
+            stored(cx, |s| s.open_tabs().to_vec()),
+            owned(&[("srv-a", 0), ("srv-b", 2)])
+        );
+        assert_eq!(strip(cx, &root_home).0, owned(&[("srv-a", 0), ("srv-b", 2)]));
+
+        // Case C: Protos -> clear_selected_server (sidebar Home) still restores open_tabs.
+        set_servers_cache(Vec::new());
+        let mut clear_session = WorkspaceSession::default();
+        clear_session.set_route_and_selection_for_test(
+            "config",
+            Some(("srv-b".to_string(), 2)),
+            owned(&[("srv-a", 0), ("srv-b", 2)]),
+        );
+        let clear_state = cx.new(|_| ZedisAppState::from_parts(UserPreferences::default(), clear_session, false));
+        cx.update(|cx| {
+            cx.set_global(ZedisGlobalStore::new(clear_state.clone()));
+            clear_state.update(cx, |state, cx| state.activate_deferred_boot(cx));
+        });
+        let (handle_clear, root_clear) = open_root(cx);
+        cx.update(|cx| {
+            clear_state.update(cx, |state, cx| {
+                state.go_to(Route::Protos, cx);
+                state.clear_selected_server(cx);
+            });
+        });
+        cx.run_until_parked();
+        set_servers_cache(vec![entry("srv-a"), entry("srv-b")]);
+        cx.update(|cx| clear_state.update(cx, |state, cx| state.on_initial_server_list_loaded(cx)));
+        cx.run_until_parked();
+        cx.update_window(handle_clear, |_, window, cx| window.render_frame(cx))
+            .expect("the window is open");
+        cx.run_until_parked();
+
+        assert_eq!(stored(cx, |s| s.route()), Route::Home);
+        assert_eq!(strip(cx, &root_clear).0, owned(&[("srv-a", 0), ("srv-b", 2)]));
+
+        set_servers_cache(before);
+    }
+
+    #[gpui::test]
+    fn deferred_restore_preserves_active_tab_across_inplace_startup_deep_link(cx: &mut TestAppContext) {
+        use crate::helpers::DeepLink;
+        use crate::states::{UserPreferences, WorkspaceSession};
+
+        init_ui(cx);
+        let _list = hold_the_server_list();
+        let before = get_servers().unwrap_or_default();
+        let entry = |id: &str| RedisServer {
+            id: id.to_string(),
+            name: id.to_string(),
+            ..Default::default()
+        };
+
+        set_servers_cache(Vec::new());
+        let mut session = WorkspaceSession::default();
+        session.set_route_and_selection_for_test(
+            "config",
+            Some(("srv-b".to_string(), 2)),
+            owned(&[("srv-a", 0), ("srv-b", 2)]),
+        );
+        let state = cx.new(|_| ZedisAppState::from_parts(UserPreferences::default(), session, false));
+        cx.update(|cx| {
+            cx.set_global(ZedisGlobalStore::new(state.clone()));
+            state.update(cx, |state, cx| state.activate_deferred_boot(cx));
+        });
+        let (handle, root) = open_root(cx);
+
+        // Initial server list loads, followed immediately (before prepare_frame) by an
+        // in-place startup deep link to `srv-c` Metrics view.
+        set_servers_cache(vec![entry("srv-a"), entry("srv-b"), entry("srv-c")]);
+        cx.update(|cx| state.update(cx, |state, cx| state.on_initial_server_list_loaded(cx)));
+        cx.update(|cx| {
+            state.update(cx, |state, cx| {
+                state.open_deep_link(
+                    DeepLink {
+                        server: "srv-c".to_string(),
+                        db: Some(1),
+                        key: Some("k1".to_string()),
+                        view: Some("metrics".to_string()),
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("the window is open");
+        cx.run_until_parked();
+
+        // Tab 0 ("srv-a") stays intact; the restored active tab (index 1, previously "srv-b")
+        // handles the in-place deep link to ("srv-c", 1).
+        assert_eq!(strip(cx, &root), (owned(&[("srv-a", 0), ("srv-c", 1)]), 1));
+        assert_eq!(
+            stored(cx, |s| s.route()),
+            Route::Server {
+                id: "srv-c".into(),
+                db: 1,
+                view: ServerView::Metrics,
+            }
+        );
+        assert_eq!(
+            stored(cx, |s| s.open_tabs().to_vec()),
+            owned(&[("srv-a", 0), ("srv-c", 1)])
+        );
+        root.read_with(cx, |root, cx| {
+            assert_ne!(
+                root.tabs[0].content.read(cx).server_state().read(cx).server_id(),
+                "srv-c"
+            );
+        });
+
+        set_servers_cache(before);
+    }
+
+    #[gpui::test]
+    fn deferred_restore_enforces_max_tabs_when_pending_new_tab_coincides_with_restore(cx: &mut TestAppContext) {
+        use crate::helpers::DeepLink;
+        use crate::states::{UserPreferences, WorkspaceSession};
+
+        init_ui(cx);
+        let _list = hold_the_server_list();
+        let before = get_servers().unwrap_or_default();
+        let entry = |id: &str| RedisServer {
+            id: id.to_string(),
+            name: id.to_string(),
+            ..Default::default()
+        };
+
+        let saved_tabs = owned(&[
+            ("s1", 0),
+            ("s2", 0),
+            ("s3", 0),
+            ("s4", 0),
+            ("s5", 0),
+            ("s6", 0),
+            ("s7", 0),
+            ("s8", 0),
+        ]);
+        let mut servers: Vec<RedisServer> = (1..=9).map(|i| entry(&format!("s{i}"))).collect();
+        set_servers_cache(Vec::new());
+        let mut session = WorkspaceSession::default();
+        session.set_route_and_selection_for_test("editor", Some(("s2".to_string(), 0)), saved_tabs);
+        let state = cx.new(|_| ZedisAppState::from_parts(UserPreferences::default(), session, false));
+        cx.update(|cx| {
+            cx.set_global(ZedisGlobalStore::new(state.clone()));
+            state.update(cx, |state, cx| state.activate_deferred_boot(cx));
+        });
+        let (handle, root) = open_root(cx);
+
+        set_servers_cache(std::mem::take(&mut servers));
+        cx.update(|cx| state.update(cx, |state, cx| state.on_initial_server_list_loaded(cx)));
+        cx.update(|cx| {
+            state.update(cx, |state, cx| {
+                state.open_deep_link(
+                    DeepLink {
+                        server: "s9".to_string(),
+                        db: Some(0),
+                        key: None,
+                        view: Some("editor".to_string()),
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("the window is open");
+        cx.run_until_parked();
+
+        let (tabs, active) = strip(cx, &root);
+        assert_eq!(tabs.len(), tabs::MAX_TABS);
+        assert_eq!(active, 1);
+        assert_eq!(
+            tabs,
+            owned(&[
+                ("s1", 0),
+                ("s9", 0),
+                ("s3", 0),
+                ("s4", 0),
+                ("s5", 0),
+                ("s6", 0),
+                ("s7", 0),
+                ("s8", 0)
+            ])
+        );
+        assert_eq!(
+            stored(cx, |s| s.route()),
+            Route::Server {
+                id: "s9".into(),
+                db: 0,
+                view: ServerView::Editor,
+            }
+        );
 
         set_servers_cache(before);
     }

@@ -97,7 +97,8 @@ impl ZedisAppState {
     }
 
     pub fn clear_selected_server(&mut self, cx: &mut Context<Self>) {
-        self.cancel_pending_restore();
+        self.supersede_pending_restore_route();
+        self.ready_restore = None;
         self.session.selected_server = None;
         cx.emit(GlobalEvent::ServerSelected(SharedString::default(), 0));
         self.go_to(Route::Home, cx);

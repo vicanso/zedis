@@ -30,14 +30,16 @@
 mod assets;
 pub mod transport;
 
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", test))]
 use futures::StreamExt as _;
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", test))]
 use futures::channel::mpsc::UnboundedReceiver;
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", test))]
 use futures::future::{self, Either};
+#[cfg(any(target_family = "wasm", test))]
+use gpui::AsyncApp;
 #[cfg(target_family = "wasm")]
-use gpui::{Application, ApplicationHandle, AsyncApp, TextRenderingMode};
+use gpui::{Application, ApplicationHandle, TextRenderingMode};
 #[cfg(target_family = "wasm")]
 use gpui_web::{CanvasFontFallback, WebBackendPreference, WebPlatform};
 #[cfg(target_family = "wasm")]
@@ -50,10 +52,12 @@ use std::collections::HashSet;
 use std::rc::Rc;
 #[cfg(target_family = "wasm")]
 use std::sync::Arc;
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", test))]
 use std::time::Duration;
 #[cfg(target_family = "wasm")]
-use tracing::{error, info, warn};
+use tracing::warn;
+#[cfg(any(target_family = "wasm", test))]
+use tracing::{error, info};
 #[cfg(target_family = "wasm")]
 use tracing_subscriber::prelude::*;
 #[cfg(target_family = "wasm")]
@@ -262,11 +266,11 @@ pub fn run(
     Ok(())
 }
 
-/// Wait for a loop's next round: `wait` gone by, or an ask on `requests` —
-/// asks that came together are one round. Answers whether it was asked
-/// for, or `None` once nothing can ask any more (the transport holds the
-/// sender for the life of the page, so that is the page going).
-#[cfg(target_family = "wasm")]
+/// Runs `fetch_servers` at startup and on every subsequent refresh round until
+/// `requests` closes. The first successful response — even on a retry round
+/// after an initial fetch error — invokes `on_initial`; later rounds invoke
+/// `on_refresh`.
+#[cfg(any(target_family = "wasm", test))]
 async fn next_round(cx: &AsyncApp, wait: Duration, requests: &mut UnboundedReceiver<()>) -> Option<bool> {
     let timer = cx.background_executor().timer(wait);
     let asked = match future::select(timer, requests.next()).await {
@@ -278,33 +282,73 @@ async fn next_round(cx: &AsyncApp, wait: Duration, requests: &mut UnboundedRecei
     Some(asked)
 }
 
+#[cfg(any(target_family = "wasm", test))]
+async fn run_server_list_loop<Fut, Init, Refresh>(
+    cx: &AsyncApp,
+    wait: Duration,
+    requests: &mut UnboundedReceiver<()>,
+    is_unattended: impl Fn() -> bool,
+    mut fetch: impl FnMut() -> Fut,
+    mut on_initial: Init,
+    mut on_refresh: Refresh,
+) where
+    Fut: std::future::Future<Output = Result<Vec<zedis_connection::RedisServer>, zedis_connection::BridgeError>>,
+    Init: FnMut(Vec<zedis_connection::RedisServer>, &mut gpui::App),
+    Refresh: FnMut(Vec<zedis_connection::RedisServer>, &mut gpui::App),
+{
+    let mut initialized = false;
+    match fetch().await {
+        Ok(list) => {
+            initialized = true;
+            cx.update(|cx| on_initial(list, cx));
+        }
+        Err(e) => error!(error = %e, "the server list could not be fetched"),
+    }
+    while let Some(asked) = next_round(cx, wait, requests).await {
+        if !asked && is_unattended() {
+            continue;
+        }
+        match fetch().await {
+            Ok(list) => {
+                if !initialized {
+                    initialized = true;
+                    cx.update(|cx| on_initial(list, cx));
+                } else {
+                    cx.update(|cx| on_refresh(list, cx));
+                }
+            }
+            // A missed round is a missed round; the next one is a
+            // minute away and the page keeps the list it has.
+            Err(e) => {
+                if !initialized {
+                    error!(error = %e, "the server list could not be fetched");
+                } else {
+                    info!(error = %e, "server list refresh skipped");
+                }
+            }
+        }
+    }
+}
+
 /// Fetch the server list, then keep it current: every `SERVER_LIST_REFRESH`
 /// while someone is looking, and at once when asked.
 #[cfg(target_family = "wasm")]
 fn follow_server_list(transport: Arc<HttpBridgeTransport>, mut requests: UnboundedReceiver<()>, cx: &mut gpui::App) {
     cx.spawn(async move |cx| {
-        let servers = transport.fetch_servers().await;
-        let _ = cx.update(|cx| match servers {
-            Ok(list) => {
+        run_server_list_loop(
+            &cx,
+            SERVER_LIST_REFRESH,
+            &mut requests,
+            unattended,
+            || transport.fetch_servers(),
+            |list, cx| {
                 info!(count = list.len(), "server list from the bridge");
                 apply_initial_server_list(list, cx);
                 apply_initial_web_deep_link(cx);
-            }
-            Err(e) => error!(error = %e, "the server list could not be fetched"),
-        });
-        while let Some(asked) = next_round(cx, SERVER_LIST_REFRESH, &mut requests).await {
-            if !asked && unattended() {
-                continue;
-            }
-            match transport.fetch_servers().await {
-                Ok(list) => {
-                    let _ = cx.update(|cx| apply_server_list(list, cx));
-                }
-                // A missed round is a missed round; the next one is a
-                // minute away and the page keeps the list it has.
-                Err(e) => info!(error = %e, "server list refresh skipped"),
-            }
-        }
+            },
+            apply_server_list,
+        )
+        .await;
     })
     .detach();
 }
@@ -568,4 +612,85 @@ fn js_error_text(value: &wasm_bindgen::JsValue) -> String {
         .map(|e| String::from(e.message()))
         .or_else(|| value.as_string())
         .unwrap_or_else(|| format!("{value:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_server_list_loop;
+    use crate::transport::HttpBridgeTransport;
+    use futures::channel::mpsc::unbounded;
+    use gpui::TestAppContext;
+    use gpui::http_client::{AsyncBody, FakeHttpClient};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[gpui::test]
+    fn server_list_loop_initializes_on_first_success_after_initial_error(cx: &mut TestAppContext) {
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let attempt_ref = attempt.clone();
+        let client = FakeHttpClient::create(move |_req| {
+            let round = attempt_ref.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match round {
+                    0 => Ok(gpui::http_client::http::Response::builder()
+                        .status(500)
+                        .body(AsyncBody::from("upstream down"))?),
+                    1 => Ok(gpui::http_client::http::Response::builder()
+                        .status(200)
+                        .body(AsyncBody::from("[]"))?),
+                    _ => Ok(gpui::http_client::http::Response::builder()
+                        .status(200)
+                        .body(AsyncBody::from(
+                            r#"[{"id":"srv-1","name":"Primary","host":"127.0.0.1","port":6379}]"#,
+                        ))?),
+                }
+            }
+        });
+        let transport = Arc::new(HttpBridgeTransport::new(client, "http://bridge:7379/"));
+        let (tx, mut rx) = unbounded();
+        let initial_calls: Rc<RefCell<Vec<Vec<String>>>> = Rc::default();
+        let refresh_calls: Rc<RefCell<Vec<Vec<String>>>> = Rc::default();
+        let initial_ref = initial_calls.clone();
+        let refresh_ref = refresh_calls.clone();
+
+        cx.spawn(async move |cx| {
+            run_server_list_loop(
+                &cx,
+                Duration::from_secs(60),
+                &mut rx,
+                || false,
+                || transport.fetch_servers(),
+                move |list, _| initial_ref.borrow_mut().push(list.into_iter().map(|s| s.id).collect()),
+                move |list, _| refresh_ref.borrow_mut().push(list.into_iter().map(|s| s.id).collect()),
+            )
+            .await;
+        })
+        .detach();
+
+        // Round 0 failed: neither initial nor refresh ran.
+        cx.run_until_parked();
+        assert_eq!(attempt.load(Ordering::SeqCst), 1);
+        assert!(initial_calls.borrow().is_empty());
+        assert!(refresh_calls.borrow().is_empty());
+
+        // Round 1 (retry) returns empty []: first success must still run initial hook.
+        tx.unbounded_send(()).expect("send retry");
+        cx.run_until_parked();
+        assert_eq!(attempt.load(Ordering::SeqCst), 2);
+        assert_eq!(initial_calls.borrow().as_slice(), &[Vec::<String>::new()]);
+        assert!(refresh_calls.borrow().is_empty());
+
+        // Round 2 (subsequent update) calls refresh hook, never initial again.
+        tx.unbounded_send(()).expect("send refresh");
+        cx.run_until_parked();
+        assert_eq!(attempt.load(Ordering::SeqCst), 3);
+        assert_eq!(initial_calls.borrow().len(), 1);
+        assert_eq!(refresh_calls.borrow().as_slice(), &[vec!["srv-1".to_string()]]);
+
+        drop(tx);
+        cx.run_until_parked();
+    }
 }

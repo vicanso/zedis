@@ -503,6 +503,7 @@ impl ZedisAppState {
                     open_tabs: self.session.open_tabs.clone(),
                     selected_server: self.session.selected_server.clone(),
                     route_token: self.session.route_token.clone(),
+                    route_superseded: false,
                 });
             }
             self.route = Route::app_from_name(&self.session.route_token).unwrap_or(Route::Home);
@@ -603,6 +604,14 @@ impl ZedisAppState {
 
     fn go_to_with_query(&mut self, route: Route, query: Option<HashMap<String, String>>, cx: &mut Context<Self>) {
         if self.route == route && self.query == query {
+            if self.supersede_pending_restore_route() {
+                self.session.route_token = route.as_str().to_string();
+                if route == Route::Home {
+                    self.session.selected_server = None;
+                }
+                cx.notify();
+                self.persist_nav(cx);
+            }
             return;
         }
         self.query = query;
@@ -612,7 +621,15 @@ impl ZedisAppState {
     }
 
     fn apply_route(&mut self, route: Route, cx: &mut Context<Self>) {
-        self.cancel_pending_restore();
+        if route.server().is_some() {
+            self.cancel_pending_restore();
+        } else {
+            self.supersede_pending_restore_route();
+            self.ready_restore = None;
+            if route == Route::Home {
+                self.session.selected_server = None;
+            }
+        }
         let prev_view = self.route.server_view();
         if route.server_view() != Some(ServerView::Metrics) {
             self.pending_metrics_tab = None;

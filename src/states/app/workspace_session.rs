@@ -81,12 +81,14 @@ pub(crate) struct PendingSessionRestore {
     pub(super) open_tabs: Vec<(String, usize)>,
     pub(super) selected_server: Option<(String, usize)>,
     pub(super) route_token: String,
+    pub(super) route_superseded: bool,
 }
 
 /// Reconciled tab strip ready to be materialized by the root view on the next frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadySessionRestore {
     pub open_tabs: Vec<(String, usize)>,
+    pub active_tab: Option<(String, usize)>,
 }
 
 /// Resolve a flat persisted route token plus validated `(id, db)` selection into
@@ -241,6 +243,18 @@ impl ZedisAppState {
         self.pending_restore.is_some()
     }
 
+    /// Mark only the remembered startup route/selection superseded while
+    /// preserving deferred `open_tabs` restoration until the server list loads.
+    /// Returns `true` when an unsuperseded pending startup route was flipped.
+    pub(super) fn supersede_pending_restore_route(&mut self) -> bool {
+        let Some(pending) = self.pending_restore.as_mut() else {
+            return false;
+        };
+        let changed = !pending.route_superseded;
+        pending.route_superseded = true;
+        changed
+    }
+
     /// Clear any deferred or ready restore once an explicit user navigation or
     /// deep link supersedes the remembered startup state.
     pub(super) fn cancel_pending_restore(&mut self) {
@@ -277,21 +291,44 @@ impl ZedisAppState {
                 .take(MAX_WORKSPACE_TABS)
                 .collect();
 
-            let (route, valid_selected, metrics_tab) = resolve_restored_route(
-                &pending.route_token,
-                pending.selected_server.as_ref(),
-                |id, db| self.open_db_from(id, db),
-                true,
-            );
-            self.session.open_tabs = valid_tabs.clone();
-            self.session.selected_server = valid_selected;
-            if let Some((id, db)) = &self.session.selected_server {
-                self.session.last_db.insert(id.clone(), *db);
-            }
-            self.route = route;
-            self.session.route_token = self.route.as_str().to_string();
-            self.pending_metrics_tab = metrics_tab;
-            self.ready_restore = Some(ReadySessionRestore { open_tabs: valid_tabs });
+            let active_tab = if pending.route_superseded {
+                let valid_selected = if self.route == Route::Home {
+                    None
+                } else {
+                    pending
+                        .selected_server
+                        .as_ref()
+                        .filter(|(id, _)| get_server(id).is_ok())
+                        .map(|(id, db)| (id.clone(), self.open_db_from(id, *db)))
+                };
+                self.session.open_tabs = valid_tabs.clone();
+                self.session.selected_server = valid_selected.clone();
+                if let Some((id, db)) = &self.session.selected_server {
+                    self.session.last_db.insert(id.clone(), *db);
+                }
+                self.session.route_token = self.route.as_str().to_string();
+                valid_selected
+            } else {
+                let (route, valid_selected, metrics_tab) = resolve_restored_route(
+                    &pending.route_token,
+                    pending.selected_server.as_ref(),
+                    |id, db| self.open_db_from(id, db),
+                    true,
+                );
+                self.session.open_tabs = valid_tabs.clone();
+                self.session.selected_server = valid_selected.clone();
+                if let Some((id, db)) = &self.session.selected_server {
+                    self.session.last_db.insert(id.clone(), *db);
+                }
+                self.route = route;
+                self.session.route_token = self.route.as_str().to_string();
+                self.pending_metrics_tab = metrics_tab;
+                valid_selected
+            };
+            self.ready_restore = Some(ReadySessionRestore {
+                open_tabs: valid_tabs,
+                active_tab,
+            });
             self.persist_nav(cx);
         }
         cx.emit(GlobalEvent::ServerListUpdated);

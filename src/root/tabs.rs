@@ -476,7 +476,9 @@ impl Zedis {
     /// the same workspace tabs. Home tabs persist as an empty id — dropping
     /// them here made every Home tab vanish on restart.
     pub(super) fn persist_tabs(&mut self, cx: &mut Context<Self>) {
-        if cx.global::<ZedisGlobalStore>().read(cx).has_pending_server_restore() {
+        if self.pending_session_restore.is_some()
+            || cx.global::<ZedisGlobalStore>().read(cx).has_pending_server_restore()
+        {
             return;
         }
         let tabs: Vec<(String, usize)> = self.tabs.iter().map(|tab| (tab.server_id.clone(), tab.db)).collect();
@@ -755,35 +757,59 @@ fn populate_tabs_from_saved(
     window: &mut Window,
     cx: &mut Context<Zedis>,
 ) -> (Vec<ContentTab>, usize) {
-    let content = first_content.unwrap_or_else(|| cx.new(|cx| ZedisContent::new(window, cx)));
-    content.update(cx, |content, cx| content.set_active(true, cx));
-    let mut tabs = vec![ContentTab::new(String::new(), 0, content, cx)];
-    let mut active_tab = 0;
-
-    if let Some((id, db)) = saved_tabs.first() {
-        tabs[0].server_id = id.clone();
-        tabs[0].db = *db;
+    let mut first_content = first_content;
+    if saved_tabs.is_empty() {
+        let content = first_content
+            .take()
+            .unwrap_or_else(|| cx.new(|cx| ZedisContent::new(window, cx)));
+        content.update(cx, |content, cx| content.set_active(true, cx));
+        return (vec![ContentTab::new(String::new(), 0, content, cx)], 0);
     }
-    for (id, db) in saved_tabs.iter().skip(1) {
-        let content = cx.new(|cx| ZedisContent::new(window, cx));
-        content.update(cx, |content, cx| content.set_active(false, cx));
-        tabs.push(ContentTab::new(id.clone(), *db, content, cx));
+    let active_tab = match selected {
+        Some((id, db)) => saved_tabs.iter().position(|(tid, tdb)| tid == id && *tdb == *db),
+        None => saved_tabs.iter().position(|(tid, _)| tid.is_empty()),
     }
-    let remembered = match selected {
-        Some((id, db)) => tabs.iter().position(|tab| &tab.server_id == id && tab.db == *db),
-        None => tabs.iter().position(|tab| tab.server_id.is_empty()),
-    };
-    if let Some(ix) = remembered
-        && ix != 0
-    {
-        active_tab = ix;
-        tabs[0].content.update(cx, |content, cx| content.set_active(false, cx));
-        tabs[ix].content.update(cx, |content, cx| content.set_active(true, cx));
-    }
+    .unwrap_or(0);
+    let tabs = saved_tabs
+        .iter()
+        .enumerate()
+        .map(|(ix, (id, db))| {
+            let is_active = ix == active_tab;
+            let content = if is_active {
+                first_content
+                    .take()
+                    .unwrap_or_else(|| cx.new(|cx| ZedisContent::new(window, cx)))
+            } else {
+                cx.new(|cx| ZedisContent::new(window, cx))
+            };
+            content.update(cx, |content, cx| content.set_active(is_active, cx));
+            ContentTab::new(id.clone(), *db, content, cx)
+        })
+        .collect();
     (tabs, active_tab)
 }
 
 impl Zedis {
+    /// Shared warning notification when opening a tab at `MAX_TABS`.
+    pub(super) fn tab_limit_notification(cx: &App) -> Notification {
+        let body = i18n_common(cx, "tab_limit_body").replace("%{max}", &MAX_TABS.to_string());
+        Notification::warning(body).title(i18n_common(cx, "tab_limit_title"))
+    }
+
+    /// Route the active tab to `(server_id, db, view)`, clearing selection
+    /// when `server_id` is empty.
+    pub(super) fn open_target_in_active_tab(&self, server_id: String, db: usize, view: ServerView, cx: &mut App) {
+        cx.global::<ZedisGlobalStore>().clone().update(cx, |state, cx| {
+            if server_id.is_empty() {
+                state.clear_selected_server(cx);
+            } else if view == ServerView::Metrics {
+                state.open_server_metrics_at(server_id, db, cx);
+            } else {
+                state.connect_server(server_id, db, cx);
+            }
+        });
+    }
+
     /// Materialize a deferred session restore prepared after initial server list load.
     pub(super) fn apply_restored_session(
         &mut self,
@@ -791,13 +817,19 @@ impl Zedis {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (selected, route) = {
-            let store = cx.global::<ZedisGlobalStore>().read(cx);
-            (store.selected_server().cloned(), store.route())
+        let route = cx.global::<ZedisGlobalStore>().read(cx).route();
+        let active_selected = if self.pending_new_tab.is_none() {
+            route
+                .server()
+                .map(|(id, db)| (id.to_string(), db))
+                .filter(|target| plan.open_tabs.contains(target))
+                .or(plan.active_tab)
+        } else {
+            plan.active_tab
         };
         let first_content = self.tabs.drain(..).next().map(|tab| tab.content);
         let (tabs, active_tab) =
-            populate_tabs_from_saved(first_content, &plan.open_tabs, selected.as_ref(), window, cx);
+            populate_tabs_from_saved(first_content, &plan.open_tabs, active_selected.as_ref(), window, cx);
         self.tabs = tabs;
         self.active_tab = active_tab;
         self.rebind_palettes(cx);

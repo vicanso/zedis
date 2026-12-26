@@ -387,6 +387,13 @@ pub(super) fn on_global_event(this: &mut Zedis, event: &GlobalEvent, cx: &mut Co
             this.pending_notification = Some(notification);
         }
         GlobalEvent::ServerSelected(server_id, db) => {
+            // While a deferred session restore is queued for the next frame,
+            // `this.tabs` is still the single boot placeholder tab — do not
+            // overwrite `session.open_tabs` before `apply_restored_session`
+            // materializes the full strip.
+            if this.pending_session_restore.is_some() {
+                return;
+            }
             // Track the active tab's connection identity. Deliberately
             // no "jump to an existing tab" here: the contents'
             // subscriptions run before this one, so by the time this
@@ -420,16 +427,8 @@ pub(super) fn on_global_event(this: &mut Zedis, event: &GlobalEvent, cx: &mut Co
                 // — just in the tab that is already active, and the
                 // notice says which limit was hit and what to do about
                 // it. A refusal alone read as the click doing nothing.
-                let body = i18n_common(cx, "tab_limit_body").replace("%{max}", &MAX_TABS.to_string());
-                this.pending_notification = Some(Notification::warning(body).title(i18n_common(cx, "tab_limit_title")));
-                let (id, db) = (server_id.to_string(), *db);
-                cx.global::<ZedisGlobalStore>().clone().update(cx, |state, cx| {
-                    if id.is_empty() {
-                        state.clear_selected_server(cx);
-                    } else {
-                        state.connect_server(id, db, cx);
-                    }
-                });
+                this.pending_notification = Some(Zedis::tab_limit_notification(cx));
+                this.open_target_in_active_tab(server_id.to_string(), *db, ServerView::Editor, cx);
             } else {
                 // Creating a `ZedisContent` needs a `Window`; stash the
                 // request and let `render` build the tab.
@@ -451,7 +450,7 @@ pub(super) fn on_global_event(this: &mut Zedis, event: &GlobalEvent, cx: &mut Co
                 .update(cx, |state, _| state.take_ready_session_restore());
             if let Some(plan) = restored {
                 this.pending_session_restore = Some(plan);
-            } else {
+            } else if this.pending_session_restore.is_none() {
                 this.close_tabs_of_removed_servers(cx);
             }
         }
