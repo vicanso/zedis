@@ -37,7 +37,7 @@ use crate::{
 use gpui::{
     App, BorderStyle, Bounds, Context, Entity, EventEmitter, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
     Point, ScrollEvent, ScrollHandle, SharedString, Subscription, Task, Window, bounds, canvas, div, fill, point,
-    prelude::*, px, quad, size, transparent_black, uniform_list,
+    prelude::*, px, quad, rems, size, transparent_black, uniform_list,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -750,13 +750,13 @@ impl ZedisGeoMap {
             .gap_2()
             .items_center()
             .flex_wrap()
-            .child(Input::new(&self.lon_input).w(px(90.)))
-            .child(Input::new(&self.lat_input).w(px(90.)))
-            .child(Input::new(&self.radius_input).w(px(80.)))
+            .child(Input::new(&self.lon_input).w(rems(5.625)))
+            .child(Input::new(&self.lat_input).w(rems(5.625)))
+            .child(Input::new(&self.radius_input).w(rems(5.0)))
             // Height only exists in box mode; in radius mode a second
             // extent would be a field with nothing to mean.
             .when(self.box_search, |this| {
-                this.child(Input::new(&self.height_input).w(px(80.)))
+                this.child(Input::new(&self.height_input).w(rems(5.0)))
             })
             .child(
                 Button::new("geo-shape-toggle")
@@ -826,7 +826,7 @@ impl ZedisGeoMap {
         let muted = cx.theme().muted_foreground;
         let list_active = cx.theme().list_active;
         let list_hover = cx.theme().list_hover;
-        let mut col = v_flex().w(px(220.)).h_full().flex_none().gap_1().child(
+        let mut col = v_flex().w(rems(13.75)).h_full().flex_none().gap_1().child(
             Label::new(i18n_geo_map(cx, "points"))
                 .text_xs()
                 .font_semibold()
@@ -918,7 +918,7 @@ impl ZedisGeoMap {
                         .child(
                             div()
                                 .id("geo-invalid-list")
-                                .max_h(px(160.))
+                                .max_h(rems(10.0))
                                 .overflow_y_scroll()
                                 .track_scroll(&self.invalid_scroll)
                                 .child(invalid_list),

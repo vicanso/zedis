@@ -573,6 +573,7 @@ impl ZedisClientsManager {
         let view_ok = view.clone();
         let entity = cx.entity().clone();
         ZedisDialog::new(i18n_clients_manager(cx, "pause_title"))
+            // Audited dialog width bound.
             .w(px(420.))
             .ok_text(i18n_clients_manager(cx, "pause_ok"))
             .cancel_text(i18n_common(cx, "cancel"))
@@ -653,6 +654,7 @@ impl ZedisClientsManager {
         let entity = cx.entity().clone();
         let server_id = self.server_state.read(cx).server_id().to_string();
         ZedisDialog::new(i18n_clients_manager(cx, "kill_filter_title"))
+            // Audited dialog width bound.
             .w(px(520.))
             .ok_text(i18n_clients_manager(cx, "kill_filter_ok"))
             .cancel_text(i18n_common(cx, "cancel"))

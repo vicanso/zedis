@@ -63,7 +63,7 @@ use crate::states::{
 #[cfg(not(target_family = "wasm"))]
 use crate::views::{ZedisSentinelMonitorDialog, ZedisSentinelSetDialog};
 use crate::views::{focus_button, unavailable_chip};
-use gpui::{Entity, Hsla, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui::{Entity, Hsla, SharedString, Subscription, Task, Window, div, prelude::*, px, rems};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
@@ -615,5 +615,72 @@ mod tests {
         for bad in ["", "6379", ":6379", "host:", "host:0", "host:99999", "host:port"] {
             assert_eq!(parse_host_port(bad), None, "{bad}");
         }
+    }
+
+    #[gpui::test]
+    fn load_card_focus_button_activates_by_keyboard_and_scales_rem(cx: &mut TestAppContext) {
+        use crate::helpers::DEFAULT_UI_FONT_SIZE;
+        use gpui_kit::component::Theme;
+
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let mut topology = None;
+        let handle = cx.open_window(size(px(1000.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| ZedisTopology::new(server_state.clone(), window, cx));
+            topology = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let topology = topology.expect("window built topology");
+
+        let w_14 = cx
+            .update_window(handle.into(), |_, window, cx| {
+                topology.update(cx, |this, cx| {
+                    this.mode = TopologyMode::Cluster;
+                    this.cluster_tab = ClusterTab::Load;
+                    this.node_loads = vec![ClusterNodeLoad {
+                        node_id: "node-alpha-1111".into(),
+                        addr: "10.0.0.1:7000".into(),
+                        slot_count: 5461,
+                        color_index: 0,
+                        used_memory: 2_097_152,
+                        ops_per_sec: 1200,
+                        connected_clients: 12,
+                        keys: 500,
+                    }];
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                let card = window.find("load-card-node-alpha-1111");
+                assert!(card.visible());
+                assert_eq!(card.label(), Some("10.0.0.1:7000"));
+                card.bounds().size.width
+            })
+            .expect("window is open");
+
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(20.)));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let w_20 = window.find("load-card-node-alpha-1111").bounds().size.width;
+            assert!(w_20 > w_14, "load card should scale with rem ({w_14:?} -> {w_20:?})");
+
+            for _ in 0..32 {
+                if window.find("load-card-node-alpha-1111").focused() == Some(true) {
+                    break;
+                }
+                window.press("tab", cx);
+            }
+            assert_eq!(window.find("load-card-node-alpha-1111").focused(), Some(true));
+            window.press("enter", cx);
+            window.render_frame(cx);
+            assert_eq!(topology.read(cx).cluster_tab, ClusterTab::Reshard);
+            assert_eq!(
+                topology.read(cx).reshard_source_input.read(cx).value(),
+                "node-alpha-1111"
+            );
+        })
+        .expect("window is open");
     }
 }

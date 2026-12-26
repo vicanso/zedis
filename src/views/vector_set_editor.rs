@@ -39,10 +39,10 @@ use crate::{
         vset_set_attr, vset_sim,
     },
     states::{ZedisServerState, dialog_button_props, i18n_common, i18n_vector_set},
+    views::focus_button,
 };
-use gpui::{App, ClipboardItem, Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui::{App, ClipboardItem, Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px, rems};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::Button as BaseButton;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
@@ -493,7 +493,7 @@ impl ZedisVectorSetEditor {
         )
     }
 
-    fn render_neighbours(&self, data: &VectorSetData, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_neighbours(&self, data: &VectorSetData, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let mut col = v_flex().w_full().gap_1();
         let mut header = h_flex()
@@ -597,7 +597,7 @@ impl ZedisVectorSetEditor {
             let el = neighbour.element.clone();
             let (element, score) = (&neighbour.element, neighbour.score);
             col = col.child(
-                BaseButton::new(("vector-set-neighbour", rank))
+                focus_button(("vector-set-neighbour", rank), element.clone(), window, cx)
                     .w_full()
                     .justify_start()
                     .gap_3()
@@ -608,7 +608,7 @@ impl ZedisVectorSetEditor {
                     .py_0p5()
                     .child(
                         div()
-                            .min_w(px(28.))
+                            .min_w(rems(1.75))
                             .child(Label::new(format!("{}.", rank + 1)).text_xs().text_color(muted)),
                     )
                     .child(
@@ -626,7 +626,7 @@ impl ZedisVectorSetEditor {
                     // WITHATTRIBS (8.2+): the attributes the FILTER matched on.
                     .when_some(neighbour.attrs.clone(), |this, attrs| {
                         this.child(
-                            div().max_w(px(360.)).overflow_hidden().child(
+                            div().max_w(rems(22.5)).overflow_hidden().child(
                                 Label::new(attrs)
                                     .text_xs()
                                     .text_color(muted)
@@ -738,7 +738,7 @@ impl Render for ZedisVectorSetEditor {
                 .gap_4()
                 .child(self.render_meta(data, cx))
                 .child(self.render_search_bar(cx))
-                .child(self.render_neighbours(data, cx));
+                .child(self.render_neighbours(data, window, cx));
             if !data.sample.is_empty() {
                 col = col.child(self.render_sample(data, cx));
             }

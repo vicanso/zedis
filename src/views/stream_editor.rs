@@ -490,4 +490,82 @@ mod tests {
         })
         .expect("window is open");
     }
+
+    #[gpui::test]
+    fn pending_entries_info_view_scales_with_rem_size(cx: &mut gpui::TestAppContext) {
+        use crate::helpers::DEFAULT_UI_FONT_SIZE;
+        use crate::states::{
+            KeyType, RedisStreamValue, RedisValue, RedisValueData, StreamGroupDetail, StreamInfoData,
+            StreamPendingEntry,
+        };
+        use crate::test_support::init_ui;
+        use gpui::{AppContext, px, size};
+        use gpui_kit::component::{Root, Theme};
+        use gpui_kit::test::TestWindowExt;
+        use std::sync::Arc;
+
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, _| {
+            state.show_value_for_test(RedisValue {
+                key_type: KeyType::Stream,
+                data: Some(RedisValueData::Stream(Arc::new(RedisStreamValue {
+                    info: Some(Arc::new(StreamInfoData {
+                        summary: None,
+                        groups: vec![StreamGroupDetail {
+                            name: "workers".into(),
+                            consumers_count: 1,
+                            pending_count: 1,
+                            last_delivered_id: "1700-0".into(),
+                            lag: Some(0),
+                            consumers: Vec::new(),
+                            pending_entries: vec![StreamPendingEntry {
+                                id: "1700-0".into(),
+                                consumer: "worker-1".into(),
+                                idle_ms: 4200,
+                                delivery_count: 2,
+                            }],
+                            ..Default::default()
+                        }],
+                    })),
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            });
+        });
+
+        let handle = cx.open_window(size(px(1000.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| ZedisStreamEditor::new(server_state.clone(), window, cx));
+            view.update(cx, |this, cx| {
+                this.is_info_view = true;
+                cx.notify();
+            });
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+
+        let inspect_y_14 = cx
+            .update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let btn = window.find("stream-inspect-workers:1700-0");
+                assert!(btn.visible());
+                btn.bounds().origin.y
+            })
+            .expect("window is open");
+
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(20.)));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let btn = window.find("stream-inspect-workers:1700-0");
+            assert!(btn.visible());
+            assert!(
+                btn.bounds().origin.y > inspect_y_14,
+                "pending row controls should scale downward with rem ({inspect_y_14:?} -> {:?})",
+                btn.bounds().origin.y
+            );
+        })
+        .expect("window is open");
+    }
 }

@@ -1015,7 +1015,7 @@ impl ZedisMonitor {
 }
 
 impl Render for ZedisMonitor {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_empty = self.row_count == 0 && !self.monitoring;
         let total = self.table_state.read(cx).delegate().total_len();
         let count_label = if self.row_count == total {
@@ -1328,7 +1328,7 @@ impl Render for ZedisMonitor {
                     .flex_1()
                     .w_full()
                     .min_h_0()
-                    .when(show_summary, |this| this.child(self.render_summary(cx)))
+                    .when(show_summary, |this| this.child(self.render_summary(window, cx)))
                     .when(is_empty && !show_summary, |this| {
                         this.child(Empty::new().size_full().header(
                             EmptyHeader::new().title(EmptyTitle::new().child(

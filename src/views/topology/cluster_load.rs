@@ -179,7 +179,7 @@ impl ZedisTopology {
                     .w_full()
                     .gap_2()
                     .items_center()
-                    .child(Label::new(label).text_xs().text_color(muted).w(px(56.)))
+                    .child(Label::new(label).text_xs().text_color(muted).w(rems(3.5)))
                     .child(
                         Label::new(value)
                             .text_xs()
@@ -201,7 +201,7 @@ impl ZedisTopology {
                     window,
                     cx,
                 )
-                .w(px(240.))
+                .w(rems(15.0))
                 .rounded_md()
                 .border_1()
                 .border_color(cx.theme().border)
@@ -230,7 +230,7 @@ impl ZedisTopology {
                             h_flex()
                                 .gap_2()
                                 .items_center()
-                                .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(stripe))
+                                .child(div().size(rems(0.5)).rounded_full().bg(stripe))
                                 .child(Label::new(n.addr.clone()).font_semibold()),
                         )
                         .child(

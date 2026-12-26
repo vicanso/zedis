@@ -277,9 +277,9 @@ impl ZedisSearchManager {
         };
 
         let panel_h = if self.schema_collapsed {
-            px(40.0)
+            rems(2.5)
         } else {
-            px(SCHEMA_PANEL_HEIGHT)
+            rems(SCHEMA_PANEL_HEIGHT_REMS)
         };
         let content: gpui::AnyElement = if self.schema_collapsed {
             self.render_schema_collapsed_strip(cx).into_any_element()

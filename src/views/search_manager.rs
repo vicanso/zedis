@@ -38,7 +38,7 @@ use crate::{
     states::{ServerEvent, ZedisGlobalStore, ZedisServerState, escalate_dangerous_body, i18n_common, i18n_search},
     views::{focus_button, open_key_in_editor},
 };
-use gpui::{Action, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui::{Action, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px, rems};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt,
@@ -104,7 +104,7 @@ struct PlanOutput {
 }
 
 const DEFAULT_LIMIT_COUNT: u32 = 10;
-const SCHEMA_PANEL_HEIGHT: f32 = 160.0;
+const SCHEMA_PANEL_HEIGHT_REMS: f32 = 10.0;
 
 /// The four field types we expose in the create-index form. Vector and
 /// GeoShape are intentionally excluded — they need more configuration
@@ -748,6 +748,66 @@ mod hybrid_tests {
             assert_eq!(window.find("search-explain").disabled(), Some(true));
             assert_eq!(window.find("search-profile").disabled(), Some(true));
             assert_eq!(window.find("search-param-v-FLOAT32").selected(), Some(true));
+        })
+        .expect("window is open");
+    }
+
+    #[gpui::test]
+    fn schema_row_focus_button_inserts_query_via_keyboard_and_scales_rem(cx: &mut TestAppContext) {
+        use crate::connection::{FieldSchema, IndexInfo};
+        use crate::helpers::DEFAULT_UI_FONT_SIZE;
+        use gpui_kit::component::Theme;
+
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let mut manager = None;
+        let handle = cx.open_window(size(px(1000.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| ZedisSearchManager::new(server_state.clone(), window, cx));
+            manager = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let manager = manager.expect("window built search manager");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            manager.update(cx, |this, cx| {
+                this.indexes = vec!["idx:users".into()];
+                this.selected_index = Some("idx:users".into());
+                this.index_info = Some(IndexInfo {
+                    fields: vec![FieldSchema {
+                        name: "status".into(),
+                        kind_str: "TAG".into(),
+                        sortable: false,
+                        no_index: false,
+                        no_stem: false,
+                        weight: None,
+                        separator: None,
+                    }],
+                    ..Default::default()
+                });
+                cx.notify();
+            });
+            window.render_frame(cx);
+
+            let row = window.find("schema-row-status");
+            assert!(row.visible());
+            assert_eq!(row.label(), Some("status"));
+            let h_14 = row.bounds().size.height;
+
+            for _ in 0..32 {
+                if window.find("schema-row-status").focused() == Some(true) {
+                    break;
+                }
+                window.press("tab", cx);
+            }
+            assert_eq!(window.find("schema-row-status").focused(), Some(true));
+            window.press("enter", cx);
+            window.render_frame(cx);
+            assert!(manager.read(cx).query_input.read(cx).value().contains("@status:"));
+
+            window.set_rem_size(px(20.));
+            window.render_frame(cx);
+            assert!(window.find("schema-row-status").bounds().size.height >= h_14);
         })
         .expect("window is open");
     }

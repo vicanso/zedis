@@ -39,6 +39,7 @@ use crate::connection::{
 };
 use crate::helpers::{format_unix_secs, get_mono_font_family, humanize_keystroke};
 use crate::states::{ZedisGlobalStore, i18n_account, i18n_common};
+use crate::views::focus_button;
 use admin::AdminForm;
 use audit::AuditForm;
 use gpui::{AnyElement, App, Entity, FocusHandle, SharedString, Window, div, prelude::*, px};
@@ -49,7 +50,6 @@ use gpui_kit::component::{
     clipboard::Clipboard,
     h_flex,
     label::Label,
-    list::ListItem,
     scroll::ScrollableElement,
     v_flex,
 };
@@ -357,7 +357,7 @@ impl ZedisAccount {
         )
     }
 
-    fn render_nav(&self, me: &BridgeOwnAccount, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_nav(&self, me: &BridgeOwnAccount, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.section;
         let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
         let who: SharedString = t!(
@@ -367,6 +367,9 @@ impl ZedisAccount {
             locale = &locale
         )
         .into();
+        let list_active = cx.theme().list_active;
+        let list_hover = cx.theme().list_hover;
+        let radius = cx.theme().radius;
         v_flex()
             .flex_none()
             .w(px(SECTION_NAV_WIDTH))
@@ -384,9 +387,18 @@ impl ZedisAccount {
                     .pb_2(),
             )
             .children(AccountSection::of(me).into_iter().map(|section| {
-                ListItem::new(section.title_key())
-                    .selected(section == active)
-                    .child(Label::new(i18n_account(cx, section.title_key())).text_sm())
+                let label = i18n_account(cx, section.title_key());
+                let is_active = section == active;
+                focus_button(section.title_key(), label.clone(), window, cx)
+                    .selected(is_active)
+                    .w_full()
+                    .justify_start()
+                    .px_3()
+                    .py_1()
+                    .rounded(radius)
+                    .when(is_active, |this| this.bg(list_active))
+                    .when(!is_active, |this| this.hover(move |s| s.bg(list_hover)))
+                    .child(Label::new(label).text_sm())
                     .on_click(cx.listener(move |this, _, window, cx| this.select_section(section, window, cx)))
             }))
     }
@@ -533,7 +545,7 @@ impl Render for ZedisAccount {
             .track_focus(&self.focus_handle)
             .size_full()
             .items_start()
-            .child(self.render_nav(&me, cx))
+            .child(self.render_nav(&me, window, cx))
             .child(
                 v_flex()
                     .flex_1()

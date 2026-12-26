@@ -98,7 +98,7 @@ const PERFORMANCE_TABS: [PerformanceTab; 3] = [
 
 /// Width of the toolbar's keyword box — the args it searches are long, so give
 /// it room to hold a recognisable fragment of a key.
-const KEYWORD_INPUT_WIDTH: f32 = 180.0;
+const KEYWORD_INPUT_WIDTH_REMS: f32 = 11.25;
 
 /// Main Slow Log viewer component.
 ///
@@ -895,5 +895,78 @@ mod tests {
             );
         })
         .expect("slowlog row and badge visible");
+    }
+
+    #[gpui::test]
+    fn latency_and_top_commands_columns_scale_with_rem_size(cx: &mut gpui::TestAppContext) {
+        use super::{PerformanceTab, ZedisSlowlogEditor, djb2_hash};
+        use crate::connection::LatencyEvent;
+        use crate::helpers::DEFAULT_UI_FONT_SIZE;
+        use crate::states::ZedisServerState;
+        use crate::test_support::init_ui;
+        use gpui::{AppContext, px, size};
+        use gpui_kit::component::{Root, Theme};
+        use gpui_kit::test::TestWindowExt;
+
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let mut view_slot = None;
+        let handle = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| ZedisSlowlogEditor::new(server_state.clone(), window, cx));
+            view.update(cx, |this, cx| {
+                this.current_tab = PerformanceTab::Latency;
+                this.latency_events = vec![LatencyEvent {
+                    event: "command".into(),
+                    timestamp: 1_700_000_000,
+                    latest_ms: 42,
+                    max_ms: 120,
+                    avg_ms: Some(64.5),
+                    avg_samples: 10,
+                    avg_exact: true,
+                }];
+                let entry = SlowLogEntry {
+                    id: 1,
+                    timestamp: 1_700_000_000,
+                    duration: Duration::from_micros(15_000),
+                    amount: 15_000,
+                    args: vec!["SCAN".into(), "0".into()],
+                    client_addr: Some("127.0.0.1:50000".into()),
+                    client_name: None,
+                };
+                this.all_rows = vec![SlowLogRow::from_entry(&entry, CommandLogKind::Slow)];
+                this.apply_filters(cx);
+            });
+            view_slot = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let view = view_slot.expect("slowlog editor");
+
+        let toggle_x_14 = cx
+            .update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let toggle = window.find(("latency-toggle", djb2_hash("command")));
+                assert!(toggle.visible());
+                toggle.bounds().origin.x
+            })
+            .expect("window is open");
+
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(20.)));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let toggle = window.find(("latency-toggle", djb2_hash("command")));
+            assert!(toggle.visible());
+            assert_ne!(toggle.bounds().origin.x, toggle_x_14);
+
+            view.update(cx, |this, cx| {
+                this.current_tab = PerformanceTab::TopCommands;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.find(("agg-view-rows", djb2_hash("SCAN"))).visible());
+        })
+        .expect("window is open");
     }
 }

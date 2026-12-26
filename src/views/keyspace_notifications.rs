@@ -1418,4 +1418,58 @@ mod tests {
             assert_eq!(panel.total_count, 2);
         });
     }
+
+    #[gpui::test]
+    fn key_cell_focus_button_has_a11y_label_and_keyboard_activation(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+
+        let mut view = None;
+        let handle = cx.open_window(size(px(1000.), px(720.)), |window, cx| {
+            let panel = cx.new(|cx| ZedisKeyspaceNotifications::new(server_state.clone(), window, cx));
+            view = Some(panel.clone());
+            Root::new(panel, window, cx)
+        });
+        cx.run_until_parked();
+
+        view.expect("panel").update(cx, |panel, cx| {
+            panel.ingest_batch(
+                vec![NotificationRow {
+                    timestamp: "12:00:01".into(),
+                    db: 0,
+                    key: "orders:42".into(),
+                    subkeys: vec![],
+                    event: "set".into(),
+                    source: NotificationSource::Keyspace,
+                }],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let open_key = window.find(("ks-open-key", 0usize));
+            assert!(open_key.visible());
+            assert_eq!(open_key.label(), Some("orders:42"));
+            assert!(
+                window
+                    .find(("ks-open-timeline", 0usize))
+                    .label()
+                    .is_some_and(|l| !l.is_empty())
+            );
+
+            for _ in 0..96 {
+                if window.find(("ks-open-key", 0usize)).focused() == Some(true) {
+                    break;
+                }
+                window.press("tab", cx);
+            }
+            assert_eq!(window.find(("ks-open-key", 0usize)).focused(), Some(true));
+            window.press("enter", cx);
+            assert_eq!(server_state.read(cx).key().as_deref(), Some("orders:42"));
+        })
+        .expect("window is open");
+    }
 }

@@ -100,7 +100,7 @@ impl ZedisMemoryAnalysis {
                     )
                     .child(
                         div()
-                            .w(px(RANK_SELECT_WIDTH))
+                            .w(rems(RANK_SELECT_WIDTH_REMS))
                             .flex_none()
                             .child(Select::new(&self.sort_state)),
                     ),
@@ -316,7 +316,7 @@ impl ZedisMemoryAnalysis {
                 ))
         });
 
-        let column = |width: f32| div().w(px(width)).flex_none();
+        let column = |width_rems: f32| div().w(rems(width_rems)).flex_none();
         let header = h_flex()
             .px_3()
             .py_1()
@@ -325,21 +325,22 @@ impl ZedisMemoryAnalysis {
             .border_b_1()
             .border_color(border)
             .child(
-                column(240.).child(
+                column(15.0).min_w_0().overflow_hidden().child(
                     Label::new(i18n_memory_analysis(cx, "types_column"))
                         .text_xs()
-                        .text_color(muted),
+                        .text_color(muted)
+                        .truncate(),
                 ),
             )
             .child(
-                column(110.).child(
+                column(6.875).child(
                     Label::new(i18n_memory_analysis(cx, "key_count"))
                         .text_xs()
                         .text_color(muted),
                 ),
             )
             .child(
-                column(110.).child(
+                column(6.875).child(
                     Label::new(i18n_memory_analysis(cx, "memory"))
                         .text_xs()
                         .text_color(muted),
@@ -364,16 +365,21 @@ impl ZedisMemoryAnalysis {
                         .py_1()
                         .gap_4()
                         .items_center()
-                        .child(column(240.).child(Label::new(row.label.clone()).text_sm().text_ellipsis()))
-                        .child(column(110.).child(Label::new(format_thousands(row.key_count)).text_sm()))
-                        .child(column(110.).child(Label::new(format_memory(row.memory_bytes)).text_sm()))
+                        .child(
+                            column(15.0)
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(Label::new(row.label.clone()).text_sm().text_ellipsis()),
+                        )
+                        .child(column(6.875).child(Label::new(format_thousands(row.key_count)).text_sm()))
+                        .child(column(6.875).child(Label::new(format_memory(row.memory_bytes)).text_sm()))
                         .child(
                             h_flex()
                                 .flex_1()
                                 .gap_2()
                                 .items_center()
                                 .child(
-                                    div().w(px(56.)).flex_none().child(
+                                    div().w(rems(3.5)).flex_none().child(
                                         Label::new(format!("{:.1}%", row.share_pct)).text_xs().text_color(muted),
                                     ),
                                 )
@@ -445,7 +451,7 @@ impl ZedisMemoryAnalysis {
                 h_flex()
                     .w_full()
                     .px_3()
-                    .h(px(SECTION_TITLE_HEIGHT))
+                    .h(rems(SECTION_TITLE_HEIGHT_REMS))
                     .gap_2()
                     .items_center()
                     .child(

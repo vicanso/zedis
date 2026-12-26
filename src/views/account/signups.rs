@@ -20,7 +20,7 @@
 
 use super::*;
 use crate::connection::BridgeSignup;
-use gpui::Subscription;
+use gpui::{Subscription, rems};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use zedis_ui::{ZedisSelect, ZedisSelectEvent};
 
@@ -129,6 +129,9 @@ impl ZedisAccount {
         }
         let form = &self.signups;
         let muted = cx.theme().muted_foreground;
+        let list_active = cx.theme().list_active;
+        let list_hover = cx.theme().list_hover;
+        let radius = cx.theme().radius;
         let list = if form.signups.is_empty() {
             note(cx, i18n_account(cx, "signup_none")).into_any_element()
         } else {
@@ -137,10 +140,18 @@ impl ZedisAccount {
                 .children(form.signups.iter().map(|request| {
                     let id = request.id.clone();
                     let picked = form.selected.as_deref() == Some(request.id.as_str());
-                    ListItem::new(signup_row_id(&request.id))
+                    focus_button(signup_row_id(&request.id), request.name.clone(), window, cx)
                         .selected(picked)
+                        .w_full()
+                        .justify_start()
+                        .px_3()
+                        .py_1()
+                        .rounded(radius)
+                        .when(picked, |this| this.bg(list_active))
+                        .when(!picked, |this| this.hover(move |s| s.bg(list_hover)))
                         .child(
                             v_flex()
+                                .w_full()
                                 .gap_0p5()
                                 .child(
                                     h_flex()
@@ -181,7 +192,7 @@ impl ZedisAccount {
                     .child(Label::new(title).text_sm().font_semibold())
                     .child(
                         div()
-                            .w(px(200.))
+                            .w(rems(12.5))
                             .child(field(cx, i18n_account(cx, "col_role"), form.role.clone())),
                     )
                     .child(field(cx, i18n_account(cx, "col_servers"), Textarea::new(&form.servers)))

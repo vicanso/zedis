@@ -322,7 +322,7 @@ impl ZedisTopology {
                 .find(|m| m.addr.as_str() == addr)
                 .map(|m| master_color(m.color_index, dark))
         };
-        let num_col = px(96.);
+        let num_col = rems(6.0);
         let header = h_flex()
             .w_full()
             .px_2()
@@ -332,7 +332,7 @@ impl ZedisTopology {
             .border_b_1()
             .border_color(theme.border)
             .child(
-                div().w(px(56.)).child(
+                div().w(rems(3.5)).child(
                     Label::new(i18n_topology(cx, "slot_stats_col_slot"))
                         .text_xs()
                         .text_color(muted),
@@ -406,7 +406,7 @@ impl ZedisTopology {
                     .gap_2()
                     .items_center()
                     .when(ix % 2 != 0, |this| this.bg(stripe_bg))
-                    .child(div().w(px(56.)).child(Label::new(row.slot.to_string()).text_xs()))
+                    .child(div().w(rems(3.5)).child(Label::new(row.slot.to_string()).text_xs()))
                     .child(
                         h_flex()
                             .flex_1()
@@ -414,7 +414,7 @@ impl ZedisTopology {
                             .gap_1()
                             .items_center()
                             .when_some(dot, |this, color| {
-                                this.child(div().w(px(8.)).h(px(8.)).rounded_full().bg(color))
+                                this.child(div().size(rems(0.5)).rounded_full().bg(color))
                             })
                             .child(Label::new(row.node.clone()).text_xs().text_color(muted).truncate()),
                     )
@@ -486,7 +486,7 @@ impl ZedisTopology {
 
         let mut bar = h_flex()
             .w_full()
-            .h(px(28.))
+            .h(rems(1.75))
             .rounded_md()
             .border_1()
             .border_color(border)
@@ -553,7 +553,7 @@ impl ZedisTopology {
                     this.fill_reshard_target(id_for_fill.clone().into(), window, cx);
                     this.set_cluster_tab(ClusterTab::Reshard, cx);
                 }))
-                .child(div().w(px(10.)).h(px(10.)).rounded_full().bg(color))
+                .child(div().size(rems(0.625)).rounded_full().bg(color))
                 .child(Label::new(m.addr.clone()).text_xs())
                 .child(
                     Label::new(SharedString::from(short_id))
@@ -615,7 +615,7 @@ impl ZedisTopology {
                     .gap_2()
                     .items_center()
                     .child(Label::new(i18n_topology(cx, "slots_assign_label")).text_sm())
-                    .child(Input::new(&self.addslots_target_input).w(px(260.)))
+                    .child(Input::new(&self.addslots_target_input).w(rems(16.25)))
                     .child(
                         Button::new("topo-addslots")
                             .outline()

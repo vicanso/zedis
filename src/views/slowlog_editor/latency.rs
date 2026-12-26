@@ -20,6 +20,9 @@
 use super::*;
 use gpui_kit::component::tooltip::Tooltip;
 
+const LATENCY_EVENT_COL_REMS: f32 = 13.75;
+const LATENCY_METRIC_COL_REMS: f32 = 6.875;
+
 impl ZedisSlowlogEditor {
     /// Fetch `LATENCY LATEST` and the `latency-monitor-threshold`
     /// config in one task. Threshold tells the user why LATEST might
@@ -352,22 +355,24 @@ impl ZedisSlowlogEditor {
             .border_color(cx.theme().border)
             .child(
                 div()
-                    .w(px(220.0))
-                    .child(Label::new(event_label).text_xs().text_color(muted)),
+                    .w(rems(LATENCY_EVENT_COL_REMS))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(Label::new(event_label).text_xs().text_color(muted).truncate()),
             )
             .child(
                 div()
-                    .w(px(110.0))
+                    .w(rems(LATENCY_METRIC_COL_REMS))
                     .child(Label::new(latest_label).text_xs().text_color(muted)),
             )
             .child(
                 div()
-                    .w(px(110.0))
+                    .w(rems(LATENCY_METRIC_COL_REMS))
                     .child(Label::new(max_label).text_xs().text_color(muted)),
             )
             .child(
                 div()
-                    .w(px(110.0))
+                    .w(rems(LATENCY_METRIC_COL_REMS))
                     .child(Label::new(avg_label).text_xs().text_color(muted)),
             )
             .child(div().flex_1().child(Label::new(when_label).text_xs().text_color(muted)));
@@ -487,9 +492,15 @@ impl ZedisSlowlogEditor {
             .gap_4()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(div().w(px(220.0)).child(Label::new(event.clone()).text_sm()))
             .child(
-                div().w(px(110.0)).child(
+                div()
+                    .w(rems(LATENCY_EVENT_COL_REMS))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(Label::new(event.clone()).text_sm().truncate()),
+            )
+            .child(
+                div().w(rems(LATENCY_METRIC_COL_REMS)).child(
                     Label::new(format!("{} ms", ev.latest_ms))
                         .text_sm()
                         .text_color(latest_color),
@@ -497,7 +508,7 @@ impl ZedisSlowlogEditor {
             )
             .child(
                 div()
-                    .w(px(110.0))
+                    .w(rems(LATENCY_METRIC_COL_REMS))
                     .child(Label::new(format!("{} ms", ev.max_ms)).text_sm().text_color(max_color)),
             )
             .child({
@@ -526,7 +537,7 @@ impl ZedisSlowlogEditor {
                 };
                 div()
                     .id(("latency-avg", id_hash))
-                    .w(px(110.0))
+                    .w(rems(LATENCY_METRIC_COL_REMS))
                     .child(Label::new(text).text_sm().text_color(color))
                     .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             })
@@ -618,6 +629,7 @@ impl ZedisSlowlogEditor {
                     tick_margin,
                 };
                 div()
+                    // Audited chart plot height.
                     .h(px(140.))
                     .px_3()
                     .py_2()

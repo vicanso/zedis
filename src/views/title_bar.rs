@@ -37,7 +37,7 @@ use crate::{
 };
 use gpui::{Anchor, App, Context, Decorations, Div, Rems, SharedString, Subscription, Window, prelude::*, rems};
 #[cfg(target_family = "wasm")]
-use gpui::{Image, ImageFormat, img, px};
+use gpui::{Image, ImageFormat, img};
 use gpui_kit::TestSupportExt;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -511,7 +511,7 @@ fn left_slot(window: &mut Window, cx: &mut App) -> Div {
             .rounded(cx.theme().radius)
             .when(!is_home, |this| this.hover(move |s| s.bg(hover_bg)))
             .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-            .child(img(mark).flex_none().size(px(18.)))
+            .child(img(mark).flex_none().size(rems(1.125)))
             .child(
                 Label::new("ZEDIS")
                     .text_sm()

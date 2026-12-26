@@ -431,7 +431,7 @@ impl ZedisSlowlogEditor {
                                 .child(
                                     Input::new(&self.keyword_state)
                                         .cleanable(true)
-                                        .w(px(KEYWORD_INPUT_WIDTH)),
+                                        .w(rems(KEYWORD_INPUT_WIDTH_REMS)),
                                 )
                                 .child({
                                     let muted = cx.theme().muted_foreground;
@@ -531,6 +531,11 @@ impl ZedisSlowlogEditor {
     /// commandstats view — that one answers "which command is *frequent*",
     /// this one answers "which command is *slow*".
     pub(super) fn render_top_commands_body(&self, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        const CMD_COL_REMS: f32 = 12.5;
+        const COUNT_COL_REMS: f32 = 5.0;
+        const METRIC_COL_REMS: f32 = 6.875;
+        const SHARE_PCT_REMS: f32 = 3.5;
+
         let muted = cx.theme().muted_foreground;
         let kind = self.log_kind;
         let visible_rows: Vec<SlowLogRow> = self
@@ -551,35 +556,36 @@ impl ZedisSlowlogEditor {
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
-                div().w(px(200.0)).child(
+                div().w(rems(CMD_COL_REMS)).min_w_0().overflow_hidden().child(
                     Label::new(i18n_slowlog_editor(cx, "agg_command"))
                         .text_xs()
-                        .text_color(muted),
+                        .text_color(muted)
+                        .truncate(),
                 ),
             )
             .child(
-                div().w(px(80.0)).child(
+                div().w(rems(COUNT_COL_REMS)).child(
                     Label::new(i18n_slowlog_editor(cx, "agg_count"))
                         .text_xs()
                         .text_color(muted),
                 ),
             )
             .child(
-                div().w(px(110.0)).child(
+                div().w(rems(METRIC_COL_REMS)).child(
                     Label::new(i18n_slowlog_editor(cx, "agg_total"))
                         .text_xs()
                         .text_color(muted),
                 ),
             )
             .child(
-                div().w(px(110.0)).child(
+                div().w(rems(METRIC_COL_REMS)).child(
                     Label::new(i18n_slowlog_editor(cx, "agg_avg"))
                         .text_xs()
                         .text_color(muted),
                 ),
             )
             .child(
-                div().w(px(110.0)).child(
+                div().w(rems(METRIC_COL_REMS)).child(
                     Label::new(i18n_slowlog_editor(cx, "agg_max"))
                         .text_xs()
                         .text_color(muted),
@@ -617,15 +623,29 @@ impl ZedisSlowlogEditor {
                     .items_center()
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(div().w(px(200.0)).child(Label::new(agg.command.clone()).text_sm()))
-                    .child(div().w(px(80.0)).child(Label::new(agg.count.to_string()).text_sm()))
                     .child(
                         div()
-                            .w(px(110.0))
+                            .w(rems(CMD_COL_REMS))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(Label::new(agg.command.clone()).text_sm().truncate()),
+                    )
+                    .child(
+                        div()
+                            .w(rems(COUNT_COL_REMS))
+                            .child(Label::new(agg.count.to_string()).text_sm()),
+                    )
+                    .child(
+                        div()
+                            .w(rems(METRIC_COL_REMS))
                             .child(Label::new(format_amount(kind, agg.total)).text_sm()),
                     )
-                    .child(div().w(px(110.0)).child(Label::new(format_amount(kind, avg)).text_sm()))
-                    .child(div().w(px(110.0)).child(max_label))
+                    .child(
+                        div()
+                            .w(rems(METRIC_COL_REMS))
+                            .child(Label::new(format_amount(kind, avg)).text_sm()),
+                    )
+                    .child(div().w(rems(METRIC_COL_REMS)).child(max_label))
                     .child(
                         // Share of total time: numeric label + a proportional
                         // bar so the dominant command is visible at a glance.
@@ -635,7 +655,7 @@ impl ZedisSlowlogEditor {
                             .items_center()
                             .child(
                                 div()
-                                    .w(px(56.0))
+                                    .w(rems(SHARE_PCT_REMS))
                                     .child(Label::new(format!("{:.1}%", agg.share_pct)).text_xs().text_color(muted)),
                             )
                             .child(

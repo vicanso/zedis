@@ -888,3 +888,57 @@ fn rules_are_one_a_line_and_none_is_every_shared_entry() {
         ])
     );
 }
+
+#[gpui::test]
+fn nav_and_signup_focus_buttons_support_keyboard_tab_and_enter(cx: &mut TestAppContext) {
+    let bridge = FakeBridge::signed_in_as("alice", BridgeRole::Admin);
+    bridge.me.lock().expect("lock").signup = true;
+    *bridge.signups.lock().expect("lock") = vec![BridgeSignup {
+        id: "r1".to_string(),
+        name: "dana".to_string(),
+        requested_at: 1_700_000_000,
+        expires_at: 1_800_000_000,
+        ..Default::default()
+    }];
+    let (view, window) = open(cx, bridge);
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("section_online").label().is_some_and(|l| !l.is_empty()));
+        for _ in 0..32 {
+            if window.find("section_online").focused() == Some(true) {
+                break;
+            }
+            window.press("tab", cx);
+        }
+        assert_eq!(window.find("section_online").focused(), Some(true));
+        window.press("enter", cx);
+    })
+    .expect("the window is open");
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.section, AccountSection::Online);
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.select_section(AccountSection::Signups, window, cx));
+    })
+    .expect("the window is open");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let row = window.find(signup_row_id("r1"));
+        assert!(row.visible());
+        assert_eq!(row.label(), Some("dana"));
+        for _ in 0..32 {
+            if window.find(signup_row_id("r1")).focused() == Some(true) {
+                break;
+            }
+            window.press("tab", cx);
+        }
+        assert_eq!(window.find(signup_row_id("r1")).focused(), Some(true));
+        window.press("space", cx);
+    })
+    .expect("the window is open");
+}

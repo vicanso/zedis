@@ -36,7 +36,8 @@
 use crate::db::{KeyMetadata, TagColor, get_key_metadata_manager};
 use crate::helpers::{contrast_ratio, theme_color_for_tag};
 use crate::states::{ZedisGlobalStore, dialog_button_props, i18n_common, i18n_key_tag};
-use gpui::{Entity, SharedString, Window, prelude::*, px};
+use crate::views::focus_button;
+use gpui::{Entity, SharedString, Window, prelude::*, px, rems};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Button as BaseButton;
 use gpui_kit::component::{
@@ -132,7 +133,7 @@ impl ZedisKeyTagDialog {
         }
     }
 
-    fn render_swatch_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_swatch_row(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut row = h_flex().gap_2().flex_wrap().items_center();
 
         // "None" pill — visually distinct so users have a clear way to
@@ -146,16 +147,16 @@ impl ZedisKeyTagDialog {
         row = row.child(none_btn.on_click(cx.listener(|this, _, _w, cx| this.set_tag(None, cx))));
 
         for (i, color) in TagColor::ALL.iter().copied().enumerate() {
-            let swatch = build_swatch_button(("ktd-swatch", i as u32), color, self.selected_tag, cx)
+            let swatch = build_swatch_button(("ktd-swatch", i as u32), color, self.selected_tag, window, cx)
                 .on_click(cx.listener(move |this, _, _w, cx| this.set_tag(Some(color), cx)));
             row = row.child(swatch);
         }
         row
     }
 
-    fn render_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_body(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Resolve theme colours up-front so the chain below doesn't keep
-        // an immutable theme borrow alive across `render_swatch_row(cx)`
+        // an immutable theme borrow alive across `render_swatch_row(window, cx)`
         // (which needs `&mut cx` to install click listeners on swatches).
         let muted_fg = cx.theme().muted_foreground;
         v_flex()
@@ -164,7 +165,7 @@ impl ZedisKeyTagDialog {
             .child(Label::new(i18n_key_tag(cx, "key_label")).text_xs().text_color(muted_fg))
             .child(Label::new(self.key.clone()).text_sm().font_semibold())
             .child(Label::new(i18n_key_tag(cx, "tag_label")).text_xs().text_color(muted_fg))
-            .child(self.render_swatch_row(cx))
+            .child(self.render_swatch_row(window, cx))
             .child(
                 Label::new(i18n_key_tag(cx, "note_label"))
                     .text_xs()
@@ -175,8 +176,8 @@ impl ZedisKeyTagDialog {
 }
 
 impl Render for ZedisKeyTagDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.render_body(cx)
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_body(window, cx)
     }
 }
 
@@ -185,7 +186,8 @@ fn build_swatch_button(
     swatch_id: (&'static str, u32),
     color: TagColor,
     selected: Option<TagColor>,
-    cx: &gpui::App,
+    window: &mut Window,
+    cx: &mut gpui::App,
 ) -> BaseButton {
     let theme = cx.theme();
     let fill = theme_color_for_tag(color, cx);
@@ -197,11 +199,9 @@ fn build_swatch_button(
     } else {
         theme.background
     };
-    BaseButton::new(swatch_id)
+    focus_button(swatch_id, tooltip_text.clone(), window, cx)
         .selected(active)
-        .accessibility_label(tooltip_text.clone())
-        .w(px(22.))
-        .h(px(22.))
+        .size(rems(1.375))
         .rounded_full()
         .border_2()
         .border_color(border)
@@ -360,7 +360,7 @@ impl ZedisBatchKeyTagDialog {
         }
     }
 
-    fn render_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_body(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted_fg = cx.theme().muted_foreground;
 
         let mut row = h_flex().gap_2().flex_wrap().items_center();
@@ -373,7 +373,7 @@ impl ZedisBatchKeyTagDialog {
         row = row.child(none_btn.on_click(cx.listener(|this, _, _w, cx| this.set_tag(None, cx))));
 
         for (i, color) in TagColor::ALL.iter().copied().enumerate() {
-            let swatch = build_swatch_button(("bktd-swatch", i as u32), color, self.selected_tag, cx)
+            let swatch = build_swatch_button(("bktd-swatch", i as u32), color, self.selected_tag, window, cx)
                 .on_click(cx.listener(move |this, _, _w, cx| this.set_tag(Some(color), cx)));
             row = row.child(swatch);
         }
@@ -392,8 +392,8 @@ impl ZedisBatchKeyTagDialog {
 }
 
 impl Render for ZedisBatchKeyTagDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.render_body(cx)
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_body(window, cx)
     }
 }
 

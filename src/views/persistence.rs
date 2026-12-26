@@ -31,7 +31,7 @@ use crate::states::{
     dialog_button_props, escalate_dangerous_body, i18n_common, i18n_persistence,
 };
 use crate::views::unavailable_chip;
-use gpui::{Entity, SharedString, Subscription, Task, Window, div, prelude::*, px, rems};
+use gpui::{Entity, SharedString, Subscription, Task, Window, div, prelude::*, rems};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
@@ -98,6 +98,8 @@ pub struct ZedisPersistence {
     bgsave_cancelled: bool,
     prev_aof_rewrite: bool,
     pending_notification: Option<Notification>,
+    #[cfg(test)]
+    test_metrics: Option<(RedisMetrics, Vec<PersistenceNodeSnapshot>)>,
     _config_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -132,6 +134,8 @@ impl ZedisPersistence {
             bgsave_cancelled: false,
             prev_aof_rewrite: prev_aof,
             pending_notification: None,
+            #[cfg(test)]
+            test_metrics: None,
             _config_task: None,
             _subscriptions: Vec::new(),
         };
@@ -164,10 +168,18 @@ impl ZedisPersistence {
     }
 
     fn metrics(&self, cx: &Context<Self>) -> Option<RedisMetrics> {
+        #[cfg(test)]
+        if let Some((m, _)) = &self.test_metrics {
+            return Some(*m);
+        }
         self.server_state.read(cx).redis_info().map(|i| i.metrics)
     }
 
     fn persistence_nodes(&self, cx: &Context<Self>) -> Vec<PersistenceNodeSnapshot> {
+        #[cfg(test)]
+        if let Some((_, nodes)) = &self.test_metrics {
+            return nodes.clone();
+        }
         self.server_state
             .read(cx)
             .redis_info()
@@ -344,7 +356,7 @@ impl ZedisPersistence {
         v_flex()
             .id(id)
             .flex_1()
-            .min_w(px(180.))
+            .min_w(rems(11.25))
             .border_1()
             .border_color(theme.border)
             .rounded(theme.radius_lg)
@@ -635,6 +647,11 @@ impl ZedisPersistence {
 
     // ── Cluster per-node table ─────────────────────────────────────────
     fn render_nodes_table(&self, nodes: &[PersistenceNodeSnapshot], cx: &mut Context<Self>) -> impl IntoElement {
+        const LAST_SAVE_COL_REMS: f32 = 8.75;
+        const CHANGES_COL_REMS: f32 = 5.625;
+        const STATUS_COL_REMS: f32 = 7.5;
+        const AOF_COL_REMS: f32 = 6.25;
+
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let mut rows: Vec<gpui::AnyElement> = Vec::with_capacity(nodes.len() + 1);
@@ -644,34 +661,36 @@ impl ZedisPersistence {
                 .py_1()
                 .gap_2()
                 .child(
-                    Label::new(i18n_persistence(cx, "node_col_addr"))
-                        .text_xs()
-                        .text_color(muted)
-                        .w(px(180.)),
+                    div().flex_1().min_w(rems(10.0)).overflow_hidden().child(
+                        Label::new(i18n_persistence(cx, "node_col_addr"))
+                            .text_xs()
+                            .text_color(muted)
+                            .truncate(),
+                    ),
                 )
                 .child(
                     Label::new(i18n_persistence(cx, "node_col_last_save"))
                         .text_xs()
                         .text_color(muted)
-                        .w(px(140.)),
+                        .w(rems(LAST_SAVE_COL_REMS)),
                 )
                 .child(
                     Label::new(i18n_persistence(cx, "node_col_changes"))
                         .text_xs()
                         .text_color(muted)
-                        .w(px(90.)),
+                        .w(rems(CHANGES_COL_REMS)),
                 )
                 .child(
                     Label::new(i18n_persistence(cx, "node_col_status"))
                         .text_xs()
                         .text_color(muted)
-                        .w(px(120.)),
+                        .w(rems(STATUS_COL_REMS)),
                 )
                 .child(
                     Label::new(i18n_persistence(cx, "node_col_aof"))
                         .text_xs()
                         .text_color(muted)
-                        .w(px(100.)),
+                        .w(rems(AOF_COL_REMS)),
                 )
                 .into_any_element(),
         );
@@ -715,19 +734,26 @@ impl ZedisPersistence {
                     .border_t_1()
                     .border_color(theme.border)
                     .child(
-                        Label::new(n.label.clone())
-                            .text_xs()
-                            .font_family(get_mono_font_family())
-                            .w(px(180.)),
+                        div().flex_1().min_w(rems(10.0)).overflow_hidden().child(
+                            Label::new(n.label.clone())
+                                .text_xs()
+                                .font_family(get_mono_font_family())
+                                .truncate(),
+                        ),
                     )
-                    .child(Label::new(last).text_xs().w(px(140.)))
+                    .child(Label::new(last).text_xs().w(rems(LAST_SAVE_COL_REMS)))
                     .child(
                         Label::new(n.rdb_changes_since_last_save.to_string())
                             .text_xs()
-                            .w(px(90.)),
+                            .w(rems(CHANGES_COL_REMS)),
                     )
-                    .child(Label::new(status).text_xs().text_color(status_color).w(px(120.)))
-                    .child(Label::new(aof).text_xs().w(px(100.)))
+                    .child(
+                        Label::new(status)
+                            .text_xs()
+                            .text_color(status_color)
+                            .w(rems(STATUS_COL_REMS)),
+                    )
+                    .child(Label::new(aof).text_xs().w(rems(AOF_COL_REMS)))
                     .into_any_element(),
             );
         }
@@ -803,7 +829,7 @@ impl ZedisPersistence {
         v_flex()
             .id(SharedString::from(format!("persistence-action-{id}")))
             .flex_1()
-            .min_w(px(280.))
+            .min_w(rems(17.5))
             .border_1()
             .border_color(theme.border)
             .rounded(theme.radius_lg)
@@ -976,23 +1002,23 @@ impl Render for ZedisPersistence {
             body = body.child(banner);
         }
 
-        body = body.child(div().h(px(8.)));
+        body = body.child(div().h(rems(0.5)));
         body = body.child(self.render_stat_grid(&m, cx));
-        body = body.child(div().h(px(12.)));
+        body = body.child(div().h(rems(0.75)));
         body = body.child(self.render_policy_section(cx));
 
         if !nodes.is_empty() {
-            body = body.child(div().h(px(12.)));
+            body = body.child(div().h(rems(0.75)));
             body = body.child(self.render_nodes_table(&nodes, cx));
         }
 
-        body = body.child(div().h(px(16.)));
+        body = body.child(div().h(rems(1.0)));
         body = body.child(
             div()
                 .px_4()
                 .child(Label::new(i18n_persistence(cx, "actions_title")).font_semibold()),
         );
-        body = body.child(div().h(px(8.)));
+        body = body.child(div().h(rems(0.5)));
         body = body.child(
             h_flex()
                 .w_full()
@@ -1008,8 +1034,74 @@ impl Render for ZedisPersistence {
                 .child(self.render_bgsave_card(&m, cx))
                 .when(m.aof_enabled, |this| this.child(self.render_bgrewriteaof_card(&m, cx))),
         );
-        body = body.child(div().h(px(16.)));
+        body = body.child(div().h(rems(1.0)));
 
         body.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, TestAppContext, px, size};
+    use gpui_kit::component::{Root, Theme};
+    use gpui_kit::test::TestWindowExt;
+
+    #[gpui::test]
+    fn stat_cards_and_node_rows_scale_with_rem_size(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let mut persistence = None;
+        let handle = cx.open_window(size(px(1100.), px(760.)), |window, cx| {
+            let view = cx.new(|cx| ZedisPersistence::new(server_state.clone(), window, cx));
+            view.update(cx, |this, cx| {
+                this.test_metrics = Some((
+                    RedisMetrics {
+                        rdb_last_bgsave_success: true,
+                        aof_enabled: true,
+                        aof_last_bgrewrite_success: true,
+                        aof_last_write_success: true,
+                        ..Default::default()
+                    },
+                    vec![PersistenceNodeSnapshot {
+                        label: "10.0.0.1:7000".into(),
+                        rdb_last_bgsave_success: true,
+                        aof_enabled: true,
+                        aof_current_size: 4096,
+                        ..Default::default()
+                    }],
+                ));
+                cx.notify();
+            });
+            persistence = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let _persistence = persistence.expect("persistence view created");
+
+        let action_y_14 = cx
+            .update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let btn = window.find("persistence-bgsave");
+                assert!(btn.visible());
+                btn.bounds().origin.y
+            })
+            .expect("window is open");
+
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(20.)));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let btn = window.find("persistence-bgsave");
+            assert!(btn.visible());
+            assert!(
+                btn.bounds().origin.y > action_y_14,
+                "persistence action section should shift downward when rem scales ({action_y_14:?} -> {:?})",
+                btn.bounds().origin.y
+            );
+        })
+        .expect("window is open");
     }
 }

@@ -30,7 +30,7 @@ use crate::states::{
 use crate::views::panel_poll::{PanelPoll, summary_chip};
 use crate::views::{focus_button, unavailable_chip};
 use gpui::{
-    App, ClipboardItem, Context, Entity, ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px,
+    App, ClipboardItem, Context, Entity, ScrollHandle, SharedString, Subscription, Window, div, prelude::*, rems,
 };
 #[cfg(test)]
 use gpui::{FocusHandle, Focusable};
@@ -53,8 +53,8 @@ use zedis_ui::ZedisDialog;
 type Result<T, E = Error> = std::result::Result<T, E>;
 
 const POLL_SECS: u64 = pacing::SERVER_LOAD_POLL_SECS;
-const NUM_COL: f32 = 96.0;
-const PCT_COL: f32 = 72.0;
+const NUM_COL_REMS: f32 = 6.0;
+const PCT_COL_REMS: f32 = 4.5;
 const DEFAULT_TOP_N: usize = 50;
 const HOT_AVG_US: f64 = 500.0;
 const HOT_RATE: f64 = 10.0;
@@ -507,7 +507,7 @@ impl ZedisServerLoad {
             .flex_wrap()
             .border_b_1()
             .border_color(theme.border)
-            .child(div().w(px(200.)).child(Input::new(&self.filter).appearance(true)))
+            .child(div().w(rems(12.5)).child(Input::new(&self.filter).appearance(true)))
             .child(
                 Button::new("sl-show-idle")
                     .outline()
@@ -672,22 +672,22 @@ impl ZedisServerLoad {
             )
             .child(
                 sort_header("sl-hdr-rate", "col_rate", SortBy::Rate, window, cx)
-                    .w(px(NUM_COL))
+                    .w(rems(NUM_COL_REMS))
                     .justify_end(),
             )
             .child(
                 sort_header("sl-hdr-avg", "col_avg", SortBy::AvgUs, window, cx)
-                    .w(px(NUM_COL))
+                    .w(rems(NUM_COL_REMS))
                     .justify_end(),
             )
             .child(
                 sort_header("sl-hdr-share", "col_share", SortBy::UsecShare, window, cx)
-                    .w(px(PCT_COL))
+                    .w(rems(PCT_COL_REMS))
                     .justify_end(),
             )
             .child(
                 sort_header("sl-hdr-calls", "col_calls", SortBy::Calls, window, cx)
-                    .w(px(NUM_COL))
+                    .w(rems(NUM_COL_REMS))
                     .justify_end(),
             );
 
@@ -718,7 +718,7 @@ impl ZedisServerLoad {
                             .child(Label::new(r.name.clone()).text_xs().truncate()),
                     )
                     .child(
-                        h_flex().w(px(NUM_COL)).justify_end().child(
+                        h_flex().w(rems(NUM_COL_REMS)).justify_end().child(
                             Label::new(format!("{:.1}/s", r.rate))
                                 .text_xs()
                                 .font_semibold()
@@ -726,14 +726,14 @@ impl ZedisServerLoad {
                         ),
                     )
                     .child(
-                        h_flex().w(px(NUM_COL)).justify_end().child(
+                        h_flex().w(rems(NUM_COL_REMS)).justify_end().child(
                             Label::new(format!("{:.0} µs", r.avg_us))
                                 .text_xs()
                                 .text_color(avg_color),
                         ),
                     )
                     .child(
-                        h_flex().w(px(PCT_COL)).justify_end().child(
+                        h_flex().w(rems(PCT_COL_REMS)).justify_end().child(
                             Label::new(format!("{:.1}%", r.usec_share * 100.0))
                                 .text_xs()
                                 .text_color(muted),
@@ -741,7 +741,7 @@ impl ZedisServerLoad {
                     )
                     .child(
                         h_flex()
-                            .w(px(NUM_COL))
+                            .w(rems(NUM_COL_REMS))
                             .justify_end()
                             .child(Label::new(format_count(r.calls)).text_xs().text_color(muted)),
                     ),
@@ -850,5 +850,96 @@ mod tests {
 
         sort_cmd_rows(&mut once, SortBy::Rate, false);
         assert_eq!(names(&once), ["del", "get", "set", "ping"]);
+    }
+
+    #[gpui::test]
+    fn sort_headers_support_keyboard_focus_click_and_rem_scaling(cx: &mut gpui::TestAppContext) {
+        use super::ZedisServerLoad;
+        use crate::helpers::DEFAULT_UI_FONT_SIZE;
+        use crate::states::ZedisServerState;
+        use crate::test_support::init_ui;
+        use gpui::{AppContext, px, size};
+        use gpui_kit::component::{Root, Theme};
+        use gpui_kit::test::TestWindowExt;
+
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let mut load_view = None;
+        let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+            let view = cx.new(|cx| ZedisServerLoad::new(server_state.clone(), window, cx));
+            load_view = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = load_view.expect("window built command stats view");
+        let calls_w_14 = cx
+            .update_window(handle.into(), |_, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.cmd_rows = vec![
+                        CmdRow {
+                            name: "get".into(),
+                            rate: 120.0,
+                            avg_us: 80.0,
+                            calls: 500,
+                            usec_share: 0.4,
+                            dcalls: 120,
+                        },
+                        CmdRow {
+                            name: "set".into(),
+                            rate: 40.0,
+                            avg_us: 150.0,
+                            calls: 900,
+                            usec_share: 0.6,
+                            dcalls: 40,
+                        },
+                    ];
+                    this.has_delta = true;
+                    cx.notify();
+                });
+                window.render_frame(cx);
+
+                let cmd_hdr = window.find("sl-hdr-command");
+                let rate_hdr = window.find("sl-hdr-rate");
+                let calls_hdr = window.find("sl-hdr-calls");
+                assert!(cmd_hdr.visible());
+                assert!(cmd_hdr.label().is_some_and(|l| !l.is_empty()));
+                assert!(rate_hdr.label().is_some_and(|l| !l.is_empty()));
+                assert!(calls_hdr.label().is_some_and(|l| !l.is_empty()));
+
+                let calls_w_14 = calls_hdr.bounds().size.width;
+                window.click("sl-hdr-calls", cx);
+                window.render_frame(cx);
+                assert!(view.read(cx).sort_by == SortBy::Calls);
+                assert!(view.read(cx).sort_desc);
+
+                for _ in 0..24 {
+                    if window.find("sl-hdr-calls").focused() == Some(true) {
+                        break;
+                    }
+                    window.press("tab", cx);
+                }
+                assert_eq!(window.find("sl-hdr-calls").focused(), Some(true));
+                window.press("enter", cx);
+                window.render_frame(cx);
+                assert!(!view.read(cx).sort_desc);
+
+                window.press("space", cx);
+                window.render_frame(cx);
+                assert!(view.read(cx).sort_desc);
+                calls_w_14
+            })
+            .expect("window is open");
+
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(20.)));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let calls_w_20 = window.find("sl-hdr-calls").bounds().size.width;
+            assert!(
+                calls_w_20 > calls_w_14,
+                "calls column width should scale with rem size ({calls_w_14:?} -> {calls_w_20:?})"
+            );
+        })
+        .expect("window is open");
     }
 }

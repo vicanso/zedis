@@ -35,10 +35,9 @@ use crate::helpers::{
     whole_patch,
 };
 use crate::states::{ZedisGlobalStore, ZedisServerState, dialog_button_props, i18n_common, i18n_editor, i18n_monitor};
-use crate::views::export_to_file;
+use crate::views::{export_to_file, focus_button};
 use gpui::{App, ClipboardItem, Entity, Hsla, SharedString, Subscription, Task, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::Button as BaseButton;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable, WindowExt,
     button::Button,
@@ -660,7 +659,7 @@ impl ZedisKeyTimelineDialog {
         }
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
@@ -687,7 +686,8 @@ impl ZedisKeyTimelineDialog {
                     snap.ttl_badge_localized(cx)
                 );
 
-                BaseButton::new(("timeline-snap-row", id))
+                let row_label: SharedString = format!("#{id} {} {}", snap.event, snap.timestamp).into();
+                focus_button(("timeline-snap-row", id), row_label, window, cx)
                     .selected(is_selected)
                     .w_full()
                     .justify_start()
@@ -1092,7 +1092,7 @@ impl Render for ZedisKeyTimelineDialog {
                     .w_full()
                     .h(px(BODY_HEIGHT))
                     .gap_3()
-                    .child(self.render_sidebar(cx))
+                    .child(self.render_sidebar(window, cx))
                     .child(self.render_detail_pane(window, cx)),
             )
     }

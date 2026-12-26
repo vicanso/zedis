@@ -35,6 +35,7 @@ use crate::{
     states::{
         JsonView, RowDensity, ZedisGlobalStore, i18n_editor, i18n_settings, save_ui_locale, update_app_state_and_save,
     },
+    views::focus_button,
 };
 #[cfg(not(target_family = "wasm"))]
 use gpui::PathPromptOptions;
@@ -47,7 +48,6 @@ use gpui_kit::component::{
     ActiveTheme, StyledExt, WindowExt, h_flex,
     input::{Input, InputEvent, InputState, NumberInput, NumberInputEvent, StepAction},
     label::Label,
-    list::ListItem,
     scroll::ScrollableElement,
     switch::Switch,
     v_flex,
@@ -573,8 +573,11 @@ impl ZedisSettingEditor {
 
     /// The window: the sections down the left, the selected one's settings
     /// on the right. All of them used to be one column five screens long.
-    fn render_sections(&self, page: SectionRows, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sections(&self, page: SectionRows, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = page.active;
+        let list_active = cx.theme().list_active;
+        let list_hover = cx.theme().list_hover;
+        let radius = cx.theme().radius;
         let nav = v_flex()
             .flex_none()
             .w(rems(SECTION_NAV_WIDTH_REMS))
@@ -584,9 +587,18 @@ impl ZedisSettingEditor {
             .border_r_1()
             .border_color(cx.theme().border)
             .children(page.sections.iter().map(|&section| {
-                ListItem::new(section.title_key())
-                    .selected(section == active)
-                    .child(Label::new(i18n_settings(cx, section.title_key())).text_sm())
+                let label = i18n_settings(cx, section.title_key());
+                let is_active = section == active;
+                focus_button(section.title_key(), label.clone(), window, cx)
+                    .selected(is_active)
+                    .w_full()
+                    .justify_start()
+                    .px_3()
+                    .py_1()
+                    .rounded(radius)
+                    .when(is_active, |this| this.bg(list_active))
+                    .when(!is_active, |this| this.hover(move |s| s.bg(list_hover)))
+                    .child(Label::new(label).text_sm())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.section = section;
                         this.focus_handle.focus(window, cx);
@@ -872,7 +884,7 @@ impl Render for ZedisSettingEditor {
                     .label(i18n_settings(cx, "local_data_import_button"))
                     .on_click(cx.listener(|this, _, window, cx| this.import_local_data(window, cx))),
             ));
-        self.render_sections(page, cx)
+        self.render_sections(page, window, cx)
     }
 }
 
@@ -1565,5 +1577,32 @@ mod tests {
             })
             .expect("settings window open");
         }
+    }
+
+    #[gpui::test]
+    fn section_nav_buttons_support_keyboard_tab_and_enter(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, view) = open_settings(cx);
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let appearance = window.find("section_appearance");
+            let system = window.find("section_system");
+            assert!(appearance.label().is_some_and(|l| !l.is_empty()));
+            assert!(system.label().is_some_and(|l| !l.is_empty()));
+
+            for _ in 0..24 {
+                if window.find("section_system").focused() == Some(true) {
+                    break;
+                }
+                window.press("tab", cx);
+            }
+            assert_eq!(window.find("section_system").focused(), Some(true));
+            window.press("enter", cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).section, SettingsSection::System);
+        })
+        .expect("settings window open");
     }
 }

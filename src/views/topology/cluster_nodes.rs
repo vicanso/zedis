@@ -292,7 +292,7 @@ impl ZedisTopology {
                     this.fill_replicate_master(id_for_fill.clone().into(), window, cx);
                 }
             }))
-            .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(stripe))
+            .child(div().size(rems(0.5)).rounded_full().bg(stripe))
             .child(Label::new(m_role).text_xs().text_color(role_color))
             .child(Label::new(m_addr.clone()).font_semibold())
             .when(!short_id.is_empty(), |row| {

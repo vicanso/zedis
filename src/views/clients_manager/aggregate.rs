@@ -74,7 +74,7 @@ pub(super) fn build_agg_table(
                             left: px(10.),
                             right: px(10.),
                         })
-                        .child(div().w(px(52.)).child(Label::new(pct_text).text_xs()))
+                        .child(div().w(rems(3.5)).child(Label::new(pct_text).text_xs()))
                         .child(
                             div()
                                 .flex_1()

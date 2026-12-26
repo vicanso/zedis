@@ -21,7 +21,7 @@ use crate::{
     helpers::{fast_contains_ignore_case, format_duration},
     states::{StreamInfoData, ZedisGlobalStore, i18n_stream_editor},
 };
-use gpui::{App, Context, SharedString, Window, div, prelude::*, px, rems};
+use gpui::{App, Context, SharedString, Window, div, prelude::*, rems};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Icon, Selectable, Sizable,
@@ -558,7 +558,7 @@ impl ZedisStreamEditor {
                 .child(
                     div()
                         .w_full()
-                        .h(px(160.))
+                        .h(rems(10.0))
                         .border_1()
                         .border_color(border)
                         .rounded_lg()
@@ -654,7 +654,7 @@ impl ZedisStreamEditor {
                     .gap_2()
                     .child(
                         div()
-                            .w(px(220.))
+                            .w(rems(13.75))
                             .child(Input::new(&self.pending_filter_input).cleanable(true)),
                     )
                     .when(
@@ -692,6 +692,11 @@ impl ZedisStreamEditor {
         border: gpui::Hsla,
         cx: &mut Context<Self>,
     ) -> impl gpui::IntoElement + use<> {
+        const PENDING_GROUP_COL_REMS: f32 = 7.5;
+        const PENDING_ID_COL_REMS: f32 = 9.375;
+        const PENDING_CONSUMER_COL_REMS: f32 = 7.5;
+        const PENDING_IDLE_COL_REMS: f32 = 5.0;
+
         let keyword = self.pending_filter_input.read(cx).value().to_string();
         let active_group = self.pending_group_filter.as_deref();
 
@@ -709,25 +714,25 @@ impl ZedisStreamEditor {
                 Label::new(i18n_stream_editor(cx, "col_group"))
                     .text_xs()
                     .text_color(muted)
-                    .w(px(120.)),
+                    .w(rems(PENDING_GROUP_COL_REMS)),
             )
             .child(
                 Label::new(i18n_stream_editor(cx, "col_entry_id"))
                     .text_xs()
                     .text_color(muted)
-                    .w(px(150.)),
+                    .w(rems(PENDING_ID_COL_REMS)),
             )
             .child(
                 Label::new(i18n_stream_editor(cx, "col_consumer"))
                     .text_xs()
                     .text_color(muted)
-                    .w(px(120.)),
+                    .w(rems(PENDING_CONSUMER_COL_REMS)),
             )
             .child(
                 Label::new(i18n_stream_editor(cx, "col_idle_ms"))
                     .text_xs()
                     .text_color(muted)
-                    .w(px(80.)),
+                    .w(rems(PENDING_IDLE_COL_REMS)),
             )
             .child(
                 Label::new(i18n_stream_editor(cx, "col_deliveries"))
@@ -783,10 +788,15 @@ impl ZedisStreamEditor {
                             Label::new(g.name.clone())
                                 .text_xs()
                                 .text_color(muted)
-                                .w(px(120.))
+                                .w(rems(PENDING_GROUP_COL_REMS))
                                 .text_ellipsis(),
                         )
-                        .child(Label::new(p.id.clone()).text_xs().w(px(150.)).text_ellipsis())
+                        .child(
+                            Label::new(p.id.clone())
+                                .text_xs()
+                                .w(rems(PENDING_ID_COL_REMS))
+                                .text_ellipsis(),
+                        )
                         // A released (XNACKed) entry has no consumer and
                         // reports idle -1 until someone claims it.
                         .child(
@@ -796,7 +806,7 @@ impl ZedisStreamEditor {
                                 p.consumer.clone()
                             })
                             .text_xs()
-                            .w(px(120.))
+                            .w(rems(PENDING_CONSUMER_COL_REMS))
                             .text_ellipsis(),
                         )
                         .child(
@@ -806,7 +816,7 @@ impl ZedisStreamEditor {
                             })
                             .text_xs()
                             .text_color(muted)
-                            .w(px(80.)),
+                            .w(rems(PENDING_IDLE_COL_REMS)),
                         )
                         .child(Label::new(p.delivery_count.to_string()).text_xs().text_color(muted))
                         .child(div().flex_1())

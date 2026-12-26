@@ -97,12 +97,12 @@ const TOP_N: usize = 20;
 const TABLE_ROW_HEIGHT: f32 = 32.;
 
 /// Section title bar height (py_1p5 padding + text).
-const SECTION_TITLE_HEIGHT: f32 = 30.;
+const SECTION_TITLE_HEIGHT_REMS: f32 = 1.875;
 
 const DEFAULT_SCAN_COUNT: u64 = 100;
 
 /// Width of the "rank by" dropdown — fits the longest localized mode label.
-const RANK_SELECT_WIDTH: f32 = 110.0;
+const RANK_SELECT_WIDTH_REMS: f32 = 8.0;
 
 /// Default target number of keys to *probe* (`MEMORY USAGE`/`TTL`) per run. On
 /// a larger DB the default sample ratio is scaled down so roughly this many
@@ -948,5 +948,60 @@ mod tests {
             assert!(window.find(scan_input_id).visible());
         })
         .expect("options popover opened");
+    }
+
+    #[gpui::test]
+    fn type_breakdown_rows_scale_with_rem_size(cx: &mut gpui::TestAppContext) {
+        use super::{AnalysisStatus, ZedisMemoryAnalysis, ZedisServerState, stats::TypeShareRow};
+        use crate::helpers::DEFAULT_UI_FONT_SIZE;
+        use crate::test_support::init_ui;
+        use gpui::{AppContext, px, size};
+        use gpui_kit::component::{Root, Theme};
+        use gpui_kit::test::TestWindowExt;
+
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::new_for_test("mem-type-scale-test"));
+        let mut view_slot = None;
+        let handle = cx.open_window(size(px(1100.), px(720.)), |window, cx| {
+            let view = cx.new(|cx| ZedisMemoryAnalysis::new(server_state.clone(), window, cx));
+            view.update(cx, |this, cx| {
+                this.status = AnalysisStatus::Finished;
+                this.type_rows = vec![TypeShareRow {
+                    label: "hash · listpack".into(),
+                    key_count: 120,
+                    memory_bytes: 2 * MIB,
+                    share_pct: 64.5,
+                }];
+                cx.notify();
+            });
+            view_slot = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let _view = view_slot.expect("memory analysis view");
+
+        let bar_x_14 = cx
+            .update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let bar = window.find(("type-share-bar", 0usize));
+                assert!(bar.visible());
+                bar.bounds().origin.x
+            })
+            .expect("memory analysis window open");
+
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(20.)));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let bar = window.find(("type-share-bar", 0usize));
+            assert!(bar.visible());
+            assert!(
+                bar.bounds().origin.x > bar_x_14,
+                "type breakdown rem columns before share bar should widen ({bar_x_14:?} -> {:?})",
+                bar.bounds().origin.x
+            );
+        })
+        .expect("memory analysis window open");
     }
 }

@@ -16,9 +16,8 @@ use super::{COLUMN_KEYS, ZedisMonitor};
 use crate::helpers::{build_csv, group_thousands};
 use crate::states::ZedisGlobalStore;
 use crate::states::{i18n_common, i18n_monitor};
-use crate::views::export_to_file;
-use gpui::{AnyElement, Context, Div, Hsla, SharedString, Task, Window, div, prelude::*, px};
-use gpui_kit::base::Button as BaseButton;
+use crate::views::{export_to_file, focus_button};
+use gpui::{AnyElement, Context, Div, Hsla, SharedString, Task, Window, div, prelude::*, rems};
 use gpui_kit::component::{ActiveTheme, StyledExt, h_flex, label::Label, tooltip::Tooltip, v_flex};
 use std::time::Duration;
 use web_time::Instant;
@@ -141,8 +140,15 @@ fn summary_row(count: String, share: String, muted: Hsla) -> Div {
     h_flex()
         .w_full()
         .gap_3()
-        .child(div().w(px(72.)).flex_none().text_right().child(count))
-        .child(div().w(px(56.)).flex_none().text_right().text_color(muted).child(share))
+        .child(div().w(rems(4.5)).flex_none().text_right().child(count))
+        .child(
+            div()
+                .w(rems(3.5))
+                .flex_none()
+                .text_right()
+                .text_color(muted)
+                .child(share),
+        )
 }
 
 impl ZedisMonitor {
@@ -236,7 +242,7 @@ impl ZedisMonitor {
 
     /// The finished sample: how many commands over how long, then who sent
     /// them, what they were and which keys they touched, the most first.
-    pub(super) fn render_summary(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_summary(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(sample) = &self.sample else {
             return div().into_any_element();
         };
@@ -257,7 +263,12 @@ impl ZedisMonitor {
         .to_string();
         let filter_tooltip = i18n_monitor(cx, "summary_show_lines");
         let others = i18n_monitor(cx, "summary_others");
-        let column = |id: &'static str, title: SharedString, tally: &Tally| -> AnyElement {
+        let clients_title = i18n_monitor(cx, "summary_clients");
+        let commands_title = i18n_monitor(cx, "summary_commands");
+        let prefixes_title = i18n_monitor(cx, "summary_prefixes");
+        let cmd_prefixes_title = i18n_monitor(cx, "summary_command_prefixes");
+        let client_cmds_title = i18n_monitor(cx, "summary_client_commands");
+        let mut column = |id: &'static str, title: SharedString, tally: &Tally| -> AnyElement {
             let mut rows: Vec<AnyElement> = tally
                 .top(SUMMARY_ROWS)
                 .into_iter()
@@ -267,7 +278,7 @@ impl ZedisMonitor {
                     let target = name.clone();
                     summary_row(group_thousands(count), share_of(count, total), muted)
                         .child(
-                            BaseButton::new((id, ix))
+                            focus_button((id, ix), name.clone(), window, cx)
                                 .flex_1()
                                 .min_w_0()
                                 .justify_start()
@@ -299,7 +310,7 @@ impl ZedisMonitor {
             v_flex()
                 .id(SharedString::from(format!("{id}-col")))
                 .flex_1()
-                .min_w(px(260.))
+                .min_w(rems(16.25))
                 .gap_1()
                 .child(Label::new(title).font_semibold().pb_1())
                 .children(rows)
@@ -310,29 +321,17 @@ impl ZedisMonitor {
             .items_start()
             .flex_wrap()
             .gap_6()
-            .child(column(
-                "summary-client",
-                i18n_monitor(cx, "summary_clients"),
-                &sample.tally.clients,
-            ))
-            .child(column(
-                "summary-command",
-                i18n_monitor(cx, "summary_commands"),
-                &sample.tally.commands,
-            ))
-            .child(column(
-                "summary-prefix",
-                i18n_monitor(cx, "summary_prefixes"),
-                &sample.tally.prefixes,
-            ))
+            .child(column("summary-client", clients_title, &sample.tally.clients))
+            .child(column("summary-command", commands_title, &sample.tally.commands))
+            .child(column("summary-prefix", prefixes_title, &sample.tally.prefixes))
             .child(column(
                 "summary-command-prefix",
-                i18n_monitor(cx, "summary_command_prefixes"),
+                cmd_prefixes_title,
                 &sample.tally.command_prefixes,
             ))
             .child(column(
                 "summary-client-command",
-                i18n_monitor(cx, "summary_client_commands"),
+                client_cmds_title,
                 &sample.tally.client_commands,
             ));
         div()
