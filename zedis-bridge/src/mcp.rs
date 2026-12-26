@@ -602,7 +602,7 @@ async fn run_tool(
     };
     match name {
         "scan_keys" => scan_keys(state, server, parse(arguments)?).await,
-        "inspect_key" => inspect_key(state, server, parse(arguments)?).await,
+        "inspect_key" => inspect_key(server, parse(arguments)?).await,
         "server_info" => server_info(state, server, parse(arguments)?).await,
         "slowlog" => slowlog(state, server, parse(arguments)?).await,
         "slowlog_summary" => slowlog_summary(state, server, parse(arguments)?).await,
@@ -662,12 +662,6 @@ async fn run(
         .map_err(|e| e.describe())
 }
 
-/// One command on one routed connection, its reply.
-async fn one(state: &AppState, server: &RedisServer, db: usize, args: Vec<Vec<u8>>) -> Result<Value, String> {
-    let (mut values, _) = run(state, server, db, vec![args], Vec::new(), false).await?;
-    values.pop().ok_or_else(|| "no reply".to_string())
-}
-
 fn words(parts: &[&str]) -> Vec<Vec<u8>> {
     parts.iter().map(|part| part.as_bytes().to_vec()).collect()
 }
@@ -675,8 +669,8 @@ fn words(parts: &[&str]) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::tools::{
-        encode_cursor, format_troubleshooting_snapshot, pair_measurements, pairs, parse_cursor, parse_info, render,
-        scan_reply, slowlog_entry,
+        encode_cursor, format_inspected_key, format_troubleshooting_snapshot, pair_measurements, parse_cursor,
+        parse_info, render, scan_reply, slowlog_entry,
     };
     use super::*;
     use zedis_connection::{SlowLogEntry, TroubleshootingSnapshot};
@@ -927,12 +921,6 @@ mod tests {
     }
 
     #[test]
-    fn a_hash_preview_is_pairs() {
-        let flat = json!(["name", "ann", "age", "7"]);
-        assert_eq!(pairs(flat), json!({ "name": "ann", "age": "7" }));
-    }
-
-    #[test]
     fn troubleshooting_snapshot_redacts_secrets_and_preserves_partial_parts() {
         let server = RedisServer {
             id: "prod-1".to_string(),
@@ -1019,5 +1007,72 @@ mod tests {
         assert_eq!(out["slow_log"]["newest"][1]["command"], "CONFIG SET requirepass … (+1)");
         assert_eq!(out["config"]["maxmemory-policy"], "noeviction");
         assert!(WRITE_ACCOUNT_REFUSAL.contains("Account page"));
+    }
+
+    #[test]
+    fn format_inspected_key_preserves_schema_and_decodes_compressed_and_msgpack_values() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+        use zedis_connection::{KeySample, SampledPayload};
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(br#"{"user":"alice","ok":true}"#).expect("gz");
+        let gz = gz.finish().expect("finish gz");
+
+        let sample = KeySample {
+            key: "sess:gz".to_string(),
+            exists: true,
+            key_type: "string".to_string(),
+            ttl_seconds: Some(600),
+            memory_bytes: Some(128),
+            encoding: Some("embstr".to_string()),
+            length: Some(gz.len() as i64),
+            partial: false,
+            payload: SampledPayload::String(gz),
+        };
+        let out = format_inspected_key(&sample);
+        assert_eq!(out["key"], "sess:gz");
+        assert_eq!(out["exists"], true);
+        assert_eq!(out["expires"], true);
+        assert_eq!(out["decoded_format"], "gzip → json");
+        assert!(out["preview"].as_str().unwrap_or("").contains("\"user\": \"alice\""));
+
+        // MessagePack field inside a Hash and as a standalone string decodes cleanly.
+        let packed = vec![0x81, 0xa5, b's', b'c', b'o', b'r', b'e', 0x09];
+        let hash_sample = KeySample {
+            key: "h:mp".to_string(),
+            exists: true,
+            key_type: "hash".to_string(),
+            ttl_seconds: None,
+            memory_bytes: None,
+            encoding: None,
+            length: Some(1),
+            partial: false,
+            payload: SampledPayload::Hash(vec![(b"meta".to_vec(), packed.clone())]),
+        };
+        let hash_out = format_inspected_key(&hash_sample);
+        assert_eq!(hash_out["expires"], false);
+        assert!(
+            hash_out["preview"]["meta"]
+                .as_str()
+                .unwrap_or("")
+                .contains("\"score\": 9")
+        );
+
+        let str_sample = KeySample {
+            key: "s:mp".to_string(),
+            exists: true,
+            key_type: "string".to_string(),
+            ttl_seconds: None,
+            memory_bytes: None,
+            encoding: None,
+            length: Some(packed.len() as i64),
+            partial: false,
+            payload: SampledPayload::String(packed),
+        };
+        let str_out = format_inspected_key(&str_sample);
+        assert_eq!(str_out["decoded_format"], "messagepack");
+        assert!(str_out["preview"].as_str().unwrap_or("").contains("\"score\": 9"));
     }
 }

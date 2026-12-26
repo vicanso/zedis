@@ -31,12 +31,15 @@ pub mod bson;
 pub mod cbor;
 pub mod compression;
 pub mod dispatch;
+pub mod format;
 pub mod java;
 pub mod jwt;
 pub mod msgpack;
 pub mod php;
 pub mod pickle;
+pub mod pipeline;
 pub mod protobuf_raw;
+pub mod summary;
 pub mod url;
 pub mod vector;
 pub mod xml;
@@ -46,6 +49,11 @@ pub use dispatch::{
     DecodeError, DecodeFormat, DecodedKind, DecodedPayload, DetectedImage, TimestampInfo, TimestampUnit,
     auto_decode_capped, decode_as, decode_as_capped, detect_image, is_svg, parse_unix_timestamp,
 };
+pub use format::{
+    CoreViewerFailure, CustomViewer, DataFormat, DecodedValue, NoopViewer, ViewerKind, detect_format, is_unix_timestamp,
+};
+pub use pipeline::{decode_value, is_json_shaped, pretty_json_value, truncate_long_json_strings};
+pub use summary::{SUMMARY_HEX_CAP, SUMMARY_TEXT_CAP, decode_summary, decode_summary_capped};
 pub use vector::{DecodedVector, VectorElementKind, VectorStats, format_summary_number};
 
 use serde_json::{Map, Number, Value};

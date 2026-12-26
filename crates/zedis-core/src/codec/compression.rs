@@ -19,8 +19,9 @@
 
 use std::io::{self, Read};
 
+use super::format::DataFormat;
 use brotli_decompressor::Decompressor as BrotliDecompressor;
-use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
+use flate2::read::{DeflateDecoder, GzDecoder, MultiGzDecoder, ZlibDecoder};
 use lz4_flex::block::decompress_size_prepended;
 use lz4_flex::frame::FrameDecoder as Lz4FrameDecoder;
 use ruzstd::decoding::StreamingDecoder;
@@ -73,6 +74,18 @@ impl CompressionKind {
             Self::Zstd => "zstd",
             Self::SnappyFramed | Self::SnappyRaw | Self::SnappyXerial => "snappy",
             Self::Lz4Block | Self::Lz4Frame => "lz4",
+        }
+    }
+
+    pub fn data_format(self) -> DataFormat {
+        match self {
+            Self::Gzip => DataFormat::Gzip,
+            Self::Zlib => DataFormat::Zlib,
+            Self::Deflate => DataFormat::Deflate,
+            Self::Brotli => DataFormat::Brotli,
+            Self::Zstd => DataFormat::Zstd,
+            Self::SnappyFramed | Self::SnappyRaw | Self::SnappyXerial => DataFormat::Snappy,
+            Self::Lz4Block | Self::Lz4Frame => DataFormat::Lz4,
         }
     }
 }
@@ -168,6 +181,62 @@ pub fn try_peel_wrapper(bytes: &[u8], max_decompressed: usize) -> Option<(Compre
         return Some((CompressionKind::Lz4Frame, out));
     }
     None
+}
+
+/// Reads up to `max_bytes` from `reader`, trimming any truncated trailing UTF-8
+/// codepoint so head previews of huge compressed streams stay valid text.
+pub fn inflate_head_capped<R: Read>(reader: R, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    reader.take(max_bytes as u64 + 1).read_to_end(&mut out).ok()?;
+    if out.len() > max_bytes {
+        out.truncate(max_bytes);
+        if let Err(e) = std::str::from_utf8(&out)
+            && e.error_len().is_none()
+        {
+            out.truncate(e.valid_up_to());
+        }
+    }
+    Some(out)
+}
+
+/// Decompresses a size-prepended LZ4 block only when its 4-byte prefix falls
+/// within both `max_bytes` and a realistic 255:1 block expansion bound.
+pub fn try_peel_lz4_block_auto(data: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    let size_bytes: [u8; 4] = data.get(..4)?.try_into().ok()?;
+    let size = usize::try_from(u32::from_le_bytes(size_bytes)).ok()?;
+    let limit = max_bytes.min((data.len() - 4).saturating_mul(255));
+    if size == 0 || size > limit {
+        return None;
+    }
+    decompress_size_prepended(data).ok()
+}
+
+/// Peels one compression wrapper identified by `fmt`, capping head previews
+/// at `max_bytes`.
+pub fn peel_auto_compression(fmt: DataFormat, data: &[u8], max_bytes: usize) -> Option<(&'static str, Vec<u8>)> {
+    match fmt {
+        DataFormat::Gzip => inflate_head_capped(GzDecoder::new(data), max_bytes).map(|b| ("gzip", b)),
+        DataFormat::Zlib => decompress(CompressionKind::Zlib, data, max_bytes)
+            .ok()
+            .map(|b| ("zlib", b)),
+        DataFormat::Zstd => StreamingDecoder::new(data)
+            .ok()
+            .and_then(|dec| inflate_head_capped(dec, max_bytes))
+            .map(|b| ("zstd", b)),
+        DataFormat::Snappy => {
+            if looks_like_xerial_snappy(data) {
+                decompress(CompressionKind::SnappyXerial, data, max_bytes)
+                    .ok()
+                    .map(|b| ("snappy", b))
+            } else {
+                inflate_head_capped(SnappyFrameDecoder::new(data), max_bytes).map(|b| ("snappy", b))
+            }
+        }
+        DataFormat::Lz4 => decompress(CompressionKind::Lz4Frame, data, max_bytes)
+            .ok()
+            .map(|b| ("lz4", b)),
+        _ => None,
+    }
 }
 
 fn decompress_gzip(bytes: &[u8], max_decompressed: usize) -> Result<Vec<u8>, String> {
@@ -460,5 +529,14 @@ mod tests {
         assert_eq!(kind, CompressionKind::Gzip);
         assert_eq!(out, b"hello gzip");
         assert!(decompress(CompressionKind::Gzip, &gz, 4).is_err());
+
+        // Head-capped inflation trims at UTF-8 scalar boundaries instead of splitting characters.
+        let mut big = GzEncoder::new(Vec::new(), Compression::fast());
+        let mut payload = vec![b'a'; 63];
+        payload.extend_from_slice("é".repeat(8).as_bytes());
+        big.write_all(&payload).expect("write split");
+        let big_gz = big.finish().expect("finish split");
+        let head = inflate_head_capped(MultiGzDecoder::new(big_gz.as_slice()), 64).expect("head");
+        assert_eq!(head.len(), 63);
     }
 }

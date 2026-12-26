@@ -45,7 +45,10 @@ mod runner;
 mod tests;
 
 use crate::components::KeyTypeBadge;
-use crate::connection::{MatchLocation, SearchableType, ServerDb, ValueMatch, ValueSearchSpec, value_preview};
+use crate::connection::{
+    KeySample, KeySampleLimits, MatchLocation, SearchableType, ServerDb, ValueMatch, ValueSearchSpec,
+    format_key_sample_text, sample_key_value,
+};
 use crate::helpers::channel::{self, recv_coalesced};
 use crate::helpers::{ValueSearchTypeFilter, saves_files};
 use crate::helpers::{build_csv, get_mono_font_family, group_thousands};
@@ -56,6 +59,7 @@ use crate::states::{
 use crate::views::ZedisJsonTree;
 use crate::views::export_to_file;
 use crate::views::placeholders::Placeholders;
+use crate::views::value_preview::ReadonlyPreviewEditor;
 use gpui::{
     App, ClipboardItem, Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px, uniform_list,
 };
@@ -66,13 +70,13 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     h_flex,
-    input::{EditorState, Input, InputEvent, InputState},
+    input::{Input, InputEvent, InputState},
     label::Label,
     menu::DropdownMenu,
     notification::Notification,
     v_flex,
 };
-use preview::{Preview, new_preview_editor, opens_as_tree};
+use preview::{Preview, opens_as_tree};
 use runner::{
     MAX_CONTAINER_ELEMS, MAX_VALUE_BYTES, PAGE_COUNT, Resume, SearchBudget, StopReason, ValueSearchRoundBatch,
     ValueSearchRunRequest, admit_up_to, run_value_search_rounds,
@@ -146,7 +150,7 @@ pub struct ZedisValueSearch {
     selected_location: Option<MatchLocation>,
     preview: Option<Preview>,
     preview_task: Option<Task<()>>,
-    preview_editor: Entity<EditorState>,
+    preview_editor: ReadonlyPreviewEditor,
     preview_json_tree: Entity<ZedisJsonTree>,
     preview_json_tree_mode: bool,
     preview_soft_wrap: bool,
@@ -183,7 +187,7 @@ impl ZedisValueSearch {
         let query_input = cx.new(|cx| InputState::new(window, cx));
         let filter_input = cx.new(|cx| InputState::new(window, cx));
         let preview_soft_wrap = server_state.read(cx).soft_wrap();
-        let preview_editor = cx.new(|cx| new_preview_editor(preview_soft_wrap, window, cx));
+        let preview_editor = ReadonlyPreviewEditor::new_code_preview(preview_soft_wrap, window, cx);
         let preview_json_tree = cx.new(|cx| ZedisJsonTree::new(server_state.clone(), cx).without_query());
         // The panel is kept across routes, so a language picked while it was
         // away has to reach its fields too (#210).
@@ -229,19 +233,6 @@ impl ZedisValueSearch {
                 cx.notify();
             }
         }));
-        // Enforce read-only on the preview code editor without `.disabled(true)`
-        // (which dims text to half opacity): snap any edit back to the preview text.
-        subscriptions.push(
-            cx.subscribe_in(&preview_editor, window, |this, editor, event, window, cx| {
-                if matches!(event, InputEvent::Change)
-                    && let Some(Preview::Value(payload)) = &this.preview
-                    && *editor.read(cx).text() != *payload.text.as_ref()
-                {
-                    let text = payload.text.clone();
-                    editor.update(cx, |state, cx| state.set_value(text, window, cx));
-                }
-            }),
-        );
         // A database switch is a `ServerSelected` too: the hits name keys of
         // the database they were found in, and a preview or an Open would
         // read the same name in the new one — and a running scan would keep

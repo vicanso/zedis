@@ -46,6 +46,7 @@ use std::sync::Arc;
 
 use super::bitmap_editor::{bitmap_view_switch, is_bitmap_candidate};
 use super::jsonpath_completion::{JsonDoc, JsonPathCompletionProvider};
+use super::value_preview::image_format_for;
 use super::{JsonTreeEvent, JsonTreeTarget, ZedisJsonTree};
 use crate::helpers::get_mono_font_family;
 mod bars;
@@ -306,14 +307,7 @@ fn format_byte_editor_data(value: &Arc<RedisBytesValue>, display_offset: usize, 
                 return create_hex_view();
             }
 
-            if value.is_image() {
-                let format = match value.format {
-                    DataFormat::Png => gpui::ImageFormat::Png,
-                    DataFormat::Webp => gpui::ImageFormat::Webp,
-                    DataFormat::Gif => gpui::ImageFormat::Gif,
-                    DataFormat::Svg => gpui::ImageFormat::Svg,
-                    _ => gpui::ImageFormat::Jpeg,
-                };
+            if let Some(format) = image_format_for(value.format) {
                 let data = Image::from_bytes(format, value.display_bytes().to_vec());
                 return ByteEditorData::Image(Arc::new(data));
             }

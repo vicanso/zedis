@@ -433,11 +433,12 @@ fn binary_element_preview_shows_hex_ascii_dump_and_readable_text_tab(cx: &mut Te
 
     table.read_with(cx, |table, _| {
         assert_eq!(table.preview, PreviewMode::Hex);
-        assert!(!table.preview_editor_soft_wrap);
+        let editor = table.preview_editor.as_ref().expect("preview editor");
+        assert!(!editor.soft_wrap());
+        let editor_text = editor.text();
         assert!(
-            table.preview_editor_text.contains("|....EV-H"),
-            "hex preview should include ASCII column: {}",
-            table.preview_editor_text
+            editor_text.contains("|....EV-H"),
+            "hex preview should include ASCII column: {editor_text}"
         );
     });
 
@@ -447,11 +448,9 @@ fn binary_element_preview_shows_hex_ascii_dump_and_readable_text_tab(cx: &mut Te
 
     table.read_with(cx, |table, _| {
         assert_eq!(table.preview, PreviewMode::Text);
-        assert!(table.preview_editor_soft_wrap);
-        assert_eq!(
-            table.preview_editor_text.as_ref(),
-            "\\x00\\x0f\\xfc\\x07EV-H606\\xf7(温度"
-        );
+        let editor = table.preview_editor.as_ref().expect("preview editor");
+        assert!(editor.soft_wrap());
+        assert_eq!(editor.text().as_ref(), "\\x00\\x0f\\xfc\\x07EV-H606\\xf7(温度");
     });
 }
 
@@ -541,7 +540,8 @@ fn kv_element_detail_panel_supports_view_as_and_errors(cx: &mut TestAppContext) 
         .expect("render vector");
     table.read_with(cx, |table, _| {
         assert_eq!(table.preview, PreviewMode::Decoded);
-        assert_eq!(table.preview_editor_text.as_ref(), "[3, 4]");
+        let editor = table.preview_editor.as_ref().expect("preview editor");
+        assert_eq!(editor.text().as_ref(), "[3, 4]");
         let detail = table.edit_element_detail.as_ref().expect("detail");
         assert!(detail.view_as_error.is_none());
         assert_eq!(detail.vector_stats.expect("stats").dimensions, 2);
@@ -556,7 +556,8 @@ fn kv_element_detail_panel_supports_view_as_and_errors(cx: &mut TestAppContext) 
         .expect("render restored element");
     table.read_with(cx, |table, _| {
         assert_eq!(table.edit_element_view_as, DecodeFormat::Float32Le);
-        assert_eq!(table.preview_editor_text.as_ref(), "[3, 4]");
+        let editor = table.preview_editor.as_ref().expect("preview editor");
+        assert_eq!(editor.text().as_ref(), "[3, 4]");
     });
 }
 

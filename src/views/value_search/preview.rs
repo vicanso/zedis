@@ -12,30 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Inline right-pane preview for a selected value-search match: formats JSON
-//! containers into an indented code-editor / tree view and renders plain or
-//! collection previews in the read-only editor.
+//! Inline right-pane preview for a selected value-search match: samples bounded
+//! key payloads via [`sample_key_value`], decodes compressed/serialized formats
+//! through `zedis_core::codec`, and renders via [`ReadonlyPreviewEditor`],
+//! [`ZedisJsonTree`], or [`render_decoded_image_box`].
 
 use super::*;
-use crate::states::{JsonView, SOFT_WRAP_MAX_BYTES, i18n_editor, soft_wrap_fits};
-use crate::views::JsonTreeTarget;
-use gpui_kit::component::{
-    Selectable,
-    button::ButtonGroup,
-    input::{Editor, EditorState, TabSize},
+use crate::connection::SampledPayload;
+use crate::helpers::bytes_to_hex_dump;
+use crate::states::{
+    ConfiguredViewer, DataFormat, JsonView, SOFT_WRAP_MAX_BYTES, i18n_editor, into_decoded_view, soft_wrap_fits,
 };
+use crate::views::JsonTreeTarget;
+use crate::views::value_preview::{format_chain_badge_label, render_decoded_image_box, render_format_badge};
+use bytes::Bytes;
+use gpui_kit::component::{Selectable, button::ButtonGroup, input::Editor};
 use serde_json::Value;
-
-const DEFAULT_TAB_SIZE: usize = 2;
-const JSON_LANGUAGE: &str = "json";
-const PLAIN_LANGUAGE: &str = "text";
+use zedis_core::codec::{DecodeFormat, decode_value};
 
 /// Maximum bytes of a value rendered in the preview editor before truncating.
 /// Matches `SOFT_WRAP_MAX_BYTES` (and the web build's highlight cap) so every
 /// preview can be highlighted and wrapped without stalling a frame.
 pub(super) const PREVIEW_MAX_BYTES: usize = SOFT_WRAP_MAX_BYTES;
+const HEX_PREVIEW_MAX_BYTES: usize = 64 * 1024;
+const HEX_BYTES_PER_ROW: usize = 16;
 
-/// Formatted value payload ready for the preview editor (and optional JSON tree).
+/// Formatted value payload ready for the preview editor, JSON tree, or image box.
 #[derive(Clone, Debug)]
 pub(super) struct PreviewPayload {
     pub(super) text: SharedString,
@@ -43,6 +45,8 @@ pub(super) struct PreviewPayload {
     /// truncated payload so the tree view never renders partial JSON).
     pub(super) json_doc: Option<Value>,
     pub(super) is_json: bool,
+    pub(super) format_label: Option<SharedString>,
+    pub(super) image: Option<(DataFormat, Bytes)>,
 }
 
 /// State of the inline value preview for the selected match.
@@ -52,32 +56,8 @@ pub(super) enum Preview {
     Error(SharedString),
 }
 
-pub(super) fn new_preview_editor(soft_wrap: bool, window: &mut Window, cx: &mut Context<EditorState>) -> EditorState {
-    EditorState::new(window, cx)
-        .language(JSON_LANGUAGE)
-        .line_number(true)
-        .indent_guides(true)
-        .tab_size(TabSize {
-            tab_size: DEFAULT_TAB_SIZE,
-            hard_tabs: false,
-        })
-        .searchable(true)
-        .soft_wrap(soft_wrap)
-        .active_line_only_when_focused(true)
-}
-
 pub(super) fn opens_as_tree(cx: &App) -> bool {
     cx.global::<ZedisGlobalStore>().read(cx).json_view() == JsonView::Tree
-}
-
-fn try_parse_json_container(raw: &str) -> Option<(String, Value)> {
-    let trimmed = raw.trim();
-    if !((trimmed.starts_with('{') && trimmed.ends_with('}')) || (trimmed.starts_with('[') && trimmed.ends_with(']'))) {
-        return None;
-    }
-    let doc: Value = serde_json::from_str(trimmed).ok()?;
-    let pretty = serde_json::to_string_pretty(&doc).ok()?;
-    Some((pretty, doc))
 }
 
 fn truncate_preview(mut text: String) -> (SharedString, bool) {
@@ -93,26 +73,167 @@ fn truncate_preview(mut text: String) -> (SharedString, bool) {
     (text.into(), false)
 }
 
-/// Prepare `raw` for the preview pane: pretty-prints JSON objects/arrays and
-/// retains their parsed DOM when unclipped so both the code editor and the
-/// JSON tree view work like the main string editor.
-pub(super) fn prepare_preview_payload(raw: String) -> PreviewPayload {
-    if raw.len() <= MAX_VALUE_BYTES as usize
-        && let Some((pretty, doc)) = try_parse_json_container(&raw)
-    {
-        let (text, was_truncated) = truncate_preview(pretty);
+fn format_hex_dump_preview(bytes: &[u8], force_truncated_suffix: bool) -> String {
+    let shown = &bytes[..bytes.len().min(HEX_PREVIEW_MAX_BYTES)];
+    let mut dump = bytes_to_hex_dump(shown, HEX_BYTES_PER_ROW);
+    if shown.len() < bytes.len() || force_truncated_suffix {
+        dump.push_str("\n… (truncated)");
+    }
+    dump
+}
+
+fn partial_bytes_preview(bytes: &[u8]) -> String {
+    if !bytes.contains(&0) {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => return format!("{text}\n… (truncated)"),
+            Err(err) if err.error_len().is_none() => {
+                let valid = std::str::from_utf8(&bytes[..err.valid_up_to()]).unwrap_or("");
+                return format!("{valid}\n… (truncated)");
+            }
+            Err(_) => {}
+        }
+    }
+    format_hex_dump_preview(bytes, true)
+}
+
+/// Format a bounded [`KeySample`] for the inline preview pane using
+/// `zedis_core::codec::decode_value` and [`ConfiguredViewer`].
+pub(super) fn prepare_sampled_preview(sample: &KeySample, server_id: &str) -> PreviewPayload {
+    if !sample.exists {
         return PreviewPayload {
-            text,
-            json_doc: (!was_truncated).then_some(doc),
-            is_json: true,
+            text: format_key_sample_text(sample).into(),
+            json_doc: None,
+            is_json: false,
+            format_label: None,
+            image: None,
         };
     }
-    let (text, _) = truncate_preview(raw);
-    PreviewPayload {
-        text,
-        json_doc: None,
-        is_json: false,
+
+    match &sample.payload {
+        SampledPayload::String(bytes) if !sample.partial => {
+            let viewer = ConfiguredViewer {
+                server_id,
+                key: &sample.key,
+                allow_script: true,
+            };
+            let view = into_decoded_view(decode_value(bytes, DecodeFormat::Auto, usize::MAX, true, &viewer));
+            let format_label = format_chain_badge_label(view.format, view.mime.as_deref());
+            if view.is_image() {
+                let raw_img = view.decoded_bytes.unwrap_or_else(|| Bytes::copy_from_slice(bytes));
+                return PreviewPayload {
+                    text: SharedString::default(),
+                    json_doc: None,
+                    is_json: false,
+                    format_label,
+                    image: Some((view.format, raw_img)),
+                };
+            }
+            if let Some(decoded_text) = view.text {
+                let (text, was_truncated) = truncate_preview(decoded_text.to_string());
+                return PreviewPayload {
+                    text,
+                    json_doc: (!was_truncated).then_some(view.json_doc).flatten(),
+                    is_json: view.is_json,
+                    format_label,
+                    image: None,
+                };
+            }
+            let raw_source = view.decoded_bytes.as_deref().unwrap_or(bytes);
+            PreviewPayload {
+                text: format_hex_dump_preview(raw_source, false).into(),
+                json_doc: None,
+                is_json: false,
+                format_label,
+                image: None,
+            }
+        }
+        SampledPayload::String(bytes) => PreviewPayload {
+            text: partial_bytes_preview(bytes).into(),
+            json_doc: None,
+            is_json: false,
+            format_label: None,
+            image: None,
+        },
+        SampledPayload::Json(bytes) => {
+            let format_label = Some(SharedString::from("json"));
+            if !sample.partial
+                && let Ok(doc) = serde_json::from_slice::<Value>(bytes)
+                && let Ok(pretty) = serde_json::to_string_pretty(&doc)
+            {
+                let (text, was_truncated) = truncate_preview(pretty);
+                return PreviewPayload {
+                    text,
+                    json_doc: (!was_truncated).then_some(doc),
+                    is_json: true,
+                    format_label,
+                    image: None,
+                };
+            }
+            let text = if sample.partial {
+                partial_bytes_preview(bytes).into()
+            } else {
+                truncate_preview(String::from_utf8_lossy(bytes).into_owned()).0
+            };
+            PreviewPayload {
+                text,
+                json_doc: None,
+                is_json: false,
+                format_label,
+                image: None,
+            }
+        }
+        SampledPayload::InfoPairs(_) => {
+            let raw = format_key_sample_text(sample);
+            let doc = serde_json::from_str::<Value>(&raw).ok();
+            let is_json = doc.is_some();
+            let (text, was_truncated) = truncate_preview(raw);
+            PreviewPayload {
+                text,
+                json_doc: (!was_truncated).then_some(doc).flatten(),
+                is_json,
+                format_label: Some(SharedString::from("json")),
+                image: None,
+            }
+        }
+        SampledPayload::Hash(_)
+        | SampledPayload::List(_)
+        | SampledPayload::Set(_)
+        | SampledPayload::Zset(_)
+        | SampledPayload::Stream(_)
+        | SampledPayload::Array(_)
+        | SampledPayload::Unsupported(_) => {
+            let (mut text, was_truncated) = truncate_preview(format_key_sample_text(sample));
+            if sample.partial && !was_truncated {
+                text = format!("{text}\n… (truncated)").into();
+            }
+            PreviewPayload {
+                text,
+                json_doc: None,
+                is_json: false,
+                format_label: None,
+                image: None,
+            }
+        }
     }
+}
+
+/// Convenience helper formatting a raw UTF-8 string through [`prepare_sampled_preview`].
+#[cfg(test)]
+pub(super) fn prepare_preview_payload(raw: String) -> PreviewPayload {
+    let bytes = raw.into_bytes();
+    let len = bytes.len() as i64;
+    let sample = KeySample {
+        key: String::new(),
+        exists: true,
+        key_type: "string".to_string(),
+        ttl_seconds: None,
+        memory_bytes: None,
+        encoding: None,
+        length: Some(len),
+        partial: false,
+        payload: SampledPayload::String(bytes),
+    };
+    prepare_sampled_preview(&sample, "")
 }
 
 impl ZedisValueSearch {
@@ -134,15 +255,21 @@ impl ZedisValueSearch {
         self.load_preview(key, cx);
     }
 
-    /// Read `key`'s value into the preview pane, formatting JSON off the UI
-    /// thread before handing it to the editor and tree.
+    /// Read a bounded sample of `key`'s value and decode it off the UI thread
+    /// before handing it to the editor, tree, or image viewer.
     pub(super) fn load_preview(&mut self, key: SharedString, cx: &mut Context<Self>) {
         let server_id = self.server_state.read(cx).server_id().to_string();
         let db = self.server_state.read(cx).db();
         self.preview_task = Some(cx.spawn(async move |this, cx| {
-            let fetched = value_preview(&ServerDb::new(&*server_id, db), &key).await;
+            let limits = KeySampleLimits {
+                max_string_bytes: PREVIEW_MAX_BYTES,
+                ..KeySampleLimits::default()
+            };
+            let fetched = sample_key_value(&ServerDb::new(&*server_id, db), &key, limits).await;
             let prepared = match fetched {
-                Ok(raw) => Ok(cx.background_spawn(async move { prepare_preview_payload(raw) }).await),
+                Ok(sample) => Ok(cx
+                    .background_spawn(async move { prepare_sampled_preview(&sample, &server_id) })
+                    .await),
                 Err(e) => Err(e),
             };
             let _ = this.update(cx, |this, cx| {
@@ -202,19 +329,12 @@ impl ZedisValueSearch {
         let Some(Preview::Value(payload)) = &self.preview else {
             return;
         };
+        if payload.image.is_some() {
+            return;
+        }
         let text = payload.text.clone();
-        let language = if payload.is_json { JSON_LANGUAGE } else { PLAIN_LANGUAGE };
         let wrap = self.preview_soft_wrap && soft_wrap_fits(text.len());
-        self.preview_editor.update(cx, move |editor, cx| {
-            editor.set_highlighter(language, cx);
-            if !wrap {
-                editor.set_soft_wrap(false, window, cx);
-            }
-            editor.set_value(text, window, cx);
-            if wrap {
-                editor.set_soft_wrap(true, window, cx);
-            }
-        });
+        self.preview_editor.sync(text, wrap, payload.is_json, window, cx);
     }
 
     fn render_json_view_switch(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -286,7 +406,12 @@ impl ZedisValueSearch {
                     }
                     _ => None,
                 };
-                let body: gpui::AnyElement = if show_tree {
+                let format_badge = payload.format_label.clone().map(|label| render_format_badge(label, cx));
+                let body: gpui::AnyElement = if let Some((fmt, ref bytes)) = payload.image
+                    && let Some(image_box) = render_decoded_image_box(fmt, bytes.as_ref(), false, cx)
+                {
+                    image_box
+                } else if show_tree {
                     v_flex()
                         .flex_1()
                         .min_h_0()
@@ -294,7 +419,7 @@ impl ZedisValueSearch {
                         .child(self.preview_json_tree.clone())
                         .into_any_element()
                 } else {
-                    Editor::new(&self.preview_editor)
+                    Editor::new(self.preview_editor.editor())
                         .flex_1()
                         .h_full()
                         .w_full()
@@ -327,23 +452,36 @@ impl ZedisValueSearch {
                             .when_some(loc_label, |row, loc| {
                                 row.child(Label::new(loc).text_xs().text_color(muted))
                             })
+                            .when_some(format_badge, |row, badge| row.child(badge))
                             .when(has_json_tree, |row| row.child(self.render_json_view_switch(cx)))
-                            .child(
-                                Button::new("vs-copy-key")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Copy)
-                                    .tooltip(i18n_value_search(cx, "copy_key_tooltip"))
-                                    .on_click(cx.listener(|this, _, w, cx| this.copy_key(w, cx))),
-                            )
-                            .child(
-                                Button::new("vs-copy-value")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Copy)
-                                    .tooltip(i18n_value_search(cx, "copy_value_tooltip"))
-                                    .on_click(cx.listener(|this, _, w, cx| this.copy_preview(w, cx))),
-                            )
+                            .when(payload.image.is_none(), |row| {
+                                row.child(
+                                    Button::new("vs-copy-key")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Copy)
+                                        .tooltip(i18n_value_search(cx, "copy_key_tooltip"))
+                                        .on_click(cx.listener(|this, _, w, cx| this.copy_key(w, cx))),
+                                )
+                                .child(
+                                    Button::new("vs-copy-value")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Copy)
+                                        .tooltip(i18n_value_search(cx, "copy_value_tooltip"))
+                                        .on_click(cx.listener(|this, _, w, cx| this.copy_preview(w, cx))),
+                                )
+                            })
+                            .when(payload.image.is_some(), |row| {
+                                row.child(
+                                    Button::new("vs-copy-key")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Copy)
+                                        .tooltip(i18n_value_search(cx, "copy_key_tooltip"))
+                                        .on_click(cx.listener(|this, _, w, cx| this.copy_key(w, cx))),
+                                )
+                            })
                             .child(
                                 Button::new("vs-open")
                                     .small()

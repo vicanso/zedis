@@ -16,9 +16,10 @@ use super::*;
 use serde_json::Map;
 use std::collections::BTreeMap;
 use zedis_connection::{
-    HotkeyEntry, HotkeysReport, ServerDb, SlowLogEntry, TroubleshootingSnapshot, floors, get_connection_manager,
-    is_subcommand, troubleshooting_snapshot,
+    HotkeyEntry, HotkeysReport, KeySample, KeySampleLimits, SampledPayload, ServerDb, SlowLogEntry,
+    TroubleshootingSnapshot, floors, get_connection_manager, is_subcommand, sample_key_value, troubleshooting_snapshot,
 };
+use zedis_core::codec::{DataFormat, DecodeFormat, NoopViewer, decode_summary_capped, decode_value};
 use zedis_core::tally::{memory_by_prefix, totals_by_command};
 
 pub(super) fn list_servers(state: &AppState, account: &str) -> Result<Json, String> {
@@ -194,118 +195,129 @@ pub(super) struct KeyArgs {
     key: String,
 }
 
-/// One key described: what it is, how long it lives, what it costs, and a
-/// little of what it holds. Each optional detail is asked separately and
-/// simply absent where the server refuses it (`MEMORY`, `OBJECT` on a
-/// managed cloud), so a restricted server still answers the rest.
-pub(super) async fn inspect_key(state: &AppState, server: &RedisServer, args: KeyArgs) -> Result<Json, String> {
-    let key = args.key.as_str();
-    let db = args.db;
-    let kind = text(&one(state, server, db, words(&["TYPE", key])).await?).unwrap_or_default();
-    if kind == "none" {
-        return Ok(json!({ "key": key, "exists": false }));
-    }
-    let ttl = int(&one(state, server, db, words(&["TTL", key])).await?);
-    let memory = one(state, server, db, words(&["MEMORY", "USAGE", key, "SAMPLES", "0"]))
-        .await
-        .ok()
-        .and_then(|v| int(&v));
-    let encoding = one(state, server, db, words(&["OBJECT", "ENCODING", key]))
-        .await
-        .ok()
-        .and_then(|v| text(&v));
-    let items = PREVIEW_ITEMS.to_string();
-    let last = (PREVIEW_ITEMS - 1).to_string();
-    let last_char = (MAX_STRING_CHARS - 1).to_string();
-    let (length_cmd, preview_cmd): (Option<Vec<&str>>, Option<Vec<&str>>) = match kind.as_str() {
-        "string" => (Some(vec!["STRLEN", key]), Some(vec!["GETRANGE", key, "0", &last_char])),
-        "hash" => (Some(vec!["HLEN", key]), Some(vec!["HSCAN", key, "0", "COUNT", &items])),
-        "list" => (Some(vec!["LLEN", key]), Some(vec!["LRANGE", key, "0", &last])),
-        "set" => (Some(vec!["SCARD", key]), Some(vec!["SSCAN", key, "0", "COUNT", &items])),
-        "zset" => (
-            Some(vec!["ZCARD", key]),
-            Some(vec!["ZRANGE", key, "0", &last, "WITHSCORES"]),
-        ),
-        "stream" => (
-            Some(vec!["XLEN", key]),
-            Some(vec!["XRANGE", key, "-", "+", "COUNT", "20"]),
-        ),
-        "array" => (Some(vec!["ARLEN", key]), Some(vec!["ARGETRANGE", key, "0", &last])),
-        "vectorset" => (Some(vec!["VCARD", key]), Some(vec!["VINFO", key])),
-        "ReJSON-RL" | "json" => (None, Some(vec!["JSON.GET", key])),
-        "TSDB-TYPE" => (None, Some(vec!["TS.INFO", key])),
-        "MBbloom--" => (None, Some(vec!["BF.INFO", key])),
-        "MBbloomCF" => (None, Some(vec!["CF.INFO", key])),
-        "CMSk-TYPE" | "CMSk--" => (None, Some(vec!["CMS.INFO", key])),
-        "TopK-TYPE" => (None, Some(vec!["TOPK.INFO", key])),
-        "TDIS-TYPE" => (None, Some(vec!["TDIGEST.INFO", key])),
-        _ => (None, None),
-    };
-    let length = match length_cmd {
-        Some(cmd) => one(state, server, db, words(&cmd)).await.ok().and_then(|v| int(&v)),
-        None => None,
-    };
-    let preview = match preview_cmd {
-        Some(cmd) => one(state, server, db, words(&cmd)).await.ok().map(|v| render(&v)),
-        None => None,
-    };
-    // A scan's preview is `[cursor, [items]]`: the items alone, as pairs
-    // for a hash, vector set, time series, or probabilistic sketch info reply.
-    let preview = preview.map(|p| match kind.as_str() {
-        "hash" | "set" => p.get(1).cloned().unwrap_or(p),
-        _ => p,
-    });
-    let preview = preview.map(|p| {
-        if matches!(
-            kind.as_str(),
-            "hash"
-                | "vectorset"
-                | "TSDB-TYPE"
-                | "MBbloom--"
-                | "MBbloomCF"
-                | "CMSk-TYPE"
-                | "CMSk--"
-                | "TopK-TYPE"
-                | "TDIS-TYPE"
-        ) {
-            pairs(p)
-        } else {
-            p
-        }
-    });
-    let partial = match (kind.as_str(), length) {
-        ("string", Some(len)) => len as usize > MAX_STRING_CHARS,
-        ("stream", Some(len)) => len > 20,
-        (_, Some(len)) => len > PREVIEW_ITEMS as i64,
-        _ => false,
-    };
-    Ok(json!({
-        "key": key,
-        "exists": true,
-        "type": kind,
-        "ttl_seconds": ttl.filter(|ttl| *ttl >= 0),
-        "expires": ttl.is_some_and(|ttl| ttl >= 0),
-        "memory_bytes": memory,
-        "encoding": encoding,
-        "length": length,
-        "preview": preview,
-        "preview_is_partial": partial,
-    }))
+/// One key described: delegates bounded sampling to `zedis_connection::sample_key_value`
+/// and runs non-partial values through the shared `zedis_core::codec` pipeline.
+pub(super) async fn inspect_key(server: &RedisServer, args: KeyArgs) -> Result<Json, String> {
+    let sample = sample_key_value(
+        &ServerDb::new(&server.id, args.db),
+        &args.key,
+        KeySampleLimits {
+            max_string_bytes: MAX_STRING_CHARS * 4,
+            max_items: PREVIEW_ITEMS as usize,
+            max_stream_items: 20,
+            include_metadata: true,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(format_inspected_key(&sample))
 }
 
-/// `[f, v, f, v]` as `{f: v}`.
-pub(super) fn pairs(flat: Json) -> Json {
-    let Json::Array(items) = flat else {
-        return flat;
-    };
-    let mut map = Map::new();
-    for pair in items.chunks(2) {
-        if let [field, value] = pair {
-            let field = field.as_str().map_or_else(|| field.to_string(), str::to_string);
-            map.insert(field, value.clone());
-        }
+fn format_sampled_element(raw: &[u8]) -> Json {
+    let (_, summary) = decode_summary_capped(raw, MAX_STRING_CHARS, 1024);
+    Json::String(cut_text(&summary))
+}
+
+pub(super) fn format_inspected_key(sample: &KeySample) -> Json {
+    if !sample.exists {
+        return json!({ "key": sample.key, "exists": false });
     }
-    Json::Object(map)
+    let mut decoded_format: Option<String> = None;
+    let preview: Json = match &sample.payload {
+        SampledPayload::String(bytes) => {
+            if !sample.partial {
+                let decoded = decode_value(bytes, DecodeFormat::Auto, MAX_STRING_CHARS, false, &NoopViewer);
+                if decoded.format == DataFormat::Text {
+                    Json::String(cut_text(decoded.text.as_deref().unwrap_or_default()))
+                } else if decoded.format.is_image() || decoded.format == DataFormat::Bytes {
+                    let (summary_fmt, summary_text) = decode_summary_capped(bytes, MAX_STRING_CHARS, 1024);
+                    decoded_format = decoded.mime.or_else(|| Some(summary_fmt.as_str().to_string()));
+                    Json::String(cut_text(&summary_text))
+                } else {
+                    decoded_format = decoded.mime.or_else(|| Some(decoded.format.as_str().to_string()));
+                    let text = decoded
+                        .text
+                        .unwrap_or_else(|| decode_summary_capped(bytes, MAX_STRING_CHARS, 1024).1);
+                    Json::String(cut_text(&text))
+                }
+            } else {
+                let text = match std::str::from_utf8(bytes) {
+                    Ok(s) => cut_text(s),
+                    Err(e) if e.error_len().is_none() => {
+                        let valid = std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or_default();
+                        cut_text(valid)
+                    }
+                    Err(_) => cut_text(&String::from_utf8_lossy(bytes)),
+                };
+                Json::String(text)
+            }
+        }
+        SampledPayload::Hash(items) => {
+            let mut map = Map::new();
+            for (field, val) in items {
+                let field_str = String::from_utf8_lossy(field).into_owned();
+                map.insert(field_str, format_sampled_element(val));
+            }
+            Json::Object(map)
+        }
+        SampledPayload::List(items) | SampledPayload::Set(items) => {
+            Json::Array(items.iter().map(|item| format_sampled_element(item)).collect())
+        }
+        SampledPayload::Zset(items) => {
+            let mut flat = Vec::with_capacity(items.len() * 2);
+            for (member, score) in items {
+                flat.push(format_sampled_element(member));
+                flat.push(Json::String(score.to_string()));
+            }
+            Json::Array(flat)
+        }
+        SampledPayload::Stream(entries) => Json::Array(
+            entries
+                .iter()
+                .map(|(id, fields)| {
+                    let mut flat = Vec::with_capacity(fields.len() * 2);
+                    for (field, val) in fields {
+                        flat.push(Json::String(cut_text(field)));
+                        flat.push(format_sampled_element(val));
+                    }
+                    json!([id, flat])
+                })
+                .collect(),
+        ),
+        SampledPayload::Json(bytes) => {
+            if !sample.partial
+                && let Ok(val) = serde_json::from_slice::<Json>(bytes)
+            {
+                val
+            } else {
+                Json::String(cut_text(&String::from_utf8_lossy(bytes)))
+            }
+        }
+        SampledPayload::Array(entries) => Json::Array(
+            entries
+                .iter()
+                .map(|entry| json!([entry.index, format_sampled_element(&entry.value)]))
+                .collect(),
+        ),
+        SampledPayload::InfoPairs(pairs) => Json::Object(pairs.iter().cloned().collect()),
+        SampledPayload::Unsupported(_) => Json::Null,
+    };
+
+    let mut out = Map::new();
+    out.insert("key".into(), json!(sample.key));
+    out.insert("exists".into(), json!(true));
+    out.insert("type".into(), json!(sample.key_type));
+    out.insert("ttl_seconds".into(), json!(sample.ttl_seconds));
+    out.insert("expires".into(), json!(sample.ttl_seconds.is_some()));
+    out.insert("memory_bytes".into(), json!(sample.memory_bytes));
+    out.insert("encoding".into(), json!(sample.encoding));
+    out.insert("length".into(), json!(sample.length));
+    out.insert("preview".into(), preview);
+    out.insert("preview_is_partial".into(), json!(sample.partial));
+    if let Some(fmt) = decoded_format {
+        out.insert("decoded_format".into(), json!(fmt));
+    }
+    Json::Object(out)
 }
 
 #[derive(Deserialize)]

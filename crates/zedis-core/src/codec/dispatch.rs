@@ -19,6 +19,7 @@ use std::fmt;
 use serde_json::Value;
 
 use super::compression::{self, CompressionKind, MAX_DECOMPRESSED_BYTES};
+use super::format::DataFormat;
 use super::vector::{DecodedVector, VectorElementKind};
 use super::{
     base64_text, bson, cbor, java, jwt, msgpack, php, pickle, protobuf_raw, rfc3339_millis, url, vector, xml, yaml,
@@ -256,7 +257,7 @@ pub enum DecodedKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedPayload {
     pub format_label: String,
-    pub leaf_tag: &'static str,
+    pub leaf_format: DataFormat,
     pub wrapper_chain: Vec<&'static str>,
     pub text: Option<String>,
     pub kind: DecodedKind,
@@ -297,6 +298,7 @@ pub fn decode_as_capped(
         let decompressed = compression::decompress(kind, bytes, max_decompressed).map_err(&err)?;
         return Ok(wrap_peeled(
             kind.chain_label(),
+            kind.data_format(),
             auto_decode_capped(&decompressed, max_decompressed, false),
         ));
     }
@@ -304,55 +306,60 @@ pub fn decode_as_capped(
     match format {
         DecodeFormat::Json => {
             let value: Value = serde_json::from_slice(bytes).map_err(|e| err(e.to_string()))?;
-            json_payload("json", "json", value).map_err(&err)
+            json_payload("json", DataFormat::Json, value).map_err(&err)
         }
         DecodeFormat::Xml => {
             let text = utf8_text(bytes).map_err(&err)?;
             let pretty = xml::decode_result(text).map_err(&err)?;
-            Ok(text_payload("xml", "xml", DecodedKind::Xml(pretty.clone()), pretty))
+            Ok(text_payload(
+                "xml",
+                DataFormat::Xml,
+                DecodedKind::Xml(pretty.clone()),
+                pretty,
+            ))
         }
         DecodeFormat::Yaml => {
             let text = utf8_text_no_nul(bytes).map_err(&err)?;
             let yaml_text = yaml::decode_manual(text).map_err(&err)?;
             Ok(text_payload(
                 "yaml",
-                "yaml",
+                DataFormat::Yaml,
                 DecodedKind::Yaml(yaml_text.to_string()),
                 yaml_text.to_string(),
             ))
         }
         DecodeFormat::MessagePack => {
             let value = msgpack::decode_result(bytes).map_err(&err)?;
-            json_payload("messagepack", "messagepack", value).map_err(&err)
+            json_payload("messagepack", DataFormat::MessagePack, value).map_err(&err)
         }
         DecodeFormat::Cbor => {
             let value = cbor::decode_result(bytes).map_err(&err)?;
-            json_payload("cbor", "cbor", value).map_err(&err)
+            json_payload("cbor", DataFormat::Cbor, value).map_err(&err)
         }
         DecodeFormat::Bson => {
             let value = bson::decode_result(bytes).map_err(&err)?;
-            json_payload("bson", "bson", value).map_err(&err)
+            json_payload("bson", DataFormat::Bson, value).map_err(&err)
         }
         DecodeFormat::JavaSerialized => {
             let value = java::decode_result(bytes).map_err(&err)?;
-            json_payload("java", "java", value).map_err(&err)
+            json_payload("java", DataFormat::JavaSerialized, value).map_err(&err)
         }
         DecodeFormat::Pickle => {
             let value = pickle::decode_result(bytes).map_err(&err)?;
-            json_payload("pickle", "pickle", value).map_err(&err)
+            json_payload("pickle", DataFormat::Pickle, value).map_err(&err)
         }
         DecodeFormat::PhpSerialized => {
             let value = php::decode_result(bytes).map_err(&err)?;
-            json_payload("php", "php", value).map_err(&err)
+            json_payload("php", DataFormat::PhpSerialized, value).map_err(&err)
         }
         DecodeFormat::ProtobufRaw => {
             let value = protobuf_raw::decode_result(bytes).map_err(&err)?;
-            json_payload("protobuf (raw)", "protobuf-raw", value).map_err(&err)
+            json_payload("protobuf (raw)", DataFormat::ProtobufRaw, value).map_err(&err)
         }
         DecodeFormat::Jwt => {
             let text = utf8_text(bytes).map_err(&err)?;
             let value = jwt::decode_result(text).map_err(&err)?;
-            json_payload("jwt", "jwt", value).map_err(&err)
+            json_payload("jwt", DataFormat::Jwt, value).map_err(&err)
         }
         DecodeFormat::UrlEncoded => {
             let text = utf8_text(bytes).map_err(&err)?;
@@ -364,6 +371,7 @@ pub fn decode_as_capped(
             let decoded = base64_text::decode_manual(text).map_err(&err)?;
             Ok(wrap_peeled(
                 "base64",
+                DataFormat::Base64,
                 auto_decode_capped(&decoded, max_decompressed, false),
             ))
         }
@@ -376,7 +384,7 @@ pub fn decode_as_capped(
             let text = format!("{} ({})\nUTC: {}", info.raw, info.unit.label(), info.utc_iso);
             Ok(DecodedPayload {
                 format_label: "timestamp".to_string(),
-                leaf_tag: "timestamp",
+                leaf_format: DataFormat::Timestamp,
                 wrapper_chain: Vec::new(),
                 text: Some(text),
                 kind: DecodedKind::Timestamp(info),
@@ -404,12 +412,17 @@ pub fn auto_decode_capped(bytes: &[u8], max_decompressed: usize, allow_timestamp
 
 fn auto_decode_inner(bytes: &[u8], max_decompressed: usize, allow_timestamp: bool, depth: usize) -> DecodedPayload {
     if bytes.is_empty() {
-        return text_payload("text", "text", DecodedKind::Text(String::new()), String::new());
+        return text_payload(
+            "text",
+            DataFormat::Text,
+            DecodedKind::Text(String::new()),
+            String::new(),
+        );
     }
     if let Some((img, _)) = detect_image(bytes) {
         return DecodedPayload {
             format_label: img.tag().to_string(),
-            leaf_tag: img.tag(),
+            leaf_format: DataFormat::from_detected_image(img),
             wrapper_chain: Vec::new(),
             text: None,
             kind: DecodedKind::Image {
@@ -428,6 +441,7 @@ fn auto_decode_inner(bytes: &[u8], max_decompressed: usize, allow_timestamp: boo
     {
         return wrap_peeled(
             kind.chain_label(),
+            kind.data_format(),
             auto_decode_inner(&inner, max_decompressed, false, depth + 1),
         );
     }
@@ -435,19 +449,23 @@ fn auto_decode_inner(bytes: &[u8], max_decompressed: usize, allow_timestamp: boo
     let is_utf8 = !bytes.contains(&0) && simdutf8::basic::from_utf8(bytes).is_ok();
     if !is_utf8 {
         if depth < 2
-            && let Ok(inner) = compression::decompress_lz4_block(bytes, max_decompressed)
+            && let Some(inner) = compression::try_peel_lz4_block_auto(bytes, max_decompressed)
         {
-            return wrap_peeled("lz4", auto_decode_inner(&inner, max_decompressed, false, depth + 1));
+            return wrap_peeled(
+                "lz4",
+                DataFormat::Lz4,
+                auto_decode_inner(&inner, max_decompressed, false, depth + 1),
+            );
         }
         if protobuf_raw::looks_like_auto(bytes)
             && let Ok(value) = protobuf_raw::decode_result(bytes)
-            && let Ok(payload) = json_payload("protobuf (raw)", "protobuf-raw", value)
+            && let Ok(payload) = json_payload("protobuf (raw)", DataFormat::ProtobufRaw, value)
         {
             return payload;
         }
         return DecodedPayload {
             format_label: "bytes".to_string(),
-            leaf_tag: "bytes",
+            leaf_format: DataFormat::Bytes,
             wrapper_chain: Vec::new(),
             text: None,
             kind: DecodedKind::Binary { bytes: bytes.to_vec() },
@@ -458,12 +476,17 @@ fn auto_decode_inner(bytes: &[u8], max_decompressed: usize, allow_timestamp: boo
         if let Some(payload) = try_auto_text(bytes, text, max_decompressed, allow_timestamp, depth) {
             return payload;
         }
-        return text_payload("text", "text", DecodedKind::Text(text.to_string()), text.to_string());
+        return text_payload(
+            "text",
+            DataFormat::Text,
+            DecodedKind::Text(text.to_string()),
+            text.to_string(),
+        );
     }
 
     DecodedPayload {
         format_label: "bytes".to_string(),
-        leaf_tag: "bytes",
+        leaf_format: DataFormat::Bytes,
         wrapper_chain: Vec::new(),
         text: None,
         kind: DecodedKind::Binary { bytes: bytes.to_vec() },
@@ -472,21 +495,21 @@ fn auto_decode_inner(bytes: &[u8], max_decompressed: usize, allow_timestamp: boo
 
 fn try_auto_binary(bytes: &[u8]) -> Option<DecodedPayload> {
     if let Some(value) = java::decode(bytes) {
-        return json_payload("java", "java", value).ok();
+        return json_payload("java", DataFormat::JavaSerialized, value).ok();
     }
     if let Some(value) = pickle::decode(bytes) {
-        return json_payload("pickle", "pickle", value).ok();
+        return json_payload("pickle", DataFormat::Pickle, value).ok();
     }
     if let Some(value) = bson::decode(bytes) {
-        return json_payload("bson", "bson", value).ok();
+        return json_payload("bson", DataFormat::Bson, value).ok();
     }
     if msgpack::looks_like_container(bytes)
         && let Ok(value) = msgpack::decode_result(bytes)
     {
-        return json_payload("messagepack", "messagepack", value).ok();
+        return json_payload("messagepack", DataFormat::MessagePack, value).ok();
     }
     if let Some(value) = cbor::decode(bytes) {
-        return json_payload("cbor", "cbor", value).ok();
+        return json_payload("cbor", DataFormat::Cbor, value).ok();
     }
     None
 }
@@ -504,15 +527,15 @@ fn try_auto_text(
     }
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-            return json_payload("json", "json", value).ok();
+            return json_payload("json", DataFormat::Json, value).ok();
         }
         return None;
     }
     if let Some(value) = jwt::decode(trimmed) {
-        return json_payload("jwt", "jwt", value).ok();
+        return json_payload("jwt", DataFormat::Jwt, value).ok();
     }
     if let Some(value) = php::decode(trimmed.as_bytes()) {
-        return json_payload("php", "php", value).ok();
+        return json_payload("php", DataFormat::PhpSerialized, value).ok();
     }
     if let Some(value) = url::decode(trimmed) {
         return url_payload(value).ok();
@@ -521,18 +544,23 @@ fn try_auto_text(
         && let Some(decoded) = base64_text::decode(trimmed)
     {
         let inner = auto_decode_inner(&decoded, max_decompressed, false, depth + 1);
-        if inner.leaf_tag != "bytes" || !inner.wrapper_chain.is_empty() {
-            return Some(wrap_peeled("base64", inner));
+        if inner.leaf_format != DataFormat::Bytes || !inner.wrapper_chain.is_empty() {
+            return Some(wrap_peeled("base64", DataFormat::Base64, inner));
         }
-        return Some(wrap_peeled("base64", inner));
+        return None;
     }
     if let Some(pretty) = xml::decode(trimmed) {
-        return Some(text_payload("xml", "xml", DecodedKind::Xml(pretty.clone()), pretty));
+        return Some(text_payload(
+            "xml",
+            DataFormat::Xml,
+            DecodedKind::Xml(pretty.clone()),
+            pretty,
+        ));
     }
     if yaml::decode(trimmed).is_some() {
         return Some(text_payload(
             "yaml",
-            "yaml",
+            DataFormat::Yaml,
             DecodedKind::Yaml(text.to_string()),
             text.to_string(),
         ));
@@ -541,7 +569,7 @@ fn try_auto_text(
         let ts_text = format!("{} ({})\nUTC: {}", info.raw, info.unit.label(), info.utc_iso);
         return Some(DecodedPayload {
             format_label: "timestamp".to_string(),
-            leaf_tag: "timestamp",
+            leaf_format: DataFormat::Timestamp,
             wrapper_chain: Vec::new(),
             text: Some(ts_text),
             kind: DecodedKind::Timestamp(info),
@@ -653,7 +681,7 @@ pub fn parse_unix_timestamp(bytes: &[u8], strict_auto: bool) -> Result<Timestamp
     })
 }
 
-fn wrap_peeled(outer: &'static str, mut inner: DecodedPayload) -> DecodedPayload {
+fn wrap_peeled(outer: &'static str, outer_format: DataFormat, mut inner: DecodedPayload) -> DecodedPayload {
     inner.wrapper_chain.insert(0, outer);
     let is_empty_or_raw_binary = match &inner.kind {
         DecodedKind::Binary { .. } => inner.wrapper_chain.len() == 1,
@@ -662,7 +690,7 @@ fn wrap_peeled(outer: &'static str, mut inner: DecodedPayload) -> DecodedPayload
     };
     if is_empty_or_raw_binary {
         inner.format_label = outer.to_string();
-        inner.leaf_tag = outer;
+        inner.leaf_format = outer_format;
     } else {
         inner.format_label = format!("{outer} → {}", inner.format_label);
     }
@@ -680,11 +708,11 @@ fn utf8_text_no_nul(bytes: &[u8]) -> Result<&str, String> {
     utf8_text(bytes)
 }
 
-fn json_payload(format_label: &str, leaf_tag: &'static str, value: Value) -> Result<DecodedPayload, String> {
+fn json_payload(format_label: &str, leaf_format: DataFormat, value: Value) -> Result<DecodedPayload, String> {
     let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
     Ok(DecodedPayload {
         format_label: format_label.to_string(),
-        leaf_tag,
+        leaf_format,
         wrapper_chain: Vec::new(),
         text: Some(text),
         kind: DecodedKind::Json(value),
@@ -698,17 +726,17 @@ fn url_payload(value: Value) -> Result<DecodedPayload, String> {
     };
     Ok(DecodedPayload {
         format_label: "url".to_string(),
-        leaf_tag: "url",
+        leaf_format: DataFormat::UrlEncoded,
         wrapper_chain: Vec::new(),
         text: Some(text),
         kind: DecodedKind::Json(value),
     })
 }
 
-fn text_payload(format_label: &str, leaf_tag: &'static str, kind: DecodedKind, text: String) -> DecodedPayload {
+fn text_payload(format_label: &str, leaf_format: DataFormat, kind: DecodedKind, text: String) -> DecodedPayload {
     DecodedPayload {
         format_label: format_label.to_string(),
-        leaf_tag,
+        leaf_format,
         wrapper_chain: Vec::new(),
         text: Some(text),
         kind,
@@ -717,15 +745,15 @@ fn text_payload(format_label: &str, leaf_tag: &'static str, kind: DecodedKind, t
 
 fn vector_payload(kind: VectorElementKind, bytes: &[u8]) -> Result<DecodedPayload, String> {
     let decoded = vector::decode(kind, bytes)?;
-    let leaf_tag = match kind {
-        VectorElementKind::Float32 => "float32-le",
-        VectorElementKind::Float64 => "float64-le",
-        VectorElementKind::Float16 => "float16-le",
-        VectorElementKind::BFloat16 => "bfloat16-le",
+    let leaf_format = match kind {
+        VectorElementKind::Float32 => DataFormat::VectorF32,
+        VectorElementKind::Float64 => DataFormat::VectorF64,
+        VectorElementKind::Float16 => DataFormat::VectorF16,
+        VectorElementKind::BFloat16 => DataFormat::VectorBf16,
     };
     Ok(DecodedPayload {
         format_label: kind.label().to_string(),
-        leaf_tag,
+        leaf_format,
         wrapper_chain: Vec::new(),
         text: Some(decoded.text.clone()),
         kind: DecodedKind::Vector(decoded),

@@ -67,6 +67,7 @@ mod hotkeys;
 mod hyperloglog;
 mod import_clients;
 mod key_ops;
+mod key_sample;
 mod keyspace;
 mod latency;
 mod list_ops;
@@ -191,6 +192,7 @@ pub use hash_fields::{
 pub use hotkeys::{HotkeyEntry, HotkeysReport};
 pub use hyperloglog::{HllEncoding, HllInfo, hll_info, pf_add, pf_merge};
 pub use key_ops::{FromEnd, KeyOp, KeyOpOutcome, run_key_op};
+pub use key_sample::{KeySample, KeySampleLimits, SampledPayload, format_key_sample_text, sample_key_value};
 pub use keyspace::{
     KeySnapshot, KeyTimelineProbe, PrefixImpact, ScanPage, TtlTarget, capture_key_timeline_snapshot,
     count_keys_matching, create_key, delete_key, delete_keys, delete_keys_matching, dump_key, expire_key,

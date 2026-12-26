@@ -71,11 +71,16 @@ Architecture and conventions live in `CLAUDE.md`; decisions in `docs/adr/`.
   offset, or stream entry ID), `SCAN` deduplication, optional loaded-only
   filter, and generation-guarded optimistic edits that reload from the server
   if a write fails.
-- **Decode pipeline** — the fixed order a string value is interpreted in:
-  registered Protobuf schema, custom script viewer, native format detection
-  (MessagePack, GZIP, ZSTD, Snappy, timestamp, image, Java serialization,
-  pickle, BSON), LZ4, the text encodings (JWT, PHP serialize, URL, Base64 —
-  `zedis-core/src/codec`), then text / JSON. Every decoded view is read-only.
+- **Decode pipeline** — the fixed order raw bytes of a string value, collection
+  element, or bounded key preview are interpreted in: registered Protobuf
+  schema, custom script viewer, up to two outer compression or Base64 wrappers
+  peeled deepest-first, native binary serializations (Java serialization,
+  pickle, BSON, MessagePack, CBOR, raw Protobuf), text encodings and structured
+  formats (JSON, JWT, PHP `serialize()`, URL encoding, XML, YAML, Unix
+  timestamp), image headers, and float vectors, falling back to plain text or
+  hex. One-line cell summaries skip external viewers and keep plain numbers as
+  numbers rather than timestamps. Every decoded view is read-only except a
+  custom script viewer with a configured encoder (ADR 8).
 - **Recycle bin** — the local `DUMP` payload kept for 24h after a single-key
   delete, restorable from Tools.
 - **Logical copy** — re-creating a key by type from its source when

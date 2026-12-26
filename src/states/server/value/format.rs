@@ -12,195 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Format metadata, [`RedisBytesValue`], [`DecodedView`], and session-scoped
+//! `"View as"` selection persistence atop `zedis_core::codec`.
+
 use std::collections::HashMap;
 
 use bytes::Bytes;
 use gpui::{App, BorrowAppContext, EntityId, Global, SharedString};
-use zedis_core::codec::compression::{self, CompressionKind, MAX_DECOMPRESSED_BYTES};
-use zedis_core::codec::{DecodeFormat, DetectedImage, VectorStats, bson, cbor, detect_image, java, msgpack, pickle};
+use serde_json::Value;
+pub use zedis_core::codec::{CoreViewerFailure, DataFormat, ViewerKind, detect_format};
+use zedis_core::codec::{DecodeFormat, VectorStats};
 
 use super::soft_wrap_fits;
-
-/// Recognised storage or decoded presentation format for a value or element.
-#[derive(Debug, PartialEq, Clone, Copy, Default)]
-pub enum DataFormat {
-    #[default]
-    Bytes,
-    Json,
-    Preview,
-    Text,
-    Svg,
-    Jpeg,
-    Png,
-    Webp,
-    Gif,
-    Gzip,
-    Zlib,
-    Deflate,
-    Brotli,
-    Zstd,
-    Snappy,
-    Lz4,
-    Protobuf,
-    ProtobufRaw,
-    MessagePack,
-    Script,
-    Timestamp,
-    /// Base64 text whose decoded bytes are readable (text, JSON, or a
-    /// format the pipeline knows).
-    Base64,
-    /// Percent-encoded text: a URL, or form pairs shown as an object.
-    UrlEncoded,
-    /// A JSON Web Token: header and payload shown, signature unverified.
-    Jwt,
-    /// PHP `serialize()` output.
-    PhpSerialized,
-    /// A Python pickle, protocol 0–5.
-    Pickle,
-    /// A BSON document.
-    Bson,
-    /// A CBOR document.
-    Cbor,
-    /// A Java Object Serialization stream.
-    JavaSerialized,
-    /// An XML document or fragment.
-    Xml,
-    /// A YAML document.
-    Yaml,
-    VectorF32,
-    VectorF64,
-    VectorF16,
-    VectorBf16,
-}
-
-impl DataFormat {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            DataFormat::Bytes => "bytes",
-            DataFormat::Json => "json",
-            DataFormat::Preview => "preview",
-            DataFormat::Text => "text",
-            DataFormat::Svg => "svg",
-            DataFormat::Jpeg => "jpeg",
-            DataFormat::Png => "png",
-            DataFormat::Webp => "webp",
-            DataFormat::Gif => "gif",
-            DataFormat::Gzip => "gzip",
-            DataFormat::Zlib => "zlib",
-            DataFormat::Deflate => "deflate",
-            DataFormat::Brotli => "brotli",
-            DataFormat::Zstd => "zstd",
-            DataFormat::Snappy => "snappy",
-            DataFormat::Lz4 => "lz4",
-            DataFormat::Protobuf => "protobuf",
-            DataFormat::ProtobufRaw => "protobuf (raw)",
-            DataFormat::MessagePack => "messagepack",
-            DataFormat::Script => "script",
-            DataFormat::Timestamp => "timestamp",
-            DataFormat::Base64 => "base64",
-            DataFormat::UrlEncoded => "url",
-            DataFormat::Jwt => "jwt",
-            DataFormat::PhpSerialized => "php",
-            DataFormat::Pickle => "pickle",
-            DataFormat::Bson => "bson",
-            DataFormat::Cbor => "cbor",
-            DataFormat::JavaSerialized => "java",
-            DataFormat::Xml => "xml",
-            DataFormat::Yaml => "yaml",
-            DataFormat::VectorF32 => "float32-le",
-            DataFormat::VectorF64 => "float64-le",
-            DataFormat::VectorF16 => "float16-le",
-            DataFormat::VectorBf16 => "bfloat16-le",
-        }
-    }
-}
-
-/// Heuristic: a bare ASCII-digit string of exactly 10 (seconds) or 13
-/// (milliseconds) digits — the two common Unix-timestamp shapes. Kept
-/// deliberately strict (fixed lengths, all digits, no leading zero) to
-/// limit false positives against plain numeric IDs/counters; the raw
-/// value is preserved and the parsed date is only shown as a read-only
-/// preview.
-pub(crate) fn is_unix_timestamp(bytes: &[u8]) -> bool {
-    if bytes.len() != 10 && bytes.len() != 13 {
-        return false;
-    }
-    if bytes[0] == b'0' {
-        return false;
-    }
-    bytes.iter().all(u8::is_ascii_digit)
-}
-
-/// Sniffs binary / header-bearing / strict-timestamp formats without failing
-/// silently when a candidate wrapper like zlib turns out not to inflate.
-pub fn detect_format(bytes: &[u8]) -> (DataFormat, Option<SharedString>) {
-    if bytes.is_empty() {
-        return (DataFormat::Bytes, None);
-    }
-    if let Some((img, mime)) = detect_image(bytes) {
-        let format = match img {
-            DetectedImage::Svg => DataFormat::Svg,
-            DetectedImage::Jpeg => DataFormat::Jpeg,
-            DetectedImage::Png => DataFormat::Png,
-            DetectedImage::Webp => DataFormat::Webp,
-            DetectedImage::Gif => DataFormat::Gif,
-        };
-        return (format, Some(mime.to_string().into()));
-    }
-    if compression::looks_like_gzip(bytes) {
-        return (DataFormat::Gzip, Some("application/gzip".to_string().into()));
-    }
-    if compression::looks_like_zstd(bytes) {
-        return (DataFormat::Zstd, Some("application/zstd".to_string().into()));
-    }
-    if compression::looks_like_snappy_framed(bytes) {
-        return (DataFormat::Snappy, Some("application/snappy".to_string().into()));
-    }
-    if compression::looks_like_xerial_snappy(bytes)
-        && compression::decompress(CompressionKind::SnappyXerial, bytes, MAX_DECOMPRESSED_BYTES).is_ok()
-    {
-        return (
-            DataFormat::Snappy,
-            Some("application/x-snappy-xerial".to_string().into()),
-        );
-    }
-    if compression::looks_like_lz4_frame(bytes) {
-        return (DataFormat::Lz4, Some("application/x-lz4".to_string().into()));
-    }
-    // Check signed binary serializations before zlib (`CMF & 0x0f == 8` could
-    // collide with small header integers), and only classify as zlib when inflate
-    // actually succeeds so non-zlib streams fall through silently.
-    if java::looks_like(bytes) {
-        return (
-            DataFormat::JavaSerialized,
-            Some("application/x-java-serialized-object".to_string().into()),
-        );
-    }
-    if pickle::looks_like(bytes) {
-        return (
-            DataFormat::Pickle,
-            Some("application/x-python-pickle".to_string().into()),
-        );
-    }
-    if bson::looks_like(bytes) {
-        return (DataFormat::Bson, Some("application/bson".to_string().into()));
-    }
-    if msgpack::looks_like_container(bytes) {
-        return (DataFormat::MessagePack, None);
-    }
-    if cbor::looks_like(bytes) && cbor::decode(bytes).is_some() {
-        return (DataFormat::Cbor, Some("application/cbor".to_string().into()));
-    }
-    if compression::looks_like_zlib(bytes)
-        && compression::decompress(CompressionKind::Zlib, bytes, MAX_DECOMPRESSED_BYTES).is_ok()
-    {
-        return (DataFormat::Zlib, Some("application/zlib".to_string().into()));
-    }
-    if is_unix_timestamp(bytes) {
-        return (DataFormat::Timestamp, None);
-    }
-    (DataFormat::Bytes, None)
-}
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum ViewMode {
@@ -218,6 +41,7 @@ impl ViewMode {
             ViewMode::Hex => "Hex",
         }
     }
+
     /// Named `from_name`, not `from_str`: clippy's `should_implement_trait`
     /// flags the latter in a library crate, and this crate became one.
     pub fn from_name(s: &str) -> Self {
@@ -231,8 +55,7 @@ impl ViewMode {
 
 /// A viewer the user configured for a key that could not show its value:
 /// which rule, and what it said. The value is then shown the way it would be
-/// with no rule at all, and without this that is all the screen says — the
-/// rule looks ignored, and the reason is a line in the log (#187).
+/// with no rule at all, and without this that is all the screen says (#187).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewerFailure {
     pub kind: ViewerKind,
@@ -240,12 +63,14 @@ pub struct ViewerFailure {
     pub error: SharedString,
 }
 
-/// Which of the two configured viewers a [`ViewerFailure`] is about: the
-/// notice names a proto binding and a script differently.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ViewerKind {
-    Proto,
-    Script,
+impl From<CoreViewerFailure> for ViewerFailure {
+    fn from(failure: CoreViewerFailure) -> Self {
+        Self {
+            kind: failure.kind,
+            rule: SharedString::from(failure.rule),
+            error: SharedString::from(failure.error),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -258,7 +83,7 @@ pub struct RedisBytesValue {
     /// True when `format == DataFormat::Script` and the matched script viewer
     /// defines a non-empty `encode_command` for write-back.
     pub script_editable: bool,
-    /// Set by [`Self::detect_and_update`] when a script viewer matched the
+    /// Set by [`Self::detect_and_update`] when a configured viewer matched the
     /// key and failed.
     pub viewer_failure: Option<ViewerFailure>,
     /// Session-scoped manual decoder override (`Auto` by default).
@@ -272,19 +97,25 @@ pub struct RedisBytesValue {
     pub decoded_bytes: Option<Bytes>,
 }
 
-/// Decoded presentation of one collection element inside the detail panel,
-/// including optional desktop custom script viewer output or `"View as"` override.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ElementDetail {
+/// Shared read-only decoded representation for collection element inspection
+/// and bounded value previews.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DecodedView {
     pub format: DataFormat,
     pub mime: Option<SharedString>,
     pub text: Option<SharedString>,
     pub decoded_bytes: Option<Bytes>,
+    pub json_doc: Option<Value>,
+    pub is_json: bool,
     pub vector_stats: Option<VectorStats>,
     pub view_as_error: Option<SharedString>,
     pub viewer_failure: Option<ViewerFailure>,
-    pub is_image: bool,
-    pub is_json: bool,
+}
+
+impl DecodedView {
+    pub fn is_image(&self) -> bool {
+        self.format.is_image()
+    }
 }
 
 impl RedisBytesValue {
@@ -293,23 +124,21 @@ impl RedisBytesValue {
     pub fn soft_wrap_fits(&self) -> bool {
         soft_wrap_fits(self.text.as_ref().map_or(self.bytes.len(), |text| text.len()))
     }
+
     pub fn is_image(&self) -> bool {
-        matches!(
-            self.format,
-            DataFormat::Jpeg | DataFormat::Png | DataFormat::Webp | DataFormat::Gif | DataFormat::Svg
-        )
+        self.format.is_image()
     }
+
     /// Raw bytes for rendering decoded images (inner decoded bytes when wrapped
     /// in Base64/compression, otherwise stored Redis bytes).
     pub fn display_bytes(&self) -> &Bytes {
         self.decoded_bytes.as_ref().unwrap_or(&self.bytes)
     }
+
     pub fn is_utf8_text(&self) -> bool {
-        matches!(
-            self.format,
-            DataFormat::Text | DataFormat::Json | DataFormat::Xml | DataFormat::Yaml
-        )
+        self.format.is_utf8_text()
     }
+
     /// Whether the text view can be edited and saved back to Redis.
     /// Manual `"View as"` overrides stay strictly read-only (ADR 8).
     pub fn is_text_editable(&self) -> bool {

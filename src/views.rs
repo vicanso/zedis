@@ -99,6 +99,7 @@ mod ttl_dialog;
 mod unsupported_panel;
 mod update_prompt;
 mod value_diff;
+mod value_preview;
 mod value_search;
 mod vector_set_editor;
 mod zset_editor;

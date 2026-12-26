@@ -280,7 +280,7 @@ fn preview_renders_json_in_code_editor_and_offers_tree_switch(cx: &mut TestAppCo
     })
     .expect("the window is open");
 
-    let editor_value = panel.read_with(cx, |this, cx| this.preview_editor.read(cx).value().to_string());
+    let editor_value = panel.read_with(cx, |this, cx| this.preview_editor.editor().read(cx).value().to_string());
     assert!(
         editor_value.contains("\n  \"cookie\": {"),
         "editor holds formatted JSON: {editor_value}"
@@ -303,8 +303,74 @@ fn preview_renders_json_in_code_editor_and_offers_tree_switch(cx: &mut TestAppCo
     })
     .expect("the window is open");
 
-    let plain_value = panel.read_with(cx, |this, cx| this.preview_editor.read(cx).value().to_string());
+    let plain_value = panel.read_with(cx, |this, cx| this.preview_editor.editor().read(cx).value().to_string());
     assert_eq!(plain_value, "plain text value");
+}
+
+#[test]
+fn sampled_preview_decodes_compressed_json_and_msgpack_and_bounds_partial_strings() {
+    use crate::connection::SampledPayload;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(br#"{"user":"alice","ok":true}"#).expect("gzip json");
+    let gz = gz.finish().expect("finish gzip");
+    let gz_sample = KeySample {
+        key: "sess:gz".to_string(),
+        exists: true,
+        key_type: "string".to_string(),
+        ttl_seconds: Some(60),
+        memory_bytes: None,
+        encoding: None,
+        length: Some(gz.len() as i64),
+        partial: false,
+        payload: SampledPayload::String(gz),
+    };
+    let gz_payload = preview::prepare_sampled_preview(&gz_sample, "");
+    assert!(gz_payload.is_json);
+    assert!(gz_payload.json_doc.is_some());
+    assert_eq!(gz_payload.format_label.as_deref(), Some("gzip → json"));
+    assert!(gz_payload.text.contains("\"user\": \"alice\""));
+
+    let packed = rmp_serde::to_vec(&serde_json::json!({"score": 9, "tag": "mvp"})).expect("msgpack");
+    let mp_sample = KeySample {
+        key: "item:mp".to_string(),
+        exists: true,
+        key_type: "string".to_string(),
+        ttl_seconds: None,
+        memory_bytes: None,
+        encoding: None,
+        length: Some(packed.len() as i64),
+        partial: false,
+        payload: SampledPayload::String(packed),
+    };
+    let mp_payload = preview::prepare_sampled_preview(&mp_sample, "");
+    assert!(mp_payload.is_json);
+    assert!(mp_payload.json_doc.is_some());
+    assert_eq!(mp_payload.format_label.as_deref(), Some("messagepack"));
+    assert!(mp_payload.text.contains("\"score\": 9"));
+
+    // Split right in the middle of the UTF-8 sequence for "度" after "温".
+    let full = "温度".as_bytes();
+    let partial_slice = full[..full.len() - 1].to_vec();
+    let partial_sample = KeySample {
+        key: "big:utf8".to_string(),
+        exists: true,
+        key_type: "string".to_string(),
+        ttl_seconds: None,
+        memory_bytes: None,
+        encoding: None,
+        length: Some(1_000_000),
+        partial: true,
+        payload: SampledPayload::String(partial_slice),
+    };
+    let partial_payload = preview::prepare_sampled_preview(&partial_sample, "");
+    assert!(!partial_payload.text.contains('\u{FFFD}'));
+    assert!(partial_payload.text.starts_with("温"));
+    assert!(partial_payload.text.ends_with("\n… (truncated)"));
+    assert!(partial_payload.json_doc.is_none());
 }
 
 #[cfg(not(target_family = "wasm"))]

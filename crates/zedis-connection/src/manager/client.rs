@@ -469,61 +469,6 @@ impl RedisClient {
         ))
     }
 
-    /// Build a bounded, type-aware text preview of a key's value (for the
-    /// value-search preview pane). Containers are sampled to ~200 elements.
-    pub async fn get_value_preview(&self, key: &str) -> Result<String> {
-        let mut conn = self.connection.clone();
-        let key_type: String = cmd("TYPE").arg(key).query_async(&mut conn).await?;
-        const N: isize = 200;
-        let text = match key_type.as_str() {
-            "string" => {
-                let v: Vec<u8> = cmd("GET").arg(key).query_async(&mut conn).await?;
-                String::from_utf8_lossy(&v).into_owned()
-            }
-            "hash" => {
-                let fields: Vec<(Vec<u8>, Vec<u8>)> = cmd("HGETALL").arg(key).query_async(&mut conn).await?;
-                fields
-                    .iter()
-                    .take(N as usize)
-                    .map(|(f, v)| format!("{}: {}", String::from_utf8_lossy(f), String::from_utf8_lossy(v)))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            }
-            "list" => {
-                let items: Vec<Vec<u8>> = cmd("LRANGE").arg(key).arg(0).arg(N - 1).query_async(&mut conn).await?;
-                items
-                    .iter()
-                    .map(|e| String::from_utf8_lossy(e).into_owned())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            }
-            "set" => {
-                let members: Vec<Vec<u8>> = cmd("SRANDMEMBER").arg(key).arg(N).query_async(&mut conn).await?;
-                members
-                    .iter()
-                    .map(|m| String::from_utf8_lossy(m).into_owned())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            }
-            "zset" => {
-                let members: Vec<(Vec<u8>, f64)> = cmd("ZRANGE")
-                    .arg(key)
-                    .arg(0)
-                    .arg(N - 1)
-                    .arg("WITHSCORES")
-                    .query_async(&mut conn)
-                    .await?;
-                members
-                    .iter()
-                    .map(|(m, s)| format!("{} ({s})", String::from_utf8_lossy(m)))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            }
-            other => format!("(type: {other} — open in editor to view)"),
-        };
-        Ok(text)
-    }
-
     /// Fetch a key's raw value bytes via `GET` for the cross-server diff
     /// (empty when the key is absent). A wrong-type key surfaces an error.
     pub async fn get_key_bytes(&self, key: &str) -> Result<Vec<u8>> {

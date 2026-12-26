@@ -24,6 +24,7 @@
 
 use crate::error::Error;
 use crate::hotkeys::HotkeysReport;
+use crate::key_sample::{KeySampleLimits, format_key_sample_text, sample_key_value};
 use crate::manager::{
     CommandStat, HeatProbe, KeyMemoryUsage, PubsubChannelsSnapshot, ValueSearchRound, ValueSearchSpec,
 };
@@ -40,7 +41,8 @@ pub async fn key_bytes(at: &ServerDb, key: &str) -> Result<Vec<u8>> {
 
 /// A short, printable preview of `key`'s value, whatever its type.
 pub async fn value_preview(at: &ServerDb, key: &str) -> Result<String> {
-    at.client().await?.get_value_preview(key).await
+    let sample = sample_key_value(at, key, KeySampleLimits::default()).await?;
+    Ok(format_key_sample_text(&sample))
 }
 
 /// `HOTKEYS START` with the chosen metrics and list length.

@@ -101,12 +101,15 @@ pub(super) fn tree_editable(format: DataFormat, adding: bool, readonly: bool, re
 /// parses — a decoding clipped by `max_truncate_length` included, so a tree
 /// is never built from a truncated payload.
 pub(super) fn element_json_document(element: &KvElement, max_truncate_length: usize) -> Option<Value> {
-    let text = match element.format() {
-        DataFormat::Json => element.edit_text(),
-        _ if element.is_decoded() => detect_and_decode(element.raw(), max_truncate_length).1,
-        _ => return None,
-    };
-    serde_json::from_str(text.as_ref()).ok()
+    match element.format() {
+        DataFormat::Json => serde_json::from_str(element.edit_text().as_ref()).ok(),
+        _ if element.is_decoded() => {
+            element
+                .decode_detail("", "", DecodeFormat::Auto, false, max_truncate_length)
+                .json_doc
+        }
+        _ => None,
+    }
 }
 
 /// Whether a row still holds `original` — the value-column texts an editor
@@ -133,6 +136,8 @@ impl ZedisKvTable {
     }
 
     pub(super) fn close_row_editor(&mut self) {
+        self.edit_decode_seq = self.edit_decode_seq.wrapping_add(1);
+        self.edit_decode_task = None;
         self.edit_row = None;
         self.editor_form = None;
         self.edit_element = None;
@@ -226,46 +231,111 @@ impl ZedisKvTable {
         self.edit_element_view_as = view_as;
         self.element_view_as_dirty = self.element_view_as_select.read(cx).selected_value().copied() != Some(view_as);
 
-        let (max_truncate_length, json_view) = {
-            let store = cx.global::<ZedisGlobalStore>().read(cx);
-            (store.max_truncate_length(), store.json_view())
-        };
-        let (detail, decodable) =
-            self.compute_element_detail(&server_id, key_opt.as_deref().unwrap_or(""), max_truncate_length);
-        self.edit_element_json = detail.as_ref().is_some_and(|d| d.is_json);
-        self.preview = if detail.as_ref().is_some_and(|d| d.view_as_error.is_some()) {
-            PreviewMode::Hex
-        } else {
-            opening_preview(decodable, self.edit_element_json, json_view)
-        };
-        self.edit_element_detail = detail;
-        self.json_tree_stale = true;
+        self.refresh_element_detail(&server_id, key_opt.as_deref().unwrap_or(""), false, cx);
         self.editor_form = None;
         self.values_modified = false;
     }
 
-    fn compute_element_detail(
-        &self,
+    fn refresh_element_detail(
+        &mut self,
         server_id: &str,
         key: &str,
-        max_truncate_length: usize,
-    ) -> (Option<ElementDetail>, bool) {
-        let Some(element) = self.edit_element.as_ref() else {
-            return (None, false);
+        from_view_as_change: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_decode_seq = self.edit_decode_seq.wrapping_add(1);
+        self.edit_decode_task = None;
+
+        let (max_truncate_length, json_view) = {
+            let store = cx.global::<ZedisGlobalStore>().read(cx);
+            (store.max_truncate_length(), store.json_view())
         };
+        let Some(element) = self.edit_element.clone() else {
+            self.edit_element_json = false;
+            self.edit_element_detail = None;
+            self.preview = opening_preview(false, false, json_view);
+            self.json_tree_stale = true;
+            return;
+        };
+
         let allow_script = matches!(
             self.projection.key_type(),
             KeyType::Hash | KeyType::List | KeyType::Set | KeyType::Zset
         );
-        let (script_srv, script_key) = if allow_script { (server_id, key) } else { ("", "") };
-        let detail = element.decode_detail(script_srv, script_key, self.edit_element_view_as, max_truncate_length);
+        let view_as = self.edit_element_view_as;
+        let use_background = (view_as == DecodeFormat::Auto && allow_script && has_script_viewer(server_id, key))
+            || element.raw().len() > PREVIEW_BINARY_MAX_BYTES;
+
+        if !use_background {
+            let detail = element.decode_detail(server_id, key, view_as, allow_script, max_truncate_length);
+            self.apply_decoded_detail(&element, detail, from_view_as_change, json_view);
+            return;
+        }
+
+        let placeholder_format = if view_as == DecodeFormat::Auto && allow_script && has_script_viewer(server_id, key) {
+            DataFormat::Script
+        } else {
+            element.format()
+        };
+        let placeholder = DecodedView {
+            format: placeholder_format,
+            text: Some(i18n_common(cx, "loading")),
+            ..Default::default()
+        };
+        self.apply_decoded_detail(&element, placeholder, from_view_as_change, json_view);
+
+        let seq = self.edit_decode_seq;
+        let server_id = server_id.to_string();
+        let key = key.to_string();
+        self.edit_decode_task = Some(cx.spawn(async move |this, cx| {
+            let detail = cx
+                .background_spawn(async move {
+                    element.decode_detail(&server_id, &key, view_as, allow_script, max_truncate_length)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.edit_decode_seq != seq {
+                    return;
+                }
+                let Some(current) = this.edit_element.clone() else {
+                    return;
+                };
+                let json_view = cx.global::<ZedisGlobalStore>().read(cx).json_view();
+                this.apply_decoded_detail(&current, detail, from_view_as_change, json_view);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn apply_decoded_detail(
+        &mut self,
+        element: &KvElement,
+        detail: DecodedView,
+        from_view_as_change: bool,
+        json_view: JsonView,
+    ) {
+        let has_override = self.edit_element_view_as != DecodeFormat::Auto;
         let decodable = detail.view_as_error.is_none()
             && (element.is_decoded()
                 || element.format() == DataFormat::Json
                 || detail.format == DataFormat::Script
-                || (self.edit_element_view_as != DecodeFormat::Auto
-                    && (detail.text.is_some() || detail.is_image || detail.decoded_bytes.is_some())));
-        (Some(detail), decodable)
+                || detail.format == DataFormat::Protobuf
+                || detail.is_image()
+                || (has_override && (detail.text.is_some() || detail.is_image() || detail.decoded_bytes.is_some())));
+        self.edit_element_json = detail.is_json;
+        self.preview = if detail.view_as_error.is_some() {
+            PreviewMode::Hex
+        } else if from_view_as_change && has_override {
+            if self.edit_element_json && json_view == JsonView::Tree {
+                PreviewMode::Tree
+            } else {
+                PreviewMode::Decoded
+            }
+        } else {
+            opening_preview(decodable, self.edit_element_json, json_view)
+        };
+        self.edit_element_detail = Some(detail);
+        self.json_tree_stale = true;
     }
 
     /// Updates the session-scoped `"View as"` override for the selected collection element.
@@ -292,26 +362,7 @@ impl ZedisKvTable {
             );
         }
 
-        let (max_truncate_length, json_view) = {
-            let store = cx.global::<ZedisGlobalStore>().read(cx);
-            (store.max_truncate_length(), store.json_view())
-        };
-        let (detail, decodable) =
-            self.compute_element_detail(&server_id, key_opt.as_deref().unwrap_or(""), max_truncate_length);
-        self.edit_element_json = detail.as_ref().is_some_and(|d| d.is_json);
-        self.preview = if detail.as_ref().is_some_and(|d| d.view_as_error.is_some()) {
-            PreviewMode::Hex
-        } else if format != DecodeFormat::Auto {
-            if self.edit_element_json && json_view == JsonView::Tree {
-                PreviewMode::Tree
-            } else {
-                PreviewMode::Decoded
-            }
-        } else {
-            opening_preview(decodable, self.edit_element_json, json_view)
-        };
-        self.edit_element_detail = detail;
-        self.json_tree_stale = true;
+        self.refresh_element_detail(&server_id, key_opt.as_deref().unwrap_or(""), true, cx);
         cx.notify();
     }
 
@@ -329,10 +380,9 @@ impl ZedisKvTable {
         self.inspected_element().filter(|element| {
             element.format() != DataFormat::Text
                 || self.edit_element_view_as != DecodeFormat::Auto
-                || self
-                    .edit_element_detail
-                    .as_ref()
-                    .is_some_and(|d| d.format == DataFormat::Script || d.viewer_failure.is_some())
+                || self.edit_element_detail.as_ref().is_some_and(|d| {
+                    matches!(d.format, DataFormat::Script | DataFormat::Protobuf) || d.viewer_failure.is_some()
+                })
         })
     }
 
@@ -363,13 +413,9 @@ impl ZedisKvTable {
             || self
                 .edit_element_detail
                 .as_ref()
-                .is_some_and(|d| d.format == DataFormat::Script);
+                .is_some_and(|d| matches!(d.format, DataFormat::Script | DataFormat::Protobuf));
         if detail_override {
-            let doc = self
-                .edit_element_detail
-                .as_ref()
-                .and_then(|d| d.text.as_deref())
-                .and_then(|text| serde_json::from_str::<Value>(text).ok());
+            let doc = self.edit_element_detail.as_ref().and_then(|d| d.json_doc.clone());
             self.json_tree
                 .update(cx, |tree, cx| tree.set_document(doc, JsonTreeTarget::Local, false, cx));
             return;
@@ -433,84 +479,25 @@ impl ZedisKvTable {
         }
     }
 
-    /// Lazily create (and sync when text/wrap/highlight changes) the read-only
-    /// `EditorState` used by Decoded / Text / Hex preview so users can select
-    /// and copy text freely.
-    fn ensure_preview_editor(
+    /// Lazily create and synchronize the shared read-only preview editor so
+    /// users can select and copy decoded/hex text without `.disabled(true)` dimming.
+    fn sync_preview_editor(
         &mut self,
         text: SharedString,
         soft_wrap: bool,
         json_highlight: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Entity<EditorState> {
-        let language = if json_highlight { "json" } else { "text" };
-        let editor = if let Some(editor) = &self.preview_editor {
-            editor.clone()
-        } else {
-            let editor = cx.new(|cx| {
-                let mut state = EditorState::new(window, cx)
-                    .language(language)
-                    .line_number(false)
-                    .folding(false)
-                    .soft_wrap(soft_wrap)
-                    .show_whitespaces(false)
-                    .tab_size(TabSize {
-                        tab_size: 2,
-                        hard_tabs: false,
-                    })
-                    .active_line_only_when_focused(true);
-                state.set_readonly(true, cx);
-                state
-            });
-            let sub = cx.subscribe_in(&editor, window, |this, state, event: &InputEvent, window, cx| {
-                if !matches!(event, InputEvent::Change) || this.preview_editor_reverting {
-                    return;
-                }
-                if state.read(cx).value().as_ref() == this.preview_editor_text.as_ref() {
-                    return;
-                }
-                let expected = this.preview_editor_text.clone();
-                this.preview_editor_reverting = true;
-                state.update(cx, |s, cx| {
-                    s.set_value(expected, window, cx);
-                });
-                this.preview_editor_reverting = false;
-            });
-            self._subscriptions.push(sub);
-            self.preview_editor = Some(editor.clone());
-            self.preview_editor_soft_wrap = soft_wrap;
-            self.preview_editor_json_highlight = json_highlight;
-            editor
-        };
-
-        let wrap_changed = self.preview_editor_soft_wrap != soft_wrap;
-        let highlight_changed = self.preview_editor_json_highlight != json_highlight;
-        let text_changed = self.preview_editor_text != text;
-        if wrap_changed || highlight_changed || text_changed {
-            if text_changed {
-                self.preview_editor_text = text.clone();
-                self.preview_editor_reverting = true;
+    ) -> gpui::Entity<gpui_kit::component::input::EditorState> {
+        let editor = match &mut self.preview_editor {
+            Some(existing) => existing,
+            slot @ None => {
+                let created = ReadonlyPreviewEditor::new_inspector(soft_wrap, json_highlight, window, cx);
+                slot.insert(created)
             }
-            editor.update(cx, |state, cx| {
-                if highlight_changed {
-                    state.set_highlighter(language, cx);
-                }
-                if wrap_changed && !soft_wrap {
-                    state.set_soft_wrap(false, window, cx);
-                }
-                if text_changed {
-                    state.set_value(text, window, cx);
-                }
-                if wrap_changed && soft_wrap {
-                    state.set_soft_wrap(true, window, cx);
-                }
-            });
-            self.preview_editor_reverting = false;
-            self.preview_editor_soft_wrap = soft_wrap;
-            self.preview_editor_json_highlight = json_highlight;
-        }
-        editor
+        };
+        editor.sync(text, soft_wrap, json_highlight, window, cx);
+        editor.editor().clone()
     }
 
     /// The decoded rendering, the JSON tree, or the hex of the open row's
@@ -524,17 +511,18 @@ impl ZedisKvTable {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let yellow = theme.yellow;
-        let max_len = cx.global::<ZedisGlobalStore>().read(cx).max_truncate_length();
-        let detail = self
-            .edit_element_detail
-            .clone()
-            .unwrap_or_else(|| element.decode_detail("", "", self.edit_element_view_as, max_len));
+        let detail = self.edit_element_detail.clone().unwrap_or_else(|| DecodedView {
+            format: element.format(),
+            ..Default::default()
+        });
         let has_override = self.edit_element_view_as != DecodeFormat::Auto;
         let decodable = detail.view_as_error.is_none()
             && (element.is_decoded()
                 || element.format() == DataFormat::Json
                 || detail.format == DataFormat::Script
-                || (has_override && (detail.text.is_some() || detail.is_image || detail.decoded_bytes.is_some())));
+                || detail.format == DataFormat::Protobuf
+                || detail.is_image()
+                || (has_override && (detail.text.is_some() || detail.is_image() || detail.decoded_bytes.is_some())));
         let modes = if detail.view_as_error.is_some() {
             vec![PreviewMode::Hex]
         } else {
@@ -545,7 +533,9 @@ impl ZedisKvTable {
         } else {
             modes[0]
         };
-        let stored_json = !has_override && detail.format != DataFormat::Script && element.format() == DataFormat::Json;
+        let stored_json = !has_override
+            && !matches!(detail.format, DataFormat::Script | DataFormat::Protobuf)
+            && element.format() == DataFormat::Json;
         let skip_duplicate_text_preview = stored_json
             && mode == PreviewMode::Decoded
             && detail.view_as_error.is_none()
@@ -570,7 +560,7 @@ impl ZedisKvTable {
             },
         );
         let body = (!skip_duplicate_text_preview)
-            .then(|| self.render_element_preview_body(element, &detail, mode, max_len, window, cx));
+            .then(|| self.render_element_preview_body(element, &detail, mode, window, cx));
         let copy_value: SharedString = detail.text.clone().unwrap_or_else(|| element.edit_text());
         let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
         let format_label: SharedString = if has_override {
@@ -633,13 +623,13 @@ impl ZedisKvTable {
                 this.child(Alert::error("kv-view-as-error", message).small())
             })
             .when_some(detail.viewer_failure.clone(), |this, failure| {
-                let title: SharedString = t!(
-                    "editor.script_failed_title",
-                    name = failure.rule.as_ref(),
-                    locale = &locale
-                )
-                .to_string()
-                .into();
+                let title_key = match failure.kind {
+                    ViewerKind::Proto => "editor.proto_failed_title",
+                    ViewerKind::Script => "editor.script_failed_title",
+                };
+                let title: SharedString = t!(title_key, name = failure.rule.as_ref(), locale = &locale)
+                    .to_string()
+                    .into();
                 this.child(Alert::warning("kv-script-failed", failure.error).small().title(title))
             })
             .when_some(detail.vector_stats, |this, stats| {
@@ -684,9 +674,8 @@ impl ZedisKvTable {
     fn render_element_preview_body(
         &mut self,
         element: &KvElement,
-        detail: &ElementDetail,
+        detail: &DecodedView,
         mode: PreviewMode,
-        max_len: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -704,30 +693,14 @@ impl ZedisKvTable {
                 .child(self.json_tree.clone())
                 .into_any_element();
         }
-        if mode == PreviewMode::Decoded && detail.is_image {
-            let img_fmt = match detail.format {
-                DataFormat::Png => gpui::ImageFormat::Png,
-                DataFormat::Webp => gpui::ImageFormat::Webp,
-                DataFormat::Gif => gpui::ImageFormat::Gif,
-                DataFormat::Svg => gpui::ImageFormat::Svg,
-                _ => gpui::ImageFormat::Jpeg,
-            };
+        if mode == PreviewMode::Decoded && detail.is_image() {
             let raw_img = detail
                 .decoded_bytes
                 .as_deref()
-                .unwrap_or_else(|| element.raw().as_ref())
-                .to_vec();
-            let image = Arc::new(Image::from_bytes(img_fmt, raw_img));
-            return div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .border_1()
-                .border_color(border_color)
-                .rounded(radius)
-                .overflow_hidden()
-                .child(img(image).size_full().object_fit(ObjectFit::ScaleDown))
-                .into_any_element();
+                .unwrap_or_else(|| element.raw().as_ref());
+            if let Some(image_box) = render_decoded_image_box(detail.format, raw_img, true, cx) {
+                return image_box;
+            }
         }
         let (text, soft_wrap, json_highlight): (SharedString, bool, bool) = match mode {
             PreviewMode::Hex => {
@@ -756,14 +729,14 @@ impl ZedisKvTable {
                     }
                     (dump.into(), false, false)
                 } else {
-                    let text = detect_and_decode(element.raw(), max_len).1;
+                    let text = element.edit_text();
                     let wrap = soft_wrap_fits(text.len());
                     (text, wrap, detail.is_json)
                 }
             }
             PreviewMode::Tree => (SharedString::default(), false, false),
         };
-        let editor = self.ensure_preview_editor(text, soft_wrap, json_highlight, window, cx);
+        let editor = self.sync_preview_editor(text, soft_wrap, json_highlight, window, cx);
         v_flex()
             .flex_1()
             .min_h_0()
