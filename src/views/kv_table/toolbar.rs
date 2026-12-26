@@ -25,11 +25,11 @@ const KEYWORD_INPUT_WIDTH_REMS: f32 = 12.5;
 /// Element ID of the client-side "loaded only" filter label in the toolbar.
 pub(super) const KV_TABLE_LOADED_ONLY_ID: &str = "kv-table-filter-loaded-only";
 
-impl<T: ZedisKvFetcher> ZedisKvTable<T> {
+impl ZedisKvTable {
     pub(super) fn filter_loaded_only_label(&self, cx: &App) -> SharedString {
         t!(
             "kv_table.filter_loaded_only",
-            count = self.fetcher.loaded_count(),
+            count = self.projection.loaded_count(),
             locale = cx.global::<ZedisGlobalStore>().read(cx).locale()
         )
         .into()
@@ -111,7 +111,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                     // next to the box: a result that looks like a
                     // whole-key search but is not would be worse than
                     // no filter at all.
-                    .when(can_filter && self.fetcher.filters_client_side(), |this| {
+                    .when(can_filter && self.projection.spec().filters_client_side, |this| {
                         this.child(
                             div().id(KV_TABLE_LOADED_ONLY_ID).test_support().child(
                                 Label::new(self.filter_loaded_only_label(cx))
@@ -126,7 +126,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                     // A sorted set's own query: members are ordered
                     // by score, so a score window is what the type is
                     // for — the keyword box can only match names.
-                    .when(can_filter && self.fetcher.key_type() == KeyType::Zset, |this| {
+                    .when(can_filter && self.projection.key_type() == KeyType::Zset, |this| {
                         let active = score_range.is_some();
                         this.child(
                             Button::new("kv-table-score-filter")

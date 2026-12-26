@@ -14,14 +14,15 @@
 
 use super::{
     KeyType, RedisValueData, ServerEvent, ServerTask, ZedisServerState,
+    collection::{COLLECTION_PAGE_SIZE, PagedCollection, RowFilterPredicate},
     element::decode_element,
     value::{
         RedisStreamEntry, RedisStreamValue, RedisValue, RedisValueStatus, StreamConsumerDetail, StreamGroupDetail,
         StreamIdmpInfo, StreamInfoData, StreamPendingEntry, StreamRefPolicy, StreamSummary, StreamTrim,
     },
 };
-use crate::states::ZedisGlobalStore;
-use crate::states::i18n_stream_editor;
+use crate::helpers::fast_contains_ignore_case;
+use crate::states::{ZedisGlobalStore, i18n_stream_editor};
 use crate::{
     connection::{
         PENDING_PAGE, ServerDb, StreamEntry, StreamGroup, StreamIdmpOption, StreamInfo, StreamPending, consumer_create,
@@ -31,16 +32,33 @@ use crate::{
     },
     error::Error,
 };
+use bytes::Bytes;
 use gpui::{SharedString, prelude::*};
 use rust_i18n::t;
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::Arc;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// `zedis-connection`'s stream structs, in the `SharedString` the views draw
-/// from. The connection crate has no gpui, so the two shapes are kept apart
-/// and converted here — one place, on the way in (ADR 10).
+fn stream_entry_key(row: &RedisStreamEntry) -> Bytes {
+    Bytes::copy_from_slice(row.0.as_bytes())
+}
+
+fn stream_filter_predicate(keyword: Option<&SharedString>) -> Option<RowFilterPredicate<RedisStreamEntry>> {
+    let keyword = keyword.filter(|kw| !kw.is_empty())?;
+    let needle_lower = keyword.to_lowercase();
+    Some(Box::new(move |(entry_id, values): &RedisStreamEntry| {
+        if fast_contains_ignore_case(entry_id.as_str(), &needle_lower) {
+            return true;
+        }
+        values
+            .iter()
+            .any(|(_, val)| fast_contains_ignore_case(val.as_str(), &needle_lower))
+    }))
+}
+
+/// Converts `zedis-connection`'s stream structs into `SharedString` views (ADR 10).
 fn project_info(info: StreamInfo) -> StreamInfoData {
     StreamInfoData {
         summary: info.summary.map(|summary| StreamSummary {
@@ -91,11 +109,7 @@ fn project_pending(entry: StreamPending) -> StreamPendingEntry {
     }
 }
 
-/// Entries as the table draws them: each value as the one-line text a
-/// collection's element gets ([`decode_element`]) — text as stored, a
-/// MessagePack or compressed payload decoded, anything else as hex. Read
-/// lossily instead, such a value was a run of U+FFFD. Entries are only ever
-/// appended, never written back from this text.
+/// Projects stream entry field bytes through [`decode_element`].
 pub fn project_stream_entries(entries: Vec<StreamEntry>) -> Vec<RedisStreamEntry> {
     entries
         .into_iter()
@@ -117,8 +131,7 @@ fn stream_id_key(id: &str) -> (u64, u64) {
     (ms, seq)
 }
 
-/// Where `id` belongs among `ids`. Newest-first (`reverse`) puts a higher
-/// id first; oldest-first puts a lower id first.
+/// Where `id` belongs among `ids`. Newest-first (`reverse`) puts a higher ID first.
 fn stream_insert_index(ids: &[&str], id: &str, reverse: bool) -> usize {
     let key = stream_id_key(id);
     ids.iter()
@@ -129,12 +142,7 @@ fn stream_insert_index(ids: &[&str], id: &str, reverse: bool) -> usize {
         .unwrap_or(ids.len())
 }
 
-/// Where an entry `XADD` has just made goes in the loaded list. It is the
-/// stream's newest — the server refuses an id below the top one — so
-/// newest-first puts it at the front, which is always loaded, and
-/// oldest-first at the end, which is only there once every page is. It used
-/// to be appended whatever the order, and the order a stream opens in is
-/// newest-first: the new entry sat at the bottom until a reload (#180).
+/// Places an entry newly added via `XADD` into loaded rows respecting `reverse` order.
 fn place_new_entry(values: &mut Vec<RedisStreamEntry>, entry: RedisStreamEntry, reverse: bool, done: bool) {
     if reverse {
         values.insert(0, entry);
@@ -143,38 +151,25 @@ fn place_new_entry(values: &mut Vec<RedisStreamEntry>, entry: RedisStreamEntry, 
     }
 }
 
-/// A page of entries, oldest-first (`XRANGE`) or newest-first (`XREVRANGE`).
 async fn get_redis_stream_value(
     at: &ServerDb,
     key: &str,
-    cursor: Option<String>,
+    cursor: Option<&str>,
     count: usize,
     reverse: bool,
 ) -> Result<(String, Vec<RedisStreamEntry>)> {
-    let (cursor, entries) = stream_page(at, key, cursor.as_deref(), count, reverse).await?;
+    let (cursor, entries) = stream_page(at, key, cursor, count, reverse).await?;
     Ok((cursor, project_stream_entries(entries)))
-}
-
-/// Whether a stream page load has reached the end: either the server returned
-/// an empty cursor (`raw.len() < count`), or every entry reported by `XLEN`
-/// (e.g., an exact-100-entry stream) is already in `values`.
-fn stream_page_is_done(cursor: &str, loaded_len: usize, total_size: usize) -> bool {
-    cursor.is_empty() || loaded_len >= total_size
 }
 
 pub(crate) async fn first_load_stream_value(at: &ServerDb, key: &str, reverse: bool) -> Result<RedisValue> {
     let size = stream_len(at, key).await?;
-    let (cursor, values) = get_redis_stream_value(at, key, None, 100, reverse).await?;
-    let done = stream_page_is_done(&cursor, values.len(), size);
+    let (cursor, values) = get_redis_stream_value(at, key, None, COLLECTION_PAGE_SIZE, reverse).await?;
 
     Ok(RedisValue {
         key_type: KeyType::Stream,
         data: Some(RedisValueData::Stream(Arc::new(RedisStreamValue {
-            keyword: None,
-            cursor,
-            size,
-            done,
-            values,
+            page: PagedCollection::from_stream_page(values, size, cursor, stream_entry_key),
             reverse,
             info: None,
         }))),
@@ -182,8 +177,26 @@ pub(crate) async fn first_load_stream_value(at: &ServerDb, key: &str, reverse: b
     })
 }
 
+fn continue_load_more_stream(state: &mut ZedisServerState, cx: &mut Context<ZedisServerState>) {
+    state.load_more_stream_value(cx);
+}
+
 impl ZedisServerState {
-    fn exec_stream_op<F, Fut, R>(
+    fn exec_stream_command<F, Fut, R>(
+        &mut self,
+        task: ServerTask,
+        cx: &mut Context<Self>,
+        redis_op: F,
+        on_success: impl FnOnce(&mut Self, R, &mut Context<Self>) + Send + 'static,
+    ) where
+        F: FnOnce(String, ServerDb) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<R>> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.exec_collection_command(task, cx, redis_op, on_success);
+    }
+
+    fn exec_stream_write<F, Fut, R>(
         &mut self,
         task: ServerTask,
         cx: &mut Context<Self>,
@@ -192,48 +205,23 @@ impl ZedisServerState {
         on_success: impl FnOnce(&mut Self, R, &mut Context<Self>) + Send + 'static,
     ) where
         F: FnOnce(String, ServerDb) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Result<R>> + Send,
+        Fut: Future<Output = Result<R>> + Send + 'static,
         R: Send + 'static,
     {
-        // Offline: no optimistic change a dropped task could not take back.
-        if self.refuse_while_offline(cx) {
-            return;
-        }
-        let Some((key, value)) = self.open.try_get_mut_key_value() else {
-            return;
-        };
-        let key_str = key.to_string();
-        value.status = RedisValueStatus::Updating;
-        if let Some(RedisValueData::Stream(stream_data)) = value.data.as_mut() {
-            optimistic_update(Arc::make_mut(stream_data));
-            cx.emit(ServerEvent::ValueUpdated);
-        }
-        cx.notify();
-
-        let at = self.at();
-
-        self.spawn(
+        self.exec_collection_write(
             task,
-            move || async move { redis_op(key_str, at).await },
-            move |this, result, cx| {
-                if let Some(value) = this.open.value.as_mut() {
-                    value.status = RedisValueStatus::Idle;
-                }
-                match result {
-                    Ok(data) => {
-                        on_success(this, data, cx);
-                        this.refresh_value_header(cx);
-                    }
-                    Err(e) => this.emit_error_notification(e.to_string().into(), cx),
-                }
-                cx.notify();
-            },
             cx,
+            |data| {
+                if let RedisValueData::Stream(stream_data) = data {
+                    optimistic_update(Arc::make_mut(stream_data));
+                }
+            },
+            redis_op,
+            on_success,
         );
     }
-    /// Fetches XINFO GROUPS / XINFO CONSUMERS / XPENDING for the current key and
-    /// stores the result in `RedisStreamValue::info`.  Emits `ValueUpdated` on
-    /// completion so the stream editor can re-render.
+
+    /// Fetches `XINFO GROUPS / CONSUMERS / XPENDING` for the active stream key.
     pub fn fetch_stream_info(&mut self, cx: &mut Context<Self>) {
         let Some(key) = self.open.key.clone() else { return };
         let at = self.at();
@@ -244,36 +232,29 @@ impl ZedisServerState {
             key.clone(),
             move || async move { Ok(project_info(stream_info(&at, key.as_str()).await?)) },
             move |this, result, cx| {
-                // Drop a result that arrived after the user switched keys — it
-                // would otherwise be written into the newly selected key.
                 if this.open.key.as_ref() != Some(&guard_key) {
                     return;
                 }
-                match result {
-                    Ok(info) => {
-                        if let Some(RedisValueData::Stream(stream_data)) =
-                            this.open.value.as_mut().and_then(|v| v.data.as_mut())
-                        {
-                            Arc::make_mut(stream_data).info = Some(Arc::new(info));
-                        }
-                        cx.emit(ServerEvent::ValueUpdated);
-                        cx.notify();
+                if let Ok(info) = result {
+                    if let Some(RedisValueData::Stream(stream_data)) =
+                        this.open.value.as_mut().and_then(|v| v.data.as_mut())
+                    {
+                        Arc::make_mut(stream_data).info = Some(Arc::new(info));
                     }
-                    Err(e) => this.emit_error_notification(e.to_string().into(), cx),
+                    cx.emit(ServerEvent::ValueUpdated);
+                    cx.notify();
                 }
             },
             cx,
         );
     }
 
-    /// Clears the current stream data and reloads with the given sort order.
-    ///
-    /// Unlike `get_value`, this skips the TYPE/TTL round-trip and calls
-    /// `first_load_stream_value` directly, since the key type is already known.
+    /// Clears the current stream entries and reloads under `reverse` order with epoch guard.
     pub fn reload_stream_value(&mut self, reverse: bool, cx: &mut Context<Self>) {
         let Some(key) = self.open.key.clone() else { return };
         let at = self.at();
-        let guard_key = key.clone();
+        self.open.next_epoch();
+        let epoch = self.open.value_epoch;
 
         if let Some(value) = self.open.value.as_mut() {
             value.status = RedisValueStatus::Loading;
@@ -285,29 +266,32 @@ impl ZedisServerState {
             key.clone(),
             move || async move { first_load_stream_value(&at, key.as_str(), reverse).await },
             move |this, result, cx| {
-                // Drop a result that arrived after the user switched keys — it
-                // would otherwise overwrite the newly selected key's value.
-                if this.open.key.as_ref() != Some(&guard_key) {
+                if this.open.value_epoch != epoch {
                     return;
                 }
-                match result {
-                    Ok(new_value) => {
-                        if let Some(value) = this.open.value.as_mut() {
-                            value.data = new_value.data;
-                            value.status = RedisValueStatus::Idle;
+                let preserved_info = this
+                    .open
+                    .value
+                    .as_ref()
+                    .and_then(|v| v.stream_value())
+                    .and_then(|sv| sv.info.clone());
+                if let Some(value) = this.open.value.as_mut() {
+                    value.status = RedisValueStatus::Idle;
+                    if let Ok(mut new_value) = result {
+                        if let Some(RedisValueData::Stream(stream_data)) = new_value.data.as_mut() {
+                            Arc::make_mut(stream_data).info = preserved_info;
                         }
+                        value.data = new_value.data;
                         cx.emit(ServerEvent::ValueLoaded);
-                        cx.notify();
                     }
-                    Err(e) => this.emit_error_notification(e.to_string().into(), cx),
                 }
+                cx.notify();
             },
             cx,
         );
     }
 
-    /// Put `entry` into the loaded page, in id order, and clear the keyword
-    /// filter. An id already loaded is left where it is.
+    /// Inserts `entry` into the loaded stream page in ID order and clears any filter.
     pub fn insert_stream_entry(&mut self, entry: StreamEntry, cx: &mut Context<Self>) {
         let projected = project_stream_entries(vec![entry]);
         let Some(entry) = projected.into_iter().next() else {
@@ -320,102 +304,64 @@ impl ZedisServerState {
             return;
         };
         let stream = Arc::make_mut(stream_data);
-        stream.keyword = None;
-        if stream.values.iter().any(|(id, _)| id == &entry.0) {
+        stream.page.set_client_filter(None, None);
+        if stream.page.contains_key(entry.0.as_bytes()) {
             cx.emit(ServerEvent::ValueUpdated);
             return;
         }
-        let index = stream_insert_index(
-            &stream.values.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
-            entry.0.as_str(),
-            stream.reverse,
-        );
-        stream.values.insert(index, entry);
+        let reverse = stream.reverse;
+        stream.page.mutate_rows(Some(&stream_entry_key), None, |rows| {
+            let index = stream_insert_index(
+                &rows.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+                entry.0.as_str(),
+                reverse,
+            );
+            rows.insert(index, entry);
+        });
         cx.emit(ServerEvent::ValueUpdated);
     }
 
-    /// Applies a keyword filter to stream entries (client-side filtering).
+    /// Applies a client-side keyword filter to stream entries without cloning rows.
     pub fn filter_stream_value(&mut self, keyword: SharedString, cx: &mut Context<Self>) {
         let Some((_, value)) = self.open.try_get_mut_key_value() else {
             return;
         };
-        let Some(stream_value) = value.stream_value() else {
+        let Some(RedisValueData::Stream(stream_data)) = value.data.as_mut() else {
             return;
         };
-        let new_stream_value = RedisStreamValue {
-            keyword: Some(keyword.clone()),
-            cursor: stream_value.cursor.clone(),
-            size: stream_value.size,
-            done: stream_value.done,
-            values: stream_value.values.clone(),
-            reverse: stream_value.reverse,
-            info: stream_value.info.clone(),
-        };
-        value.data = Some(RedisValueData::Stream(Arc::new(new_stream_value)));
+        let stream = Arc::make_mut(stream_data);
+        let kw = (!keyword.is_empty()).then_some(keyword);
+        let pred = stream_filter_predicate(kw.as_ref());
+        stream.page.set_client_filter(kw, pred.as_deref());
         cx.emit(ServerEvent::ValueUpdated);
     }
 
+    /// Loads the next stream page under `value_epoch` guard and deduplicates entry IDs.
     pub fn load_more_stream_value(&mut self, cx: &mut Context<Self>) {
-        let Some((key, value)) = self.open.try_get_mut_key_value() else {
+        let Some(stream) = self.open.value.as_ref().and_then(|v| v.stream_value()) else {
             return;
         };
+        let cursor = stream.page.stream_cursor().to_string();
+        let reverse = stream.reverse;
 
-        let (cursor, reverse) = match value.stream_value() {
-            Some(stream) => (stream.cursor.clone(), stream.reverse),
-            None => return,
-        };
-
-        // Update UI to show loading state
-        value.status = RedisValueStatus::Loading;
-        cx.notify();
-
-        let at = self.at();
-        let guard_key = key.clone();
-        cx.emit(ServerEvent::ValuePaginationStarted);
-
-        self.spawn_with_arg(
-            ServerTask::LoadMoreValue,
-            key.clone(),
-            move || async move { get_redis_stream_value(&at, key.as_str(), Some(cursor), 100, reverse).await },
-            // UI callback: merge results into local state
-            move |this, result, cx| {
-                // Drop results for a key the user already navigated away from —
-                // appending them would corrupt the newly selected stream.
-                if this.open.key.as_ref() != Some(&guard_key) {
-                    return;
-                }
-                let mut should_load_more = false;
-                if let Ok((new_cursor, new_values)) = result
-                    && let Some(RedisValueData::Stream(stream_data)) =
-                        this.open.value.as_mut().and_then(|v| v.data.as_mut())
-                {
-                    let stream = Arc::make_mut(stream_data);
-                    stream.cursor = new_cursor.clone();
-
-                    // Append new field-value pairs before checking whether XLEN has been reached.
-                    if !new_values.is_empty() {
-                        stream.values.extend(new_values);
-                    }
-                    if stream_page_is_done(&new_cursor, stream.values.len(), stream.size) {
-                        stream.done = true;
-                    }
-                    if !stream.done && stream.values.len() < 50 {
-                        should_load_more = true;
-                    }
-                }
-
-                cx.emit(ServerEvent::ValuePaginationFinished);
-
-                // Reset status to idle
-                if let Some(value) = this.open.value.as_mut() {
-                    value.status = RedisValueStatus::Idle;
-                }
-                cx.notify();
-                if should_load_more {
-                    this.load_more_stream_value(cx);
-                }
-            },
+        self.spawn_collection_page(
             cx,
+            move |key, at| async move {
+                get_redis_stream_value(&at, key.as_str(), Some(cursor.as_str()), COLLECTION_PAGE_SIZE, reverse).await
+            },
+            |this, (new_cursor, new_values), _| {
+                let Some(RedisValueData::Stream(stream_data)) = this.open.value.as_mut().and_then(|v| v.data.as_mut())
+                else {
+                    return false;
+                };
+                let stream = Arc::make_mut(stream_data);
+                let pred = stream_filter_predicate(stream.keyword());
+                stream
+                    .page
+                    .append_stream_page(new_values, new_cursor, stream_entry_key, pred.as_deref());
+                stream.page.needs_auto_continue(true)
+            },
+            continue_load_more_stream,
         );
     }
 
@@ -440,10 +386,9 @@ impl ZedisServerState {
         let id = entry_id.unwrap_or("*".into());
         let has_idmp = !matches!(idmp, StreamIdmpOption::None);
 
-        self.exec_stream_op(
+        self.exec_stream_command(
             ServerTask::AddStreamEntry,
             cx,
-            |_| {},
             move |key, at| async move {
                 let fields: Vec<(String, String)> = values
                     .into_iter()
@@ -464,23 +409,20 @@ impl ZedisServerState {
                 {
                     let stream = Arc::make_mut(stream_data);
                     if let Some(len) = new_len {
-                        duplicate = len == stream.size;
-                        stream.size = len;
+                        duplicate = len == stream.size();
+                        stream.page.set_size(len);
                     } else {
-                        stream.size += 1;
+                        stream.page.add_size(1);
                     }
-                    if !duplicate
-                        && !stream
-                            .values
-                            .iter()
-                            .any(|(existing, _)| existing.as_str() == id.as_str())
-                    {
-                        place_new_entry(
-                            &mut stream.values,
-                            (id.clone().into(), values_clone),
-                            stream.reverse,
-                            stream.done,
-                        );
+                    if !duplicate && !stream.page.contains_key(id.as_bytes()) {
+                        let reverse = stream.reverse;
+                        let done = stream.is_done();
+                        let pred = stream_filter_predicate(stream.keyword());
+                        stream
+                            .page
+                            .mutate_rows(Some(&stream_entry_key), pred.as_deref(), |rows| {
+                                place_new_entry(rows, (id.clone().into(), values_clone), reverse, done);
+                            });
                     }
                 }
                 if duplicate {
@@ -497,10 +439,9 @@ impl ZedisServerState {
 
     /// `XCFGSET key [IDMP-DURATION d] [IDMP-MAXSIZE m]` (Redis 8.6+).
     pub fn configure_stream_idmp(&mut self, duration_sec: Option<u64>, maxsize: Option<u64>, cx: &mut Context<Self>) {
-        self.exec_stream_op(
+        self.exec_stream_command(
             ServerTask::RunKeyOperation,
             cx,
-            |_| {},
             move |key, at| async move {
                 stream_cfgset(&at, &key, duration_sec, maxsize).await?;
                 Ok(())
@@ -511,13 +452,20 @@ impl ZedisServerState {
             },
         );
     }
+
+    /// Removes one stream entry with optimistic UI removal and rollback on failure.
     pub fn remove_stream_value(&mut self, entry_id: SharedString, cx: &mut Context<Self>) {
         let entry_id_clone = entry_id.clone();
-        self.exec_stream_op(
+        self.exec_stream_write(
             ServerTask::RemoveStreamEntry,
             cx,
             move |stream| {
-                stream.values.retain(|(id, _)| id != &entry_id);
+                let pred = stream_filter_predicate(stream.keyword());
+                stream
+                    .page
+                    .mutate_rows(Some(&stream_entry_key), pred.as_deref(), |rows| {
+                        rows.retain(|(id, _)| id != &entry_id);
+                    });
             },
             move |key, at| async move {
                 stream_delete(&at, &key, &[entry_id_clone.as_str()]).await?;
@@ -527,28 +475,29 @@ impl ZedisServerState {
                 if let Some(RedisValueData::Stream(stream_data)) =
                     this.open.value.as_mut().and_then(|v| v.data.as_mut())
                 {
-                    let stream = Arc::make_mut(stream_data);
-                    stream.size = stream.size.saturating_sub(1);
+                    Arc::make_mut(stream_data).page.sub_size(1);
                 }
                 cx.emit(ServerEvent::ValueUpdated);
             },
         );
     }
 
-    /// Removes several entries in one `XDEL` — the table's multi-select
-    /// delete. The server reports how many it actually removed, which is
-    /// what the size is adjusted by: an id already trimmed away by MAXLEN
-    /// between the load and the click must not shrink the count twice.
+    /// Removes several stream entries in one `XDEL` with optimistic UI removal and rollback on failure.
     pub fn remove_stream_values(&mut self, entry_ids: Vec<SharedString>, cx: &mut Context<Self>) {
         if entry_ids.is_empty() {
             return;
         }
         let gone: HashSet<SharedString> = entry_ids.iter().cloned().collect();
-        self.exec_stream_op(
+        self.exec_stream_write(
             ServerTask::RemoveStreamEntry,
             cx,
             move |stream| {
-                stream.values.retain(|(id, _)| !gone.contains(id));
+                let pred = stream_filter_predicate(stream.keyword());
+                stream
+                    .page
+                    .mutate_rows(Some(&stream_entry_key), pred.as_deref(), |rows| {
+                        rows.retain(|(id, _)| !gone.contains(id));
+                    });
             },
             move |key, at| async move {
                 let ids: Vec<&str> = entry_ids.iter().map(|id| id.as_str()).collect();
@@ -558,24 +507,18 @@ impl ZedisServerState {
                 if let Some(RedisValueData::Stream(stream_data)) =
                     this.open.value.as_mut().and_then(|v| v.data.as_mut())
                 {
-                    let stream = Arc::make_mut(stream_data);
-                    stream.size = stream.size.saturating_sub(removed as usize);
+                    Arc::make_mut(stream_data).page.sub_size(removed as usize);
                 }
                 cx.emit(ServerEvent::ValueUpdated);
             },
         );
     }
 
-    /// XGROUP CREATE key group id. `start_id` is `$` (only new
-    /// entries), `0` (from the beginning), or an explicit entry ID.
-    /// The stream already exists (we're editing it) so MKSTREAM is
-    /// unnecessary. Refreshes XINFO on success so the groups table
-    /// reflects the new group.
+    /// `XGROUP CREATE key group id`.
     pub fn create_stream_group(&mut self, group: SharedString, start_id: SharedString, cx: &mut Context<Self>) {
-        self.exec_stream_op(
+        self.exec_stream_command(
             ServerTask::CreateStreamGroup,
             cx,
-            |_| {},
             move |key, at| async move {
                 group_create(&at, &key, group.as_str(), start_id.as_str()).await?;
                 Ok(())
@@ -584,13 +527,11 @@ impl ZedisServerState {
         );
     }
 
-    /// XGROUP SETID key group id — reposition the group's
-    /// last-delivered-id (e.g. `$` to skip backlog, `0` to replay).
+    /// `XGROUP SETID key group id`.
     pub fn set_stream_group_id(&mut self, group: SharedString, id: SharedString, cx: &mut Context<Self>) {
-        self.exec_stream_op(
+        self.exec_stream_command(
             ServerTask::SetStreamGroupId,
             cx,
-            |_| {},
             move |key, at| async move {
                 group_set_id(&at, &key, group.as_str(), id.as_str()).await?;
                 Ok(())
@@ -599,11 +540,7 @@ impl ZedisServerState {
         );
     }
 
-    /// Append entries received from a live-tail `XREAD` into the
-    /// current stream value, ring-trimmed to `cap` so a hot stream
-    /// can't grow memory unbounded. Guarded by `key` — if the user
-    /// switched keys while the tail loop was in flight, the stale
-    /// batch is dropped instead of polluting the new key's view.
+    /// Appends live-tail `XREAD` entries ring-trimmed to `cap` with key + epoch safety.
     pub fn append_tail_entries(
         &mut self,
         key: &str,
@@ -620,33 +557,35 @@ impl ZedisServerState {
         if let Some(RedisValueData::Stream(stream_data)) = self.open.value.as_mut().and_then(|v| v.data.as_mut()) {
             let stream = Arc::make_mut(stream_data);
             let added = entries.len();
-            if stream.reverse {
-                // Newest-first display: newer entries go to the front,
-                // preserving received order among the batch.
-                for entry in entries.into_iter().rev() {
-                    stream.values.insert(0, entry);
-                }
-                stream.values.truncate(cap);
-            } else {
-                stream.values.extend(entries);
-                if stream.values.len() > cap {
-                    let overflow = stream.values.len() - cap;
-                    stream.values.drain(0..overflow);
-                }
-            }
-            stream.size += added;
+            let reverse = stream.reverse;
+            let pred = stream_filter_predicate(stream.keyword());
+            stream
+                .page
+                .mutate_rows(Some(&stream_entry_key), pred.as_deref(), |rows| {
+                    if reverse {
+                        for entry in entries.into_iter().rev() {
+                            rows.insert(0, entry);
+                        }
+                        rows.truncate(cap);
+                    } else {
+                        rows.extend(entries);
+                        if rows.len() > cap {
+                            let overflow = rows.len() - cap;
+                            rows.drain(0..overflow);
+                        }
+                    }
+                });
+            stream.page.add_size(added);
             cx.emit(ServerEvent::ValueUpdated);
             cx.notify();
         }
     }
 
-    /// XGROUP DESTROY key group — drops the group and its entire
-    /// pending list. Destructive; the caller is expected to confirm.
+    /// `XGROUP DESTROY key group`.
     pub fn destroy_stream_group(&mut self, group: SharedString, cx: &mut Context<Self>) {
-        self.exec_stream_op(
+        self.exec_stream_command(
             ServerTask::DestroyStreamGroup,
             cx,
-            |_| {},
             move |key, at| async move {
                 group_destroy(&at, &key, group.as_str()).await?;
                 Ok(())
@@ -655,13 +594,11 @@ impl ZedisServerState {
         );
     }
 
-    /// XACK key group id — acknowledge one pending entry. The refreshed
-    /// XINFO is the feedback: the row leaves the pending table.
+    /// `XACK key group id`.
     pub fn ack_stream_entry(&mut self, group: SharedString, entry_id: SharedString, cx: &mut Context<Self>) {
-        self.exec_stream_op(
+        self.exec_stream_command(
             ServerTask::AckStreamEntry,
             cx,
-            |_| {},
             move |key, at| async move {
                 stream_ack(&at, &key, group.as_str(), entry_id.as_str()).await?;
                 Ok(())
@@ -670,16 +607,14 @@ impl ZedisServerState {
         );
     }
 
-    /// XACK key group id [id …] — acknowledge multiple pending entries in a
-    /// single round-trip and refresh XINFO.
+    /// `XACK key group id [id …]`.
     pub fn ack_stream_entries(&mut self, group: SharedString, entry_ids: Vec<SharedString>, cx: &mut Context<Self>) {
         if entry_ids.is_empty() {
             return;
         }
-        self.exec_stream_op(
+        self.exec_stream_command(
             ServerTask::AckStreamEntry,
             cx,
-            |_| {},
             move |key, at| async move {
                 let ids: Vec<&str> = entry_ids.iter().map(|id| id.as_str()).collect();
                 Ok(stream_ack_many(&at, &key, group.as_str(), &ids).await?)
@@ -698,16 +633,11 @@ impl ZedisServerState {
         );
     }
 
-    /// XACKDEL key group KEEPREF IDS 1 id — acknowledge one pending entry
-    /// *and* delete it from the stream in one atomic step (Redis 8.2+).
-    /// KEEPREF matches classic XDEL semantics: other groups' PEL
-    /// references stay. Entries are gone from the value view too, so the
-    /// success path reloads it alongside the info refresh.
+    /// `XACKDEL key group KEEPREF IDS 1 id`.
     pub fn ackdel_stream_entry(&mut self, group: SharedString, entry_id: SharedString, cx: &mut Context<Self>) {
-        self.exec_stream_op(
+        self.exec_stream_command(
             ServerTask::AckDelStreamEntry,
             cx,
-            |_| {},
             move |key, at| async move {
                 stream_ack_delete(&at, &key, group.as_str(), entry_id.as_str()).await?;
                 Ok(())
@@ -726,16 +656,11 @@ impl ZedisServerState {
         );
     }
 
-    /// XNACK key group FAIL IDS 1 id — release one pending entry back to
-    /// the group PEL without acking (Redis 8.8+): its consumer is cleared
-    /// and it moves to the head of the idle order, claimable at once. FAIL
-    /// keeps the delivery counter, so a retry policy still sees the failed
-    /// attempt (SILENT would undo it, FATAL would poison the entry).
+    /// `XNACK key group FAIL IDS 1 id`.
     pub fn nack_stream_entry(&mut self, group: SharedString, entry_id: SharedString, cx: &mut Context<Self>) {
-        self.exec_stream_op(
+        self.exec_stream_command(
             ServerTask::NackStreamEntry,
             cx,
-            |_| {},
             move |key, at| async move {
                 stream_nack(&at, &key, group.as_str(), entry_id.as_str()).await?;
                 Ok(())
@@ -744,14 +669,11 @@ impl ZedisServerState {
         );
     }
 
-    /// XGROUP CREATECONSUMER key group consumer (Redis 6.2+) — an empty
-    /// consumer, so it shows up in XINFO before its first read. The server
-    /// answers 0 when the name already exists.
+    /// `XGROUP CREATECONSUMER key group consumer`.
     pub fn create_stream_consumer(&mut self, group: SharedString, consumer: SharedString, cx: &mut Context<Self>) {
-        self.exec_stream_op(
+        self.exec_stream_command(
             ServerTask::CreateStreamConsumer,
             cx,
-            |_| {},
             move |key, at| async move { Ok(consumer_create(&at, &key, group.as_str(), consumer.as_str()).await?) },
             |this, created, cx| {
                 if !created {
@@ -762,19 +684,11 @@ impl ZedisServerState {
         );
     }
 
-    /// XGROUP DELCONSUMER key group consumer — the counterpart to
-    /// CREATECONSUMER above.
-    ///
-    /// The reply is how many *pending* entries went with the consumer, and
-    /// that is the number worth reporting: those messages were delivered,
-    /// never acknowledged, and are now unreachable through this group. The
-    /// UI shows the count before the click too, so the decision is made with
-    /// it rather than told about it afterwards.
+    /// `XGROUP DELCONSUMER key group consumer`.
     pub fn delete_stream_consumer(&mut self, group: SharedString, consumer: SharedString, cx: &mut Context<Self>) {
-        self.exec_stream_op(
+        self.exec_stream_command(
             ServerTask::DeleteStreamConsumer,
             cx,
-            |_| {},
             move |key, at| async move { Ok(consumer_delete(&at, &key, group.as_str(), consumer.as_str()).await?) },
             |this, pending, cx| {
                 let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
@@ -785,19 +699,11 @@ impl ZedisServerState {
         );
     }
 
-    /// XSETID key id — the *stream's* last-generated id, not a group's
-    /// position (that is `XGROUP SETID`, above).
-    ///
-    /// Lowering it lets `XADD` mint ids that already existed, which is why
-    /// this is a recovery tool and not an everyday one: the UI puts it
-    /// behind a confirmation that says so. `ENTRIESADDED` /
-    /// `MAXDELETEDID` are deliberately not exposed — they are replication
-    /// bookkeeping, and getting them wrong is worse than leaving them.
+    /// `XSETID key id`.
     pub fn set_stream_id(&mut self, id: SharedString, cx: &mut Context<Self>) {
-        self.exec_stream_op(
+        self.exec_stream_command(
             ServerTask::SetStreamId,
             cx,
-            |_| {},
             move |key, at| async move {
                 stream_set_id(&at, &key, id.as_str()).await?;
                 Ok(())
@@ -808,9 +714,7 @@ impl ZedisServerState {
         );
     }
 
-    /// XCLAIM key group consumer 0 id JUSTID — force-reassign one
-    /// pending entry (min-idle-time 0, so it always claims; JUSTID keeps
-    /// the delivery counter untouched).
+    /// `XCLAIM key group consumer 0 id JUSTID`.
     pub fn claim_stream_entry(
         &mut self,
         group: SharedString,
@@ -818,10 +722,9 @@ impl ZedisServerState {
         entry_id: SharedString,
         cx: &mut Context<Self>,
     ) {
-        self.exec_stream_op(
+        self.exec_stream_command(
             ServerTask::ClaimStreamEntry,
             cx,
-            |_| {},
             move |key, at| async move {
                 stream_claim(&at, &key, group.as_str(), consumer.as_str(), entry_id.as_str()).await?;
                 Ok(())
@@ -830,10 +733,7 @@ impl ZedisServerState {
         );
     }
 
-    /// XAUTOCLAIM key group consumer min-idle 0-0 COUNT n JUSTID —
-    /// batch-claim up to `count` entries idle for at least `min_idle_ms`.
-    /// Notifies with how many were claimed (Redis ≥ 6.2; older servers
-    /// surface the unknown-command error like any other op).
+    /// `XAUTOCLAIM key group consumer min-idle 0-0 COUNT n JUSTID`.
     pub fn autoclaim_stream_entries(
         &mut self,
         group: SharedString,
@@ -842,14 +742,11 @@ impl ZedisServerState {
         count: usize,
         cx: &mut Context<Self>,
     ) {
-        self.exec_stream_op(
+        self.exec_stream_command(
             ServerTask::AutoclaimStreamEntries,
             cx,
-            |_| {},
             move |key, at| async move {
-                let claimed =
-                    stream_autoclaim(&at, &key, group.as_str(), consumer.as_str(), min_idle_ms, count).await?;
-                Ok(claimed)
+                Ok(stream_autoclaim(&at, &key, group.as_str(), consumer.as_str(), min_idle_ms, count).await?)
             },
             |this, claimed, cx| {
                 let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
@@ -863,18 +760,11 @@ impl ZedisServerState {
         );
     }
 
-    /// XTRIM key MAXLEN n / MINID id — cut the stream. Destructive; the
-    /// caller confirms first. Reloads entries + info on success (loaded
-    /// rows may have been trimmed away).
-    ///
-    /// `policy` (Redis 8.2+) controls what happens to consumer-group PEL
-    /// references of trimmed entries; the caller passes `None` on servers
-    /// without the option words.
+    /// `XTRIM key MAXLEN n / MINID id`.
     pub fn trim_stream(&mut self, trim: StreamTrim, policy: Option<StreamRefPolicy>, cx: &mut Context<Self>) {
-        self.exec_stream_op(
+        self.exec_stream_command(
             ServerTask::TrimStream,
             cx,
-            |_| {},
             move |key, at| async move { Ok(stream_trim(&at, &key, &trim, policy).await?) },
             |this, removed, cx| {
                 let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
@@ -896,8 +786,7 @@ impl ZedisServerState {
         );
     }
 
-    /// Next XPENDING page for `group`, appended after the last loaded
-    /// entry (portable ms-seq stepping — no exclusive ranges needed).
+    /// Next `XPENDING` page for `group`, appended after the last loaded entry.
     pub fn load_more_stream_pending(&mut self, group: SharedString, cx: &mut Context<Self>) {
         let start = self
             .open
@@ -910,10 +799,9 @@ impl ZedisServerState {
             .and_then(|entry| next_stream_id(entry.id.as_ref()))
             .unwrap_or_else(|| "-".to_string());
         let group_for_merge = group.clone();
-        self.exec_stream_op(
+        self.exec_stream_command(
             ServerTask::LoadStreamPending,
             cx,
-            |_| {},
             move |key, at| async move {
                 let entries = pending_page(&at, &key, group.as_ref(), &start).await?;
                 Ok(entries.into_iter().map(project_pending).collect::<Vec<_>>())
@@ -941,9 +829,6 @@ impl ZedisServerState {
 mod tests {
     use super::*;
 
-    /// A new entry is the newest: first where the newest is first, last
-    /// where it is last — and not drawn at all where the last page has not
-    /// been loaded yet, since that is where it belongs.
     #[test]
     fn a_new_entry_goes_where_the_order_puts_it() {
         let entry = |id: &str| -> RedisStreamEntry { (id.into(), vec![("n".into(), "1".into())]) };
@@ -962,8 +847,6 @@ mod tests {
         assert_eq!(ids(&more_to_load), ["2-0", "3-0"]);
     }
 
-    /// What the stream table shows for a value: text as stored, a MessagePack
-    /// payload decoded, opaque bytes as hex — never a run of U+FFFD.
     #[test]
     fn a_stream_value_is_decoded_for_its_cell() {
         let mut msgpack = vec![0x83, 0xa3];
@@ -1008,19 +891,26 @@ mod tests {
 
     #[test]
     fn exact_page_stream_marks_done_and_appends_new_entry_oldest_first() {
-        assert!(stream_page_is_done("100-0", 100, 100));
-        assert!(!stream_page_is_done("100-0", 100, 150));
-        assert!(stream_page_is_done("", 0, 150));
-
-        let mut values: Vec<RedisStreamEntry> = vec![("100-0".into(), vec![("k".into(), "v".into())])];
-        let done = stream_page_is_done("100-0", 100, 100);
-        place_new_entry(
-            &mut values,
-            ("101-0".into(), vec![("k".into(), "new".into())]),
-            false,
-            done,
+        let page = PagedCollection::from_stream_page(
+            vec![("100-0".into(), vec![("k".into(), "v".into())])],
+            100,
+            "100-0".to_string(),
+            stream_entry_key,
         );
-        assert_eq!(values.len(), 2);
-        assert_eq!(values[1].0.as_ref(), "101-0");
+        assert!(!page.is_done());
+
+        let mut exact = PagedCollection::from_stream_page(
+            vec![("100-0".into(), vec![("k".into(), "v".into())])],
+            1,
+            "100-0".to_string(),
+            stream_entry_key,
+        );
+        assert!(exact.is_done());
+        let done = exact.is_done();
+        exact.mutate_rows(Some(&stream_entry_key), None, |rows| {
+            place_new_entry(rows, ("101-0".into(), vec![("k".into(), "new".into())]), false, done);
+        });
+        assert_eq!(exact.loaded_len(), 2);
+        assert_eq!(exact.rows()[1].0.as_ref(), "101-0");
     }
 }

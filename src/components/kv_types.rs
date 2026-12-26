@@ -12,16 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::states::KeyType;
 use gpui::{SharedString, TextAlign};
 use zedis_ui::ZedisFormFieldType;
 
 bitflags::bitflags! {
     /// Defines the operations supported by the table.
-    ///
-    /// Use bitwise operations to combine multiple modes:
-    /// - `KvTableMode::ADD | KvTableMode::UPDATE` - Allow add and update
-    /// - `KvTableMode::ALL` - Allow all operations
-    /// - `KvTableMode::empty()` - Read-only mode (no operations)
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct KvTableMode: u8 {
         /// Support adding new values
@@ -37,6 +33,70 @@ bitflags::bitflags! {
     }
 }
 
+/// Declarative per-collection capabilities controlling form layout, filtering,
+/// sorting, and batch deletion in [`ZedisKvTable`] and [`ZedisKvDelegate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvTableSpec {
+    /// Whether non-optional value fields are required in the entry panel form.
+    pub fields_required: bool,
+    /// Whether submitted add/edit values include field names alongside values (Streams).
+    pub include_field_names: bool,
+    /// Whether the add/edit form supports dynamic extra field-value pairs (`+`).
+    pub support_add_fields: bool,
+    /// Whether keyword filtering operates strictly client-side on loaded rows (`List`, `Stream`).
+    pub filters_client_side: bool,
+    /// Whether existing rows open read-only in the entry panel (`Stream`).
+    pub readonly_on_edit: bool,
+    /// Whether the primary column header toggles ascending/descending order (`Stream`).
+    pub support_reverse: bool,
+    /// Whether the type supports multi-row batch deletion.
+    pub supports_batch_remove: bool,
+}
+
+impl KvTableSpec {
+    /// Returns the declarative table specification for a Redis collection `KeyType`.
+    pub const fn for_key_type(key_type: KeyType) -> Self {
+        match key_type {
+            KeyType::Stream => Self {
+                fields_required: false,
+                include_field_names: true,
+                support_add_fields: true,
+                filters_client_side: true,
+                readonly_on_edit: true,
+                support_reverse: true,
+                supports_batch_remove: true,
+            },
+            KeyType::List => Self {
+                fields_required: true,
+                include_field_names: false,
+                support_add_fields: false,
+                filters_client_side: true,
+                readonly_on_edit: false,
+                support_reverse: false,
+                supports_batch_remove: true,
+            },
+            KeyType::Hash | KeyType::Set | KeyType::Zset => Self {
+                fields_required: true,
+                include_field_names: false,
+                support_add_fields: false,
+                filters_client_side: false,
+                readonly_on_edit: false,
+                support_reverse: false,
+                supports_batch_remove: true,
+            },
+            _ => Self {
+                fields_required: true,
+                include_field_names: false,
+                support_add_fields: false,
+                filters_client_side: false,
+                readonly_on_edit: false,
+                support_reverse: false,
+                supports_batch_remove: false,
+            },
+        }
+    }
+}
+
 /// Defines the type of table column for different purposes.
 #[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
 pub enum KvTableColumnType {
@@ -45,9 +105,7 @@ pub enum KvTableColumnType {
     Value,
     /// Row index/number column
     Index,
-    /// Multi-select checkbox column. Only present when the data type can
-    /// delete a whole selection in one command — see
-    /// `ZedisKvFetcher::supports_batch_remove`.
+    /// Multi-select checkbox column. Only present when `KvTableSpec::supports_batch_remove` is true.
     Select,
 }
 
@@ -72,7 +130,7 @@ pub struct KvTableColumn {
     /// Whether the column is auto-created
     pub auto_created: bool,
     /// Whether this column is optional in the add/edit form — i.e. NOT marked
-    /// required even when the fetcher requires fields (e.g. per-field TTL).
+    /// required even when `KvTableSpec::fields_required` is true (e.g. per-field TTL).
     pub optional: bool,
     /// The column holds data (a value, a member, a field name), so its form
     /// field submits the text as typed instead of trimmed.
@@ -104,8 +162,7 @@ impl KvTableColumn {
             ..Default::default()
         }
     }
-    /// Fix the column's width in pixels (a value under 1.0 is a share of the
-    /// table instead — see `ZedisKvTable::new_columns`).
+    /// Fix the column's width in pixels (a value under 1.0 is a share of the table).
     pub fn width(mut self, width: f32) -> Self {
         self.width = Some(width);
         self
@@ -121,19 +178,17 @@ impl KvTableColumn {
         self
     }
     /// Mark this column optional so its form field isn't forced required even
-    /// when the fetcher requires fields (e.g. the per-field TTL column).
+    /// when fields are normally required (e.g. the per-field TTL column).
     pub fn optional(mut self) -> Self {
         self.optional = true;
         self
     }
-    /// Mark this column as data: its form field keeps leading and trailing
-    /// whitespace, which a Redis value, member or field name may carry.
+    /// Mark this column as data: its form field keeps leading and trailing whitespace.
     pub fn verbatim(mut self) -> Self {
         self.verbatim = true;
         self
     }
-    /// Show `text` in the column's form field while it is empty — an example
-    /// of what it takes, where the header is too narrow to say.
+    /// Show `text` in the column's form field while it is empty.
     pub fn placeholder(mut self, text: impl Into<SharedString>) -> Self {
         self.placeholder = Some(text.into());
         self
@@ -142,26 +197,18 @@ impl KvTableColumn {
 
 /// Row number column header.
 pub const INDEX_COLUMN_HEADER: &str = "#";
-/// Header of the multi-select column. Blank on purpose — the header cell
-/// renders a "select every loaded row" checkbox, and a caption next to it
-/// would only compete with it inside a column that narrow.
+/// Header of the multi-select column.
 pub const SELECT_COLUMN_HEADER: &str = "";
-/// Width of the row-number column: six right-aligned digits at the table's
-/// 14px text — a collection pages in by the hundred thousand — and its
-/// paddings.
+/// Width of the row-number column: six right-aligned digits plus paddings.
 const INDEX_COLUMN_WIDTH: f32 = 72.;
-/// Width of the multi-select column: the checkbox and a little air.
+/// Width of the multi-select column.
 const SELECT_COLUMN_WIDTH: f32 = 32.;
 
 /// The columns the table delegate sees: the caller's value columns with the
 /// row number in front, and the multi-select box in front of *that*.
 ///
-/// The order is a contract, not a preference. Fetchers address their own
-/// columns as if only the index column existed (`col_ix == 2` is the second
-/// value, hash's TTL is 3), so every column added ahead of it has to be
-/// subtracted back out before a fetcher is asked anything — see
-/// `ZedisKvDelegate::fetcher_col`. Checkboxes go outside the row number so
-/// the number stays where the eye already looks for it.
+/// Value columns are addressed by [`CollectionProjection`] using 1-based column
+/// indices (`1..=N`) matching the layout with only the leading row-number column.
 pub fn with_leading_columns(mut columns: Vec<KvTableColumn>, selectable: bool) -> Vec<KvTableColumn> {
     columns.insert(
         0,
@@ -188,8 +235,7 @@ pub fn with_leading_columns(mut columns: Vec<KvTableColumn>, selectable: bool) -
     columns
 }
 
-/// How many columns the multi-select box adds in front of the ones a fetcher
-/// knows about: 1 when the table has one, 0 otherwise.
+/// How many columns the multi-select box adds in front of the row-number column.
 pub fn select_offset(columns: &[KvTableColumn]) -> usize {
     usize::from(
         columns
@@ -237,11 +283,8 @@ mod tests {
         assert_eq!(select_offset(&columns), 1);
     }
 
-    /// The contract fetchers rely on: subtracting `select_offset` from a
-    /// delegate index yields the index they were written against, which is
-    /// the layout with the row number and nothing else in front.
     #[test]
-    fn subtracting_the_offset_restores_the_fetchers_own_numbering() {
+    fn subtracting_the_offset_restores_one_based_projection_numbering() {
         let plain = with_leading_columns(value_columns(), false);
         let selectable = with_leading_columns(value_columns(), true);
         for value_ix in 0..2 {

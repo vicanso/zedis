@@ -65,7 +65,12 @@ Architecture and conventions live in `CLAUDE.md`; decisions in `docs/adr/`.
   types and TTLs, active query criteria (keyword, query mode, regex flag, and
   type filter), root and per-folder `SCAN` cursors, and incremental refresh state.
 - **Value** (`RedisValue`) — the loaded key: its type, a paged container
-  (hash / list / set / zset / stream) or decoded bytes, and its TTL.
+  (hash, list, set, sorted set, or stream) or decoded bytes, and its TTL. A
+  paged container holds the loaded rows, total cardinality (and active window
+  count when filtered on the server), pagination progress (cursor, range
+  offset, or stream entry ID), `SCAN` deduplication, optional loaded-only
+  filter, and generation-guarded optimistic edits that reload from the server
+  if a write fails.
 - **Decode pipeline** — the fixed order a string value is interpreted in:
   registered Protobuf schema, custom script viewer, native format detection
   (MessagePack, GZIP, ZSTD, Snappy, timestamp, image, Java serialization,

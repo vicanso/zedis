@@ -1,0 +1,1203 @@
+// Copyright 2026 Tree xie.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::dispatch::{
+    STREAM_IDMP_IID_FIELD, STREAM_IDMP_MODE_FIELD, STREAM_IDMP_PRODUCER_FIELD, field_ttl_input, parse_score,
+    parse_stream_add_submission,
+};
+use super::entry_panel::{
+    PreviewMode, build_kv_add_batches, element_json_document, opening_preview, preview_modes, row_holds, tree_editable,
+};
+use super::layout::{
+    DATA_COLUMN_MIN_WIDTH, ENTRY_PANEL_MIN_WIDTH, PanelSplit, TABLE_MIN_WIDTH, entry_panel_split, fit_columns,
+};
+use super::toolbar::KV_TABLE_LOADED_ONLY_ID;
+use super::{DecodeFormat, JsonView, KeyType, ZedisKvTable};
+use crate::components::{KvTableColumn, KvTableMode, with_leading_columns};
+use crate::connection::StreamIdmpOption;
+use crate::helpers::{DEFAULT_UI_FONT_SIZE, new_hot_keys};
+use crate::states::{
+    DataFormat, KvElement, PagedCollection, RedisHashValue, RedisListValue, RedisValue, RedisValueData, RowDensity,
+    ServerEvent, ZedisGlobalStore, ZedisServerState,
+};
+use crate::test_support::init_ui;
+use gpui::{
+    AnyWindowHandle, AppContext, Entity, Focusable, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+    PlatformInput, Role, SharedString, TestAppContext, px, size,
+};
+use gpui_kit::assets::IconName;
+use gpui_kit::base::test_support::texts;
+use gpui_kit::component::Root;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::table::TableDelegate;
+use gpui_kit::test::TestWindowExt;
+use indexmap::IndexMap;
+use rust_i18n::t;
+use std::collections::HashMap;
+use std::sync::Arc;
+use zedis_ui::ZedisFormFieldType;
+
+fn hash_value(rows: Vec<(KvElement, KvElement)>) -> RedisValue {
+    let size = rows.len();
+    RedisValue {
+        key_type: KeyType::Hash,
+        data: Some(RedisValueData::Hash(Arc::new(RedisHashValue::from_loaded(
+            rows, size, true,
+        )))),
+        ..Default::default()
+    }
+}
+
+fn open_hash_table(
+    cx: &mut TestAppContext,
+    key: &str,
+    rows: Vec<(KvElement, KvElement)>,
+    columns: Vec<KvTableColumn>,
+    win_size: gpui::Size<gpui::Pixels>,
+) -> (AnyWindowHandle, Entity<ZedisServerState>, Entity<ZedisKvTable>) {
+    init_ui(cx);
+    let server_state = cx.new(|_| ZedisServerState::default());
+    server_state.update(cx, |state, cx| state.select_key(key.to_string().into(), cx));
+    cx.run_until_parked();
+    server_state.update(cx, |state, _| {
+        state.show_value_for_test(hash_value(rows));
+    });
+
+    let mut table_slot = None;
+    let handle = cx.open_window(win_size, |window, cx| {
+        let table = cx.new(|cx| ZedisKvTable::new(columns, server_state.clone(), window, cx));
+        table_slot = Some(table.clone());
+        Root::new(table, window, cx)
+    });
+    (handle.into(), server_state, table_slot.expect("table opened"))
+}
+
+#[test]
+fn the_entry_panel_leaves_the_table_its_columns() {
+    let split = |pane, saved| entry_panel_split(pane, saved).expect("room for both");
+    assert_eq!(
+        split(1200., None),
+        PanelSplit {
+            panel: 600.,
+            panel_min: ENTRY_PANEL_MIN_WIDTH,
+            panel_max: 880.,
+        }
+    );
+    assert_eq!(split(649., None).panel, 324.5);
+    assert_eq!(split(649., Some(600.)).panel, 329.);
+    assert_eq!(split(1200., Some(600.)).panel, 600.);
+    assert_eq!(split(1200., Some(200.)).panel, ENTRY_PANEL_MIN_WIDTH);
+
+    let least = ENTRY_PANEL_MIN_WIDTH + TABLE_MIN_WIDTH;
+    assert_eq!(split(least, Some(600.)).panel, ENTRY_PANEL_MIN_WIDTH);
+    assert_eq!(entry_panel_split(least - 1., None), None);
+    assert_eq!(entry_panel_split(578., None), None);
+
+    for pane in [640., 649., 900., 1200., 2400.] {
+        for saved in [None, Some(100.), Some(600.), Some(5000.)] {
+            let split = split(pane, saved);
+            assert!(
+                split.panel_min <= split.panel && split.panel <= split.panel_max,
+                "{pane} {saved:?}"
+            );
+            assert!(
+                split.panel_max + TABLE_MIN_WIDTH <= pane + 0.01,
+                "{pane} {saved:?}: {split:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_narrow_table_keeps_its_value_in_view() {
+    let widths = |columns: Vec<KvTableColumn>, table: f32| -> Vec<f32> {
+        fit_columns(with_leading_columns(columns, true), table)
+            .iter()
+            .map(|column| column.width.expect("every column is given a width"))
+            .collect()
+    };
+    let hash = || {
+        vec![
+            KvTableColumn::new("field", Some(200.)),
+            KvTableColumn::new_flex("value"),
+        ]
+    };
+
+    assert_eq!(widths(hash(), 700.), vec![32., 72., 200., 381.]);
+    let beside_panel = widths(hash(), TABLE_MIN_WIDTH);
+    assert_eq!(beside_panel, vec![32., 72., DATA_COLUMN_MIN_WIDTH, 105.]);
+    assert!(beside_panel.iter().sum::<f32>() <= TABLE_MIN_WIDTH);
+    let between = widths(hash(), 414.);
+    assert!(
+        (between[2] - 120.).abs() < 0.01 && (between[3] - 175.).abs() < 0.01,
+        "{between:?}"
+    );
+
+    let with_ttl = || {
+        let mut columns = hash();
+        columns.push(KvTableColumn::new("ttl", Some(90.)));
+        columns
+    };
+    assert_eq!(
+        widths(with_ttl(), TABLE_MIN_WIDTH),
+        vec![32., 72., DATA_COLUMN_MIN_WIDTH, DATA_COLUMN_MIN_WIDTH, 90.]
+    );
+    let fitted = widths(with_ttl(), 440.);
+    assert!(fitted.iter().sum::<f32>() <= 440., "{fitted:?}");
+    assert!(fitted[3] >= DATA_COLUMN_MIN_WIDTH, "{fitted:?}");
+
+    let zset = vec![
+        KvTableColumn::new_flex("value"),
+        KvTableColumn::new("score", Some(196.)),
+    ];
+    assert_eq!(
+        widths(zset, TABLE_MIN_WIDTH),
+        vec![32., 72., 105., DATA_COLUMN_MIN_WIDTH]
+    );
+
+    let mut stream = vec![KvTableColumn::new("id", Some(196.))];
+    stream.extend((0..10).map(|ix| KvTableColumn::new(&format!("f{ix}"), None)));
+    let fitted = widths(stream, 700.);
+    assert_eq!(fitted[2], 196.);
+    assert!(fitted[3..].iter().all(|width| *width == DATA_COLUMN_MIN_WIDTH));
+
+    let fixed = vec![KvTableColumn::new("a", Some(120.)), KvTableColumn::new("b", Some(80.))];
+    assert_eq!(widths(fixed, 100.), vec![32., 72., 120., 80.]);
+}
+
+fn opened(pairs: &[(&str, &str)]) -> IndexMap<SharedString, SharedString> {
+    pairs
+        .iter()
+        .map(|(k, v)| (SharedString::from(k.to_string()), SharedString::from(v.to_string())))
+        .collect()
+}
+
+#[test]
+fn an_editor_stays_only_on_the_row_it_opened_on() {
+    let columns = vec![KvTableColumn::new("field", None), KvTableColumn::new_flex("value")];
+    let original = opened(&[("field", "name"), ("value", "zedis")]);
+
+    let same = |ix: usize| Some(SharedString::from(["name", "zedis"][ix]));
+    assert!(row_holds(&columns, &original, same));
+
+    let other = |ix: usize| Some(SharedString::from(["age", "42"][ix]));
+    assert!(!row_holds(&columns, &original, other));
+
+    let changed = |ix: usize| Some(SharedString::from(["name", "other"][ix]));
+    assert!(!row_holds(&columns, &original, changed));
+
+    let empty = opened(&[("field", ""), ("value", "")]);
+    assert!(!row_holds(&columns, &empty, |_| None));
+}
+
+#[test]
+fn json_shaped_elements_offer_a_tree_and_the_rest_do_not() {
+    assert_eq!(
+        preview_modes(true, true, false),
+        vec![PreviewMode::Decoded, PreviewMode::Tree, PreviewMode::Hex]
+    );
+    assert_eq!(
+        preview_modes(true, false, true),
+        vec![PreviewMode::Decoded, PreviewMode::Hex]
+    );
+    assert_eq!(
+        preview_modes(false, false, true),
+        vec![PreviewMode::Hex, PreviewMode::Text]
+    );
+    assert_eq!(preview_modes(false, false, false), vec![PreviewMode::Hex]);
+}
+
+#[test]
+fn a_json_element_opens_in_the_view_settings_names() {
+    assert_eq!(opening_preview(true, true, JsonView::Tree), PreviewMode::Tree);
+    assert_eq!(opening_preview(true, true, JsonView::Text), PreviewMode::Decoded);
+    assert_eq!(opening_preview(true, false, JsonView::Tree), PreviewMode::Decoded);
+    assert_eq!(opening_preview(false, false, JsonView::Tree), PreviewMode::Hex);
+}
+
+#[test]
+fn only_a_json_element_gets_an_editable_tree() {
+    assert!(tree_editable(DataFormat::Json, false, false, false));
+    assert!(!tree_editable(DataFormat::MessagePack, false, false, false));
+    assert!(!tree_editable(DataFormat::Gzip, false, false, false));
+    assert!(!tree_editable(DataFormat::Json, true, false, false));
+    assert!(!tree_editable(DataFormat::Json, false, true, false));
+    assert!(!tree_editable(DataFormat::Json, false, false, true));
+}
+
+#[test]
+fn the_tree_document_is_the_stored_json_or_the_decoding() {
+    let stored = KvElement::from_text(r#"{"a":1}"#);
+    assert_eq!(element_json_document(&stored, 1024), Some(serde_json::json!({"a": 1})));
+
+    let packed = rmp_serde::to_vec(&serde_json::json!({"name": "zedis", "n": 7})).expect("msgpack");
+    let decoded = KvElement::from_raw(packed);
+    assert_eq!(decoded.format(), DataFormat::MessagePack);
+    assert_eq!(
+        element_json_document(&decoded, 1024),
+        Some(serde_json::json!({"name": "zedis", "n": 7}))
+    );
+
+    assert_eq!(element_json_document(&KvElement::from_text("plain"), 1024), None);
+}
+
+#[test]
+fn a_field_ttl_is_empty_a_real_ttl_or_refused() {
+    assert_eq!(field_ttl_input("  "), Ok(None));
+    assert_eq!(field_ttl_input("90"), Ok(Some(90)));
+    assert_eq!(field_ttl_input("1h30m"), Ok(Some(5400)));
+    for text in ["1,5h", "30mm", "500ms", "0"] {
+        assert_eq!(field_ttl_input(text), Err(()), "{text}");
+    }
+}
+
+#[test]
+fn only_a_number_is_a_score() {
+    assert_eq!(parse_score(" 1.5 "), Some(1.5));
+    assert_eq!(parse_score("-3"), Some(-3.0));
+    assert_eq!(parse_score("inf"), Some(f64::INFINITY));
+    assert_eq!(parse_score("-inf"), Some(f64::NEG_INFINITY));
+    for text in ["1,5", "1.2.3", "10分", "", "NaN"] {
+        assert_eq!(parse_score(text), None, "{text}");
+    }
+}
+
+#[test]
+fn parse_stream_add_submission_extracts_idmp_options_without_leaking_fields() {
+    let plain: Vec<SharedString> = vec![
+        "Entry ID".into(),
+        "1000-0".into(),
+        "msg".into(),
+        "hi".into(),
+        "empty".into(),
+        "".into(),
+    ];
+    let (id, idmp, fields) = parse_stream_add_submission(&plain);
+    assert_eq!(id.as_deref(), Some("1000-0"));
+    assert_eq!(idmp, StreamIdmpOption::None);
+    assert_eq!(fields, vec![("msg".into(), "hi".into())]);
+
+    let auto: Vec<SharedString> = vec![
+        "Entry ID".into(),
+        "".into(),
+        STREAM_IDMP_MODE_FIELD.into(),
+        "1".into(),
+        STREAM_IDMP_PRODUCER_FIELD.into(),
+        "worker-1".into(),
+        "msg".into(),
+        "hello".into(),
+    ];
+    let (id, idmp, fields) = parse_stream_add_submission(&auto);
+    assert_eq!(id, None);
+    assert_eq!(
+        idmp,
+        StreamIdmpOption::Auto {
+            producer_id: "worker-1".to_string()
+        }
+    );
+    assert_eq!(fields, vec![("msg".into(), "hello".into())]);
+
+    let explicit: Vec<SharedString> = vec![
+        "Entry ID".into(),
+        "*".into(),
+        STREAM_IDMP_MODE_FIELD.into(),
+        "2".into(),
+        STREAM_IDMP_PRODUCER_FIELD.into(),
+        "worker-1".into(),
+        STREAM_IDMP_IID_FIELD.into(),
+        "iid-9".into(),
+        "msg".into(),
+        "world".into(),
+    ];
+    let (id, idmp, fields) = parse_stream_add_submission(&explicit);
+    assert_eq!(id.as_deref(), Some("*"));
+    assert_eq!(
+        idmp,
+        StreamIdmpOption::Explicit {
+            producer_id: "worker-1".to_string(),
+            idempotent_id: "iid-9".to_string(),
+        }
+    );
+    assert_eq!(fields, vec![("msg".into(), "world".into())]);
+}
+
+#[test]
+fn build_kv_add_batches_dispatches_multiple_list_and_set_rows() {
+    let mut list_data: IndexMap<SharedString, SharedString> = IndexMap::new();
+    list_data.insert("position".into(), "1".into());
+    list_data.insert("Value".into(), "first".into());
+    list_data.insert("__extra_single_row_0".into(), "dup".into());
+    list_data.insert("__extra_single_row_1".into(), "".into());
+    list_data.insert("__extra_single_row_2".into(), "dup".into());
+
+    let list_batches = build_kv_add_batches(KeyType::List, false, &["position".into(), "Value".into()], &list_data);
+    assert_eq!(
+        list_batches,
+        vec![vec![
+            SharedString::from("1"),
+            SharedString::from("first"),
+            SharedString::from("dup"),
+            SharedString::from("dup"),
+        ]]
+    );
+
+    let mut set_data: IndexMap<SharedString, SharedString> = IndexMap::new();
+    set_data.insert("Value".into(), "m1".into());
+    set_data.insert("__extra_single_row_0".into(), "m2".into());
+
+    let set_batches = build_kv_add_batches(KeyType::Set, false, &["Value".into()], &set_data);
+    assert_eq!(
+        set_batches,
+        vec![vec![SharedString::from("m1")], vec![SharedString::from("m2")]]
+    );
+}
+
+#[test]
+fn build_kv_add_batches_dispatches_multiple_zset_and_hash_rows() {
+    let mut zset_data: IndexMap<SharedString, SharedString> = IndexMap::new();
+    zset_data.insert("Value".into(), "m1".into());
+    zset_data.insert("Score".into(), "1".into());
+    zset_data.insert("m2".into(), "2.5".into());
+    zset_data.insert("m3".into(), "".into());
+
+    let zset_batches = build_kv_add_batches(KeyType::Zset, false, &["Value".into(), "Score".into()], &zset_data);
+    assert_eq!(
+        zset_batches,
+        vec![
+            vec![SharedString::from("m1"), SharedString::from("1")],
+            vec![SharedString::from("m2"), SharedString::from("2.5")],
+            vec![SharedString::from("m3"), SharedString::from("0")],
+        ]
+    );
+
+    let mut hash_data: IndexMap<SharedString, SharedString> = IndexMap::new();
+    hash_data.insert("Field".into(), "f1".into());
+    hash_data.insert("Value".into(), "v1".into());
+    hash_data.insert("TTL".into(), "60".into());
+    hash_data.insert("f2".into(), "v2".into());
+
+    let hash_batches = build_kv_add_batches(
+        KeyType::Hash,
+        false,
+        &["Field".into(), "Value".into(), "TTL".into()],
+        &hash_data,
+    );
+    assert_eq!(
+        hash_batches,
+        vec![
+            vec![
+                SharedString::from("f1"),
+                SharedString::from("v1"),
+                SharedString::from("60"),
+            ],
+            vec![
+                SharedString::from("f2"),
+                SharedString::from("v2"),
+                SharedString::from("60"),
+            ],
+        ]
+    );
+}
+
+#[gpui::test]
+fn binary_element_preview_shows_hex_ascii_dump_and_readable_text_tab(cx: &mut TestAppContext) {
+    let mut raw = vec![0x00, 0x0f, 0xfc, 0x07];
+    raw.extend_from_slice(b"EV-H606");
+    raw.extend_from_slice(&[0xf7, 0x28]);
+    raw.extend_from_slice("温度".as_bytes());
+    let (handle, _, table) = open_hash_table(
+        cx,
+        "hash:bin",
+        vec![(KvElement::from_text("device:1"), KvElement::from_raw(raw))],
+        vec![
+            KvTableColumn::new("Field", Some(160.)),
+            KvTableColumn::new_flex("Value"),
+        ],
+        size(px(1200.), px(700.)),
+    );
+
+    table.update(cx, |table, cx| table.handle_select_row(0, cx));
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("window is open");
+
+    table.read_with(cx, |table, _| {
+        assert_eq!(table.preview, PreviewMode::Hex);
+        assert!(!table.preview_editor_soft_wrap);
+        assert!(
+            table.preview_editor_text.contains("|....EV-H"),
+            "hex preview should include ASCII column: {}",
+            table.preview_editor_text
+        );
+    });
+
+    table.update(cx, |table, cx| table.set_preview(PreviewMode::Text, cx));
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("window is open");
+
+    table.read_with(cx, |table, _| {
+        assert_eq!(table.preview, PreviewMode::Text);
+        assert!(table.preview_editor_soft_wrap);
+        assert_eq!(
+            table.preview_editor_text.as_ref(),
+            "\\x00\\x0f\\xfc\\x07EV-H606\\xf7(温度"
+        );
+    });
+}
+
+#[gpui::test]
+fn client_side_filter_with_zero_matches_keeps_loaded_count_in_toolbar(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let server_state = cx.new(|_| ZedisServerState::default());
+    server_state.update(cx, |state, cx| state.select_key("list:filter".into(), cx));
+    cx.run_until_parked();
+
+    let mut page = PagedCollection::from_loaded(
+        vec![KvElement::from_text("alpha"), KvElement::from_text("beta")],
+        2,
+        true,
+    );
+    let none_match = |_: &KvElement| false;
+    page.set_client_filter(Some("zzz".into()), Some(&none_match));
+    server_state.update(cx, |state, _| {
+        state.show_value_for_test(RedisValue {
+            key_type: KeyType::List,
+            data: Some(RedisValueData::List(Arc::new(RedisListValue { page }))),
+            ..Default::default()
+        });
+    });
+
+    let mut table_view = None;
+    let handle = cx.open_window(size(px(900.), px(500.)), |window, cx| {
+        let table = cx.new(|cx| ZedisKvTable::new(vec![KvTableColumn::new_flex("Value")], server_state, window, cx));
+        table_view = Some(table.clone());
+        Root::new(table, window, cx)
+    });
+    let table = table_view.expect("table view should open");
+    let expected = t!("kv_table.filter_loaded_only", count = 2, locale = "en").to_string();
+    let wrong = t!("kv_table.filter_loaded_only", count = 0, locale = "en").to_string();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find(KV_TABLE_LOADED_ONLY_ID).visible());
+    })
+    .expect("window renders");
+
+    table.read_with(cx, |table, cx| {
+        assert_eq!(table.items_count, 0);
+        assert_eq!(table.projection.loaded_count(), 2);
+        let actual = table.filter_loaded_only_label(cx);
+        assert_eq!(actual.as_ref(), expected.as_str());
+        assert_ne!(actual.as_ref(), wrong.as_str());
+    });
+}
+
+#[gpui::test]
+fn kv_element_detail_panel_supports_view_as_and_errors(cx: &mut TestAppContext) {
+    let mut vec_bytes = Vec::new();
+    vec_bytes.extend_from_slice(&3.0_f32.to_le_bytes());
+    vec_bytes.extend_from_slice(&4.0_f32.to_le_bytes());
+    let (handle, _, table) = open_hash_table(
+        cx,
+        "hash:vec",
+        vec![
+            (KvElement::from_text("emb"), KvElement::from_raw(vec_bytes)),
+            (KvElement::from_text("plain"), KvElement::from_text("hello")),
+        ],
+        vec![
+            KvTableColumn::new("Field", Some(160.)),
+            KvTableColumn::new_flex("Value"),
+        ],
+        size(px(1200.), px(700.)),
+    );
+
+    table.update(cx, |table, cx| table.handle_select_row(0, cx));
+    table.update(cx, |table, cx| table.set_element_view_as(DecodeFormat::Json, cx));
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("render error");
+    table.read_with(cx, |table, _| {
+        assert_eq!(table.preview, PreviewMode::Hex);
+        assert!(
+            table
+                .edit_element_detail
+                .as_ref()
+                .and_then(|d| d.view_as_error.as_ref())
+                .is_some()
+        );
+    });
+
+    table.update(cx, |table, cx| table.set_element_view_as(DecodeFormat::Float32Le, cx));
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("render vector");
+    table.read_with(cx, |table, _| {
+        assert_eq!(table.preview, PreviewMode::Decoded);
+        assert_eq!(table.preview_editor_text.as_ref(), "[3, 4]");
+        let detail = table.edit_element_detail.as_ref().expect("detail");
+        assert!(detail.view_as_error.is_none());
+        assert_eq!(detail.vector_stats.expect("stats").dimensions, 2);
+    });
+
+    table.update(cx, |table, cx| table.handle_select_row(1, cx));
+    table.read_with(cx, |table, _| {
+        assert_eq!(table.edit_element_view_as, DecodeFormat::Auto);
+    });
+    table.update(cx, |table, cx| table.handle_select_row(0, cx));
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("render restored element");
+    table.read_with(cx, |table, _| {
+        assert_eq!(table.edit_element_view_as, DecodeFormat::Float32Le);
+        assert_eq!(table.preview_editor_text.as_ref(), "[3, 4]");
+    });
+}
+
+#[gpui::test]
+fn kv_table_updates_hoisted_format_on_load_and_pagination(cx: &mut TestAppContext) {
+    let msgpack = |val: serde_json::Value| KvElement::from_raw(rmp_serde::to_vec(&val).expect("serialize msgpack"));
+    let hash_with_ttl = |rows: Vec<(KvElement, KvElement)>| {
+        let size = rows.len();
+        RedisValue {
+            key_type: KeyType::Hash,
+            data: Some(RedisValueData::Hash(Arc::new(
+                RedisHashValue::from_loaded(rows, size, true).with_field_ttls(HashMap::from([("f1".into(), 60)])),
+            ))),
+            ..Default::default()
+        }
+    };
+    let (handle, server_state, table) = open_hash_table(
+        cx,
+        "hash:msgpack",
+        vec![
+            (KvElement::from_text("f1"), msgpack(serde_json::json!({"a": 1}))),
+            (KvElement::from_text("f2"), msgpack(serde_json::json!({"b": 2}))),
+        ],
+        vec![
+            KvTableColumn::new("Field", Some(160.)),
+            KvTableColumn::new_flex("Value"),
+            KvTableColumn::new("TTL", Some(90.)),
+        ],
+        size(px(900.), px(500.)),
+    );
+    server_state.update(cx, |state, cx| {
+        state.show_value_for_test(hash_with_ttl(vec![
+            (KvElement::from_text("f1"), msgpack(serde_json::json!({"a": 1}))),
+            (KvElement::from_text("f2"), msgpack(serde_json::json!({"b": 2}))),
+        ]));
+        cx.emit(ServerEvent::ValueLoaded);
+    });
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let value_header_labels: Vec<Option<String>> = window
+            .within(("col-header", 2usize))
+            .find_all_by_role(Role::Label)
+            .into_iter()
+            .map(|snap| snap.value().map(str::to_string))
+            .collect();
+        assert_eq!(
+            value_header_labels,
+            vec![Some("Value".to_string()), Some("messagepack".to_string())]
+        );
+        let ttl_header_labels: Vec<Option<String>> = window
+            .within(("col-header", 3usize))
+            .find_all_by_role(Role::Label)
+            .into_iter()
+            .map(|snap| snap.value().map(str::to_string))
+            .collect();
+        assert_eq!(ttl_header_labels, vec![Some("TTL".to_string())]);
+        let row0_labels: Vec<Option<String>> = window
+            .within(("row", 0usize))
+            .find_all_by_role(Role::Label)
+            .into_iter()
+            .filter_map(|snap| snap.value().map(str::to_string).map(Some))
+            .collect();
+        assert!(!row0_labels.contains(&Some("messagepack".to_string())));
+    })
+    .expect("window renders");
+
+    table.read_with(cx, |table, cx| {
+        let delegate = table.table_state.read(cx).delegate();
+        assert_eq!(delegate.uniform_format(1), None);
+        assert_eq!(delegate.uniform_format(2), Some(DataFormat::MessagePack));
+        assert_eq!(delegate.uniform_format(3), None);
+    });
+
+    server_state.update(cx, |state, cx| {
+        state.show_value_for_test(hash_with_ttl(vec![
+            (KvElement::from_text("f1"), msgpack(serde_json::json!({"a": 1}))),
+            (KvElement::from_text("f2"), msgpack(serde_json::json!({"b": 2}))),
+            (KvElement::from_text("f3"), KvElement::from_text("plain")),
+        ]));
+        cx.emit(ServerEvent::ValuePaginationFinished);
+    });
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let value_header_labels: Vec<Option<String>> = window
+            .within(("col-header", 2usize))
+            .find_all_by_role(Role::Label)
+            .into_iter()
+            .map(|snap| snap.value().map(str::to_string))
+            .collect();
+        assert_eq!(value_header_labels, vec![Some("Value".to_string())]);
+        let row0_labels: Vec<String> = window
+            .within(("row", 0usize))
+            .find_all_by_role(Role::Label)
+            .into_iter()
+            .filter_map(|snap| snap.value().map(str::to_string))
+            .collect();
+        assert!(row0_labels.contains(&"messagepack".to_string()));
+        let row2_labels: Vec<String> = window
+            .within(("row", 2usize))
+            .find_all_by_role(Role::Label)
+            .into_iter()
+            .filter_map(|snap| snap.value().map(str::to_string))
+            .collect();
+        assert!(!row2_labels.contains(&"messagepack".to_string()));
+    })
+    .expect("window renders after pagination");
+}
+
+#[gpui::test]
+fn kv_table_multi_select_toggle_controls_checkbox_column_and_resets_on_key_switch(cx: &mut TestAppContext) {
+    let (handle, server_state, table) = open_hash_table(
+        cx,
+        "hash:a",
+        vec![
+            (KvElement::from_text("f1"), KvElement::from_text("v1")),
+            (KvElement::from_text("f2"), KvElement::from_text("v2")),
+        ],
+        vec![
+            KvTableColumn::new("Field", Some(160.)),
+            KvTableColumn::new_flex("Value"),
+        ],
+        size(px(900.), px(500.)),
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("kv-select-all").is_none());
+        assert!(window.try_find(("kv-select", 0usize)).is_none());
+        let toggle = window.find("kv-table-multi-select-toggle");
+        assert!(toggle.visible());
+        assert_eq!(toggle.checked(), Some(false));
+        window.click("kv-table-multi-select-toggle", cx);
+    })
+    .expect("initial render and toggle on");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("kv-table-multi-select-toggle").checked(), Some(true));
+        assert!(window.find("kv-select-all").visible());
+        assert!(window.find(("kv-select", 0usize)).visible());
+        window.click(("kv-select", 0usize), cx);
+    })
+    .expect("checkbox column visible and row ticked");
+
+    table.read_with(cx, |table, cx| {
+        assert!(table.multi_select_mode_for_test());
+        let delegate = table.table_state.read(cx).delegate();
+        assert!(delegate.has_select_column());
+        assert_eq!(delegate.columns_count(cx), 4);
+        assert_eq!(delegate.selected_count(), 1);
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("kv-table-remove-selected").visible());
+        assert!(window.find("kv-table-clear-selection").visible());
+        window.click("kv-table-clear-selection", cx);
+    })
+    .expect("clear selection while multi-select active");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("kv-table-clear-selection").is_none());
+        assert!(window.find("kv-select-all").visible());
+        window.click(("kv-select", 0usize), cx);
+    })
+    .expect("re-tick row 0");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("kv-table-multi-select-toggle", cx);
+    })
+    .expect("toggle multi-select off");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("kv-select-all").is_none());
+        assert!(window.try_find(("kv-select", 0usize)).is_none());
+        assert_eq!(window.find("kv-table-multi-select-toggle").checked(), Some(false));
+    })
+    .expect("checkbox column collapsed after toggle off");
+
+    table.read_with(cx, |table, cx| {
+        assert!(!table.multi_select_mode_for_test());
+        let delegate = table.table_state.read(cx).delegate();
+        assert!(!delegate.has_select_column());
+        assert_eq!(delegate.columns_count(cx), 3);
+        assert_eq!(delegate.selected_count(), 0);
+    });
+
+    table.update(cx, |table, cx| {
+        table.multi_select_mode = true;
+        table.columns_dirty = true;
+        cx.notify();
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("kv-select", 0usize), cx);
+    })
+    .expect("tick row 0");
+    table.update(cx, |table, cx| {
+        table.multi_select_mode = false;
+        cx.notify();
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("kv-select-all").visible());
+        window.click("kv-table-clear-selection", cx);
+    })
+    .expect("clear selection when !multi_select_mode");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("kv-select-all").is_none());
+    })
+    .expect("checkbox column collapsed after clear");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("kv-table-multi-select-toggle", cx);
+    })
+    .expect("toggle multi-select back on");
+    server_state.update(cx, |_, cx| cx.emit(ServerEvent::KeySelected("hash:a".into())));
+    cx.run_until_parked();
+    table.read_with(cx, |table, _| {
+        assert!(table.multi_select_mode_for_test());
+    });
+
+    server_state.update(cx, |_, cx| cx.emit(ServerEvent::KeySelected("hash:b".into())));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("kv-select-all").is_none());
+        assert_eq!(window.find("kv-table-multi-select-toggle").checked(), Some(false));
+    })
+    .expect("reset on key switch");
+    table.read_with(cx, |table, cx| {
+        assert!(!table.multi_select_mode_for_test());
+        assert!(!table.table_state.read(cx).delegate().has_select_column());
+    });
+
+    let readonly_handle = cx.open_window(size(px(900.), px(500.)), |window, cx| {
+        let columns = vec![
+            KvTableColumn::new("Field", Some(160.)),
+            KvTableColumn::new_flex("Value"),
+        ];
+        let table = cx.new(|cx| ZedisKvTable::new(columns, server_state.clone(), window, cx).mode(KvTableMode::FILTER));
+        Root::new(table, window, cx)
+    });
+    cx.update_window(readonly_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("kv-table-multi-select-toggle").is_none());
+        assert!(window.try_find("kv-select-all").is_none());
+    })
+    .expect("no toggle when REMOVE mode absent");
+}
+
+#[gpui::test]
+fn row_density_change_updates_kv_table_row_height_and_layout(cx: &mut TestAppContext) {
+    let values: Vec<(KvElement, KvElement)> = (0..30)
+        .map(|i| {
+            let field = format!("f{i}");
+            let val = format!("v{i}");
+            (KvElement::from_text(field.as_str()), KvElement::from_text(val.as_str()))
+        })
+        .collect();
+    let (handle, _, table) = open_hash_table(
+        cx,
+        "hash:density",
+        values,
+        vec![
+            KvTableColumn::new("Field", Some(160.)),
+            KvTableColumn::new_flex("Value"),
+        ],
+        size(px(900.), px(400.)),
+    );
+
+    let row_pitch = |cx: &mut TestAppContext| -> f32 {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let labels = texts(window);
+            let top_of = |needle: &str| {
+                labels
+                    .iter()
+                    .find(|entry| entry.text() == needle)
+                    .map(|entry| entry.bounds().top().as_f32())
+                    .expect("row label painted")
+            };
+            top_of("f1") - top_of("f0")
+        })
+        .expect("window is open")
+    };
+
+    let comfortable_pitch = row_pitch(cx);
+    assert!((comfortable_pitch - 30.0).abs() < 0.5, "{comfortable_pitch}");
+
+    cx.update(|cx| {
+        let store = cx.global::<ZedisGlobalStore>().clone();
+        store.update(cx, |state, cx| state.apply_row_density(RowDensity::Compact, cx));
+    });
+    cx.run_until_parked();
+    let compact_pitch = row_pitch(cx);
+    assert!(
+        compact_pitch < comfortable_pitch,
+        "compact pitch ({compact_pitch}) must be smaller than comfortable ({comfortable_pitch})"
+    );
+    assert!((compact_pitch - 26.0).abs() < 0.5, "{compact_pitch}");
+
+    table.read_with(cx, |table, cx| {
+        let col_paddings = table
+            .table_state
+            .read(cx)
+            .delegate()
+            .column(1, cx)
+            .paddings
+            .expect("column paddings present");
+        assert_eq!(col_paddings.top, px(1.));
+        assert_eq!(col_paddings.bottom, px(1.));
+    });
+}
+
+#[gpui::test]
+fn kv_table_key_context_bindings_and_filter_input_isolation(cx: &mut TestAppContext) {
+    let values: Vec<(KvElement, KvElement)> = (0..40)
+        .map(|i| {
+            let field = format!("f{i:02}");
+            let val = format!("val-{i:02}");
+            (KvElement::from_text(field.as_str()), KvElement::from_text(val.as_str()))
+        })
+        .collect();
+    let (handle, _, table) = open_hash_table(
+        cx,
+        "hash:keys",
+        values,
+        vec![
+            KvTableColumn::new("Field", Some(160.)),
+            KvTableColumn::new_flex("Value"),
+        ],
+        size(px(900.), px(280.)),
+    );
+    cx.update(|cx| cx.bind_keys(new_hot_keys(cx)));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let kw_focus = table.read(cx).keyword_state.focus_handle(cx);
+        kw_focus.focus(window, cx);
+        window.render_frame(cx);
+        window.input("f", cx);
+        window.press("space", cx);
+        window.input("0", cx);
+        window.press("backspace", cx);
+    })
+    .expect("filter input receives Space and Backspace");
+    cx.run_until_parked();
+    table.read_with(cx, |table, cx| {
+        assert_eq!(table.keyword_state.read(cx).value(), "f ");
+        assert_eq!(table.table_state.read(cx).delegate().selected_count(), 0);
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        table.update(cx, |table, cx| {
+            table.clear_filter(window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .expect("clear filter");
+    cx.run_until_parked();
+
+    fn key(spec: &'static str) -> Keystroke {
+        Keystroke::parse(spec).expect("valid keystroke")
+    }
+
+    let expected_offset = px(-120.);
+    cx.update_window(handle, |_, window, cx| {
+        let table_focus = table.read(cx).focus_handle.clone();
+        table_focus.focus(window, cx);
+        window.render_frame(cx);
+        window.dispatch_keystroke(key("down"), cx);
+    })
+    .expect("down selects first row");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        table.update(cx, |table, cx| {
+            table.table_state.update(cx, |state, _| {
+                state
+                    .vertical_scroll_handle
+                    .0
+                    .borrow()
+                    .base_handle
+                    .set_offset(gpui::point(px(0.), expected_offset));
+            });
+        });
+        let inputs = window
+            .within("kv-table-on-edit-overlay")
+            .find_all_by_role(Role::TextInput);
+        assert!(!inputs.is_empty(), "entry panel should expose an editable input");
+        let pt = inputs[0].bounds().center();
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                position: pt,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                position: pt,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        window.dispatch_keystroke(key("escape"), cx);
+        window.render_frame(cx);
+    })
+    .expect("focus panel and escape");
+    cx.run_until_parked();
+    table.read_with(cx, |table, cx| {
+        assert_eq!(table.edit_row, None);
+        let ts = table.table_state.read(cx);
+        assert_eq!(ts.selected_row(), Some(0));
+        assert_eq!(
+            ts.vertical_scroll_handle.0.borrow().base_handle.offset().y,
+            expected_offset
+        );
+    });
+    let focused = cx
+        .update_window(handle, |_, window, cx| {
+            table.read(cx).table_state.focus_handle(cx).is_focused(window)
+        })
+        .expect("window is open");
+    assert!(focused, "table focus should be restored after Escape");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_keystroke(key("space"), cx);
+        window.render_frame(cx);
+    })
+    .expect("space toggles checkbox on selected row");
+    cx.run_until_parked();
+    table.read_with(cx, |table, cx| {
+        let ts = table.table_state.read(cx);
+        assert_eq!(ts.delegate().selected_rows(), vec![0]);
+        assert!(ts.delegate().has_select_column());
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_keystroke(key("enter"), cx);
+        window.render_frame(cx);
+    })
+    .expect("enter opens selected row in entry panel");
+    cx.run_until_parked();
+    table.read_with(cx, |table, _| {
+        assert_eq!(table.edit_row, Some(0));
+    });
+}
+
+#[gpui::test]
+fn footer_toolbar_controls_share_medium_height_with_small_nested_search(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.update(|cx| {
+        gpui_kit::component::Theme::update(cx, |theme| {
+            theme.font_size = px(DEFAULT_UI_FONT_SIZE);
+        });
+    });
+    let server_state = cx.new(|_| ZedisServerState::default());
+    server_state.update(cx, |state, cx| state.select_key("hash:footer".into(), cx));
+    cx.run_until_parked();
+    server_state.update(cx, |state, _| {
+        state.show_value_for_test(hash_value(vec![(
+            KvElement::from_text("f1"),
+            KvElement::from_text("v1"),
+        )]));
+    });
+
+    let mut table_slot = None;
+    let handle = cx.open_window(size(px(900.), px(500.)), |window, cx| {
+        let columns = vec![
+            KvTableColumn::new("Field", Some(160.)),
+            KvTableColumn::new_flex("Value"),
+        ];
+        let table = cx.new(|cx| {
+            let mut table = ZedisKvTable::new(columns, server_state.clone(), window, cx);
+            table.set_action_button_factory(Box::new(|_, _| {
+                vec![gpui::IntoElement::into_any_element(
+                    Button::new("kv-table-test-action").ghost().icon(IconName::Info),
+                )]
+            }));
+            table
+        });
+        table_slot = Some(table.clone());
+        Root::new(table, window, cx)
+    });
+    let table = table_slot.expect("table opened");
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let add_bounds = window.find("add-value-btn").bounds();
+        let kw_id = ("input", table.read(cx).keyword_state.entity_id());
+        let kw_bounds = window.find(kw_id).bounds();
+        let kw_h = kw_bounds.size.height.as_f32();
+        assert!((kw_h - 28.0).abs() < 1.0, "keyword input expected ~28px, got {kw_h}");
+        assert!(
+            (kw_bounds.center().y - add_bounds.center().y).abs() < px(1.0),
+            "keyword input center y {:?} should align with add-value-btn {:?}",
+            kw_bounds.center().y,
+            add_bounds.center().y
+        );
+        assert!(
+            window.try_find("kv-table-export-btn").is_none(),
+            "export button should live inside the overflow menu"
+        );
+        for id in [
+            "add-value-btn",
+            "kv-table-test-action",
+            "kv-table-multi-select-toggle",
+            "kv-table-more-btn",
+        ] {
+            let b = window.find(id).bounds();
+            let h = b.size.height.as_f32();
+            assert!((h - 28.0).abs() < 1.0, "{id} expected ~28px, got {h} ({b:?})");
+            assert!(
+                (b.center().y - add_bounds.center().y).abs() < px(1.0),
+                "{id} center y {:?} should align with add-value-btn {:?}",
+                b.center().y,
+                add_bounds.center().y
+            );
+        }
+        let search = window.find("kv-table-search-btn").bounds();
+        let search_h = search.size.height.as_f32();
+        assert!(
+            (search_h - 21.0).abs() < 1.0,
+            "nested search button expected ~21px, got {search_h}"
+        );
+        assert!(
+            (search.center().y - add_bounds.center().y).abs() < px(1.0),
+            "nested search button should share center y with sibling footer buttons"
+        );
+
+        window.click("kv-table-multi-select-toggle", cx);
+    })
+    .expect("footer heights match");
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("kv-select", 0usize), cx);
+    })
+    .expect("select row 0");
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        for id in ["kv-table-remove-selected", "kv-table-clear-selection"] {
+            let h = window.find(id).bounds().size.height.as_f32();
+            assert!((h - 28.0).abs() < 1.0, "{id} expected ~28px, got {h}");
+        }
+    })
+    .expect("batch footer controls match");
+}
+
+#[gpui::test]
+fn writable_json_entry_panel_avoids_duplicate_preview_and_preserves_tree_and_edits(cx: &mut TestAppContext) {
+    let (handle, _, table) = open_hash_table(
+        cx,
+        "hash:json",
+        vec![
+            (
+                KvElement::from_text("item:1"),
+                KvElement::from_text(r#"{"sku":"ABC","qty":5}"#),
+            ),
+            (
+                KvElement::from_text("item:2"),
+                KvElement::from_text(r#"{"sku":"XYZ","qty":1}"#),
+            ),
+        ],
+        vec![
+            KvTableColumn::new("Field", Some(160.)),
+            KvTableColumn::new_flex("Value").field_type(ZedisFormFieldType::Editor),
+        ],
+        size(px(900.), px(600.)),
+    );
+
+    table.update(cx, |table, cx| table.handle_select_row(0, cx));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(window.try_find("kv-header-format").is_none());
+        assert!(window.try_find("copy-cell-0-2").is_none());
+        assert!(window.find("kv-preview-decoded").visible());
+        assert!(window.find("kv-preview-tree").visible());
+        assert!(window.find("kv-preview-hex").visible());
+        assert!(window.find("kv-inspector-copy").visible());
+        let field_inputs = window
+            .within("kv-table-on-edit-overlay")
+            .find_all_by_role(Role::TextInput);
+        let value_editors = window
+            .within("kv-table-on-edit-overlay")
+            .find_all_by_role(Role::MultilineTextInput);
+        assert_eq!(field_inputs.len(), 1, "expected 1 Field input, got {field_inputs:?}");
+        assert_eq!(
+            value_editors.len(),
+            1,
+            "expected 1 unified Value editor (no duplicate preview), got {value_editors:?}"
+        );
+        window.click("kv-inspector-copy", cx);
+    })
+    .expect("unified text inspector");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("{\n  \"sku\": \"ABC\",\n  \"qty\": 5\n}".to_string())
+    );
+    table.read_with(cx, |table, _| {
+        assert!(
+            table.preview_editor.is_none(),
+            "stored JSON in Text mode must not spawn a duplicate read-only preview editor"
+        );
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("kv-preview-tree", cx);
+    })
+    .expect("switch to tree");
+    cx.run_until_parked();
+    table.read_with(cx, |table, _| {
+        assert_eq!(table.preview, PreviewMode::Tree);
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("kv-preview-decoded", cx);
+    })
+    .expect("switch back to text");
+    cx.run_until_parked();
+    table.read_with(cx, |table, _| {
+        assert_eq!(table.preview, PreviewMode::Decoded);
+    });
+}

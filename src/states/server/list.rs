@@ -14,10 +14,11 @@
 
 use super::{
     KeyType, RedisValueData, ServerTask, ZedisServerState,
+    collection::{COLLECTION_PAGE_SIZE, PagedCollection, RowFilterPredicate},
     element::KvElement,
-    value::{RedisListValue, RedisValue, RedisValueStatus},
+    value::{RedisListValue, RedisValue},
 };
-use crate::helpers::unix_ts;
+use crate::helpers::{fast_contains_ignore_case, unix_ts};
 use crate::{
     connection::{
         Capability, FromEnd, ServerDb, list_len, list_move, list_mpop, list_push_many, list_range,
@@ -29,10 +30,19 @@ use crate::{
 use bytes::Bytes;
 use gpui::{SharedString, prelude::*};
 use rust_i18n::t;
+use std::future::Future;
 use std::sync::Arc;
 use zedis_core::change_log::ChangeEntry;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
+
+fn list_filter_predicate(keyword: Option<&SharedString>) -> Option<RowFilterPredicate<KvElement>> {
+    let keyword = keyword.filter(|kw| !kw.is_empty())?;
+    let needle_lower = keyword.to_lowercase();
+    Some(Box::new(move |item: &KvElement| {
+        fast_contains_ignore_case(item.text().as_str(), &needle_lower)
+    }))
+}
 
 /// Fetch a range of elements from a Redis List, bytes kept as answered.
 async fn get_redis_list_value(at: &ServerDb, key: &str, start: usize, stop: usize) -> Result<Vec<KvElement>> {
@@ -40,96 +50,45 @@ async fn get_redis_list_value(at: &ServerDb, key: &str, start: usize, stop: usiz
     Ok(value.into_iter().map(KvElement::from_raw).collect())
 }
 
-/// Initial load for a List key.
-/// Fetches the total length (LLEN) and the first 100 items.
+/// Initial load for a List key: fetches `LLEN` and the first [`COLLECTION_PAGE_SIZE`] items.
 pub(crate) async fn first_load_list_value(at: &ServerDb, key: &str) -> Result<RedisValue> {
     let size = list_len(at, key).await?;
-    let values = get_redis_list_value(at, key, 0, 99).await?;
+    let values = get_redis_list_value(at, key, 0, COLLECTION_PAGE_SIZE - 1).await?;
     Ok(RedisValue {
         key_type: KeyType::List,
         data: Some(RedisValueData::List(Arc::new(RedisListValue {
-            size,
-            values,
-            ..Default::default()
+            page: PagedCollection::from_range_page(values, size, COLLECTION_PAGE_SIZE, None),
         }))),
         expire_at: None,
         ..Default::default()
     })
 }
 
+fn continue_noop(_: &mut ZedisServerState, _: &mut Context<ZedisServerState>) {}
+
 impl ZedisServerState {
-    /// A generic helper to execute Redis List operations with optimistic UI updates.
-    ///
-    /// - `task`: The specific server task type for tracking.
-    /// - `optimistic_update`: Logic to modify the local state immediately for better UI responsiveness.
-    /// - `redis_op`: The actual async Redis command execution.
-    ///
-    /// A failure reloads the list from the server (`reload_after_failed_write`)
-    /// instead of undoing the optimistic change by hand: a hand-written undo
-    /// has to know what the change did, and the one for `RPUSH` popped the
-    /// last *loaded* element even when the push had not been shown there —
-    /// on a partly loaded list, a real element vanished from the table.
     fn exec_list_op<F, Fut, R>(
         &mut self,
         task: ServerTask,
         cx: &mut Context<Self>,
         optimistic_update: impl FnOnce(&mut RedisListValue),
         redis_op: F,
-        // Runs only when the write succeeded — where the change log records,
-        // so a failed write never appears in it.
         on_success: impl FnOnce(&mut Self, &mut Context<Self>) + Send + 'static,
     ) where
         F: FnOnce(String, ServerDb) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Result<R>> + Send,
+        Fut: Future<Output = Result<R>> + Send + 'static,
+        R: Send + 'static,
     {
-        // Offline: no optimistic change a dropped task could not take back.
-        if self.refuse_while_offline(cx) {
-            return;
-        }
-        // The value generation this write belongs to — see `value_epoch`.
-        let epoch = self.open.value_epoch;
-        let Some((key, value)) = self.open.try_get_mut_key_value() else {
-            return;
-        };
-        let key_str = key.to_string();
-
-        // Step 1: Set status and perform optimistic UI update
-        value.status = RedisValueStatus::Updating;
-        if let Some(RedisValueData::List(list_data)) = value.data.as_mut() {
-            optimistic_update(Arc::make_mut(list_data));
-            cx.emit(ServerEvent::ValueUpdated);
-        }
-        cx.notify();
-
-        let at = self.at();
-
-        // Step 2: Spawn background task for Redis operation
-        self.spawn(
+        self.exec_collection_write(
             task,
-            move || async move {
-                redis_op(key_str, at).await?;
-                Ok(())
-            },
-            move |this, result, cx| {
-                // Another value is on screen now (a key switch, a reload):
-                // its rows and status are not this write's to touch.
-                if this.open.value_epoch != epoch {
-                    return;
-                }
-                if let Some(value) = this.open.value.as_mut() {
-                    value.status = RedisValueStatus::Idle;
-                }
-                // Step 3: what the server holds, not what the optimistic
-                // update assumed, after a failure.
-                if result.is_ok() {
-                    on_success(this, cx);
-                    this.refresh_value_header(cx);
-                } else {
-                    this.reload_after_failed_write(cx);
-                }
-                cx.notify();
-            },
             cx,
+            |data| {
+                if let RedisValueData::List(list_data) = data {
+                    optimistic_update(Arc::make_mut(list_data));
+                }
+            },
+            redis_op,
+            move |this, _, cx| on_success(this, cx),
         );
     }
 
@@ -137,17 +96,16 @@ impl ZedisServerState {
         let Some((_, value)) = self.open.try_get_mut_key_value() else {
             return;
         };
-        let Some(list_value) = value.list_value() else {
+        let Some(RedisValueData::List(list_data)) = value.data.as_mut() else {
             return;
         };
-        let new_list_value = RedisListValue {
-            keyword: Some(keyword.clone()),
-            size: list_value.size,
-            values: list_value.values.clone(),
-        };
-        value.data = Some(RedisValueData::List(Arc::new(new_list_value)));
+        let list = Arc::make_mut(list_data);
+        let kw = (!keyword.is_empty()).then_some(keyword);
+        let pred = list_filter_predicate(kw.as_ref());
+        list.page.set_client_filter(kw, pred.as_deref());
         cx.emit(ServerEvent::ValueUpdated);
     }
+
     /// Removes an item at a specific index using a unique marker to ensure atomicity.
     pub fn remove_list_value(&mut self, index: usize, cx: &mut Context<Self>) {
         let log_key = self.open.key.clone();
@@ -156,21 +114,20 @@ impl ZedisServerState {
             .value
             .as_ref()
             .and_then(|v| v.list_value())
-            .and_then(|l| l.values.get(index).map(|v| v.text().to_string()));
-        // Note: For List removal, rollback requires the original value.
-        // In this simplified version, we focus on the shared structure.
+            .and_then(|l| l.values().get(index).map(|v| v.text().to_string()));
         self.exec_list_op(
             ServerTask::RemoveListValue,
             cx,
             |list| {
-                list.size = list.size.saturating_sub(1);
-                if index < list.values.len() {
-                    list.values.remove(index);
-                }
+                list.page.sub_size(1);
+                let pred = list_filter_predicate(list.keyword());
+                list.page.mutate_rows(None, pred.as_deref(), |rows| {
+                    if index < rows.len() {
+                        rows.remove(index);
+                    }
+                });
             },
             move |key, at| async move {
-                // Redis cannot remove by position; `remove_list_indexes` is
-                // the marker workaround, in one MULTI.
                 remove_list_indexes(&at, &key, &[index]).await?;
                 Ok(())
             },
@@ -189,9 +146,8 @@ impl ZedisServerState {
             },
         );
     }
-    /// Removes several positions in one round trip — the table's
-    /// multi-select delete. The renumbering that makes repeated index
-    /// deletion wrong is handled by [`remove_list_indexes`].
+
+    /// Removes several positions in one round trip — the table's multi-select delete.
     pub fn remove_list_values(&mut self, indexes: Vec<usize>, cx: &mut Context<Self>) {
         if indexes.is_empty() {
             return;
@@ -207,7 +163,7 @@ impl ZedisServerState {
                         *i,
                         loaded
                             .as_ref()
-                            .and_then(|l| l.values.get(*i).map(|v| v.text().to_string())),
+                            .and_then(|l| l.values().get(*i).map(|v| v.text().to_string())),
                     )
                 })
                 .collect()
@@ -216,16 +172,21 @@ impl ZedisServerState {
             ServerTask::RemoveListValue,
             cx,
             move |list| {
-                // Descending, so each removal leaves the lower indexes valid.
                 let mut sorted = optimistic;
                 sorted.sort_unstable_by(|a, b| b.cmp(a));
                 sorted.dedup();
-                for index in sorted {
-                    if index < list.values.len() {
-                        list.values.remove(index);
-                        list.size = list.size.saturating_sub(1);
+                let pred = list_filter_predicate(list.keyword());
+                let removed = list.page.mutate_rows(None, pred.as_deref(), |rows| {
+                    let mut removed = 0;
+                    for index in sorted {
+                        if index < rows.len() {
+                            rows.remove(index);
+                            removed += 1;
+                        }
                     }
-                }
+                    removed
+                });
+                list.page.sub_size(removed);
             },
             move |key, at| async move {
                 remove_list_indexes(&at, &key, &indexes).await?;
@@ -245,9 +206,6 @@ impl ZedisServerState {
     }
 
     /// Pushes every value in one `LPUSH` or `RPUSH`, in the order entered.
-    ///
-    /// `LPUSH` inserts right to left, so the bytes go out reversed and the
-    /// block still reads in the entered order at the head.
     pub fn push_list_values(&mut self, new_values: Vec<SharedString>, mode: SharedString, cx: &mut Context<Self>) {
         if new_values.is_empty() {
             return;
@@ -267,14 +225,19 @@ impl ZedisServerState {
             ServerTask::PushListValue,
             cx,
             move |list| {
-                list.size += count;
-                if is_lpush {
-                    for (index, value) in shown.into_iter().enumerate() {
-                        list.values.insert(index, value);
+                let all_loaded = list.page.is_done();
+                list.page.add_size(count);
+                let new_size = list.page.size();
+                let pred = list_filter_predicate(list.keyword());
+                list.page.mutate_rows(None, pred.as_deref(), |rows| {
+                    if is_lpush {
+                        for (index, value) in shown.into_iter().enumerate() {
+                            rows.insert(index, value);
+                        }
+                    } else if all_loaded || rows.len() + count == new_size {
+                        rows.extend(shown);
                     }
-                } else if list.values.len() + count == list.size {
-                    list.values.extend(shown);
-                }
+                });
             },
             move |key, at| async move {
                 let refs: Vec<&[u8]> = wire.iter().map(Vec::as_slice).collect();
@@ -293,10 +256,8 @@ impl ZedisServerState {
             },
         );
     }
-    /// Update a specific item in a Redis List.
-    ///
-    /// Performs an optimistic lock check: the element at `index` must still
-    /// hold `original`'s bytes before `new` is written.
+
+    /// Updates a specific item in a Redis List using optimistic CAS check.
     pub fn update_list_value(&mut self, index: usize, original: KvElement, new: Bytes, cx: &mut Context<Self>) {
         let new = KvElement::from_raw(new);
         let new_val = new.clone();
@@ -308,13 +269,14 @@ impl ZedisServerState {
             ServerTask::UpdateListValue,
             cx,
             move |list| {
-                if index < list.values.len() {
-                    list.values[index] = new_val;
-                }
+                let pred = list_filter_predicate(list.keyword());
+                list.page.mutate_rows(None, pred.as_deref(), |rows| {
+                    if index < rows.len() {
+                        rows[index] = new_val;
+                    }
+                });
             },
             move |key, at| async move {
-                // Optimistic check: the row is only written while it still
-                // holds what the editor loaded.
                 if !list_set_if_unchanged(&at, &key, index, original.raw(), new.raw()).await? {
                     return Err(Error::Invalid {
                         message: "Value changed on server".into(),
@@ -337,63 +299,34 @@ impl ZedisServerState {
             },
         );
     }
-    /// Load the next page of items for the current List.
+
+    /// Loads the next range page for the current List and marks `done` when the
+    /// server returns fewer than [`COLLECTION_PAGE_SIZE`] rows or reaches `LLEN`.
     pub fn load_more_list_value(&mut self, cx: &mut Context<Self>) {
-        let Some((key, value)) = self.open.try_get_mut_key_value() else {
+        let Some(list) = self.open.value.as_ref().and_then(|v| v.list_value()) else {
             return;
         };
+        let start = list.page.loaded_len();
+        let stop = start + COLLECTION_PAGE_SIZE - 1;
 
-        // Check if we have valid list data
-        let current_len = match value.list_value() {
-            Some(list) => list.values.len(),
-            None => return,
-        };
-        value.status = RedisValueStatus::Loading;
-        cx.notify();
-
-        let at = self.at();
-        // Calculate pagination
-        let start = current_len;
-        let stop = start + 99; // Load 100 items
-        cx.emit(ServerEvent::ValuePaginationStarted);
-        let epoch = self.open.value_epoch;
-        self.spawn_with_arg(
-            ServerTask::LoadMoreValue,
-            key.clone(),
-            move || async move {
-                // Fetch only the new items
-                let new_values = get_redis_list_value(&at, &key, start, stop).await?;
-                Ok(new_values)
-            },
-            move |this, result, cx| {
-                // A page of another key's list, or of this one before a
-                // reload, would be appended to the rows on screen.
-                if this.open.value_epoch != epoch {
-                    return;
-                }
-                if let Ok(new_values) = result
-                    && !new_values.is_empty()
-                {
-                    // Update Local State (UI Thread)
-                    // Append new items to the existing list
-                    if let Some(RedisValueData::List(list_data)) =
-                        this.open.value.as_mut().and_then(|v| v.data.as_mut())
-                    {
-                        let list = Arc::make_mut(list_data);
-                        list.values.extend(new_values);
-                    }
-                }
-                cx.emit(ServerEvent::ValuePaginationFinished);
-                if let Some(value) = this.open.value.as_mut() {
-                    value.status = RedisValueStatus::Idle;
-                }
-                cx.notify();
-            },
+        self.spawn_collection_page(
             cx,
+            move |key, at| async move { get_redis_list_value(&at, &key, start, stop).await },
+            |this, new_values, _| {
+                if let Some(RedisValueData::List(list_data)) = this.open.value.as_mut().and_then(|v| v.data.as_mut()) {
+                    let list = Arc::make_mut(list_data);
+                    let target_size = list.size();
+                    let pred = list_filter_predicate(list.keyword());
+                    list.page
+                        .append_range_page(new_values, COLLECTION_PAGE_SIZE, target_size, None, pred.as_deref());
+                }
+                false
+            },
+            continue_noop,
         );
     }
 
-    /// Atomically pop one element from the selected list and push it onto
+    /// Atomically pops one element from the selected list and pushes it onto
     /// `destination` (`LMOVE source destination LEFT|RIGHT LEFT|RIGHT`).
     pub fn move_list_element(&mut self, destination: SharedString, from: FromEnd, to: FromEnd, cx: &mut Context<Self>) {
         if !self.can(Capability::MutateContainer) || self.refuse_while_offline(cx) {

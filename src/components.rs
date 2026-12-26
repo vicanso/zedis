@@ -14,8 +14,15 @@
 
 mod key_type_badge;
 mod kv_delegate;
+mod kv_projection;
 mod kv_types;
 
 pub use key_type_badge::KeyTypeBadge;
-pub use kv_delegate::{KvRowAction, KvRowMenu, ZedisKvDelegate, ZedisKvFetcher};
-pub use kv_types::{KvTableColumn, KvTableColumnType, KvTableMode, select_offset, with_leading_columns};
+pub use kv_delegate::{KvRowAction, KvRowMenu, ZedisKvDelegate};
+pub use kv_projection::{
+    CollectionProjection, HASH_TTL_COL_IX, PRIMARY_COL_IX, hash_columns, single_value_columns, stream_columns,
+    zset_columns,
+};
+#[cfg(test)]
+pub(crate) use kv_projection::{STREAM_ENTRY_ID_WIDTH, STREAM_TRAILING_PAYLOAD_WEIGHT};
+pub use kv_types::{KvTableColumn, KvTableColumnType, KvTableMode, KvTableSpec, select_offset, with_leading_columns};

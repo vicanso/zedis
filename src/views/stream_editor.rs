@@ -16,15 +16,14 @@ mod dialogs;
 mod info_pending;
 mod tail;
 
+use crate::connection::Capability;
 use crate::helpers::channel;
 use crate::{
-    components::ZedisKvFetcher,
-    components::{KvTableColumn, KvTableMode},
-    connection::{Capability, ServerDb, StreamIdmp, StreamIdmpOption, StreamTail, floors, stream_idmp_config},
-    helpers::fast_contains_ignore_case,
+    components::{KvTableMode, stream_columns},
+    connection::{ServerDb, StreamIdmp, StreamTail, floors, stream_idmp_config},
     states::{
-        ConnectionErrorKind, GlobalEvent, KeyType, NotificationAction, RedisStreamEntry, RedisValue, ServerEvent,
-        ZedisGlobalStore, ZedisServerState, i18n_kv_table, i18n_status_bar, i18n_stream_editor, project_stream_entries,
+        ConnectionErrorKind, GlobalEvent, NotificationAction, RedisStreamEntry, ServerEvent, ZedisGlobalStore,
+        ZedisServerState, i18n_kv_table, i18n_status_bar, i18n_stream_editor, project_stream_entries,
     },
     views::{ZedisKvTable, kv_table::FOOTER_HEIGHT},
 };
@@ -43,346 +42,11 @@ use info_pending::SimpleTableDelegate;
 #[cfg(test)]
 use info_pending::matches_pending_filter;
 use std::rc::Rc;
-use zedis_ui::ZedisFormFieldType;
-
-/// Internal form field names injected into the Stream Add Entry panel on Redis 8.6+.
-pub(in crate::views) const STREAM_IDMP_MODE_FIELD: &str = "__zedis_idmp_mode";
-pub(in crate::views) const STREAM_IDMP_PRODUCER_FIELD: &str = "__zedis_idmp_producer_id";
-pub(in crate::views) const STREAM_IDMP_IID_FIELD: &str = "__zedis_idmp_iid";
-
-/// Width of the Entry Id column: capped so a millisecond stamp and sequence
-/// (`1722990000000-12`) stay readable while leaving generous space for
-/// trailing JSON / payload columns.
-const ENTRY_ID_WIDTH: f32 = 176.;
-/// Relative share weight for the trailing payload column in multi-field streams.
-const STREAM_TRAILING_PAYLOAD_WEIGHT: f32 = 2.5;
-
-/// The table's columns for a stream's fields: the entry id, then one column
-/// per field name. The id is fixed and compact so trailing payload fields
-/// (typically JSON blobs) keep generous reading width instead of being crushed.
-fn stream_columns(fields: &[SharedString], cx: &App) -> Vec<KvTableColumn> {
-    let entry_id = i18n_kv_table(cx, "entry_id");
-    let last_ix = fields.len().saturating_sub(1);
-    fields
-        .iter()
-        .enumerate()
-        .map(|(index, field)| {
-            if index == 0 {
-                KvTableColumn::new_auto_created(entry_id.as_ref()).width(ENTRY_ID_WIDTH)
-            } else {
-                let col = KvTableColumn::new(field.as_str(), None)
-                    .field_type(ZedisFormFieldType::Editor)
-                    .verbatim();
-                if index == last_ix && fields.len() > 2 {
-                    col.weight(STREAM_TRAILING_PAYLOAD_WEIGHT)
-                } else {
-                    col
-                }
-            }
-        })
-        .collect()
-}
-
-/// Manages Redis Stream values and their display state.
-///
-/// Handles both filtered and unfiltered views of stream data, maintaining
-/// a mapping between visible items and their original indices when filtering.
-struct ZedisStreamValues {
-    /// Currently visible entry indices (filtered subset or all entries)
-    visible_entry_indexes: Vec<usize>,
-    /// Maps visible entry indices to original stream entry indices (Some when filtered, None otherwise)
-    visible_item_indexes: Option<Vec<usize>>,
-    /// The underlying Redis value data
-    value: RedisValue,
-    /// Field names for the stream
-    fields: Vec<SharedString>,
-    /// Reference to server state for performing operations
-    server_state: Entity<ZedisServerState>,
-}
-
-impl ZedisStreamValues {
-    /// Recalculates visible entries based on the current keyword filter.
-    ///
-    /// When a keyword is present:
-    /// - Filters entries by checking if any field value contains the keyword (case-insensitive)
-    /// - Maintains index mapping to original positions
-    ///
-    /// When no keyword:
-    /// - Shows all entries directly
-    /// - Clears index mapping
-    fn recalc_visible_items(&mut self) {
-        let Some(stream_value) = self.value.stream_value() else {
-            return;
-        };
-
-        let keyword = stream_value.keyword.clone().unwrap_or_default().to_lowercase();
-
-        // No filter: show all entries
-        if keyword.is_empty() {
-            self.visible_entry_indexes = (0..stream_value.values.len()).collect();
-            self.visible_item_indexes = None;
-            return;
-        }
-
-        // Filter entries by keyword (search in entry_id and all field values)
-        let capacity = stream_value.values.len().max(100) / 10;
-        let mut visible_item_indexes = Vec::with_capacity(capacity);
-        let mut visible_entry_indexes = Vec::with_capacity(capacity);
-
-        for (index, (entry_id, values)) in stream_value.values.iter().enumerate() {
-            // Check entry_id
-            if fast_contains_ignore_case(entry_id.as_str(), &keyword) {
-                visible_item_indexes.push(index);
-                visible_entry_indexes.push(index);
-                continue;
-            }
-
-            // Check all field values
-            let mut found = false;
-            for (_, value) in values.iter() {
-                if fast_contains_ignore_case(value.as_str(), &keyword) {
-                    found = true;
-                    break;
-                }
-            }
-
-            if found {
-                visible_item_indexes.push(index);
-                visible_entry_indexes.push(index);
-            }
-        }
-
-        self.visible_entry_indexes = visible_entry_indexes;
-        self.visible_item_indexes = Some(visible_item_indexes);
-    }
-}
-
-impl ZedisKvFetcher for ZedisStreamValues {
-    fn key_type(&self) -> KeyType {
-        KeyType::Stream
-    }
-    fn fields_required(&self) -> bool {
-        false
-    }
-    fn include_field_names(&self) -> bool {
-        true
-    }
-    fn support_add_fields(&self) -> bool {
-        true
-    }
-    fn primary_index(&self) -> usize {
-        1
-    }
-    fn readonly_on_edit(&self) -> bool {
-        true
-    }
-    fn columns(&self, cx: &App) -> Option<Vec<KvTableColumn>> {
-        Some(stream_columns(&self.fields, cx))
-    }
-    fn new(server_state: Entity<ZedisServerState>, value: RedisValue) -> Self {
-        let fields = value.stream_fields();
-        let mut this = Self {
-            server_state,
-            value,
-            fields,
-            visible_entry_indexes: Vec::default(),
-            visible_item_indexes: None,
-        };
-
-        this.recalc_visible_items();
-        this
-    }
-
-    /// Retrieves the value at the specified row and column index.
-    ///
-    /// Returns from the filtered visible entries when a keyword filter is active,
-    /// otherwise returns directly from the original stream values.
-    fn get(&self, row_ix: usize, col_ix: usize) -> Option<SharedString> {
-        let stream_value = self.value.stream_value()?;
-        if col_ix == 0 {
-            return None;
-        }
-
-        // Map visible row index to real entry index
-        let real_row_ix = *self.visible_entry_indexes.get(row_ix)?;
-
-        if col_ix == 1 {
-            return stream_value.get_entry_id(real_row_ix);
-        }
-        let field = self.fields.get(col_ix - 1)?;
-        stream_value.get_field_value(real_row_ix, field)
-    }
-
-    /// Returns the total count of entries in the Redis stream (from XLEN).
-    fn count(&self) -> usize {
-        self.value.stream_value().map_or(0, |v| v.size)
-    }
-
-    /// Returns the number of currently visible rows.
-    ///
-    /// When filtered, returns the count of matching entries.
-    /// Otherwise, returns the count of loaded entries.
-    fn rows_count(&self) -> usize {
-        self.visible_entry_indexes.len()
-    }
-
-    fn loaded_count(&self) -> usize {
-        self.value.stream_value().map_or(0, |v| v.values.len())
-    }
-
-    fn is_done(&self) -> bool {
-        self.value.stream_value().is_some_and(|v| v.done)
-    }
-
-    fn load_more(&self, _window: &mut Window, cx: &mut App) {
-        self.server_state.update(cx, |this, cx| {
-            this.load_more_stream_value(cx);
-        });
-    }
-
-    /// Removes the entry at the specified visible index.
-    ///
-    /// When a filter is active, maps the visible index to the real index
-    /// in the underlying stream before performing the deletion (XDEL command).
-    fn filters_client_side(&self) -> bool {
-        true
-    }
-
-    fn supports_batch_remove(&self) -> bool {
-        true
-    }
-
-    fn remove_many(&self, rows: &[usize], cx: &mut App) {
-        let Some(stream) = self.value.stream_value() else {
-            return;
-        };
-        let ids: Vec<SharedString> = rows
-            .iter()
-            .map(|row| *self.visible_entry_indexes.get(*row).unwrap_or(row))
-            .filter_map(|real| stream.get_entry_id(real))
-            .collect();
-        self.server_state.update(cx, |this, cx| {
-            this.remove_stream_values(ids, cx);
-        });
-    }
-
-    fn remove(&self, index: usize, cx: &mut App) {
-        let Some(stream) = self.value.stream_value() else {
-            return;
-        };
-
-        // Map visible index to real index
-        let real_index = *self.visible_entry_indexes.get(index).unwrap_or(&index);
-
-        let Some(entry_id) = stream.get_entry_id(real_index) else {
-            return;
-        };
-        self.server_state.update(cx, |this, cx| {
-            this.remove_stream_value(entry_id, cx);
-        });
-    }
-
-    /// Applies a keyword filter to the stream entries.
-    ///
-    /// Searches only within already loaded entries for matching entry IDs or field values.
-    fn filter(&self, keyword: SharedString, cx: &mut App) {
-        self.server_state.update(cx, |state, cx| {
-            state.filter_stream_value(keyword, cx);
-        });
-    }
-
-    fn support_reverse(&self) -> bool {
-        true
-    }
-
-    fn current_reverse(&self) -> bool {
-        self.value.stream_value().is_some_and(|v| v.reverse)
-    }
-
-    fn toggle_reverse(&self, reverse: bool, cx: &mut App) {
-        self.server_state.update(cx, |state, cx| {
-            state.reload_stream_value(reverse, cx);
-        });
-    }
-
-    fn handle_update_value(&self, _row_ix: usize, _values: Vec<SharedString>, _window: &mut Window, _cx: &mut App) {}
-
-    fn handle_add_value(&self, values: Vec<SharedString>, window: &mut Window, cx: &mut App) {
-        let _ = self.handle_add_values(vec![values], window, cx);
-    }
-
-    fn handle_add_values(&self, batches: Vec<Vec<SharedString>>, _window: &mut Window, cx: &mut App) -> bool {
-        let Some(values) = batches.into_iter().next() else {
-            return true;
-        };
-        let (entry_id, idmp, field_values) = parse_stream_add_submission(&values);
-        if !matches!(idmp, StreamIdmpOption::None) && entry_id.as_ref().is_some_and(|id| id.trim() != "*") {
-            self.server_state.update(cx, |this, cx| {
-                this.emit_error_notification(i18n_stream_editor(cx, "idmp_requires_auto_id"), cx);
-            });
-            return false;
-        }
-        if field_values.is_empty() {
-            self.server_state.update(cx, |this, cx| {
-                this.emit_error_notification(i18n_stream_editor(cx, "entry_fields_required"), cx);
-            });
-            return false;
-        }
-
-        self.server_state.update(cx, |this, cx| {
-            this.add_stream_value_with_idmp(entry_id, field_values, idmp, cx);
-        });
-        true
-    }
-}
-
-fn parse_stream_add_submission(
-    values: &[SharedString],
-) -> (
-    Option<SharedString>,
-    StreamIdmpOption,
-    Vec<(SharedString, SharedString)>,
-) {
-    let mut iter = values.as_chunks::<2>().0.iter();
-    let entry_id = iter
-        .next()
-        .map(|[_, value]| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .map(SharedString::from);
-
-    let mut idmp_mode = String::new();
-    let mut producer_id = String::new();
-    let mut idempotent_id = String::new();
-    let mut field_values = Vec::new();
-
-    for [key, value] in iter {
-        match key.as_ref() {
-            STREAM_IDMP_MODE_FIELD => idmp_mode = value.to_string(),
-            STREAM_IDMP_PRODUCER_FIELD => producer_id = value.trim().to_string(),
-            STREAM_IDMP_IID_FIELD => idempotent_id = value.trim().to_string(),
-            _ if !key.is_empty() && !value.is_empty() => {
-                field_values.push((key.clone(), value.clone()));
-            }
-            _ => {}
-        }
-    }
-
-    let idmp = match idmp_mode.as_str() {
-        "1" => StreamIdmpOption::Auto { producer_id },
-        "2" => StreamIdmpOption::Explicit {
-            producer_id,
-            idempotent_id,
-        },
-        _ => StreamIdmpOption::None,
-    };
-
-    (entry_id, idmp, field_values)
-}
 
 // ─── Stream editor ───────────────────────────────────────────────────────────
 
 pub struct ZedisStreamEditor {
-    table_state: Entity<ZedisKvTable<ZedisStreamValues>>,
+    table_state: Entity<ZedisKvTable>,
     server_state: Entity<ZedisServerState>,
     /// Whether the auxiliary info view (XINFO) is currently shown.
     is_info_view: bool,
@@ -475,7 +139,7 @@ impl ZedisStreamEditor {
             let index = server.read(cx).value().and_then(|value| {
                 value.stream_value().and_then(|stream| {
                     stream
-                        .values
+                        .values()
                         .iter()
                         .position(|(id, _)| id.as_str() == entry_id.as_str())
                 })
@@ -490,7 +154,7 @@ impl ZedisStreamEditor {
         self.server_state.read(cx).value().and_then(|value| {
             value
                 .stream_value()
-                .and_then(|stream| stream.values.iter().position(|(id, _)| id.as_str() == entry_id))
+                .and_then(|stream| stream.values().iter().position(|(id, _)| id.as_str() == entry_id))
         })
     }
 
@@ -502,7 +166,7 @@ impl ZedisStreamEditor {
         };
 
         let table_state = cx.new(|cx| {
-            ZedisKvTable::<ZedisStreamValues>::new(stream_columns(&fields, cx), server_state.clone(), window, cx)
+            ZedisKvTable::new(stream_columns(&fields, cx), server_state.clone(), window, cx)
                 .mode(KvTableMode::ADD | KvTableMode::REMOVE | KvTableMode::FILTER)
         });
 
@@ -737,9 +401,9 @@ mod tests {
 
     #[gpui::test]
     fn stream_columns_cap_entry_id_and_prioritize_trailing_payload(cx: &mut gpui::TestAppContext) {
-        use crate::components::with_leading_columns;
+        use crate::components::{STREAM_ENTRY_ID_WIDTH, STREAM_TRAILING_PAYLOAD_WEIGHT, with_leading_columns};
         use crate::test_support::init_ui;
-        use crate::views::kv_table::fit_columns;
+        use crate::views::kv_table::layout::fit_columns;
 
         init_ui(cx);
         let cols = cx.read(|cx| {
@@ -752,9 +416,9 @@ mod tests {
                 cx,
             )
         });
-        assert_eq!(cols[0].width, Some(ENTRY_ID_WIDTH));
+        assert_eq!(cols[0].width, Some(STREAM_ENTRY_ID_WIDTH));
         const {
-            assert!(ENTRY_ID_WIDTH <= 185.0);
+            assert!(STREAM_ENTRY_ID_WIDTH <= 185.0);
         }
         assert_eq!(cols[1].weight, None);
         assert_eq!(cols[2].weight, Some(STREAM_TRAILING_PAYLOAD_WEIGHT));
@@ -763,70 +427,11 @@ mod tests {
         let entry_id_w = fitted[2].width.expect("entry id width");
         let type_w = fitted[3].width.expect("type width");
         let raw_w = fitted[4].width.expect("raw width");
-        assert_eq!(entry_id_w, ENTRY_ID_WIDTH);
+        assert_eq!(entry_id_w, STREAM_ENTRY_ID_WIDTH);
         assert!(
             raw_w > entry_id_w && raw_w > type_w * 2.0,
             "trailing payload width ({raw_w}) must exceed Entry ID ({entry_id_w}) and >2x type ({type_w})"
         );
-    }
-
-    #[test]
-    fn parse_stream_add_submission_extracts_idmp_options_without_leaking_fields() {
-        let plain: Vec<SharedString> = vec![
-            "Entry ID".into(),
-            "1000-0".into(),
-            "msg".into(),
-            "hi".into(),
-            "empty".into(),
-            "".into(),
-        ];
-        let (id, idmp, fields) = parse_stream_add_submission(&plain);
-        assert_eq!(id.as_deref(), Some("1000-0"));
-        assert_eq!(idmp, StreamIdmpOption::None);
-        assert_eq!(fields, vec![("msg".into(), "hi".into())]);
-
-        let auto: Vec<SharedString> = vec![
-            "Entry ID".into(),
-            "".into(),
-            STREAM_IDMP_MODE_FIELD.into(),
-            "1".into(),
-            STREAM_IDMP_PRODUCER_FIELD.into(),
-            "worker-1".into(),
-            "msg".into(),
-            "hello".into(),
-        ];
-        let (id, idmp, fields) = parse_stream_add_submission(&auto);
-        assert_eq!(id, None);
-        assert_eq!(
-            idmp,
-            StreamIdmpOption::Auto {
-                producer_id: "worker-1".to_string()
-            }
-        );
-        assert_eq!(fields, vec![("msg".into(), "hello".into())]);
-
-        let explicit: Vec<SharedString> = vec![
-            "Entry ID".into(),
-            "*".into(),
-            STREAM_IDMP_MODE_FIELD.into(),
-            "2".into(),
-            STREAM_IDMP_PRODUCER_FIELD.into(),
-            "worker-1".into(),
-            STREAM_IDMP_IID_FIELD.into(),
-            "iid-9".into(),
-            "msg".into(),
-            "world".into(),
-        ];
-        let (id, idmp, fields) = parse_stream_add_submission(&explicit);
-        assert_eq!(id.as_deref(), Some("*"));
-        assert_eq!(
-            idmp,
-            StreamIdmpOption::Explicit {
-                producer_id: "worker-1".to_string(),
-                idempotent_id: "iid-9".to_string(),
-            }
-        );
-        assert_eq!(fields, vec![("msg".into(), "world".into())]);
     }
 
     #[gpui::test]

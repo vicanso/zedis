@@ -272,7 +272,7 @@ fn failed_collection_write_rolls_back_optimistic_mutation_by_reloading_server_va
     wait_until(cx, |cx| {
         state.read_with(cx, |state, _| {
             state.value().is_some_and(|v| {
-                v.status == RedisValueStatus::Idle && v.hash_value().is_some_and(|h| h.values.len() == 2)
+                v.status == RedisValueStatus::Idle && v.hash_value().is_some_and(|h| h.values().len() == 2)
             })
         })
     });
@@ -286,7 +286,7 @@ fn failed_collection_write_rolls_back_optimistic_mutation_by_reloading_server_va
     state.update(cx, |state, cx| {
         state.remove_hash_value(KvElement::from_text("sku-1"), cx);
         assert_eq!(
-            state.value().and_then(|v| v.hash_value()).map(|h| h.values.len()),
+            state.value().and_then(|v| v.hash_value()).map(|h| h.values().len()),
             Some(1),
             "optimistic update should remove field immediately before background write completes"
         );
@@ -296,13 +296,17 @@ fn failed_collection_write_rolls_back_optimistic_mutation_by_reloading_server_va
         count_commands(&carrier, "HDEL") >= 1
             && state.read_with(cx, |state, _| {
                 state.value().is_some_and(|v| {
-                    v.status == RedisValueStatus::Idle && v.hash_value().is_some_and(|h| h.values.len() == 2)
+                    v.status == RedisValueStatus::Idle && v.hash_value().is_some_and(|h| h.values().len() == 2)
                 })
             })
     });
 
     let events = take_events(&log);
-    assert!(events.iter().any(|e| e.starts_with("notice Error:")), "{events:?}");
+    assert_eq!(
+        events.iter().filter(|e| e.starts_with("notice Error:")).count(),
+        1,
+        "failed collection write must report error once through settle_task: {events:?}"
+    );
     assert!(events.iter().any(|e| e.starts_with("ErrorOccurred(")), "{events:?}");
 }
 
@@ -434,5 +438,157 @@ fn opening_an_expired_key_keeps_its_row_and_known_type_in_key_tree(cx: &mut Test
             Some(&KeyType::Hash),
             "expired key retains both its tree row and known Hash type"
         );
+    });
+}
+
+fn stream_entry_resp(id: &str, field: &str, value: &str) -> Vec<u8> {
+    resp_array(&[
+        &resp_bulk(id.as_bytes()),
+        &resp_array(&[&resp_bulk(field.as_bytes()), &resp_bulk(value.as_bytes())]),
+    ])
+}
+
+#[gpui::test]
+fn failed_stream_delete_rolls_back_optimistic_removal_and_guards_epoch(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+
+    let carrier = ScriptedRespCarrier::standalone("7.2.4");
+    carrier.on_command(&["TYPE", "stream:1"], b"+stream\r\n".to_vec());
+    carrier.on_command(&["XLEN", "stream:1"], b":2\r\n".to_vec());
+    let e2 = stream_entry_resp("2-0", "ev", "two");
+    let e1 = stream_entry_resp("1-0", "ev", "one");
+    carrier.on_command(&["XREVRANGE", "stream:1"], resp_array(&[&e2, &e1]));
+    carrier.on_command(&["TYPE", "other:str"], b"+string\r\n".to_vec());
+    carrier.on_command(&["GET", "other:str"], resp_bulk(b"hello"));
+
+    let _guard = register_test_server(test_server_config(None), carrier.clone());
+    let server_id: SharedString = _guard.server_id().to_string().into();
+    let state = cx.new(|_| ZedisServerState::default());
+    state.update(cx, |state, cx| state.select(server_id, 0, cx));
+
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state.link.server_status == RedisServerStatus::Idle && !state.scanning() && state.features().probed
+        })
+    });
+
+    state.update(cx, |state, cx| state.select_key("stream:1".into(), cx));
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state.value().is_some_and(|v| {
+                v.status == RedisValueStatus::Idle && v.stream_value().is_some_and(|s| s.values().len() == 2)
+            })
+        })
+    });
+
+    let log = record_events(cx, &state);
+    carrier.enqueue_reply(
+        &["XDEL"],
+        b"-OOM command not allowed when used memory > 'maxmemory'.\r\n".to_vec(),
+    );
+
+    state.update(cx, |state, cx| {
+        state.remove_stream_value("2-0".into(), cx);
+        assert_eq!(
+            state.value().and_then(|v| v.stream_value()).map(|s| s.values().len()),
+            Some(1),
+            "optimistic removal should hide deleted stream entry before server replies"
+        );
+    });
+
+    wait_until(cx, |cx| {
+        count_commands(&carrier, "XDEL") >= 1
+            && state.read_with(cx, |state, _| {
+                state.value().is_some_and(|v| {
+                    v.status == RedisValueStatus::Idle && v.stream_value().is_some_and(|s| s.values().len() == 2)
+                })
+            })
+    });
+
+    let events = take_events(&log);
+    assert_eq!(
+        events.iter().filter(|e| e.starts_with("notice Error:")).count(),
+        1,
+        "stream failure must notify once and reload: {events:?}"
+    );
+
+    // Switching keys immediately after starting a stream XDEL advances value_epoch so
+    // the stale failure callback never reloads stream:1 over other:str.
+    carrier.enqueue_reply(&["XDEL"], b"-ERR late failure\r\n".to_vec());
+    let xdel_before = count_commands(&carrier, "XDEL");
+    state.update(cx, |state, cx| {
+        state.remove_stream_value("1-0".into(), cx);
+        state.select_key("other:str".into(), cx);
+    });
+
+    wait_until(cx, |cx| {
+        count_commands(&carrier, "XDEL") > xdel_before
+            && state.read_with(cx, |state, _| {
+                state.key().as_deref() == Some("other:str")
+                    && state.value().is_some_and(|v| {
+                        v.status == RedisValueStatus::Idle
+                            && v.bytes_value().is_some_and(|b| b.bytes.as_ref() == b"hello")
+                    })
+            })
+    });
+}
+
+#[gpui::test]
+fn list_load_more_marks_done_when_server_shrinks_below_initial_llen(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+
+    let carrier = ScriptedRespCarrier::standalone("7.2.4");
+    carrier.on_command(&["TYPE", "list:shrink"], b"+list\r\n".to_vec());
+    carrier.on_command(&["LLEN", "list:shrink"], b":150\r\n".to_vec());
+
+    let page1_items: Vec<Vec<u8>> = (0..100).map(|i| resp_bulk(format!("item-{i}").as_bytes())).collect();
+    let page1_refs: Vec<&[u8]> = page1_items.iter().map(Vec::as_slice).collect();
+    carrier.enqueue_reply(&["LRANGE"], resp_array(&page1_refs));
+
+    let page2_items: Vec<Vec<u8>> = vec![resp_bulk(b"item-100"), resp_bulk(b"item-101")];
+    let page2_refs: Vec<&[u8]> = page2_items.iter().map(Vec::as_slice).collect();
+    carrier.enqueue_reply(&["LRANGE"], resp_array(&page2_refs));
+
+    let _guard = register_test_server(test_server_config(None), carrier.clone());
+    let server_id: SharedString = _guard.server_id().to_string().into();
+    let state = cx.new(|_| ZedisServerState::default());
+    state.update(cx, |state, cx| state.select(server_id, 0, cx));
+
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state.link.server_status == RedisServerStatus::Idle && !state.scanning() && state.features().probed
+        })
+    });
+
+    state.update(cx, |state, cx| state.select_key("list:shrink".into(), cx));
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state.value().is_some_and(|v| {
+                v.status == RedisValueStatus::Idle && v.list_value().is_some_and(|l| l.values().len() == 100)
+            })
+        })
+    });
+
+    state.read_with(cx, |state, _| {
+        let list = state.value().and_then(|v| v.list_value()).expect("list loaded");
+        assert!(!list.is_done(), "full first page with LLEN=150 stays open");
+        assert_eq!(list.size(), 150);
+    });
+
+    state.update(cx, |state, cx| state.load_more_list_value(cx));
+    wait_until(cx, |cx| {
+        count_commands(&carrier, "LRANGE") >= 2
+            && state.read_with(cx, |state, _| {
+                state.value().is_some_and(|v| {
+                    v.status == RedisValueStatus::Idle && v.list_value().is_some_and(|l| l.values().len() == 102)
+                })
+            })
+    });
+
+    state.read_with(cx, |state, _| {
+        let list = state.value().and_then(|v| v.list_value()).expect("list loaded");
+        assert!(list.is_done(), "short follow-up LRANGE page must mark List done");
     });
 }

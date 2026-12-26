@@ -14,17 +14,14 @@
 
 //! Redis ZSET (Sorted Set) data type operations module.
 //!
-//! This module provides functionality for managing Redis ZSET operations including:
-//! - Loading ZSET values with range-based pagination (ZRANGE/ZREVRANGE)
-//! - Adding/updating members with scores (ZADD)
-//! - Removing members from a ZSET (ZREM)
-//! - Filtering ZSET members with pattern matching (ZSCAN)
-//! - Support for ascending and descending sort orders
-//! - Efficient incremental loading for large ZSETs
+//! Manages range pagination (`ZRANGE`/`ZREVRANGE`), score-window pagination
+//! (`ZRANGEBYSCORE`), keyword pattern scanning (`ZSCAN`), optimistic edits,
+//! and consistent separation of key `ZCARD` vs active score-window `ZCOUNT`.
 
 use super::element::KvElement;
 use super::{
     KeyType, RedisValueData, ServerTask, ZedisServerState,
+    collection::{COLLECTION_FILTER_SCAN_COUNT, COLLECTION_PAGE_SIZE, PagedCollection},
     value::{RedisValue, RedisValueStatus, RedisZsetValue, SortOrder},
 };
 use crate::helpers::unix_ts;
@@ -41,25 +38,17 @@ use bytes::Bytes;
 use gpui::{SharedString, prelude::*};
 use rust_i18n::t;
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::Arc;
 use zedis_core::change_log::ChangeEntry;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
+fn zset_member_key(row: &(KvElement, f64)) -> Bytes {
+    row.0.raw().clone()
+}
+
 /// Retrieves ZSET members using range-based commands (ZRANGE or ZREVRANGE).
-///
-/// This function is used for non-filtered pagination, loading members by their
-/// rank position in the sorted set.
-///
-/// # Arguments
-/// * `at` - Where the key lives
-/// * `key` - The ZSET key to query
-/// * `sort_order` - Ascending (ZRANGE) or Descending (ZREVRANGE)
-/// * `start` - Starting rank index (0-based)
-/// * `stop` - Ending rank index (inclusive)
-///
-/// # Returns
-/// A vector of (member, score) tuples in the specified sort order
 async fn get_redis_zset_value(
     at: &ServerDb,
     key: &str,
@@ -67,7 +56,6 @@ async fn get_redis_zset_value(
     start: usize,
     stop: usize,
 ) -> Result<Vec<(KvElement, f64)>> {
-    // ZRANGE / ZREVRANGE … WITHSCORES, by the editor's sort order.
     let raw = zset_range(at, key, sort_order == SortOrder::Desc, start, stop).await?;
     Ok(scored_elements(raw))
 }
@@ -84,8 +72,7 @@ async fn search_redis_zset_value(
     Ok((next_cursor, scored_elements(raw)))
 }
 
-/// A page of the members whose score is within `min..=max`, in the editor's
-/// sort order.
+/// A page of the members whose score is within `min..=max`, in the editor's sort order.
 async fn get_redis_zset_by_score(
     at: &ServerDb,
     key: &str,
@@ -99,92 +86,71 @@ async fn get_redis_zset_by_score(
     Ok(scored_elements(raw))
 }
 
-/// The bytes stay as answered; the text each shows is decoded from them.
 fn scored_elements(raw: Vec<ScoredMember>) -> Vec<(KvElement, f64)> {
     raw.into_iter()
         .map(|(member, score)| (KvElement::from_raw(member), score))
         .collect()
 }
 
-/// Performs initial load of a Redis ZSET value.
-///
-/// Fetches the total cardinality (ZCARD) and loads the first batch of members (up to 100).
-/// This is called when a ZSET key is first opened in the editor.
-///
-/// # Arguments
-/// * `at` - Where the key lives
-/// * `key` - The ZSET key to load
-/// * `sort_order` - Initial sort order (Ascending or Descending)
-///
-/// # Returns
-/// A `RedisValue` containing ZSET metadata and initial member/score pairs
+/// Initial load of a Redis ZSET value (`ZCARD` + first rank page).
 pub(crate) async fn first_load_zset_value(at: &ServerDb, key: &str, sort_order: SortOrder) -> Result<RedisValue> {
-    // Get total number of members in the ZSET
     let size = zset_card(at, key).await?;
-
-    // Load first batch (ranks 0-99, i.e., 100 members)
-    let values = get_redis_zset_value(at, key, sort_order, 0, 99).await?;
-    let done = values.len() >= size;
+    let values = get_redis_zset_value(at, key, sort_order, 0, COLLECTION_PAGE_SIZE - 1).await?;
 
     Ok(RedisValue {
         key_type: KeyType::Zset,
         data: Some(RedisValueData::Zset(Arc::new(RedisZsetValue {
-            size,
-            values,
-            done,
+            page: PagedCollection::from_range_page(values, size, COLLECTION_PAGE_SIZE, Some(&zset_member_key)),
             sort_order,
-            ..Default::default()
+            score_range: None,
+            window_size: None,
         }))),
         expire_at: None,
         ..Default::default()
     })
 }
 
-/// The loaded rows after `ZADD member score` (replacing `old`, for an edit):
-/// what the server will hold, as far as the rows on screen show it.
-///
-/// The member leaves the rows first — its old row, and any row already
-/// holding the same bytes, since `ZADD` of a member that exists moves it and
-/// never adds a second one (a plain insert showed it twice). It comes back
-/// in score order only where that position is inside what is loaded: the
-/// next page starts at `values.len()`, so a row appended past the loaded
-/// ranks pushed the server's own member at that rank out of reach. A score
-/// window keeps members inside the window alone, and a keyword view — an
-/// unordered `ZSCAN` — is not guessed at.
+/// Places or moves `(member, score)` (replacing `old` on edit/rename) inside
+/// the loaded rows while honoring active keyword and score-window bounds.
 fn place_zset_member(zset: &mut RedisZsetValue, member: KvElement, score: f64, old: Option<&KvElement>) {
-    let all_loaded = zset.done || (zset.size > 0 && zset.values.len() >= zset.size);
-    if zset.keyword.is_some() {
-        if let Some(old_elem) = old
-            && old_elem.raw() == member.raw()
-            && score_in_window(score, zset.score_range.as_ref())
-            && let Some(entry) = zset.values.iter_mut().find(|(m, _)| m.raw() == member.raw())
-        {
-            entry.1 = score;
+    let all_loaded = zset.is_done() || (zset.effective_size() > 0 && zset.values().len() >= zset.effective_size());
+    let sort_order = zset.sort_order;
+    let in_window = score_in_window(score, zset.score_range.as_ref());
+
+    if zset.keyword().is_some() {
+        zset.page.mutate_rows(Some(&zset_member_key), None, |rows| {
+            if let Some(old_elem) = old
+                && old_elem.raw() == member.raw()
+                && in_window
+                && let Some(entry) = rows.iter_mut().find(|(m, _)| m.raw() == member.raw())
+            {
+                entry.1 = score;
+                return;
+            }
+            rows.retain(|(m, _)| m.raw() != member.raw() && old.is_none_or(|old| m.raw() != old.raw()));
+        });
+        return;
+    }
+
+    zset.page.mutate_rows(Some(&zset_member_key), None, |rows| {
+        rows.retain(|(m, _)| m.raw() != member.raw() && old.is_none_or(|old| m.raw() != old.raw()));
+        if !in_window {
             return;
         }
-        zset.values
-            .retain(|(m, _)| m.raw() != member.raw() && old.is_none_or(|old| m.raw() != old.raw()));
-        return;
-    }
-    zset.values
-        .retain(|(m, _)| m.raw() != member.raw() && old.is_none_or(|old| m.raw() != old.raw()));
-    if !score_in_window(score, zset.score_range.as_ref()) {
-        return;
-    }
-    let idx = zset.values.partition_point(|(_, s)| {
-        if zset.sort_order == SortOrder::Asc {
-            *s < score
-        } else {
-            *s > score
+        let idx = rows.partition_point(|(_, s)| {
+            if sort_order == SortOrder::Asc {
+                *s < score
+            } else {
+                *s > score
+            }
+        });
+        if idx < rows.len() || all_loaded {
+            rows.insert(idx, (member, score));
         }
     });
-    if idx < zset.values.len() || all_loaded {
-        zset.values.insert(idx, (member, score));
-    }
 }
 
-/// Whether `score` falls inside a `ZRANGEBYSCORE` window as it is spelled
-/// (`-inf`, `+inf`, `(5` exclusive, `5` inclusive); no window holds all.
+/// Whether `score` falls inside a `ZRANGEBYSCORE` window (`-inf`, `+inf`, `(5`, …).
 fn score_in_window(score: f64, window: Option<&(SharedString, SharedString)>) -> bool {
     let Some((min, max)) = window else {
         return true;
@@ -205,9 +171,47 @@ fn score_in_window(score: f64, window: Option<&(SharedString, SharedString)>) ->
     above && below
 }
 
+/// Reconciles `page.size()` (`ZCARD`) and optional `window_size` (`ZCOUNT`) after a `ZADD`.
+fn apply_zset_put_sizes(
+    zset: &mut RedisZsetValue,
+    created: usize,
+    is_edit: bool,
+    same_member: bool,
+    new_was_in_loaded: bool,
+    new_score: f64,
+) {
+    if is_edit && !same_member && created == 0 {
+        zset.page.sub_size(1);
+    } else if !is_edit {
+        zset.page.add_size(created);
+    }
+
+    let in_window = score_in_window(new_score, zset.score_range.as_ref());
+    if let Some(window_size) = &mut zset.window_size {
+        if same_member {
+            if !in_window {
+                *window_size = window_size.saturating_sub(1);
+            }
+        } else if is_edit {
+            // Edited old row was inside the loaded score window; new row stays iff
+            // its score lands in window and it wasn't already occupying a window slot.
+            let delta = i64::from(in_window && !new_was_in_loaded) - 1;
+            if delta < 0 {
+                *window_size = window_size.saturating_sub(delta.unsigned_abs() as usize);
+            }
+        } else if in_window && !new_was_in_loaded {
+            *window_size += 1;
+        } else if !in_window && new_was_in_loaded {
+            *window_size = window_size.saturating_sub(1);
+        }
+    }
+}
+
+fn continue_load_more_zset(state: &mut ZedisServerState, cx: &mut Context<ZedisServerState>) {
+    state.load_more_zset_value(cx);
+}
+
 impl ZedisServerState {
-    /// A generic helper for ZSET operations (Add, Update, Remove).
-    /// Handles status updates, UI synchronization, and background task execution.
     fn exec_zset_op<F, Fut, R>(
         &mut self,
         task: ServerTask,
@@ -217,69 +221,23 @@ impl ZedisServerState {
         on_success: impl FnOnce(&mut Self, R, &mut Context<Self>) + Send + 'static,
     ) where
         F: FnOnce(String, ServerDb) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Result<R>> + Send,
+        Fut: Future<Output = Result<R>> + Send + 'static,
         R: Send + 'static,
     {
-        // Offline: no optimistic change a dropped task could not take back.
-        if self.refuse_while_offline(cx) {
-            return;
-        }
-        // The value generation this write belongs to — see `value_epoch`.
-        let epoch = self.open.value_epoch;
-        let Some((key, value)) = self.open.try_get_mut_key_value() else {
-            return;
-        };
-        let key_str = key.to_string();
-        value.status = RedisValueStatus::Updating;
-
-        // Perform optimistic update on local state
-        if let Some(RedisValueData::Zset(zset_data)) = value.data.as_mut() {
-            optimistic_update(Arc::make_mut(zset_data));
-            cx.emit(ServerEvent::ValueUpdated);
-        }
-        cx.notify();
-
-        let at = self.at();
-
-        self.spawn(
+        self.exec_collection_write(
             task,
-            move || async move { redis_op(key_str, at).await },
-            move |this, result, cx| {
-                // Another value is on screen now (a key switch, a reload):
-                // its rows and status are not this write's to touch.
-                if this.open.value_epoch != epoch {
-                    return;
-                }
-                if let Some(value) = this.open.value.as_mut() {
-                    value.status = RedisValueStatus::Idle;
-                }
-                match result {
-                    Ok(data) => {
-                        on_success(this, data, cx);
-                        this.refresh_value_header(cx);
-                    }
-                    Err(e) => {
-                        this.emit_error_notification(e.to_string().into(), cx);
-                        this.reload_after_failed_write(cx);
-                    }
-                }
-                cx.notify();
-            },
             cx,
+            |data| {
+                if let RedisValueData::Zset(zset_data) = data {
+                    optimistic_update(Arc::make_mut(zset_data));
+                }
+            },
+            redis_op,
+            on_success,
         );
     }
 
     /// Adds or updates a member in the Redis ZSET with the specified score.
-    ///
-    /// Uses ZADD command which updates the score if the member already exists,
-    /// or adds it as a new member if it doesn't. The method intelligently updates
-    /// the local UI state by either updating existing members or inserting new ones
-    /// in the correct sorted position.
-    ///
-    /// # Arguments
-    /// * `new_value` - The member name to add/update
-    /// * `score` - The score to assign to the member
-    /// * `cx` - GPUI context for spawning async tasks and UI updates
     pub fn add_zset_value(&mut self, new_value: SharedString, score: f64, cx: &mut Context<Self>) {
         self.add_or_update_zset_value(KvElement::from_text(&new_value), score, None, cx);
     }
@@ -296,6 +254,7 @@ impl ZedisServerState {
         }
         let optimistic_items: Vec<(KvElement, f64)> =
             items.iter().map(|(m, s)| (KvElement::from_text(m), *s)).collect();
+        let batch_items = optimistic_items.clone();
         let log_key = self.open.key.clone();
         let log_items: Vec<(String, String)> = items.iter().map(|(m, s)| (m.to_string(), s.to_string())).collect();
 
@@ -322,8 +281,15 @@ impl ZedisServerState {
                 }
                 if let Some(RedisValueData::Zset(zset_data)) = this.open.value.as_mut().and_then(|v| v.data.as_mut()) {
                     let zset = Arc::make_mut(zset_data);
-                    zset.size += count;
-                    if zset.size > SUCCESS_NOTIFY_THRESHOLD {
+                    zset.page.add_size(count);
+                    if let Some(window_size) = &mut zset.window_size {
+                        let added_in_window = batch_items
+                            .iter()
+                            .filter(|(_, s)| score_in_window(*s, zset.score_range.as_ref()))
+                            .count();
+                        *window_size += added_in_window.min(count);
+                    }
+                    if zset.effective_size() > SUCCESS_NOTIFY_THRESHOLD {
                         this.emit_success_notification(
                             i18n_zset_editor(cx, "add_value_success_tips"),
                             i18n_zset_editor(cx, "add_value_success"),
@@ -335,17 +301,12 @@ impl ZedisServerState {
             },
         );
     }
+
     /// Updates a member in the Redis ZSET with the specified score.
-    ///
-    /// Uses ZADD command to update the score of the specified member.
-    ///
-    /// # Arguments
-    /// * `new_value` - The member name to update
-    /// * `score` - The score to assign to the member
-    /// * `cx` - GPUI context for spawning async tasks and UI updates
     pub fn update_zset_value(&mut self, old_value: KvElement, new_value: Bytes, score: f64, cx: &mut Context<Self>) {
         self.add_or_update_zset_value(KvElement::from_raw(new_value), score, Some(old_value), cx);
     }
+
     fn add_or_update_zset_value(
         &mut self,
         new_value: KvElement,
@@ -355,17 +316,15 @@ impl ZedisServerState {
     ) {
         let new_value_clone = new_value.clone();
         let old_value_clone = old_value.clone();
-        let is_removed = old_value.is_some();
-        // A rename changes the member's bytes; a score change keeps them.
+        let is_edit = old_value.is_some();
         let same_member = old_value.as_ref().is_some_and(|old| old.raw() == new_value.raw());
-        // Scores before the write, from the loaded page: the edited member's
-        // (it is in the table), and the target's when it already existed.
         let log_key = self.open.key.clone();
+        let loaded = self.open.value.as_ref().and_then(|v| v.zset_value());
+        let new_was_in_loaded = loaded.is_some_and(|z| z.page.contains_key(new_value.raw()));
         let (log_old_score, log_existing_score) = {
-            let loaded = self.open.value.as_ref().and_then(|v| v.zset_value());
             let score_of = |member: &KvElement| {
                 loaded.as_ref().and_then(|z| {
-                    z.values
+                    z.values()
                         .iter()
                         .find(|(m, _)| m.raw() == member.raw())
                         .map(|(_, s)| s.to_string())
@@ -382,8 +341,6 @@ impl ZedisServerState {
             cx,
             move |zset| place_zset_member(zset, new_value_clone, score, old_value_clone.as_ref()),
             move |key, at| async move {
-                // A rename drops the old member; the same member just
-                // changed its score.
                 let replaces = old_value
                     .as_ref()
                     .filter(|_| !same_member)
@@ -395,14 +352,12 @@ impl ZedisServerState {
                 if let Some(log_key) = log_key {
                     let at = unix_ts();
                     let entries = match log_old_member {
-                        // A score change on the same member.
                         Some(_) if same_member => vec![ChangeEntry::element(
                             at,
                             log_new_member,
                             log_old_score.as_deref(),
                             Some(log_new_score.as_str()),
                         )],
-                        // A rename: the old member leaves, the new one arrives.
                         Some(old) => vec![
                             ChangeEntry::element(at, old, log_old_score.as_deref(), None),
                             ChangeEntry::element(
@@ -412,7 +367,6 @@ impl ZedisServerState {
                                 Some(log_new_score.as_str()),
                             ),
                         ],
-                        // A plain add that created the member.
                         None if count == 1 => {
                             vec![ChangeEntry::element(
                                 at,
@@ -421,8 +375,6 @@ impl ZedisServerState {
                                 Some(log_new_score.as_str()),
                             )]
                         }
-                        // An overwrite, whose old score is only known when
-                        // the member was on a loaded page.
                         None if log_existing_score.is_some() => vec![ChangeEntry::element(
                             at,
                             log_new_member,
@@ -436,22 +388,10 @@ impl ZedisServerState {
                     };
                     this.record_changes(log_key, entries);
                 }
-                if is_removed
-                    && !same_member
-                    && count == 0
-                    && let Some(RedisValueData::Zset(zset_data)) =
-                        this.open.value.as_mut().and_then(|v| v.data.as_mut())
-                {
+                if let Some(RedisValueData::Zset(zset_data)) = this.open.value.as_mut().and_then(|v| v.data.as_mut()) {
                     let zset = Arc::make_mut(zset_data);
-                    zset.size = zset.size.saturating_sub(1);
-                }
-                if !is_removed
-                    && let Some(RedisValueData::Zset(zset_data)) =
-                        this.open.value.as_mut().and_then(|v| v.data.as_mut())
-                {
-                    let zset = Arc::make_mut(zset_data);
-                    zset.size += count;
-                    if zset.size > SUCCESS_NOTIFY_THRESHOLD {
+                    apply_zset_put_sizes(zset, count, is_edit, same_member, new_was_in_loaded, score);
+                    if !is_edit && zset.effective_size() > SUCCESS_NOTIFY_THRESHOLD {
                         this.emit_success_notification(
                             i18n_zset_editor(cx, "add_value_success_tips"),
                             i18n_zset_editor(cx, "add_value_success"),
@@ -463,19 +403,9 @@ impl ZedisServerState {
             },
         );
     }
-    /// Applies a filter to ZSET members by resetting the scan state with a keyword.
-    ///
-    /// Creates a new ZSET value state with the filter keyword and triggers a scan-based load.
-    /// When filtering, the system switches from range-based (ZRANGE) to scan-based (ZSCAN)
-    /// pagination to support pattern matching.
-    ///
-    /// # Arguments
-    /// * `keyword` - The search keyword to filter members (empty to clear filter)
-    /// * `cx` - GPUI context for UI updates
+
+    /// Applies a keyword filter to ZSET members by switching to `ZSCAN`, preserving true `ZCARD`.
     pub fn filter_zset_value(&mut self, keyword: SharedString, cx: &mut Context<Self>) {
-        // Not behind the busy guard: a filter typed while the previous one
-        // is still paging must replace it, not be dropped (the generation
-        // below turns the old pages away).
         let Some(value) = self.open.value.as_mut() else {
             return;
         };
@@ -483,27 +413,24 @@ impl ZedisServerState {
             return;
         };
 
-        // Convert empty string to None for consistency
-        let keyword = if keyword.is_empty() { None } else { Some(keyword) };
-
-        // Create new ZSET state with filter keyword, reset cursor to start fresh scan
+        let page = if keyword.is_empty() {
+            PagedCollection::reset_for_range(zset.size())
+        } else {
+            PagedCollection::reset_for_scan(zset.size(), Some(keyword))
+        };
         let new_zset = RedisZsetValue {
-            keyword,
-            size: zset.size,
+            page,
             sort_order: zset.sort_order,
-            ..Default::default()
+            score_range: None,
+            window_size: None,
         };
         value.data = Some(RedisValueData::Zset(Arc::new(new_zset)));
         value.status = RedisValueStatus::Idle;
         self.open.next_epoch();
-
-        // Trigger load with the new filter
         self.load_more_zset_value(cx);
     }
 
-    /// Re-walk the sorted set from rank 0 in `order` — `ZRANGE` or
-    /// `ZREVRANGE`. Any keyword filter stays; a `ZSCAN` walk is unordered,
-    /// so the order shows once the filter is cleared.
+    /// Re-walks the sorted set in `order` (`ZRANGE` / `ZREVRANGE`), keeping any active filter or window.
     pub fn set_zset_sort_order(&mut self, order: SortOrder, cx: &mut Context<Self>) {
         let Some((_, value)) = self.open.try_get_mut_key_value() else {
             return;
@@ -514,23 +441,24 @@ impl ZedisServerState {
         if zset.sort_order == order {
             return;
         }
+        let page = if let Some(keyword) = zset.keyword().cloned() {
+            PagedCollection::reset_for_scan(zset.size(), Some(keyword))
+        } else {
+            PagedCollection::reset_for_range(zset.size())
+        };
         let new_zset = RedisZsetValue {
-            keyword: zset.keyword.clone(),
-            size: zset.size,
+            page,
             sort_order: order,
-            ..Default::default()
+            score_range: zset.score_range.clone(),
+            window_size: zset.window_size,
         };
         value.data = Some(RedisValueData::Zset(Arc::new(new_zset)));
         self.open.next_epoch();
         self.load_more_zset_value(cx);
     }
 
-    /// Narrows the table to a score window (`ZRANGEBYSCORE`), replacing any
-    /// keyword filter. `None` for either end means the open end.
-    ///
-    /// Both bounds are normalised before they are sent, so a typo cannot
-    /// reach the server as "min or max is not a float" *after* the panel has
-    /// already thrown away its rows.
+    /// Narrows the table to a score window (`ZRANGEBYSCORE`), preserving `ZCARD`
+    /// while storing the window count separately in `window_size`.
     pub fn filter_zset_by_score(&mut self, min: SharedString, max: SharedString, cx: &mut Context<Self>) {
         let Some((key, value)) = self.open.try_get_mut_key_value() else {
             return;
@@ -539,17 +467,15 @@ impl ZedisServerState {
             return;
         };
         let sort_order = zset.sort_order;
+        let total_size = zset.size();
         let min = normalize_score_bound(&min).unwrap_or_else(|| "-inf".to_string());
         let max = normalize_score_bound(&max).unwrap_or_else(|| "+inf".to_string());
 
         value.data = Some(RedisValueData::Zset(Arc::new(RedisZsetValue {
-            keyword: None,
-            cursor: 0,
-            size: 0,
-            values: Vec::new(),
-            done: false,
+            page: PagedCollection::reset_for_range(total_size),
             sort_order,
             score_range: Some((min.clone().into(), max.clone().into())),
+            window_size: Some(0),
         })));
         value.status = RedisValueStatus::Loading;
         cx.emit(ServerEvent::ValueUpdated);
@@ -562,9 +488,10 @@ impl ZedisServerState {
             ServerTask::LoadMoreValue,
             key.clone(),
             move || async move {
-                let size = zset_count_by_score(&at, &key, &min, &max).await?;
-                let values = get_redis_zset_by_score(&at, &key, sort_order, (&min, &max), 0, 100).await?;
-                Ok((size, values))
+                let window_count = zset_count_by_score(&at, &key, &min, &max).await?;
+                let values =
+                    get_redis_zset_by_score(&at, &key, sort_order, (&min, &max), 0, COLLECTION_PAGE_SIZE).await?;
+                Ok((window_count, values))
             },
             move |this, result, cx| {
                 if this.open.value_epoch != epoch {
@@ -573,14 +500,19 @@ impl ZedisServerState {
                 if let Some(value) = this.open.value.as_mut() {
                     value.status = RedisValueStatus::Idle;
                 }
-                if let Ok((size, values)) = result
+                if let Ok((window_count, values)) = result
                     && let Some(RedisValueData::Zset(zset_data)) =
                         this.open.value.as_mut().and_then(|v| v.data.as_mut())
                 {
                     let zset = Arc::make_mut(zset_data);
-                    zset.done = values.len() >= size;
-                    zset.size = size;
-                    zset.values = values;
+                    zset.window_size = Some(window_count);
+                    zset.page.append_range_page(
+                        values,
+                        COLLECTION_PAGE_SIZE,
+                        window_count,
+                        Some(&zset_member_key),
+                        None,
+                    );
                 }
                 cx.emit(ServerEvent::ValueUpdated);
                 cx.notify();
@@ -612,136 +544,66 @@ impl ZedisServerState {
     pub fn zset_sort_order(&self) -> Option<SortOrder> {
         self.value().and_then(|v| v.zset_value()).map(|z| z.sort_order)
     }
-    /// Loads the next batch of ZSET members using appropriate pagination strategy.
-    ///
-    /// Uses two different strategies based on whether filtering is active:
-    /// - **No filter**: Range-based pagination (ZRANGE/ZREVRANGE) for efficient rank access
-    /// - **With filter**: Cursor-based ZSCAN for pattern matching support
-    ///
-    /// When filtering, automatically loads more batches until at least 50 items are
-    /// collected or scan is complete.
-    ///
-    /// # Arguments
-    /// * `cx` - GPUI context for spawning async tasks and UI updates
+
+    /// Loads the next batch of ZSET members using rank range, score range, or `ZSCAN`.
     pub fn load_more_zset_value(&mut self, cx: &mut Context<Self>) {
-        let Some((key, value)) = self.open.try_get_mut_key_value() else {
+        let Some(zset) = self.open.value.as_ref().and_then(|v| v.zset_value()) else {
             return;
         };
-
-        // Extract current ZSET state
-        let Some(zset) = value.zset_value().cloned() else {
-            return;
-        };
-        // Update UI to show loading state
-        value.status = RedisValueStatus::Loading;
-        cx.notify();
-
-        let current_len = zset.values.len();
+        let start = zset.page.loaded_len();
+        let stop = start + COLLECTION_PAGE_SIZE - 1;
         let sort_order = zset.sort_order;
-        let keyword = zset.keyword.clone().unwrap_or_default();
-        let cursor = zset.cursor;
+        let keyword = zset.keyword().cloned().unwrap_or_default();
+        let cursor = zset.page.scan_cursor();
         let score_range = zset.score_range.clone();
 
-        let at = self.at();
-
-        // Calculate range for pagination (load 100 items)
-        let start = current_len;
-        let stop = start + 99;
-
-        cx.emit(ServerEvent::ValuePaginationStarted);
-        let keyword_clone = keyword.clone();
-        let epoch = self.open.value_epoch;
-
-        self.spawn_with_arg(
-            ServerTask::LoadMoreValue,
-            key.clone(),
-            // Async operation: fetch next batch using appropriate strategy
-            move || async move {
+        self.spawn_collection_page(
+            cx,
+            move |key, at| async move {
                 if let Some((min, max)) = score_range {
-                    // Score window: page by LIMIT offset, since the window is
-                    // a range read and has no cursor either.
-                    let values = get_redis_zset_by_score(&at, &key, sort_order, (&min, &max), start, 100).await?;
+                    let values =
+                        get_redis_zset_by_score(&at, &key, sort_order, (&min, &max), start, COLLECTION_PAGE_SIZE)
+                            .await?;
                     Ok((0, values))
                 } else if keyword.is_empty() {
-                    // No filter: use range-based pagination
                     let values = get_redis_zset_value(&at, &key, sort_order, start, stop).await?;
-                    Ok((0, values)) // Cursor is irrelevant for range queries
+                    Ok((0, values))
                 } else {
-                    // With filter: use scan-based pagination with pattern matching
                     let pattern = format!("*{keyword}*");
-                    let result = search_redis_zset_value(&at, &key, cursor, &pattern, 1000).await?;
-                    Ok(result)
+                    search_redis_zset_value(&at, &key, cursor, &pattern, COLLECTION_FILTER_SCAN_COUNT as u64).await
                 }
             },
-            // UI callback: merge results and handle auto-loading for filters
-            move |this, result, cx| {
-                // A page of another value — another key, a reload, an older
-                // filter or order — would append its members over this one.
-                if this.open.value_epoch != epoch {
-                    return;
+            |this, (new_cursor, new_values), _| {
+                let Some(RedisValueData::Zset(zset_data)) = this.open.value.as_mut().and_then(|v| v.data.as_mut())
+                else {
+                    return false;
+                };
+                let zset = Arc::make_mut(zset_data);
+                if zset.keyword().is_some() {
+                    zset.page
+                        .append_scan_page(new_values, new_cursor, zset_member_key, None);
+                    return zset.page.needs_auto_continue(true);
                 }
-                let mut should_load_more = false;
-
-                if let Ok((new_cursor, new_values)) = result
-                    && let Some(RedisValueData::Zset(zset_data)) =
-                        this.open.value.as_mut().and_then(|v| v.data.as_mut())
-                {
-                    let zset = Arc::make_mut(zset_data);
-                    let fetched_empty = new_values.is_empty();
-
-                    // Append new members to existing list
-                    if !fetched_empty {
-                        zset.values.extend(new_values);
-                    }
-
-                    // Handle cursor state for filtered searches
-                    if !keyword_clone.is_empty() {
-                        zset.cursor = new_cursor;
-
-                        // Mark as done when cursor returns to 0 (scan complete)
-                        if new_cursor == 0 {
-                            zset.done = true;
-                        }
-
-                        // Auto-load more batches when filtering until we have enough results
-                        // This provides better UX by showing meaningful results immediately
-                        if !zset.done && zset.values.len() < 50 {
-                            should_load_more = true;
-                        }
-                    } else if fetched_empty || zset.values.len() >= zset.size {
-                        zset.done = true;
-                    }
-                }
-
-                // Reset status to idle
-                if let Some(value) = this.open.value.as_mut() {
-                    value.status = RedisValueStatus::Idle;
-                }
-
-                cx.emit(ServerEvent::ValuePaginationFinished);
-                cx.notify();
-
-                // Recursively load more if needed
-                if should_load_more {
-                    this.load_more_zset_value(cx);
-                }
+                let target_size = zset.effective_size();
+                zset.page.append_range_page(
+                    new_values,
+                    COLLECTION_PAGE_SIZE,
+                    target_size,
+                    Some(&zset_member_key),
+                    None,
+                );
+                false
             },
-            cx,
+            continue_load_more_zset,
         );
     }
-    /// Removes a member from the Redis ZSET.
-    ///
-    /// Uses ZREM command to delete the specified member and updates the local UI state
-    /// by removing it from the values list.
-    ///
-    /// # Arguments
-    /// * `remove_value` - The member to remove, as loaded
-    /// * `cx` - GPUI context for spawning async tasks and UI updates
+
+    /// Removes a single member from the Redis ZSET.
     pub fn remove_zset_value(&mut self, remove_value: KvElement, cx: &mut Context<Self>) {
         let remove_value_clone = remove_value.clone();
         let log_key = self.open.key.clone();
         let log_old_score = self.open.value.as_ref().and_then(|v| v.zset_value()).and_then(|z| {
-            z.values
+            z.values()
                 .iter()
                 .find(|(m, _)| m.raw() == remove_value.raw())
                 .map(|(_, s)| s.to_string())
@@ -751,8 +613,22 @@ impl ZedisServerState {
             ServerTask::RemoveZsetValue,
             cx,
             move |zset| {
-                zset.size = zset.size.saturating_sub(1);
-                zset.values.retain(|(name, _)| name.raw() != remove_value_clone.raw());
+                zset.page.sub_size(1);
+                let score_range = zset.score_range.clone();
+                let removed_in_window = zset.page.mutate_rows(Some(&zset_member_key), None, |rows| {
+                    let mut in_win = 0;
+                    rows.retain(|(name, score)| {
+                        let drop_row = name.raw() == remove_value_clone.raw();
+                        if drop_row && score_in_window(*score, score_range.as_ref()) {
+                            in_win += 1;
+                        }
+                        !drop_row
+                    });
+                    in_win
+                });
+                if let Some(window_size) = &mut zset.window_size {
+                    *window_size = window_size.saturating_sub(removed_in_window);
+                }
             },
             move |key, at| async move {
                 zset_remove(&at, &key, &[remove_value.raw().as_ref()]).await?;
@@ -775,9 +651,7 @@ impl ZedisServerState {
         );
     }
 
-    /// Removes several members in one `ZREM` — the table's multi-select
-    /// delete. One round trip and one optimistic update rather than N of
-    /// each.
+    /// Removes several members in one `ZREM` — the table's multi-select delete.
     pub fn remove_zset_values(&mut self, remove_values: Vec<KvElement>, cx: &mut Context<Self>) {
         if remove_values.is_empty() {
             return;
@@ -789,7 +663,7 @@ impl ZedisServerState {
                 .iter()
                 .map(|member| {
                     let old = loaded.as_ref().and_then(|z| {
-                        z.values
+                        z.values()
                             .iter()
                             .find(|(m, _)| m.raw() == member.raw())
                             .map(|(_, s)| s.to_string())
@@ -803,9 +677,23 @@ impl ZedisServerState {
             ServerTask::RemoveZsetValue,
             cx,
             move |zset| {
-                let before = zset.values.len();
-                zset.values.retain(|(name, _)| !gone.contains(name.raw()));
-                zset.size = zset.size.saturating_sub(before - zset.values.len());
+                let score_range = zset.score_range.clone();
+                let (removed, in_win) = zset.page.mutate_rows(Some(&zset_member_key), None, |rows| {
+                    let before = rows.len();
+                    let mut in_win = 0;
+                    rows.retain(|(name, score)| {
+                        let drop_row = gone.contains(name.raw());
+                        if drop_row && score_in_window(*score, score_range.as_ref()) {
+                            in_win += 1;
+                        }
+                        !drop_row
+                    });
+                    (before - rows.len(), in_win)
+                });
+                zset.page.sub_size(removed);
+                if let Some(window_size) = &mut zset.window_size {
+                    *window_size = window_size.saturating_sub(in_win);
+                }
             },
             move |key, at| async move {
                 let members: Vec<&[u8]> = remove_values.iter().map(|value| value.raw().as_ref()).collect();
@@ -897,35 +785,31 @@ mod placement_tests {
 
     fn loaded(members: &[(&str, f64)], done: bool) -> RedisZsetValue {
         let size = if done { members.len() } else { members.len() + 10 };
-        RedisZsetValue {
+        RedisZsetValue::from_loaded(
+            members.iter().map(|(m, s)| (KvElement::from_text(m), *s)).collect(),
             size,
-            values: members.iter().map(|(m, s)| (KvElement::from_text(m), *s)).collect(),
             done,
-            ..Default::default()
-        }
+        )
     }
 
     fn names(zset: &RedisZsetValue) -> Vec<String> {
-        zset.values.iter().map(|(m, _)| m.text().to_string()).collect()
+        zset.values().iter().map(|(m, _)| m.text().to_string()).collect()
     }
 
     #[test]
     fn a_member_is_placed_once_and_only_inside_what_is_loaded() {
-        // Adding a member that is already loaded moves it; it never doubles.
         let mut zset = loaded(&[("a", 1.0), ("b", 2.0), ("c", 3.0)], false);
         place_zset_member(&mut zset, KvElement::from_text("a"), 2.5, None);
         assert_eq!(names(&zset), ["b", "a", "c"]);
 
-        // A score past the last loaded one, with more on the server: left
-        // for the pages to bring, so the next page does not skip a member.
         place_zset_member(&mut zset, KvElement::from_text("z"), 99.0, None);
         assert_eq!(names(&zset), ["b", "a", "c"]);
-        // Once everything is loaded, the end is a real position.
-        zset.done = true;
+
+        zset.page =
+            PagedCollection::from_loaded(zset.values().to_vec(), zset.size(), true).with_seen_keys(zset_member_key);
         place_zset_member(&mut zset, KvElement::from_text("z"), 99.0, None);
         assert_eq!(names(&zset), ["b", "a", "c", "z"]);
 
-        // A rename takes the old row away.
         place_zset_member(
             &mut zset,
             KvElement::from_text("b2"),
@@ -937,7 +821,6 @@ mod placement_tests {
 
     #[test]
     fn editing_sole_or_tail_member_of_fully_loaded_zset_keeps_it_visible() {
-        // Single-item ZSET: both score update and member rename keep the row visible.
         let mut zset = loaded(&[("only", 1.0)], true);
         place_zset_member(
             &mut zset,
@@ -945,12 +828,11 @@ mod placement_tests {
             5.0,
             Some(&KvElement::from_text("only")),
         );
-        assert_eq!(zset.values.len(), 1);
-        assert_eq!(zset.values[0].0.text().as_ref(), "only");
-        assert_eq!(zset.values[0].1, 5.0);
+        assert_eq!(zset.values().len(), 1);
+        assert_eq!(zset.values()[0].0.text().as_ref(), "only");
+        assert_eq!(zset.values()[0].1, 5.0);
 
-        // Even if `done` was false while `values.len() == size`, editing still keeps it.
-        zset.done = false;
+        zset.page = PagedCollection::from_loaded(zset.values().to_vec(), 1, false).with_seen_keys(zset_member_key);
         place_zset_member(
             &mut zset,
             KvElement::from_text("renamed"),
@@ -958,9 +840,8 @@ mod placement_tests {
             Some(&KvElement::from_text("only")),
         );
         assert_eq!(names(&zset), ["renamed"]);
-        assert_eq!(zset.values[0].1, 9.0);
+        assert_eq!(zset.values()[0].1, 9.0);
 
-        // Multi-item fully loaded ZSET: raising a member to the highest score places it at the tail.
         let mut multi = loaded(&[("a", 1.0), ("b", 2.0), ("c", 3.0)], true);
         place_zset_member(
             &mut multi,
@@ -970,7 +851,6 @@ mod placement_tests {
         );
         assert_eq!(names(&multi), ["b", "c", "a"]);
 
-        // Renaming `"c"` onto an existing member `"b"` deduplicates without duplicating `"b"`.
         place_zset_member(
             &mut multi,
             KvElement::from_text("b"),
@@ -978,13 +858,22 @@ mod placement_tests {
             Some(&KvElement::from_text("c")),
         );
         assert_eq!(names(&multi), ["b", "a"]);
-        assert_eq!(multi.values[0].1, 0.5);
+        assert_eq!(multi.values()[0].1, 0.5);
     }
 
     #[test]
     fn score_edit_under_keyword_filter_updates_score_in_place() {
         let mut zset = loaded(&[("alpha", 1.0), ("beta", 2.0)], true);
-        zset.keyword = Some("a".into());
+        zset.page = PagedCollection::reset_for_scan(2, Some("a".into()));
+        zset.page.append_scan_page(
+            vec![
+                (KvElement::from_text("alpha"), 1.0),
+                (KvElement::from_text("beta"), 2.0),
+            ],
+            0,
+            zset_member_key,
+            None,
+        );
         place_zset_member(
             &mut zset,
             KvElement::from_text("alpha"),
@@ -992,7 +881,7 @@ mod placement_tests {
             Some(&KvElement::from_text("alpha")),
         );
         assert_eq!(names(&zset), ["alpha", "beta"]);
-        assert_eq!(zset.values[0].1, 42.0);
+        assert_eq!(zset.values()[0].1, 42.0);
     }
 
     #[test]
@@ -1004,5 +893,25 @@ mod placement_tests {
         place_zset_member(&mut zset, KvElement::from_text("mid"), 15.0, None);
         assert_eq!(names(&zset), ["a", "mid", "b"]);
         assert!(score_in_window(1.0, Some(&("-inf".into(), "+inf".into()))));
+    }
+
+    #[test]
+    fn score_window_preserves_total_cardinality_and_tracks_window_mutations() {
+        let mut zset = loaded(&[("a", 10.0), ("b", 20.0)], true);
+        zset.page.set_size(10); // ZCARD is 10
+        zset.score_range = Some(("10".into(), "20".into()));
+        zset.window_size = Some(2); // ZCOUNT is 2
+        assert_eq!(zset.size(), 10);
+        assert_eq!(zset.effective_size(), 2);
+
+        // Adding outside the score window increases ZCARD without inflating window_size.
+        apply_zset_put_sizes(&mut zset, 1, false, false, false, 50.0);
+        assert_eq!(zset.size(), 11);
+        assert_eq!(zset.effective_size(), 2);
+
+        // Moving an existing loaded member's score outside the window keeps ZCARD and shrinks window_size.
+        apply_zset_put_sizes(&mut zset, 0, true, true, true, 50.0);
+        assert_eq!(zset.size(), 11);
+        assert_eq!(zset.effective_size(), 1);
     }
 }

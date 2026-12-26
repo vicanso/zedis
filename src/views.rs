@@ -131,7 +131,7 @@ pub use export_servers_dialog::ZedisExportServersDialog;
 pub use function_editor::ZedisFunctionEditor;
 pub(in crate::views) use geo_map::geo_view_switch;
 pub use geo_map::{GeoMapEvent, ZedisGeoMap};
-pub use hash_editor::ZedisHashEditor;
+pub use hash_editor::new_hash_kv_table;
 pub(crate) use hash_sample_dialog::open_hash_sample_dialog;
 pub use hll_editor::ZedisHllEditor;
 pub(crate) use hll_editor::looks_like_hll;
@@ -148,7 +148,7 @@ pub(crate) use key_tree::{open_pattern_ops_dialog_for_ttl, open_pattern_ops_dial
 pub use keyspace_notifications::ZedisKeyspaceNotifications;
 pub use kv_table::ZedisKvTable;
 pub(crate) use lcs_dialog::open_lcs_dialog;
-pub use list_editor::ZedisListEditor;
+pub use list_editor::new_list_kv_table;
 pub use lua_script_library::ZedisLuaScriptLibrary;
 pub use memory_analysis::ZedisMemoryAnalysis;
 pub use score_filter_dialog::open_score_filter_dialog;
@@ -185,7 +185,7 @@ pub use script_editor::ZedisScriptEditor;
 pub use search_manager::ZedisSearchManager;
 pub use servers::ZedisServers;
 pub(crate) use servers::confirm_remove_server;
-pub use set_editor::ZedisSetEditor;
+pub use set_editor::new_set_kv_table;
 pub(crate) use set_ismember_dialog::open_set_ismember_dialog;
 pub use setting_editor::open_settings;
 #[cfg(not(target_family = "wasm"))]
@@ -207,7 +207,7 @@ pub use update_prompt::update_prompt;
 pub use value_diff::{DiffCloseCallback, ZedisValueDiff};
 pub use value_search::ZedisValueSearch;
 pub use vector_set_editor::ZedisVectorSetEditor;
-pub use zset_editor::ZedisZsetEditor;
+pub use zset_editor::new_zset_kv_table;
 pub(crate) use zset_editor::open_zmpop_dialog;
 
 use crate::connection::{CommandStatus, ServerCommand};

@@ -227,7 +227,7 @@ impl ZedisStreamEditor {
         };
 
         // ── Stream summary card ───────────────────────────────────────────────
-        let length = stream_value.as_ref().map_or(0, |sv| sv.size);
+        let length = stream_value.as_ref().map_or(0, |sv| sv.size());
         let summary = info.summary.clone();
         // What XSETID actually changes. Falls back to the last entry's id
         // on a server whose XINFO does not report it.

@@ -15,10 +15,10 @@
 //! Entry panel for viewing, previewing (Decoded / JSON Tree / Hex), and editing
 //! a single collection row in [`ZedisKvTable`].
 
+use super::dispatch::{STREAM_IDMP_IID_FIELD, STREAM_IDMP_MODE_FIELD, STREAM_IDMP_PRODUCER_FIELD};
 use super::*;
 use crate::connection::floors;
 use crate::states::i18n_stream_editor;
-use crate::views::stream_editor::{STREAM_IDMP_IID_FIELD, STREAM_IDMP_MODE_FIELD, STREAM_IDMP_PRODUCER_FIELD};
 use gpui::ClipboardItem;
 use gpui_kit::component::notification::Notification;
 
@@ -127,7 +127,7 @@ pub(super) fn row_holds(
         })
 }
 
-impl<T: ZedisKvFetcher> ZedisKvTable<T> {
+impl ZedisKvTable {
     pub(super) fn is_adding_row(&self) -> bool {
         self.edit_row == Some(usize::MAX)
     }
@@ -152,10 +152,10 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
         let Some(row_ix) = self.edit_row.filter(|row| *row != usize::MAX) else {
             return;
         };
-        let fetcher = &self.fetcher;
-        let unchanged = row_ix < fetcher.rows_count()
+        let projection = &self.projection;
+        let unchanged = row_ix < projection.rows_count()
             && row_holds(&self.columns, &self.original_values, |column_ix| {
-                fetcher.get_edit(row_ix, column_ix + 1)
+                projection.get_edit(row_ix, column_ix + 1)
             });
         if !unchanged {
             self.close_row_editor();
@@ -188,7 +188,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
             if column.column_type != KvTableColumnType::Value {
                 continue;
             }
-            let value = self.fetcher.get_edit(row_ix, index + 1).unwrap_or_default();
+            let value = self.projection.get_edit(row_ix, index + 1).unwrap_or_default();
             self.original_values.insert(column.name.clone(), value);
         }
         // The preview follows the main value column: the flexible one (a
@@ -203,11 +203,11 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                     .position(|column| column.column_type == KvTableColumnType::Value)
             });
         self.edit_element_column = main_column.map(|index| self.columns[index].name.clone());
-        self.edit_element = main_column.and_then(|index| self.fetcher.element(row_ix, index + 1));
+        self.edit_element = main_column.and_then(|index| self.projection.element(row_ix, index + 1));
         self.edit_element_id = self
             .edit_element
             .as_ref()
-            .map(|element| element_session_id(self.fetcher.key_type(), row_ix, self.fetcher.as_ref(), element));
+            .map(|element| element_session_id(self.projection.key_type(), row_ix, self.projection.as_ref(), element));
         let (server_id, db, key_opt) = {
             let state = self.server_state.read(cx);
             (state.server_id().to_string(), state.db(), state.key())
@@ -254,7 +254,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
             return (None, false);
         };
         let allow_script = matches!(
-            self.fetcher.key_type(),
+            self.projection.key_type(),
             KeyType::Hash | KeyType::List | KeyType::Set | KeyType::Zset
         );
         let (script_srv, script_key) = if allow_script { (server_id, key) } else { ("", "") };
@@ -394,7 +394,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                 element.format(),
                 self.is_adding_row(),
                 self.readonly,
-                self.fetcher.readonly_on_edit(),
+                self.projection.spec().readonly_on_edit,
             );
         self.json_tree.update(cx, |tree, cx| {
             tree.set_document(doc, JsonTreeTarget::Local, editable, cx)
@@ -787,7 +787,6 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
     pub(super) fn enhance_handle_add_or_update_value(
         &mut self,
         data: IndexMap<SharedString, SharedString>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(row_ix) = self.edit_row else {
@@ -809,7 +808,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
 
         if row_ix == usize::MAX {
             let mut static_field_names = Vec::with_capacity(self.columns.len() + 1);
-            if self.fetcher.key_type() == KeyType::List {
+            if self.projection.key_type() == KeyType::List {
                 static_field_names.push("position".into());
             }
             for column in &self.columns {
@@ -818,24 +817,24 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                 }
             }
             let batches = build_kv_add_batches(
-                self.fetcher.key_type(),
-                self.fetcher.include_field_names(),
+                self.projection.key_type(),
+                self.projection.spec().include_field_names,
                 &static_field_names,
                 &data,
             );
-            if !self.fetcher.handle_add_values(batches, window, cx) {
+            if !self.dispatch_add_values(batches, cx) {
                 return false;
             }
         } else {
             let mut values = Vec::with_capacity(data.len());
-            let include_field_names = self.fetcher.include_field_names();
+            let include_field_names = self.projection.spec().include_field_names;
             for (name, value) in data {
                 if include_field_names {
                     values.push(name);
                 }
                 values.push(value);
             }
-            self.fetcher.handle_update_value(row_ix, values, window, cx);
+            self.dispatch_update_value(row_ix, values, cx);
         }
         self.editor_form = None;
         self.edit_row = None;
@@ -878,7 +877,8 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
         // scales with the font; the flexible column takes whatever height
         // the form has left, so nothing is computed for it.
         let font_scale = window.rem_size().as_f32() / 14.0;
-        if is_adding && self.fetcher.key_type() == KeyType::List {
+        let spec = self.projection.spec();
+        if is_adding && self.projection.key_type() == KeyType::List {
             fields.push(
                 ZedisFormField::new("position", i18n_list_editor(cx, "position"))
                     .field_type(ZedisFormFieldType::RadioGroup)
@@ -887,15 +887,11 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
         }
 
         let mut first = true;
-        // A read-only *connection* (no `MutateContainer` capability) makes the
-        // edit form view-only too (disabled, empty fields skipped, no
-        // add-fields), same as a fetcher that is inherently read-only-on-edit
-        // (e.g. streams).
         let readonly_on_edit =
-            !is_adding && (!Capability::MutateContainer.allowed(self.readonly) || self.fetcher.readonly_on_edit());
+            !is_adding && (!Capability::MutateContainer.allowed(self.readonly) || spec.readonly_on_edit);
         let pair_companion = is_adding
             .then(|| {
-                if !matches!(self.fetcher.key_type(), KeyType::Hash | KeyType::Zset) {
+                if !matches!(self.projection.key_type(), KeyType::Hash | KeyType::Zset) {
                     return None;
                 }
                 self.columns
@@ -915,11 +911,11 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
             }
             let mut field =
                 ZedisFormField::new(column.name.clone(), column.name.clone()).font_family(get_mono_font_family());
-            if self.fetcher.fields_required() && !column.optional {
+            if spec.fields_required && !column.optional {
                 field = field.required();
             }
             if first {
-                let single_paste = is_adding && matches!(self.fetcher.key_type(), KeyType::List | KeyType::Set);
+                let single_paste = is_adding && matches!(self.projection.key_type(), KeyType::List | KeyType::Set);
                 field = field
                     .focus()
                     .when_some(pair_companion.clone(), |this, companion| {
@@ -958,7 +954,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
         // TTL input at the top so the static Field/Value pair sits directly
         // above any dynamic (`+`) Field/Value rows.
         if is_adding
-            && self.fetcher.key_type() == KeyType::Hash
+            && self.projection.key_type() == KeyType::Hash
             && self.columns.last().is_some_and(|col| col.optional)
             && let Some(ttl_field) = fields.pop()
         {
@@ -967,7 +963,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
         // When adding to a Stream on Redis 8.6+, offer optional IDMP / IDMPAUTO
         // fields right after Entry ID.
         if is_adding
-            && self.fetcher.key_type() == KeyType::Stream
+            && self.projection.key_type() == KeyType::Stream
             && self.server_state.read(cx).supports(floors::STREAM_IDMP)
         {
             append_stream_idmp_fields(&mut fields, cx);
@@ -982,14 +978,12 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
             true
         };
         let on_submit =
-            move |values: IndexMap<SharedString, SharedString>, window: &mut Window, cx: &mut Context<ZedisForm>| {
-                submit_entity.update(cx, |this, cx| {
-                    this.enhance_handle_add_or_update_value(values, window, cx)
-                })
+            move |values: IndexMap<SharedString, SharedString>, _window: &mut Window, cx: &mut Context<ZedisForm>| {
+                submit_entity.update(cx, |this, cx| this.enhance_handle_add_or_update_value(values, cx))
             };
         let can_remove = self.mode.contains(KvTableMode::REMOVE);
         let can_update = self.mode.contains(KvTableMode::UPDATE);
-        let key_type = self.fetcher.key_type();
+        let key_type = self.projection.key_type();
         // When editing an existing row with a flexible column, the form fills
         // the panel and that column takes the rest; when adding row(s) or
         // viewing a stream entry, keep the scrolling grid so multiple added
@@ -1033,7 +1027,7 @@ impl<T: ZedisKvFetcher> ZedisKvTable<T> {
                     ]
                 })
             })
-            .when(!readonly_on_edit && self.fetcher.support_add_fields(), |this| {
+            .when(!readonly_on_edit && spec.support_add_fields, |this| {
                 this.support_add_fields()
                     .add_button_label(i18n_common(cx, "add_element"))
                     .add_button_tooltip(i18n_common(cx, "add_element"))
@@ -1188,10 +1182,10 @@ pub(super) fn build_kv_add_batches(
     batches
 }
 
-fn element_session_id<T: ZedisKvFetcher>(
+fn element_session_id(
     key_type: KeyType,
     row_ix: usize,
-    fetcher: &T,
+    projection: &CollectionProjection,
     element: &KvElement,
 ) -> SharedString {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1201,7 +1195,7 @@ fn element_session_id<T: ZedisKvFetcher>(
     }
     match key_type {
         KeyType::Hash | KeyType::Stream => {
-            let field = fetcher.get_edit(row_ix, 1).unwrap_or_default();
+            let field = projection.get_edit(row_ix, PRIMARY_COL_IX).unwrap_or_default();
             format!("{}:{field}:{hash:016x}", key_type.as_str()).into()
         }
         _ => format!("{}:{row_ix}:{hash:016x}", key_type.as_str()).into(),

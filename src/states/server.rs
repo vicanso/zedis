@@ -60,6 +60,7 @@ use zedis_core::change_log::ChangeEntry;
 use zedis_core::report::Section;
 
 pub mod cluster;
+pub mod collection;
 mod connect;
 pub mod element;
 pub mod event;

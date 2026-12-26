@@ -455,30 +455,32 @@ impl ZedisEditor {
         match value.key_type() {
             KeyType::List => {
                 self.reset_editors(KeyType::List);
-                let editor = self.list_editor.get_or_insert_with(|| {
-                    debug!("Creating new list editor");
-                    cx.new(|cx| ZedisListEditor::new(self.server_state.clone(), window, cx))
-                });
-                editor.clone().into_any_element()
+                let table = self.collection_editor_table(
+                    KeyType::List,
+                    |this, window, cx| new_list_kv_table(this.server_state.clone(), window, cx),
+                    window,
+                    cx,
+                );
+                table.into_any_element()
             }
             KeyType::Set => {
                 self.reset_editors(KeyType::Set);
-                let editor = self.set_editor.get_or_insert_with(|| {
-                    debug!("Creating new set editor");
-                    cx.new(|cx| ZedisSetEditor::new(self.server_state.clone(), window, cx))
-                });
-                editor.clone().into_any_element()
+                let table = self.collection_editor_table(
+                    KeyType::Set,
+                    |this, window, cx| new_set_kv_table(this.server_state.clone(), window, cx),
+                    window,
+                    cx,
+                );
+                table.into_any_element()
             }
             KeyType::Zset => {
                 self.reset_editors(KeyType::Zset);
-                // Map mode only when a GEOPOS probe confirmed GEO data.
                 let map_mode = self.zset_map_mode && self.zset_is_geo == Some(true);
 
                 if map_mode {
                     let map = self.geo_map.get_or_insert_with(|| {
                         debug!("Creating new geo map");
                         let map = cx.new(|cx| ZedisGeoMap::new(self.server_state.clone(), window, cx));
-                        // Switch back to the table when the map's toggle fires.
                         cx.subscribe(&map, |this, _, _event: &GeoMapEvent, cx| {
                             if this.zset_map_mode {
                                 this.zset_map_mode = false;
@@ -490,17 +492,15 @@ impl ZedisEditor {
                     });
                     map.clone().into_any_element()
                 } else {
-                    let editor = self.zset_editor.get_or_insert_with(|| {
-                        debug!("Creating new zset editor");
-                        let editor = cx.new(|cx| ZedisZsetEditor::new(self.server_state.clone(), window, cx));
-                        // Inject the Table/Map toggle into the table footer, beside
-                        // the keyword filter. Self-gates on the GEO probe so it only
-                        // appears for geospatial sorted sets.
-                        let weak_actions = cx.weak_entity();
-                        let weak_more = cx.weak_entity();
-                        editor.update(cx, |ze, cx| {
-                            ze.set_action_button_factory(
-                                Box::new(move |_window, cx| {
+                    let table = self.collection_editor_table(
+                        KeyType::Zset,
+                        |this, window, cx| {
+                            debug!("Creating new zset table");
+                            let table = new_zset_kv_table(this.server_state.clone(), window, cx);
+                            let weak_actions = cx.weak_entity();
+                            let weak_more = cx.weak_entity();
+                            table.update(cx, |ze, _cx| {
+                                ze.set_action_button_factory(Box::new(move |_window, cx| {
                                     let Some(ed) = weak_actions.upgrade() else {
                                         return vec![];
                                     };
@@ -554,11 +554,8 @@ impl ZedisEditor {
                                         );
                                     }
                                     buttons
-                                }),
-                                cx,
-                            );
-                            ze.set_more_menu_factory(
-                                Rc::new(move |_window, cx| {
+                                }));
+                                ze.set_more_menu_factory(Rc::new(move |_window, cx| {
                                     let Some(ed) = weak_more.upgrade() else {
                                         return Vec::new();
                                     };
@@ -578,22 +575,25 @@ impl ZedisEditor {
                                                 open_zmpop_dialog(state_for_zmpop.clone(), window, cx);
                                             }),
                                     ]
-                                }),
-                                cx,
-                            );
-                        });
-                        editor
-                    });
-                    editor.clone().into_any_element()
+                                }));
+                            });
+                            table
+                        },
+                        window,
+                        cx,
+                    );
+                    table.into_any_element()
                 }
             }
             KeyType::Hash => {
                 self.reset_editors(KeyType::Hash);
-                let editor = self.hash_editor.get_or_insert_with(|| {
-                    debug!("Creating new hash editor");
-                    cx.new(|cx| ZedisHashEditor::new(self.server_state.clone(), window, cx))
-                });
-                editor.clone().into_any_element()
+                let table = self.collection_editor_table(
+                    KeyType::Hash,
+                    |this, window, cx| new_hash_kv_table(this.server_state.clone(), window, cx),
+                    window,
+                    cx,
+                );
+                table.into_any_element()
             }
             KeyType::Stream => {
                 self.reset_editors(KeyType::Stream);

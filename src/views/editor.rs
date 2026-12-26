@@ -37,11 +37,12 @@ use crate::{
     },
     views::{
         BitmapEvent, BytesEditorEvent, CopyDialogPurpose, DiffCloseCallback, GeoMapEvent, ZedisArrayEditor,
-        ZedisBitmapEditor, ZedisBytesEditor, ZedisCopyKeyDialog, ZedisExpireAtDialog, ZedisGeoMap, ZedisHashEditor,
-        ZedisHllEditor, ZedisListEditor, ZedisProbabilisticEditor, ZedisSetEditor, ZedisStreamEditor,
-        ZedisTimeSeriesEditor, ZedisValueDiff, ZedisVectorSetEditor, ZedisZsetEditor, confirm_delete_key,
-        export_to_file, geo_view_switch, is_bitmap_candidate, key_op_title_key, looks_like_bitmap, looks_like_hll,
-        open_change_log_dialog, open_file, open_key_op_dialog, open_key_timeline_dialog, open_lcs_dialog,
+        ZedisBitmapEditor, ZedisBytesEditor, ZedisCopyKeyDialog, ZedisExpireAtDialog, ZedisGeoMap, ZedisHllEditor,
+        ZedisKvTable, ZedisProbabilisticEditor, ZedisStreamEditor, ZedisTimeSeriesEditor, ZedisValueDiff,
+        ZedisVectorSetEditor, confirm_delete_key, export_to_file, geo_view_switch, is_bitmap_candidate,
+        key_op_title_key, looks_like_bitmap, looks_like_hll, new_hash_kv_table, new_list_kv_table, new_set_kv_table,
+        new_zset_kv_table, open_change_log_dialog, open_file, open_key_op_dialog, open_key_timeline_dialog,
+        open_lcs_dialog,
     },
 };
 use crate::{states::i18n_servers, views::open_connection_diagnostics};
@@ -144,8 +145,8 @@ pub struct ZedisEditor {
     /// Reference to the server state containing Redis connection and data
     server_state: Entity<ZedisServerState>,
 
-    /// Type-specific editors for different Redis data types
-    list_editor: Option<Entity<ZedisListEditor>>,
+    /// Shared table editor for Hash, List, Set, and Zset collections
+    collection_table: Option<(KeyType, Entity<ZedisKvTable>)>,
     bytes_editor: Option<Entity<ZedisBytesEditor>>,
     /// Dedicated read-only HyperLogLog card, shown in place of the bytes
     /// editor when a string key's value carries the HLL magic.
@@ -157,8 +158,6 @@ pub struct ZedisEditor {
     /// the small-binary heuristic; `Some(true/false)` is a user override.
     /// Reset to `None` on key change so each key re-decides.
     bitmap_override: Option<bool>,
-    set_editor: Option<Entity<ZedisSetEditor>>,
-    zset_editor: Option<Entity<ZedisZsetEditor>>,
     /// Geo "radar" map for the current sorted set, created lazily when
     /// the user flips the ZSET editor into Map mode.
     geo_map: Option<Entity<ZedisGeoMap>>,
@@ -170,7 +169,6 @@ pub struct ZedisEditor {
     zset_is_geo: Option<bool>,
     /// In-flight GEOPOS probe task for the current sorted set.
     geo_probe_task: Option<Task<()>>,
-    hash_editor: Option<Entity<ZedisHashEditor>>,
     stream_editor: Option<Entity<ZedisStreamEditor>>,
     pubsub_editor: Option<Entity<ZedisPubsubEditor>>,
     timeseries_editor: Option<Entity<ZedisTimeSeriesEditor>>,
@@ -525,18 +523,15 @@ impl ZedisEditor {
             auto_refresh_task: None,
             auto_refresh_interval_sec: 0,
             server_state,
-            list_editor: None,
+            collection_table: None,
             bytes_editor: None,
             hll_editor: None,
             bitmap_editor: None,
             bitmap_override: None,
-            set_editor: None,
-            zset_editor: None,
             geo_map: None,
             zset_map_mode: false,
             zset_is_geo: None,
             geo_probe_task: None,
-            hash_editor: None,
             stream_editor: None,
             pubsub_editor: None,
             timeseries_editor: None,
@@ -922,6 +917,23 @@ impl ZedisEditor {
         }));
     }
 
+    fn collection_editor_table(
+        &mut self,
+        key_type: KeyType,
+        init: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> Entity<ZedisKvTable>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ZedisKvTable> {
+        if let Some((active_type, table)) = &self.collection_table
+            && *active_type == key_type
+        {
+            return table.clone();
+        }
+        let table = init(self, window, cx);
+        self.collection_table = Some((key_type, table.clone()));
+        table
+    }
+
     /// Clean up unused editors when switching between key types
     fn reset_editors(&mut self, key_type: KeyType) {
         if key_type != KeyType::String {
@@ -930,21 +942,18 @@ impl ZedisEditor {
             let _ = self.bitmap_editor.take();
             self.bitmap_override = None;
         }
-        if key_type != KeyType::List {
-            let _ = self.list_editor.take();
-        }
-        if key_type != KeyType::Set {
-            let _ = self.set_editor.take();
+        if self
+            .collection_table
+            .as_ref()
+            .is_some_and(|(active, _)| *active != key_type)
+        {
+            let _ = self.collection_table.take();
         }
         if key_type != KeyType::Zset {
-            let _ = self.zset_editor.take();
             let _ = self.geo_map.take();
             self.zset_map_mode = false;
             self.zset_is_geo = None;
             let _ = self.geo_probe_task.take();
-        }
-        if key_type != KeyType::Hash {
-            let _ = self.hash_editor.take();
         }
         if key_type != KeyType::Stream {
             let _ = self.stream_editor.take();
@@ -1372,6 +1381,7 @@ mod tests {
         use gpui::{AppContext, size};
         use gpui_kit::component::Root;
         use gpui_kit::test::TestWindowExt;
+        use std::sync::Arc;
 
         init_ui(cx);
         let server_state = cx.new(|_| ZedisServerState::default());
@@ -1380,12 +1390,11 @@ mod tests {
         server_state.update(cx, |state, _| {
             state.show_value_for_test(RedisValue {
                 key_type: KeyType::Zset,
-                data: Some(RedisValueData::Zset(std::sync::Arc::new(RedisZsetValue {
-                    values: vec![(KvElement::from_text("store:1"), 4069885360208904.0)],
-                    size: 1,
-                    done: true,
-                    ..Default::default()
-                }))),
+                data: Some(RedisValueData::Zset(Arc::new(RedisZsetValue::from_loaded(
+                    vec![(KvElement::from_text("store:1"), 4069885360208904.0)],
+                    1,
+                    true,
+                )))),
                 ..Default::default()
             });
         });
