@@ -32,7 +32,8 @@ https://github.com/user-attachments/assets/01f2a42e-7278-409e-900d-eb1d830a10a5
 **Zedis** is a native Redis and Valkey GUI client built in Rust on [GPUI](https://zed.dev):
 
 - ⚡ **Opens million-key databases without lag** — native Rust rendered on the GPU with virtual scrolling over `SCAN`, keeping millions of keys responsive in a small memory footprint.
-- 🧠 **Reads your data** — peels up to two nested wrapper layers (Base64 and gzip / zlib / zstd / LZ4 / Snappy) and decodes automatically or manually (**View as**) across JSON, Java serialization, PHP `serialize()`, Python pickle, MessagePack, Protobuf (`.proto` schemas and raw wire decode), CBOR, BSON, JWT, compression (gzip, zlib, raw deflate, zstd, LZ4 block/frame, Snappy framed/raw/xerial, Brotli), float32/float64/float16/bfloat16 vectors, timestamps, images, and external custom script decoders.
+- 🧠 **Reads your data** — peels up to two nested wrapper layers (Base64 and gzip / zlib / zstd / LZ4 / Snappy) and offers 30 built-in decoders (**View as**, auto or manual, with persisted per-server key-pattern bindings) across JSON, XML, YAML, Java serialization, pure-Rust Hessian 2.0, PHP `serialize()`, Python pickle, MessagePack, Protobuf (`.proto` schemas and raw wire decode), CBOR, BSON, JWT, URL-encoded, compression (gzip, zlib, raw deflate, zstd, LZ4 block/frame, Snappy framed/raw/xerial, Brotli), float32/float64/float16/bfloat16 vectors, Unix timestamps, images, and external custom script decoders.
+- 📊 **Built-in observability & opt-in alerts** — live metrics with 7-day history, per-server threshold alerts with opt-in webhook delivery and a system tray indicator, memory analyzer (live & offline RDB), slow log, hotkeys, and one-click troubleshooting reports.
 - 🔐 **Safe on production** — Prod connections start write-locked (15-minute unlock windows), destructive commands require typing the server name, connection secrets are encrypted per machine, and there is zero telemetry.
 
 Coming from **Another Redis Desktop Manager**, **Tiny RDM**, or **Redis Insight** — or exporting instances from **AWS ElastiCache**, **GCP Memorystore**, or **Azure Cache for Redis** CLI? Paste your export file, CLI JSON, or connection URI to bring every connection over at once.
@@ -157,7 +158,7 @@ Open <http://localhost:7379> and create the administrator with the setup token f
 
 ## 🔀 Redis and Valkey
 
-Valkey is first-class, not a compatibility mode. Whether a version-dependent feature is available is decided by Redis's and Valkey's own version numbers, separately, so a server is never sent a command it did not ship. What only Valkey has — `COMMANDLOG`, atomic slot migration, multiple databases in cluster — has a panel. Copy works both ways even though the two cannot read each other's `DUMP` payloads. CI runs Redis 6.2–8 and Valkey 8.0–9.1 on every change. Dragonfly, Garnet and KiviDB connect too: each is shown under its own name and version, and the commands it does not have are detected and left out (Garnet, for one, has no streams). CI also runs a short connection test against each; none is held to the full test matrix.
+Valkey is first-class, not a compatibility mode. Whether a version-dependent feature is available is decided by Redis's and Valkey's own version numbers, separately, so a server is never sent a command it did not ship — covering Redis 8.4–8.8 (`SET … IFEQ`, `HOTKEYS`, `FT.HYBRID`, native `ARRAY` / `AR*`, `XNACK`, subkey notifications, atomic slot migration) and Valkey 9 (`HEXPIRE`/`HTTL`/`HPERSIST`, `MIGRATESLOTS`, `COMMANDLOG`, cluster multi-database) alike. Copy works both ways even though the two cannot read each other's `DUMP` payloads. CI runs Redis 6.2–8.10 and Valkey 8.0–9.1 on every change. Dragonfly, Garnet and KiviDB connect too: each is shown under its own name and version, and the commands it does not have are detected and left out (Garnet, for one, has no streams). CI also runs a short connection test against each; none is held to the full test matrix.
 
 📖 **[Compatibility matrix →](./docs/REDIS_VALKEY.md)**
 
@@ -188,10 +189,11 @@ Changes from outside the team arrive as pull requests and are reviewed by a comm
 
 **Privacy policy**
 
-This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it, with two exceptions, both under your control:
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it, with three exceptions, all under your control:
 
 - **Update check.** On startup, at most once every two days, Zedis downloads the release manifest from GitHub Releases to learn whether a newer version exists. **If GitHub cannot be reached**, the same request is retried against the [Gitee mirror](https://gitee.com/vicanso/zedis), which the release workflow copies every tagged release to — so the check, and any download you start, still work on networks where GitHub does not. Either way the request carries nothing but the app version in its `User-Agent` — nothing about you, your machine or your data — and a download is verified against the SHA-256 in the release manifest, so a mirror serving anything else fails the same check a corrupted transfer would. Turn it off with *Settings → Check for Updates Automatically*; a new version is only downloaded when you click Update.
 - **AI assistant.** Only after you enter an endpoint under *Settings → AI Base URL*, the text you explicitly hand it — a command description, a memory report — is sent to that endpoint and nowhere else.
+- **Alert webhooks.** Off by default. Only when you enable threshold alerts for a server and enter an explicit webhook URL under *Metrics → Alerts*, triggered threshold summaries (server name/ID, metric, comparator, threshold, observed number, timestamp, and summary text — never key names or values) are sent to that URL and nowhere else.
 
 Your Redis servers, SSH tunnels and the optional proxy connect only where you point them. Zedis has no telemetry and sends no crash reports: they stay on disk until you export a diagnostics bundle yourself.
 

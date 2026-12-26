@@ -32,7 +32,8 @@ https://github.com/user-attachments/assets/01f2a42e-7278-409e-900d-eb1d830a10a5
 **Zedis** 是基于 Rust 与 [GPUI](https://zed.dev) 构建的原生 Redis / Valkey GUI 客户端：
 
 - ⚡ **百万级 key 不卡顿** —— 原生 Rust 配合 GPU 渲染与基于 `SCAN` 的虚拟滚动，百万键依然流畅且内存占用低。
-- 🧠 **看得懂你的数据** —— 自动剥离最多两层嵌套包装（Base64 与 gzip / zlib / zstd / LZ4 / Snappy），支持自动检测或手动选择（**View as**）解码 JSON、Java 序列化、PHP `serialize()`、Python pickle、MessagePack、Protobuf（`.proto` schema 与无 schema 原始线格式）、CBOR、BSON、JWT、压缩格式（gzip、zlib、raw deflate、zstd、LZ4 block/frame、Snappy framed/raw/xerial、Brotli）、float32/float64/float16/bfloat16 向量、时间戳、图片及外部自定义脚本解码器。
+- 🧠 **看得懂你的数据** —— 自动剥离最多两层嵌套包装（Base64 与 gzip / zlib / zstd / LZ4 / Snappy），提供 30 种内置解码器（**View as** 自动检测或手动选择，支持按服务器持久化 key 模式规则绑定），覆盖 JSON、XML、YAML、Java 序列化、纯 Rust Hessian 2.0、PHP `serialize()`、Python pickle、MessagePack、Protobuf（`.proto` schema 与无 schema 原始线格式）、CBOR、BSON、JWT、URL 编码、压缩格式（gzip、zlib、raw deflate、zstd、LZ4 block/frame、Snappy framed/raw/xerial、Brotli）、float32/float64/float16/bfloat16 向量、Unix 时间戳、图片及外部自定义脚本解码器。
+- 📊 **内置可观测性与按需告警** —— 实时指标与 7 天历史、按服务器开启的阈值告警（支持可选 Webhook 推送与系统托盘告警指示）、在线/离线 RDB 内存分析、慢日志、HOTKEYS 与一键排查报告。
 - 🔐 **生产环境更安全** —— Prod 连接默认锁写（每次解锁 15 分钟），危险命令需输入服务器名确认，连接凭据按机器加密存储，且零遥测。
 
 正在使用 **Another Redis Desktop Manager**、**Tiny RDM**、**Redis Insight**，或从 **AWS ElastiCache** / **GCP Memorystore** / **Azure Cache for Redis** 导出实例列表？直接粘贴导出文件、CLI JSON 输出或连接 URI，即可一次性迁入全部连接。
@@ -157,7 +158,7 @@ docker logs zedis-web 2>&1 | grep "setup token"
 
 ## 🔀 Redis 与 Valkey
 
-Valkey 在这里是一等公民，不是兼容模式。依赖版本的功能能不能用，按两者各自的版本分别判断，服务器不会收到它没有实现的命令。Valkey 独有的功能（`COMMANDLOG`、原子槽迁移、集群多数据库）都有对应面板。Redis 与 Valkey 之间的复制两个方向都能成功，即使两边的 `DUMP` 载荷互不兼容。每次改动都会跑 Redis 6.2–8 和 Valkey 8.0–9.1 的集成测试。Dragonfly、Garnet 和 KiviDB 也能连接：会按各自的版本号识别并显示，它们没有的命令经探测后不再提供（比如 Garnet 没有 Stream）。CI 里各有一条冒烟测试保证连得上、基本操作可用，但不按完整矩阵要求。
+Valkey 在这里是一等公民，不是兼容模式。依赖版本的功能能不能用，按两者各自的版本分别判断，服务器不会收到它没有实现的命令 —— 涵盖 Redis 8.4–8.8（`SET … IFEQ`、`HOTKEYS`、`FT.HYBRID`、原生 `ARRAY` / `AR*`、`XNACK`、子键事件通知、原子槽迁移）与 Valkey 9（`HEXPIRE`/`HTTL`/`HPERSIST`、`MIGRATESLOTS`、`COMMANDLOG`、集群多数据库）。Redis 与 Valkey 之间的复制两个方向都能成功，即使两边的 `DUMP` 载荷互不兼容。每次改动都会跑 Redis 6.2–8.10 和 Valkey 8.0–9.1 的集成测试。Dragonfly、Garnet 和 KiviDB 也能连接：会按各自的版本号识别并显示，它们没有的命令经探测后不再提供（比如 Garnet 没有 Stream）。CI 里各有一条冒烟测试保证连得上、基本操作可用，但不按完整矩阵要求。
 
 📖 **[兼容矩阵 →](./docs/REDIS_VALKEY_zh.md)**
 
@@ -188,10 +189,11 @@ Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 
 **隐私声明**
 
-本程序不会向其他联网系统传输任何信息，除非用户或安装、运行本程序的人明确要求；仅有以下两处例外，且都由你掌控：
+本程序不会向其他联网系统传输任何信息，除非用户或安装、运行本程序的人明确要求；仅有以下三处例外，且都由你掌控：
 
 - **更新检查。** 启动时（最多每两天一次）Zedis 会从 GitHub Releases 下载发布清单，判断是否有新版本。**若 GitHub 无法访问**，同一请求会改用 [Gitee 镜像](https://gitee.com/vicanso/zedis)——发布流程会把每个正式版本原样复制过去——因此在访问不了 GitHub 的网络里，检查和下载依然可用。无论走哪一个地址，请求都只带应用版本号（`User-Agent`），不含任何关于你、你的机器或数据的信息；下载会用发布清单里的 SHA-256 校验，所以镜像若提供了别的内容，会和传输损坏一样被拒绝。可在 *设置 → 自动检查更新* 中关闭；新版本只有在你点击更新时才会下载。
 - **AI 助手。** 只有在 *设置 → AI 服务地址* 中填入了端点之后，你明确交给它的文本（命令描述、内存报告）才会发送到该端点，不会发往别处。
+- **告警 Webhook。** 默认关闭。只有在为某台服务器启用告警并在 *指标 → 告警*（*Metrics → Alerts*）中明确填写了 Webhook URL 后，触发阈值时的告警摘要（服务器名称/ID、指标、比较符、阈值、实测数值、时间戳与摘要文本——绝不包含任何 key 名称或值）才会发送到该地址，不会发往别处。
 
 你的 Redis 服务器、SSH 隧道和可选代理只连接到你指定的地址。Zedis 没有遥测，也不会上传崩溃报告：崩溃报告只保存在本地，直到你自己导出诊断包。
 

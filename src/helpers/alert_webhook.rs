@@ -18,17 +18,32 @@ use super::proxy::app_proxy;
 use gpui::App;
 use std::time::Duration;
 use tracing::{debug, warn};
-use zedis_core::alerts::{AlertWebhookPayload, validate_alert_webhook_url, webhook_host_label};
+use zedis_core::alerts::{
+    AlertWebhookPayload, redact_webhook_url_in_text, validate_alert_webhook_url, webhook_host_label,
+};
 
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_ERROR_BODY_BYTES: u64 = 64 * 1024;
+const ERROR_SNIPPET_CHARS: usize = 200;
 
 fn build_webhook_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(WEBHOOK_TIMEOUT))
         .proxy(app_proxy())
         .http_status_as_error(false)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
         .build()
         .new_agent()
+}
+
+fn redact_webhook_text(raw_url: &str, validated_url: &str, text: &str) -> String {
+    let redacted = redact_webhook_url_in_text(validated_url, text);
+    if raw_url.trim() == validated_url {
+        redacted
+    } else {
+        redact_webhook_url_in_text(raw_url, &redacted)
+    }
 }
 
 pub(crate) fn send_alert_webhook_with_agent(
@@ -39,21 +54,23 @@ pub(crate) fn send_alert_webhook_with_agent(
     let validated_url = validate_alert_webhook_url(url)
         .map_err(|err| err.to_string())?
         .ok_or_else(|| "webhook URL is empty".to_string())?;
-    let body = serde_json::to_string(payload).map_err(|err| err.to_string())?;
+    let body =
+        serde_json::to_string(payload).map_err(|err| redact_webhook_text(url, &validated_url, &err.to_string()))?;
     let response = agent
         .post(&validated_url)
         .header("Content-Type", "application/json")
         .send(body.as_str())
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| redact_webhook_text(url, &validated_url, &err.to_string()))?;
     let status = response.status();
     if !status.is_success() {
-        let snippet: String = response
+        let raw_body = response
             .into_body()
+            .with_config()
+            .limit(MAX_ERROR_BODY_BYTES)
             .read_to_string()
-            .unwrap_or_default()
-            .chars()
-            .take(200)
-            .collect();
+            .unwrap_or_default();
+        let redacted_body = redact_webhook_text(url, &validated_url, &raw_body);
+        let snippet: String = redacted_body.chars().take(ERROR_SNIPPET_CHARS).collect();
         return Err(if snippet.is_empty() {
             format!("HTTP {}", status.as_u16())
         } else {
@@ -200,10 +217,109 @@ mod tests {
         assert!(err.contains("502"), "{err}");
         err_handle.join().expect("err thread");
 
-        // Cloud metadata endpoints are refused prior to dialing.
-        let blocked = send_alert_webhook_with_agent(&agent, "http://169.254.169.254/latest", &sample_payload())
-            .expect_err("metadata blocked");
-        assert!(blocked.contains("metadata"), "{blocked}");
+        // Cloud metadata endpoints, link-local ranges, and URL userinfo are refused prior to dialing.
+        for bad_url in [
+            "http://169.254.169.254/latest/secret?token=SECRET_Q",
+            "http://169.254.0.1/services/T123/SECRET",
+            "http://100.100.100.200/latest/meta-data/?key=SECRET",
+            "http://metadata/computeMetadata/v1/SECRET",
+            "http://metadata.goog/computeMetadata/v1/SECRET",
+            "http://metadata.google.internal/computeMetadata/v1/SECRET",
+            "http://[fd00:ec2::254]/latest/SECRET",
+            "http://[fe80::1]/latest/SECRET",
+            "https://user:pass@hooks.slack.com/services/T000/B000/SECRET?token=XYZ",
+        ] {
+            let blocked =
+                send_alert_webhook_with_agent(&agent, bad_url, &sample_payload()).expect_err("SSRF/userinfo blocked");
+            assert!(
+                !blocked.contains("SECRET")
+                    && !blocked.contains("user")
+                    && !blocked.contains("pass")
+                    && !blocked.contains("XYZ"),
+                "error leaked secret URL fragment: {blocked}"
+            );
+        }
+
+        // HTTP redirects are never followed (prevents redirect-based SSRF).
+        let redirect_target_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect target");
+        let redirect_target_addr = redirect_target_listener.local_addr().expect("redirect target addr");
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect server");
+        let redirect_addr = redirect_listener.local_addr().expect("redirect addr");
+        let redirect_handle = std::thread::spawn(move || {
+            let (mut stream, _) = redirect_listener.accept().expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{redirect_target_addr}/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        let redirect_err = send_alert_webhook_with_agent(
+            &agent,
+            &format!("http://{redirect_addr}/services/T000/B000/SECRET_REDIR"),
+            &sample_payload(),
+        )
+        .expect_err("redirect response must return Err");
+        assert!(redirect_err.contains("302"), "{redirect_err}");
+        assert!(!redirect_err.contains("SECRET_REDIR"), "{redirect_err}");
+        redirect_handle.join().expect("redirect thread");
+        redirect_target_listener
+            .set_nonblocking(true)
+            .expect("nonblocking redirect target");
+        assert!(
+            redirect_target_listener.accept().is_err(),
+            "redirect target must never be dialed"
+        );
+
+        set_configured_proxy("");
+    }
+
+    #[test]
+    fn send_alert_webhook_redacts_secrets_in_http_error_bodies_and_transport_errors() {
+        let _proxy_guard = hold_the_proxy();
+        set_configured_proxy("none");
+
+        // 1. HTTP error body echoing full URL + path + query secret across the 200-char boundary.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind echo err server");
+        let addr = listener.local_addr().expect("echo addr");
+        let secret_path = "/services/T000/B000/BEARER_SECRET_VALUE";
+        let secret_query = "key=WECOM_SECRET_TOKEN_XYZ";
+        let url = format!("http://{addr}{secret_path}?{secret_query}");
+        let echoed_url = url.clone();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let padding = "x".repeat(140);
+            let body = format!("{padding} failed calling {echoed_url} and {secret_path}?{secret_query}");
+            let resp = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let agent = build_webhook_agent();
+        let err = send_alert_webhook_with_agent(&agent, &url, &sample_payload()).expect_err("404 returns Err");
+        assert!(err.starts_with("HTTP 404:"), "{err}");
+        assert!(!err.contains("BEARER_SECRET_VALUE"), "secret path leaked: {err}");
+        assert!(!err.contains("WECOM_SECRET_TOKEN_XYZ"), "secret query leaked: {err}");
+        assert!(!err.contains(secret_path), "raw path leaked: {err}");
+        assert!(err.contains("<redacted>"), "expected redacted marker: {err}");
+        handle.join().expect("echo thread");
+
+        // 2. ureq transport error that embeds the URI (RequireHttpsOnly on http:// URL).
+        let https_only_agent = ureq::Agent::config_builder()
+            .https_only(true)
+            .proxy(None)
+            .build()
+            .new_agent();
+        let transport_err = send_alert_webhook_with_agent(&https_only_agent, &url, &sample_payload())
+            .expect_err("https_only rejects http URI");
+        assert!(!transport_err.contains("BEARER_SECRET_VALUE"), "{transport_err}");
+        assert!(!transport_err.contains("WECOM_SECRET_TOKEN_XYZ"), "{transport_err}");
+        assert!(!transport_err.contains(secret_path), "{transport_err}");
+        assert!(transport_err.contains("<redacted>"), "{transport_err}");
 
         set_configured_proxy("");
     }

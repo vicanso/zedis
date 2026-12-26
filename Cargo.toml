@@ -16,6 +16,9 @@ exclude = [
     "test/*",
     "build-aux/*",
     "flatpak/*",
+    "docs/*",
+    "wix/*",
+    "patches/*",
     # build.rs needs icons/zedis.ico (winres) and the AppImage / deb metadata
     # the svg; only the macOS bundle icon is packaging-only.
     "icons/zedis.icns",

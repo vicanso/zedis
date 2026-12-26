@@ -75,7 +75,13 @@ fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
 fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     let seg = ip.segments();
     let is_aws_ec2_imds = seg[0] == 0xfd00 && seg[1] == 0x0ec2;
-    is_aws_ec2_imds || ip.is_unicast_link_local() || ip.to_ipv4_mapped().is_some_and(is_blocked_ipv4)
+    let ipv4_embedded =
+        (seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && (seg[5] == 0 || seg[5] == 0xffff))
+            .then(|| Ipv4Addr::from((u32::from(seg[6]) << 16) | u32::from(seg[7])));
+    is_aws_ec2_imds
+        || ip.is_unicast_link_local()
+        || ip.to_ipv4_mapped().is_some_and(is_blocked_ipv4)
+        || ipv4_embedded.is_some_and(is_blocked_ipv4)
 }
 
 fn parse_ipv4_component(part: &str) -> Option<u32> {
@@ -91,22 +97,35 @@ fn parse_ipv4_component(part: &str) -> Option<u32> {
     }
 }
 
-/// Detects decimal, octal, or hex IPv4 representations such as `2852039166`,
-/// `0xa9fea9fe`, or `0251.0376.0251.0376`.
+/// Detects decimal, octal, hex, or shorthand `inet_aton` IPv4 representations
+/// such as `2852039166`, `0xa9fea9fe`, `169.254.43518`, `169.16689662`, or
+/// `0251.0376.0251.0376`.
 fn parse_obscured_ipv4(host: &str) -> Option<Ipv4Addr> {
-    if !host.contains('.') {
-        return parse_ipv4_component(host).map(Ipv4Addr::from);
-    }
     let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() != 4 {
-        return None;
+    match parts.as_slice() {
+        [a] => parse_ipv4_component(a).map(Ipv4Addr::from),
+        [a, b] => {
+            let first = u8::try_from(parse_ipv4_component(a)?).ok()?;
+            let rest = parse_ipv4_component(b)?;
+            (rest <= 0x00ff_ffff).then(|| Ipv4Addr::from((u32::from(first) << 24) | rest))
+        }
+        [a, b, c] => {
+            let first = u8::try_from(parse_ipv4_component(a)?).ok()?;
+            let second = u8::try_from(parse_ipv4_component(b)?).ok()?;
+            let rest = parse_ipv4_component(c)?;
+            (rest <= 0xffff).then(|| Ipv4Addr::from((u32::from(first) << 24) | (u32::from(second) << 16) | rest))
+        }
+        [a, b, c, d] => {
+            let octets = [
+                u8::try_from(parse_ipv4_component(a)?).ok()?,
+                u8::try_from(parse_ipv4_component(b)?).ok()?,
+                u8::try_from(parse_ipv4_component(c)?).ok()?,
+                u8::try_from(parse_ipv4_component(d)?).ok()?,
+            ];
+            Some(Ipv4Addr::from(octets))
+        }
+        _ => None,
     }
-    let mut octets = [0u8; 4];
-    for (idx, part) in parts.into_iter().enumerate() {
-        let value = parse_ipv4_component(part)?;
-        octets[idx] = u8::try_from(value).ok()?;
-    }
-    Some(Ipv4Addr::from(octets))
 }
 
 fn validate_port(port_str: &str) -> Result<(), AlertWebhookUrlError> {
@@ -125,7 +144,10 @@ fn validate_hostname(host_norm: &str) -> Result<(), AlertWebhookUrlError> {
     if matches!(
         lower.as_str(),
         "metadata" | "metadata.google.internal" | "metadata.goog" | "instance-data.ec2.internal"
-    ) {
+    ) || lower.ends_with(".metadata.google.internal")
+        || lower.ends_with(".metadata.goog")
+        || lower.ends_with(".instance-data.ec2.internal")
+    {
         return Err(AlertWebhookUrlError::BlockedMetadataEndpoint);
     }
     if let Ok(ip) = host_norm.parse::<Ipv4Addr>() {
@@ -159,9 +181,10 @@ fn validate_hostname(host_norm: &str) -> Result<(), AlertWebhookUrlError> {
 ///
 /// - Trimmed empty strings return `Ok(None)`.
 /// - Requires `http://` or `https://` with a valid non-empty host.
-/// - Rejects whitespace, control characters, invalid ports, and cloud metadata
-///   endpoints such as `169.254.169.254`, `fd00:ec2::254`, `100.100.100.200`,
-///   and `metadata.google.internal`.
+/// - Rejects whitespace, control characters, URL userinfo (`user:pass@host`),
+///   invalid ports, and cloud metadata endpoints such as `169.254.0.0/16`,
+///   `100.100.100.200`, `fd00:ec2::254`, `fe80::/10`, `metadata`,
+///   `metadata.goog`, and `metadata.google.internal`.
 pub fn validate_alert_webhook_url(raw: &str) -> Result<Option<String>, AlertWebhookUrlError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -189,6 +212,7 @@ pub fn validate_alert_webhook_url(raw: &str) -> Result<Option<String>, AlertWebh
     if authority.contains('\\') {
         return Err(AlertWebhookUrlError::InvalidHost);
     }
+    let has_userinfo = authority.contains('@');
     let host_port = match authority.rsplit_once('@') {
         Some((_, hp)) => hp,
         None => authority,
@@ -238,11 +262,18 @@ pub fn validate_alert_webhook_url(raw: &str) -> Result<Option<String>, AlertWebh
         if host.is_empty() {
             return Err(AlertWebhookUrlError::MissingHost);
         }
-        let host_norm = host.trim_end_matches('.');
+        if host.ends_with("..") {
+            return Err(AlertWebhookUrlError::InvalidHost);
+        }
+        let host_norm = host.strip_suffix('.').unwrap_or(host);
         if host_norm.is_empty() {
             return Err(AlertWebhookUrlError::InvalidHost);
         }
         validate_hostname(host_norm)?;
+    }
+
+    if has_userinfo {
+        return Err(AlertWebhookUrlError::InvalidHost);
     }
 
     Ok(Some(format!("{scheme_lower}://{rest}")))
@@ -261,6 +292,189 @@ pub fn webhook_host_label(raw: &str) -> String {
         return format!("[{ip}]");
     }
     host_port.split(':').next().unwrap_or("").to_string()
+}
+
+fn push_redaction_pair(pairs: &mut Vec<(String, String)>, needle: String, replacement: &str) {
+    if !needle.is_empty() && !pairs.iter().any(|(existing, _)| existing == &needle) {
+        pairs.push((needle, replacement.to_string()));
+    }
+}
+
+fn build_authority_variants(authority: &str, host_port: &str, host: &str, scheme_lower: Option<&str>) -> Vec<String> {
+    let mut authorities = Vec::new();
+    for candidate in [authority, host_port] {
+        if !candidate.is_empty() {
+            authorities.push(candidate.to_string());
+            authorities.push(candidate.to_ascii_lowercase());
+        }
+    }
+    if let Some(s) = scheme_lower {
+        let default_port_suffix = match s {
+            "http" => Some(":80"),
+            "https" => Some(":443"),
+            _ => None,
+        };
+        if let Some(port_suffix) = default_port_suffix {
+            for hp in [host_port, &host_port.to_ascii_lowercase()] {
+                if let Some(stripped) = hp.strip_suffix(port_suffix) {
+                    authorities.push(stripped.to_string());
+                } else if !host.is_empty() && (!hp.contains(':') || hp == host) {
+                    authorities.push(format!("{hp}{port_suffix}"));
+                }
+            }
+        }
+    }
+    if !host.is_empty() {
+        authorities.push(host.to_string());
+        authorities.push(host.to_ascii_lowercase());
+    }
+    authorities.sort();
+    authorities.dedup();
+    authorities
+}
+
+fn collect_url_redaction_pairs(url: &str) -> Vec<(String, String)> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let (scheme_opt, after_scheme) = match trimmed.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, trimmed),
+    };
+    let authority_end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let suffix = &after_scheme[authority_end..];
+    let (path_and_query, _) = suffix.split_once('#').unwrap_or((suffix, ""));
+    let (path, query_opt) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_and_query, None),
+    };
+
+    let host = webhook_host_label(trimmed);
+    let scheme_lower = scheme_opt.map(|s| s.to_ascii_lowercase());
+    let redacted_full = match (&scheme_lower, host.is_empty()) {
+        (Some(s), false) => format!("{s}://{host}/<redacted>"),
+        (Some(s), true) => format!("{s}://<redacted>"),
+        (None, false) => format!("{host}/<redacted>"),
+        (None, true) => "<redacted>".to_string(),
+    };
+    let redacted_host_path = if host.is_empty() {
+        "<redacted>".to_string()
+    } else {
+        format!("{host}/<redacted>")
+    };
+
+    let (userinfo_opt, host_port) = match authority.rsplit_once('@') {
+        Some((ui, hp)) => (Some(ui), hp),
+        None => (None, authority),
+    };
+    let authorities = build_authority_variants(authority, host_port, &host, scheme_lower.as_deref());
+
+    let mut pairs = Vec::new();
+    let has_non_root_path = !path.is_empty() && path != "/";
+    let has_query = query_opt.is_some_and(|q| !q.is_empty());
+
+    if let Some(scheme_raw) = scheme_opt {
+        let schemes = if scheme_raw == scheme_lower.as_deref().unwrap_or("") {
+            vec![scheme_raw.to_string()]
+        } else {
+            vec![scheme_raw.to_string(), scheme_raw.to_ascii_lowercase()]
+        };
+        for scheme in &schemes {
+            for auth in &authorities {
+                if !suffix.is_empty() {
+                    push_redaction_pair(&mut pairs, format!("{scheme}://{auth}{suffix}"), &redacted_full);
+                }
+                if !path_and_query.is_empty() && path_and_query != suffix {
+                    push_redaction_pair(&mut pairs, format!("{scheme}://{auth}{path_and_query}"), &redacted_full);
+                }
+                if has_non_root_path {
+                    push_redaction_pair(&mut pairs, format!("{scheme}://{auth}{path}"), &redacted_full);
+                } else if !has_query && suffix.is_empty() {
+                    push_redaction_pair(&mut pairs, format!("{scheme}://{auth}"), &redacted_full);
+                }
+            }
+        }
+    }
+
+    for auth in &authorities {
+        if !suffix.is_empty() && suffix != "/" {
+            push_redaction_pair(&mut pairs, format!("{auth}{suffix}"), &redacted_host_path);
+        }
+        if !path_and_query.is_empty() && path_and_query != "/" {
+            push_redaction_pair(&mut pairs, format!("{auth}{path_and_query}"), &redacted_host_path);
+        }
+        if has_non_root_path {
+            push_redaction_pair(&mut pairs, format!("{auth}{path}"), &redacted_host_path);
+        }
+    }
+
+    for candidate in [suffix, path_and_query] {
+        if !candidate.is_empty() && candidate != "/" && (candidate.starts_with('/') || candidate.starts_with('?')) {
+            let repl = if candidate.starts_with('/') {
+                "/<redacted>"
+            } else {
+                "?<redacted>"
+            };
+            push_redaction_pair(&mut pairs, candidate.to_string(), repl);
+        }
+    }
+    if has_non_root_path {
+        push_redaction_pair(&mut pairs, path.to_string(), "/<redacted>");
+    }
+    if let Some(query) = query_opt
+        && !query.is_empty()
+    {
+        push_redaction_pair(&mut pairs, format!("?{query}"), "?<redacted>");
+        if query.len() >= 4 || query.contains('=') {
+            push_redaction_pair(&mut pairs, query.to_string(), "<redacted>");
+        }
+    }
+    if let Some(userinfo) = userinfo_opt
+        && !userinfo.is_empty()
+    {
+        push_redaction_pair(&mut pairs, format!("{userinfo}@"), "<redacted>@");
+        if let Some((user, pass)) = userinfo.split_once(':')
+            && !pass.is_empty()
+            && pass.len() >= 4
+        {
+            push_redaction_pair(&mut pairs, format!("{user}:{pass}"), "<redacted>");
+        }
+    }
+
+    // Match longest needles first so full URLs win over path/query substrings in a single pass.
+    pairs.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    pairs
+}
+
+/// Redact webhook URLs and their secret path/query/userinfo segments inside
+/// `text` (e.g. `ureq` error messages or HTTP error body snippets) with
+/// `<scheme>://<host>/<redacted>` or `/<redacted>`.
+pub fn redact_webhook_url_in_text(url: &str, text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let pairs = collect_url_redaction_pairs(url);
+    if pairs.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut idx = 0;
+    while idx < text.len() {
+        let rest = &text[idx..];
+        if let Some((needle, repl)) = pairs.iter().find(|(needle, _)| rest.starts_with(needle.as_str())) {
+            out.push_str(repl);
+            idx += needle.len();
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 /// JSON payload dispatched via HTTP POST when a threshold alert fires.
@@ -945,30 +1159,58 @@ mod tests {
             validate_alert_webhook_url("https://example.com/hook\0"),
             Err(AlertWebhookUrlError::ContainsWhitespaceOrControl)
         );
+        for url_with_userinfo in [
+            "https://user:secret@hooks.slack.com/services/T000/B000/SECRET?token=abc",
+            "https://token@discord.com/api/webhooks/123/SECRET",
+            "http://@example.com/hook",
+            "http://user:pass@[::1]:8080/hook",
+        ] {
+            let err = validate_alert_webhook_url(url_with_userinfo).expect_err("userinfo must be rejected");
+            assert_eq!(err, AlertWebhookUrlError::InvalidHost, "{url_with_userinfo}");
+            let msg = err.to_string();
+            assert!(!msg.contains("secret") && !msg.contains("SECRET") && !msg.contains("token=abc"));
+        }
     }
 
     #[test]
     fn validate_alert_webhook_url_blocks_cloud_metadata_endpoints() {
         for url in [
-            "http://169.254.169.254/latest/meta-data/",
+            "http://169.254.0.1/latest/meta-data/",
+            "http://169.254.169.254/latest/meta-data/?token=SECRET_Q",
+            "http://169.254.255.254/hook",
             "http://169.254.169.254:80/latest/api/token",
             "http://169.254.170.2/v2/credentials",
             "http://100.100.100.200/latest/meta-data/",
             "http://[fd00:ec2::254]/latest/meta-data/",
             "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[::169.254.169.254]/latest/meta-data/",
+            "http://[::ffff:100.100.100.200]/latest/meta-data/",
             "http://[fe80::1]/latest/meta-data/",
+            "http://[febf::1]/latest/meta-data/",
+            "http://[fe80::1%eth0]/latest/meta-data/",
             "http://metadata.google.internal/computeMetadata/v1/",
             "http://metadata.google.internal./",
+            "http://sub.metadata.google.internal/",
+            "http://metadata.goog/computeMetadata/v1/",
             "http://metadata/",
-            "http://user:pass@169.254.169.254/",
+            "http://user:pass@169.254.169.254/secret/path?k=v",
             "http://2852039166/",
             "http://0xa9fea9fe/",
             "http://0251.0376.0251.0376/",
+            "http://169.254.43518/",
+            "http://169.16689662/",
+            "http://100.6579400/",
         ] {
+            let err = validate_alert_webhook_url(url).expect_err("expected metadata URL to be blocked");
             assert_eq!(
-                validate_alert_webhook_url(url),
-                Err(AlertWebhookUrlError::BlockedMetadataEndpoint),
+                err,
+                AlertWebhookUrlError::BlockedMetadataEndpoint,
                 "expected {url} to be blocked"
+            );
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("SECRET_Q") && !msg.contains("secret/path") && !msg.contains("k=v"),
+                "error echoed url detail: {msg}"
             );
         }
         assert_eq!(
@@ -984,6 +1226,39 @@ mod tests {
             "hooks.example.com"
         );
         assert_eq!(webhook_host_label("http://[::1]:8080/hook?k=v"), "[::1]");
+    }
+
+    #[test]
+    fn redact_webhook_url_in_text_strips_path_query_and_userinfo_secrets() {
+        let slack = "https://hooks.slack.com/services/T000/B000/SLACK_BEARER_SECRET";
+        let err = format!("http status 404 from {slack} for POST /services/T000/B000/SLACK_BEARER_SECRET");
+        let redacted = redact_webhook_url_in_text(slack, &err);
+        assert_eq!(
+            redacted,
+            "http status 404 from https://hooks.slack.com/<redacted> for POST /<redacted>"
+        );
+        assert!(!redacted.contains("SLACK_BEARER_SECRET"));
+        assert!(!redacted.contains("/services/T000/B000"));
+
+        let wecom = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=WECOM_SECRET_999";
+        let body =
+            format!("failed {wecom} (path /cgi-bin/webhook/send?key=WECOM_SECRET_999, param key=WECOM_SECRET_999)");
+        let redacted_wecom = redact_webhook_url_in_text(wecom, &body);
+        assert!(!redacted_wecom.contains("WECOM_SECRET_999"));
+        assert!(redacted_wecom.contains("https://qyapi.weixin.qq.com/<redacted>"));
+
+        let mixed_case = "  HTTPS://Hooks.Example.COM:443/api/webhooks/123/DISCORD_SECRET?wait=true#frag  ";
+        let ureq_msg = "transport failed on https://hooks.example.com/api/webhooks/123/DISCORD_SECRET?wait=true";
+        let redacted_mixed = redact_webhook_url_in_text(mixed_case, ureq_msg);
+        assert!(!redacted_mixed.contains("DISCORD_SECRET"));
+        assert!(!redacted_mixed.contains("wait=true"));
+        assert!(redacted_mixed.contains("https://Hooks.Example.COM/<redacted>"));
+
+        // Benign error messages without the webhook URL remain intact.
+        assert_eq!(
+            redact_webhook_url_in_text("http://127.0.0.1:8080/alerts", "HTTP 502: down"),
+            "HTTP 502: down"
+        );
     }
 
     #[test]

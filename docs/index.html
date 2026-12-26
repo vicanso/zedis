@@ -201,9 +201,9 @@
               <span class="proof-step">3</span>
               <h3>See real values</h3>
               <p>
-                JSON / JSONPath, Protobuf, MessagePack, CBOR, Java / pickle / JWT, nested compression, images, hex
-                — plus dedicated viewers for Streams, Pub/Sub, RediSearch, TimeSeries, Vector Sets, Geo, Bloom,
-                Bitmap, and HLL.
+                30 decoders (JSON / JSONPath, Protobuf, MessagePack, CBOR, Java / Hessian 2.0 / pickle / JWT, nested
+                compression, images, hex) with persisted key-pattern <code>View as</code> bindings &mdash; plus
+                viewers for Streams, Pub/Sub, RediSearch, TimeSeries, Vector Sets, Geo, Bloom, Bitmap, and HLL.
               </p>
             </article>
           </div>
@@ -224,19 +224,21 @@
               <div class="icon">🧠</div>
               <h3>Smart &amp; module viewers</h3>
               <p>
-                Unpack nested LZ4/Snappy/GZIP/ZSTD and Base64 wrappers (incl. Protobuf, MessagePack, CBOR, BSON),
-                JSONPath, Java / pickle / PHP / JWT, bidirectional custom decoders &mdash; inside Hash/List/Set/ZSet
-                too &mdash; plus RediSearch (<code>FT.*</code>), TimeSeries (<code>TS.*</code>), Vector Sets + KNN,
-                Geo, Bloom, Bitmap, and HLL.
+                30 decoders with persisted per-server key-pattern <code>View as</code> bindings: peel nested
+                LZ4/Snappy/GZIP/ZSTD &amp; Base64 wrappers, decode JSONPath, Java / pure-Rust Hessian 2.0 / pickle /
+                PHP / JWT / Protobuf / CBOR / BSON, bidirectional custom scripts &mdash; inside Hash/List/Set/ZSet too
+                &mdash; plus RediSearch (<code>FT.*</code>), TimeSeries (<code>TS.*</code>), Vector Sets + KNN, Geo,
+                Bloom, Bitmap, and HLL.
               </p>
             </article>
             <article class="card">
               <div class="icon">📊</div>
               <h3>Observability</h3>
               <p>
-                Live metrics + 7-day history &amp; alerts, memory analyzer (live or offline RDB + TTL histogram +
-                Data Dictionary), client IP/user aggregation &amp; <code>omem</code> triage, Key
-                Timeline, Doctor tools, HOTKEYS, Slow Log, MONITOR + replay, Troubleshooting Report, and Cluster tools.
+                Live metrics + 7-day history &amp; threshold alerts (opt-in webhooks + system tray indicator), memory
+                analyzer (live or offline RDB + TTL histogram + Data Dictionary), client IP/user aggregation &amp;
+                <code>omem</code> triage, Key Timeline, Doctor tools, HOTKEYS, Slow Log, MONITOR + replay,
+                Troubleshooting Report, and Cluster tools.
               </p>
             </article>
             <article class="card">
@@ -258,12 +260,13 @@
             </article>
             <article class="card">
               <div class="icon">🧭</div>
-              <h3>Valkey &amp; limited servers</h3>
+              <h3>Redis 8.4&ndash;8.8 &amp; Valkey 9</h3>
               <p>
-                Redis and Valkey are both first-class: features are enabled by each one&rsquo;s own version, so no server
-                is sent a command it doesn&rsquo;t support. A check on connect greys out what proxies,
-                ElastiCache / Azure / Tair or Dragonfly / KeyDB can&rsquo;t run &mdash; <em>with the reason</em> &mdash;
-                instead of erroring.
+                Redis and Valkey are both first-class: features unlock by each flavor&rsquo;s own version
+                (<code>SET&nbsp;&hellip;&nbsp;IFEQ</code>, <code>HOTKEYS</code>, <code>FT.HYBRID</code>, native
+                <code>ARRAY</code> / <code>AR*</code>, <code>XNACK</code>, Valkey 9 <code>HEXPIRE</code>,
+                <code>MIGRATESLOTS</code>, <code>COMMANDLOG</code>, cluster multi-db), while unsupported proxy/cloud
+                actions grey out <em>with the reason</em>.
               </p>
             </article>
             <article class="card">
