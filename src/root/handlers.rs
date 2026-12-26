@@ -433,8 +433,16 @@ pub(super) fn on_global_event(this: &mut Zedis, event: &GlobalEvent, cx: &mut Co
             } else {
                 // Creating a `ZedisContent` needs a `Window`; stash the
                 // request and let `render` build the tab.
-                this.pending_new_tab = Some((server_id.to_string(), *db, *force));
+                this.pending_new_tab = Some(PendingNewTab {
+                    server_id: server_id.to_string(),
+                    db: *db,
+                    force: *force,
+                    view: ServerView::Editor,
+                });
             }
+        }
+        GlobalEvent::OpenServerMetrics(server_id) => {
+            this.open_server_metrics(server_id, cx);
         }
         GlobalEvent::ServerListUpdated => {
             let restored = cx

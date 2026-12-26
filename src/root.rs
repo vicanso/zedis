@@ -99,6 +99,7 @@ use desktop::DesktopOnly;
 #[cfg(test)]
 use sidebar_resize::SIDEBAR_RESIZE_HANDLE_ID;
 use sidebar_resize::SidebarDrag;
+use tabs::PendingNewTab;
 #[cfg(test)]
 pub(crate) use tabs::WORKSPACE_NEW_TAB_ID;
 pub(crate) use tabs::{ContentTab, MAX_TABS, TabAction};
@@ -117,8 +118,12 @@ pub struct Zedis {
     /// The tab strip's sideways scroll: eight pills with long connection
     /// names are wider than a narrow window.
     tab_scroll: ScrollHandle,
-    /// A cmd+click "open in new tab" request awaiting `render` (`Window` needed).
-    pending_new_tab: Option<(String, usize, bool)>,
+    /// Server IDs whose alert counts this root window has published to
+    /// `ActiveAlertsSnapshot`, so cleanup only removes servers owned by this
+    /// window without clobbering parallel test windows.
+    synced_alert_servers: HashSet<String>,
+    /// A cmd+click "open in new tab" or tray alert request awaiting `render` (`Window` needed).
+    pending_new_tab: Option<PendingNewTab>,
     /// Deferred workspace-tab restoration ready to materialize on the next frame.
     pending_session_restore: Option<ReadySessionRestore>,
     command_palette: Entity<ZedisCommandPalette>,
@@ -223,6 +228,7 @@ impl Zedis {
             tabs,
             active_tab,
             tab_scroll: ScrollHandle::new(),
+            synced_alert_servers: HashSet::new(),
             pending_new_tab: None,
             pending_session_restore: None,
             command_palette,
@@ -638,17 +644,21 @@ impl Zedis {
         if let Some(plan) = self.pending_session_restore.take() {
             self.apply_restored_session(plan, window, cx);
         }
-        if let Some((id, db, force)) = self.pending_new_tab.take() {
-            let existing = (!force)
+        if let Some(pending) = self.pending_new_tab.take() {
+            let existing = (!pending.force)
                 .then(|| {
                     self.tabs
                         .iter()
-                        .position(|tab| tab.server_id.as_str() == id.as_str() && tab.db == db)
+                        .position(|tab| tab.server_id.as_str() == pending.server_id.as_str() && tab.db == pending.db)
                 })
                 .flatten();
             if let Some(ix) = existing {
                 self.activate_tab(ix, Some(window), cx);
-                self.project_active_tab(cx);
+                if pending.view == ServerView::Metrics {
+                    self.focus_open_server_metrics_on_tab(ix, pending.server_id.into(), cx);
+                } else {
+                    self.project_active_tab(cx);
+                }
             } else {
                 // Build the new tab's content now that we have the `Window`, make
                 // it the active tab, then project the connection — the fresh
@@ -658,16 +668,19 @@ impl Zedis {
                 self.tabs[self.active_tab]
                     .content
                     .update(cx, |content, cx| content.set_active(false, cx));
-                self.tabs.push(ContentTab::new(id.clone(), db, content, cx));
+                self.tabs
+                    .push(ContentTab::new(pending.server_id.clone(), pending.db, content, cx));
                 self.active_tab = self.tabs.len() - 1;
                 self.rebind_palettes(cx);
                 cx.global::<ZedisGlobalStore>().clone().update(cx, |state, cx| {
                     // An empty server id is a Home tab: route to Home instead of
                     // connecting (matches the sidebar Home button's new-tab path).
-                    if id.is_empty() {
+                    if pending.server_id.is_empty() {
                         state.clear_selected_server(cx);
+                    } else if pending.view == ServerView::Metrics {
+                        state.open_server_metrics_at(pending.server_id, pending.db, cx);
                     } else {
-                        state.connect_server(id, db, cx);
+                        state.connect_server(pending.server_id, pending.db, cx);
                     }
                 });
             }
@@ -1392,5 +1405,190 @@ mod ui_tests {
         assert_eq!(stored(cx, |s| s.route()), Route::Home);
 
         set_servers_cache(before);
+    }
+
+    #[gpui::test]
+    fn opening_server_metrics_focuses_alerting_tab_and_db_preserving_tabs_and_alerts(cx: &mut TestAppContext) {
+        use crate::connection::save_servers;
+        use crate::db::get_alert_rules_manager;
+        use crate::states::MetricsTab;
+        use crate::test_support::hold_the_alert_snapshot;
+        use zedis_core::alerts::{AlertComparator, AlertMetric, AlertRule, AlertSample};
+
+        init_ui(cx);
+        let _list = hold_the_server_list();
+        let _alerts = hold_the_alert_snapshot();
+        get_active_alerts_snapshot().clear();
+        let before = get_servers().unwrap_or_default();
+
+        let servers = vec![
+            RedisServer {
+                id: "alert-srv".to_string(),
+                name: "Alerting".to_string(),
+                ..Default::default()
+            },
+            RedisServer {
+                id: "other-srv".to_string(),
+                name: "Other".to_string(),
+                ..Default::default()
+            },
+            RedisServer {
+                id: "unopened-srv".to_string(),
+                name: "Unopened".to_string(),
+                default_db: Some(4),
+                ..Default::default()
+            },
+        ];
+        smol::block_on(save_servers(servers)).expect("save servers");
+
+        get_alert_rules_manager()
+            .save_rules(
+                "alert-srv",
+                true,
+                vec![AlertRule {
+                    metric: AlertMetric::LinkOffline,
+                    enabled: true,
+                    comparator: AlertComparator::Above,
+                    threshold: 0.0,
+                    sustained_secs: 0,
+                    cooldown_secs: 60,
+                }],
+                None,
+            )
+            .expect("save alert rules");
+
+        let (handle, root) = open_root(cx);
+        // Tab 0: ("alert-srv", 0) with no alerts
+        // Tab 1: ("alert-srv", 3) with Failed status and LinkOffline alert
+        // Tab 2 (active foreground): ("other-srv", 1)
+        open_in_new_tabs(cx, handle, &["alert-srv", "other-srv"], true);
+        cx.update(|cx| {
+            root.update(cx, |root, cx| {
+                root.tabs[0]
+                    .content
+                    .read(cx)
+                    .server_state()
+                    .update(cx, |state, _| state.bind_failed_server_for_test("alert-srv", 0));
+                root.tabs[0].server_id = "alert-srv".to_string();
+                root.tabs[0].db = 0;
+
+                let alerting_state = root.tabs[1].content.read(cx).server_state();
+                alerting_state.update(cx, |state, cx| {
+                    state.bind_failed_server_for_test("alert-srv", 3);
+                    state.evaluate_alert_sample_for_test(
+                        AlertSample {
+                            timestamp_ms: 10_000,
+                            link_offline: true,
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                    assert_eq!(state.active_alerts().len(), 1);
+                });
+                root.tabs[1].server_id = "alert-srv".to_string();
+                root.tabs[1].db = 3;
+
+                root.tabs[2]
+                    .content
+                    .read(cx)
+                    .server_state()
+                    .update(cx, |state, _| state.bind_failed_server_for_test("other-srv", 1));
+                root.tabs[2].server_id = "other-srv".to_string();
+                root.tabs[2].db = 1;
+                root.active_tab = 2;
+                root.sync_active_alerts(cx);
+            });
+            cx.global::<ZedisGlobalStore>().clone().update(cx, |state, cx| {
+                state.set_pending_metrics_tab(Some(MetricsTab::RawInfo));
+                state.focus_open_server_metrics("other-srv".into(), 1, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        // Trigger the tray alert jump for `alert-srv`.
+        cx.update(|cx| {
+            cx.global::<ZedisGlobalStore>()
+                .clone()
+                .update(cx, |state, cx| state.open_server_metrics("alert-srv".to_string(), cx));
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("the window is open");
+        cx.run_until_parked();
+
+        // Preferred the alerting `db == 3` tab (index 1), preserved both sibling tabs
+        // (`("alert-srv", 0)` and `("other-srv", 1)`), switched to Metrics Overview,
+        // and kept `active_alerts` + snapshot intact without resetting `Failed` state.
+        assert_eq!(
+            strip(cx, &root),
+            (owned(&[("alert-srv", 0), ("alert-srv", 3), ("other-srv", 1)]), 1)
+        );
+        assert_eq!(
+            stored(cx, |s| s.selected_server().cloned()),
+            Some(("alert-srv".to_string(), 3))
+        );
+        assert_eq!(
+            stored(cx, |s| s.route()),
+            Route::Server {
+                id: "alert-srv".into(),
+                db: 3,
+                view: ServerView::Metrics,
+            }
+        );
+        assert_eq!(
+            stored(cx, |s| s.pending_metrics_tab()),
+            None,
+            "consumed by ZedisMetrics"
+        );
+        root.read_with(cx, |root, cx| {
+            let tab1_state = root.tabs[1].content.read(cx).server_state().read(cx);
+            assert_eq!(tab1_state.db(), 3);
+            assert_eq!(tab1_state.active_alerts().len(), 1);
+            assert_eq!(tab1_state.active_alerts()[0].metric, AlertMetric::LinkOffline);
+            let tab2_state = root.tabs[2].content.read(cx).server_state().read(cx);
+            assert_eq!(tab2_state.server_id(), "other-srv");
+            assert_eq!(tab2_state.db(), 1);
+        });
+        assert_eq!(get_active_alerts_snapshot().count_for("alert-srv"), 1);
+
+        // Fallback when no open tab matches `unopened-srv`: uses `open_db_for` (db=4)
+        // and opens a new tab instead of overwriting the active `alert-srv` tab.
+        cx.update(|cx| {
+            cx.global::<ZedisGlobalStore>().clone().update(cx, |state, cx| {
+                state.open_server_metrics("unopened-srv".to_string(), cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("the window is open");
+        cx.run_until_parked();
+
+        assert_eq!(
+            strip(cx, &root),
+            (
+                owned(&[
+                    ("alert-srv", 0),
+                    ("alert-srv", 3),
+                    ("other-srv", 1),
+                    ("unopened-srv", 4)
+                ]),
+                3
+            )
+        );
+        assert_eq!(
+            stored(cx, |s| s.route()),
+            Route::Server {
+                id: "unopened-srv".into(),
+                db: 4,
+                view: ServerView::Metrics,
+            }
+        );
+        root.read_with(cx, |root, cx| {
+            let tab1_state = root.tabs[1].content.read(cx).server_state().read(cx);
+            assert_eq!(tab1_state.active_alerts().len(), 1);
+        });
+
+        get_active_alerts_snapshot().clear();
+        smol::block_on(save_servers(before)).expect("restore servers");
     }
 }

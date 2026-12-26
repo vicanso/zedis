@@ -166,6 +166,9 @@ impl ZedisSidebar {
                 GlobalEvent::ServerSelected(server_id, _) => {
                     this.state.server_id = server_id.clone();
                 }
+                GlobalEvent::RouteChanged(Route::Server { id, .. }) => {
+                    this.state.server_id = id.clone();
+                }
                 _ => {}
             }
             cx.notify();

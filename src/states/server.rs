@@ -178,6 +178,13 @@ impl ZedisServerState {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn bind_failed_server_for_test(&mut self, server_id: impl Into<SharedString>, db: usize) {
+        self.server_id = server_id.into();
+        self.db = db;
+        self.link.server_status = RedisServerStatus::Failed;
+    }
+
     // ===== Public accessor methods =====
 
     pub fn is_terminal(&self) -> bool {

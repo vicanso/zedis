@@ -287,6 +287,9 @@ pub enum GlobalEvent {
     ServerSelected(SharedString, usize),
     /// Ask the workspace root to open or reveal a connection tab.
     ServerOpenInNewTab(SharedString, usize, bool),
+    /// Ask the workspace root to focus an alerting server's Metrics Overview
+    /// while preserving any open tab, its live DB, and active alerts.
+    OpenServerMetrics(SharedString),
     /// Server list config has been modified (add/remove/edit) or loaded.
     ServerListUpdated,
     /// Route has been changed.

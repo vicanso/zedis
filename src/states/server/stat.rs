@@ -771,7 +771,7 @@ impl ZedisServerState {
 
     #[cfg(test)]
     pub(crate) fn evaluate_alert_sample_for_test(&mut self, sample: AlertSample, cx: &mut Context<Self>) {
-        self.evaluate_alert_sample(sample, false, cx);
+        self.evaluate_alert_sample(sample, sample.link_offline, cx);
     }
 
     fn evaluate_server_alerts(&mut self, has_info: bool, link_offline: bool, cx: &mut Context<Self>) {

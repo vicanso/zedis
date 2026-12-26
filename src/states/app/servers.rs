@@ -172,15 +172,51 @@ impl ZedisAppState {
     /// (used by the system tray active-alerts action).
     pub fn open_server_metrics(&mut self, id: String, cx: &mut Context<Self>) {
         self.cancel_pending_restore();
-        self.set_pending_metrics_tab(Some(MetricsTab::Overview));
-        self.go_to(
+        cx.emit(GlobalEvent::OpenServerMetrics(id.into()));
+    }
+
+    /// Focus an already-loaded workspace tab on `ServerView::Metrics`
+    /// (`MetricsTab::Overview`) without emitting `GlobalEvent::ServerSelected`
+    /// (so `ZedisServerState::select` never resets a `Failed` / `LinkOffline`
+    /// tab's active alerts and readings).
+    pub fn focus_open_server_metrics(&mut self, id: SharedString, db: usize, cx: &mut Context<Self>) {
+        self.cancel_pending_restore();
+        self.session.last_db.insert(id.to_string(), db);
+        self.session.selected_server = Some((id.to_string(), db));
+        self.pending_metrics_tab = Some(MetricsTab::Overview);
+        self.query = None;
+        self.apply_route(
             Route::Server {
-                id: id.into(),
-                db: 0,
+                id,
+                db,
                 view: ServerView::Metrics,
             },
             cx,
         );
+        cx.notify();
+        self.persist_nav(cx);
+    }
+
+    /// Connect the active tab to `(id, db)` and land on `ServerView::Metrics`
+    /// (`MetricsTab::Overview`), emitting `GlobalEvent::ServerSelected` so an
+    /// unloaded tab initiates its connection.
+    pub fn open_server_metrics_at(&mut self, id: String, db: usize, cx: &mut Context<Self>) {
+        self.cancel_pending_restore();
+        self.session.last_db.insert(id.clone(), db);
+        self.session.selected_server = Some((id.clone(), db));
+        self.pending_metrics_tab = Some(MetricsTab::Overview);
+        self.query = None;
+        cx.emit(GlobalEvent::ServerSelected(id.clone().into(), db));
+        self.apply_route(
+            Route::Server {
+                id: id.into(),
+                db,
+                view: ServerView::Metrics,
+            },
+            cx,
+        );
+        cx.notify();
+        self.persist_nav(cx);
     }
 
     pub fn remove_server(&mut self, id: &str, cx: &mut Context<Self>) {

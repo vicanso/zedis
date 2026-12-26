@@ -486,7 +486,6 @@ pub fn init_tray(cx: &mut App) {
 mod tests {
     use super::*;
     use crate::connection::save_servers;
-    use crate::states::ServerView;
     use crate::test_support::{hold_the_alert_snapshot, hold_the_server_list, init_ui};
     use gpui::TestAppContext;
     #[cfg(target_os = "macos")]
@@ -558,34 +557,37 @@ mod tests {
         smol::block_on(save_servers(servers)).expect("save servers");
 
         // Tied at 1 alert: first configured server (`tray-srv-1`) wins.
+        let jumped: Rc<RefCell<Vec<String>>> = Rc::default();
+        cx.update(|cx| {
+            let store = cx.global::<ZedisGlobalStore>().state();
+            let jumped = jumped.clone();
+            cx.subscribe(&store, move |_, event, _| {
+                if let GlobalEvent::OpenServerMetrics(id) = event {
+                    jumped.borrow_mut().push(id.to_string());
+                }
+            })
+            .detach();
+        });
+
         let snap = get_active_alerts_snapshot();
         snap.set_server_alerts("tray-srv-1", 1);
         snap.set_server_alerts("tray-srv-2", 1);
         cx.update(|cx| {
             assert!(handle_tray_action(TrayAction::OpenAlerts, cx));
-            assert_eq!(
-                cx.global::<ZedisGlobalStore>().read(cx).route(),
-                Route::Server {
-                    id: "tray-srv-1".into(),
-                    db: 0,
-                    view: ServerView::Metrics,
-                }
-            );
         });
+        cx.run_until_parked();
+        assert_eq!(*jumped.borrow(), vec!["tray-srv-1".to_string()]);
 
         // Higher alert count (`tray-srv-2` = 3) overrides server order.
         snap.set_server_alerts("tray-srv-2", 3);
         cx.update(|cx| {
             assert!(handle_tray_action(TrayAction::OpenAlerts, cx));
-            assert_eq!(
-                cx.global::<ZedisGlobalStore>().read(cx).route(),
-                Route::Server {
-                    id: "tray-srv-2".into(),
-                    db: 0,
-                    view: ServerView::Metrics,
-                }
-            );
         });
+        cx.run_until_parked();
+        assert_eq!(
+            *jumped.borrow(),
+            vec!["tray-srv-1".to_string(), "tray-srv-2".to_string()]
+        );
 
         snap.clear();
         smol::block_on(save_servers(Vec::new())).expect("restore servers");

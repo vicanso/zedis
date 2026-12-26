@@ -50,6 +50,15 @@ pub(crate) struct ContentTab {
     _health: Subscription,
 }
 
+/// Queued tab creation request resolved during `Zedis::prepare_frame` once a
+/// `Window` is available to construct [`ZedisContent`].
+pub(super) struct PendingNewTab {
+    pub(super) server_id: String,
+    pub(super) db: usize,
+    pub(super) force: bool,
+    pub(super) view: ServerView,
+}
+
 impl ContentTab {
     pub(super) fn new(server_id: String, db: usize, content: Entity<ZedisContent>, cx: &mut Context<Zedis>) -> Self {
         let server_state = content.read(cx).server_state();
@@ -321,6 +330,85 @@ impl Zedis {
         cx.notify();
     }
 
+    /// Locate an open tab tracking `server_id`, preferring one holding active
+    /// alerts, and report `(tab_index, live_db, already_loaded)`.
+    fn find_server_tab_for_metrics(&self, server_id: &str, cx: &App) -> Option<(usize, usize, bool)> {
+        let mut fallback: Option<(usize, usize, bool)> = None;
+        for (ix, tab) in self.tabs.iter().enumerate() {
+            let state = tab.content.read(cx).server_state().read(cx);
+            let live_id = state.server_id();
+            if live_id == server_id {
+                let live_db = state.db();
+                if !state.active_alerts().is_empty() {
+                    return Some((ix, live_db, true));
+                }
+                if fallback.is_none() {
+                    fallback = Some((ix, live_db, true));
+                }
+            } else if live_id.is_empty() && tab.server_id.as_str() == server_id && fallback.is_none() {
+                fallback = Some((ix, tab.db, false));
+            }
+        }
+        fallback
+    }
+
+    /// Activate an already-loaded tab and focus `ServerView::Metrics` without
+    /// triggering a destructive `ZedisServerState::select` reset.
+    pub(super) fn focus_open_server_metrics_on_tab(
+        &mut self,
+        ix: usize,
+        server_id: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        let live_db = self.tabs[ix].content.read(cx).server_state().read(cx).db();
+        self.activate_tab(ix, None, cx);
+        let tab = &mut self.tabs[ix];
+        if tab.server_id != server_id.as_ref() || tab.db != live_db {
+            tab.server_id = server_id.to_string();
+            tab.db = live_db;
+            self.persist_tabs(cx);
+        }
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |state, cx| state.focus_open_server_metrics(server_id, live_db, cx));
+    }
+
+    /// Focus an alerting server's Metrics Overview panel, preserving any open
+    /// tab, its live database, and its active alerts.
+    pub(super) fn open_server_metrics(&mut self, server_id: &SharedString, cx: &mut Context<Self>) {
+        if let Some((ix, db, already_loaded)) = self.find_server_tab_for_metrics(server_id.as_ref(), cx) {
+            if already_loaded {
+                self.focus_open_server_metrics_on_tab(ix, server_id.clone(), cx);
+            } else {
+                self.activate_tab(ix, None, cx);
+                let id = server_id.to_string();
+                cx.global::<ZedisGlobalStore>()
+                    .clone()
+                    .update(cx, |state, cx| state.open_server_metrics_at(id, db, cx));
+            }
+            return;
+        }
+
+        let db = cx.global::<ZedisGlobalStore>().read(cx).open_db_for(server_id.as_ref());
+        let active_tab_has_server = {
+            let tab = &self.tabs[self.active_tab];
+            !tab.server_id.is_empty() || !tab.content.read(cx).server_state().read(cx).server_id().is_empty()
+        };
+        if active_tab_has_server && self.tabs.len() < MAX_TABS {
+            self.pending_new_tab = Some(PendingNewTab {
+                server_id: server_id.to_string(),
+                db,
+                force: false,
+                view: ServerView::Metrics,
+            });
+        } else {
+            let id = server_id.to_string();
+            cx.global::<ZedisGlobalStore>()
+                .clone()
+                .update(cx, |state, cx| state.open_server_metrics_at(id, db, cx));
+        }
+    }
+
     /// Evict cached metrics for servers no longer open in any workspace tab.
     pub(super) fn prune_closed_tab_metrics(&self, cx: &App) {
         let mut active = HashSet::with_capacity(self.tabs.len());
@@ -338,15 +426,22 @@ impl Zedis {
 
     /// Synchronize the shared per-server active alert counts across all open
     /// tabs so closing one tab on a server drops its alerts unless another tab
-    /// still tracks the same server.
-    pub(super) fn sync_active_alerts(&self, cx: &mut Context<Self>) {
+    /// still tracks the same server. Only reconciles servers tracked by this
+    /// root instance so parallel test windows do not overwrite each other's
+    /// entries in the process-wide snapshot.
+    pub(super) fn sync_active_alerts(&mut self, cx: &mut Context<Self>) {
         let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut open_servers: HashSet<String> = HashSet::new();
         for tab in &self.tabs {
+            if !tab.server_id.is_empty() {
+                open_servers.insert(tab.server_id.clone());
+            }
             let state = tab.content.read(cx).server_state().read(cx);
             let server_id = state.server_id();
             if server_id.is_empty() {
                 continue;
             }
+            open_servers.insert(server_id.to_string());
             let count = state.active_alerts().len();
             if count > 0 {
                 counts
@@ -355,7 +450,20 @@ impl Zedis {
                     .or_insert(count);
             }
         }
-        if get_active_alerts_snapshot().replace_all(counts) {
+        let snapshot = get_active_alerts_snapshot();
+        let mut changed = false;
+        for id in &self.synced_alert_servers {
+            if !counts.contains_key(id) && snapshot.remove_server(id) {
+                changed = true;
+            }
+        }
+        for (id, count) in &counts {
+            if snapshot.set_server_alerts(id, *count) {
+                changed = true;
+            }
+        }
+        self.synced_alert_servers = open_servers;
+        if changed {
             cx.defer(|cx| {
                 if let Some(store) = cx.try_global::<ZedisGlobalStore>().cloned() {
                     store.update(cx, |_, cx| cx.emit(GlobalEvent::AlertsUpdated));
@@ -367,7 +475,7 @@ impl Zedis {
     /// Persist the strip's `(server_id, db)` list so the next launch restores
     /// the same workspace tabs. Home tabs persist as an empty id — dropping
     /// them here made every Home tab vanish on restart.
-    pub(super) fn persist_tabs(&self, cx: &mut Context<Self>) {
+    pub(super) fn persist_tabs(&mut self, cx: &mut Context<Self>) {
         if cx.global::<ZedisGlobalStore>().read(cx).has_pending_server_restore() {
             return;
         }
