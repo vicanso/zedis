@@ -120,7 +120,13 @@ impl ZedisKvTable {
         }
 
         let keyword = self.keyword_state.read(cx).value();
-        self.applied_keyword = keyword.clone();
+        if !self.dispatch_filter(keyword.clone(), cx) {
+            self.loading = false;
+            self.table_state
+                .update(cx, |state, _| state.delegate_mut().clear_processing());
+            return;
+        }
+        self.applied_keyword = keyword;
         self.loading = true;
         if !self.is_adding_row() {
             self.close_row_editor();
@@ -128,7 +134,6 @@ impl ZedisKvTable {
         self.table_state.update(cx, |state, _| {
             state.delegate_mut().clear_selection();
         });
-        self.dispatch_filter(keyword, cx);
     }
 
     /// The type-native operations this key type offers, or an empty list when none.

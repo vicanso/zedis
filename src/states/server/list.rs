@@ -14,7 +14,7 @@
 
 use super::{
     KeyType, RedisValueData, ServerTask, ZedisServerState,
-    collection::{COLLECTION_PAGE_SIZE, PagedCollection, RowFilterPredicate},
+    collection::{COLLECTION_PAGE_SIZE, PagedCollection, RowFilterPredicate, continue_noop},
     element::KvElement,
     value::{RedisListValue, RedisValue},
 };
@@ -64,8 +64,6 @@ pub(crate) async fn first_load_list_value(at: &ServerDb, key: &str) -> Result<Re
     })
 }
 
-fn continue_noop(_: &mut ZedisServerState, _: &mut Context<ZedisServerState>) {}
-
 impl ZedisServerState {
     fn exec_list_op<F, Fut, R>(
         &mut self,
@@ -92,18 +90,19 @@ impl ZedisServerState {
         );
     }
 
-    pub fn filter_list_value(&mut self, keyword: SharedString, cx: &mut Context<Self>) {
-        let Some((_, value)) = self.open.try_get_mut_key_value() else {
-            return;
+    pub fn filter_list_value(&mut self, keyword: SharedString, cx: &mut Context<Self>) -> bool {
+        let Some(value) = self.open.value.as_mut() else {
+            return false;
         };
         let Some(RedisValueData::List(list_data)) = value.data.as_mut() else {
-            return;
+            return false;
         };
         let list = Arc::make_mut(list_data);
         let kw = (!keyword.is_empty()).then_some(keyword);
         let pred = list_filter_predicate(kw.as_ref());
         list.page.set_client_filter(kw, pred.as_deref());
         cx.emit(ServerEvent::ValueUpdated);
+        true
     }
 
     /// Removes an item at a specific index using a unique marker to ensure atomicity.
@@ -301,12 +300,12 @@ impl ZedisServerState {
     }
 
     /// Loads the next range page for the current List and marks `done` when the
-    /// server returns fewer than [`COLLECTION_PAGE_SIZE`] rows or reaches `LLEN`.
-    pub fn load_more_list_value(&mut self, cx: &mut Context<Self>) {
+    /// server returns fewer than [`COLLECTION_PAGE_SIZE`] rows.
+    pub fn load_more_list_value(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(list) = self.open.value.as_ref().and_then(|v| v.list_value()) else {
-            return;
+            return false;
         };
-        let start = list.page.loaded_len();
+        let start = list.page.range_offset();
         let stop = start + COLLECTION_PAGE_SIZE - 1;
 
         self.spawn_collection_page(
@@ -315,15 +314,14 @@ impl ZedisServerState {
             |this, new_values, _| {
                 if let Some(RedisValueData::List(list_data)) = this.open.value.as_mut().and_then(|v| v.data.as_mut()) {
                     let list = Arc::make_mut(list_data);
-                    let target_size = list.size();
                     let pred = list_filter_predicate(list.keyword());
                     list.page
-                        .append_range_page(new_values, COLLECTION_PAGE_SIZE, target_size, None, pred.as_deref());
+                        .append_range_page(new_values, COLLECTION_PAGE_SIZE, None, pred.as_deref());
                 }
                 false
             },
             continue_noop,
-        );
+        )
     }
 
     /// Atomically pops one element from the selected list and pushes it onto
@@ -451,5 +449,44 @@ impl ZedisServerState {
             },
             cx,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::value::RedisValueStatus;
+    use super::*;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, TestAppContext};
+
+    #[gpui::test]
+    fn filter_list_value_updates_while_loading(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let state = cx.new(|_| ZedisServerState::default());
+        state.update(cx, |state, cx| {
+            let list = RedisListValue::from_loaded(
+                vec![KvElement::from_text("alpha"), KvElement::from_text("beta")],
+                10,
+                false,
+            );
+            state.open.key = Some("list:loading".into());
+            state.open.value = Some(RedisValue {
+                status: RedisValueStatus::Loading,
+                key_type: KeyType::List,
+                data: Some(RedisValueData::List(Arc::new(list))),
+                ..Default::default()
+            });
+
+            assert!(state.filter_list_value("beta".into(), cx));
+            let l = state.value().and_then(|v| v.list_value()).expect("list");
+            assert_eq!(l.keyword().map(SharedString::as_ref), Some("beta"));
+            assert_eq!(l.page.visible_len(), 1);
+            assert_eq!(l.page.visible_row(0).map(|e| e.text().as_ref()), Some("beta"));
+
+            assert!(state.filter_list_value(SharedString::default(), cx));
+            let l = state.value().and_then(|v| v.list_value()).expect("list");
+            assert_eq!(l.keyword(), None);
+            assert_eq!(l.page.visible_len(), 2);
+        });
     }
 }

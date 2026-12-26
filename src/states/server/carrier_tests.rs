@@ -13,12 +13,14 @@
 // limitations under the License.
 
 use super::element::KvElement;
-use super::value::RedisValueStatus;
+use super::value::{
+    RedisHashValue, RedisListValue, RedisSetValue, RedisStreamValue, RedisValueStatus, RedisZsetValue, SortOrder,
+};
 use super::*;
 use crate::connection::{
     RedisServer, SERVER_TYPE_SENTINEL, ScriptedRespCarrier, register_test_server, resp_array, resp_bulk,
 };
-use crate::test_support::{init_ui, record_events, take_events};
+use crate::test_support::{EventLog, init_ui, record_events, take_events};
 use gpui::TestAppContext;
 use std::net::TcpListener;
 use std::time::{Duration, Instant as WallInstant};
@@ -735,4 +737,364 @@ fn select_with_blocked_scan_clears_scanning_without_issuing_scan(cx: &mut TestAp
         "select must not issue SCAN when SCAN is blocked"
     );
     invalidate_server_features(server_id.as_str());
+}
+
+#[gpui::test]
+fn filtered_stream_load_more_does_not_auto_continue(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+
+    let carrier = ScriptedRespCarrier::standalone("7.2.4");
+    carrier.on_command(&["TYPE", "stream:filtered"], b"+stream\r\n".to_vec());
+    carrier.on_command(&["XLEN", "stream:filtered"], b":500\r\n".to_vec());
+
+    let page_reply = |start: usize| {
+        let entries: Vec<Vec<u8>> = (start..start + 100)
+            .map(|i| {
+                let id = format!("{i}-0");
+                let val = format!("row-{i}");
+                resp_array(&[
+                    &resp_bulk(id.as_bytes()),
+                    &resp_array(&[&resp_bulk(b"v"), &resp_bulk(val.as_bytes())]),
+                ])
+            })
+            .collect();
+        let refs: Vec<&[u8]> = entries.iter().map(Vec::as_slice).collect();
+        resp_array(&refs)
+    };
+    carrier.enqueue_reply(&["XREVRANGE"], page_reply(1));
+    carrier.enqueue_reply(&["XREVRANGE"], page_reply(101));
+    carrier.enqueue_reply(&["XREVRANGE"], page_reply(201));
+
+    let _guard = register_test_server(test_server_config(None), carrier.clone());
+    let server_id: SharedString = _guard.server_id().to_string().into();
+    let state = cx.new(|_| ZedisServerState::default());
+    state.update(cx, |state, cx| state.select(server_id, 0, cx));
+
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state.link.server_status == RedisServerStatus::Idle && !state.scanning() && state.features().probed
+        })
+    });
+
+    state.update(cx, |state, cx| state.select_key("stream:filtered".into(), cx));
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state.value().is_some_and(|v| {
+                v.status == RedisValueStatus::Idle && v.stream_value().is_some_and(|s| s.values().len() == 100)
+            })
+        })
+    });
+
+    state.update(cx, |state, cx| {
+        assert!(state.filter_stream_value("no-such-match".into(), cx));
+        assert!(state.load_more_stream_value(cx));
+    });
+
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state.value().is_some_and(|v| {
+                v.status == RedisValueStatus::Idle && v.stream_value().is_some_and(|s| s.values().len() == 200)
+            })
+        })
+    });
+
+    assert_eq!(
+        count_commands(&carrier, "XREVRANGE"),
+        2,
+        "client-filtered stream load_more must fetch exactly one page without auto-continuing"
+    );
+    state.read_with(cx, |state, _| {
+        let s = state.value().and_then(|v| v.stream_value()).expect("stream");
+        assert_eq!(s.page.visible_len(), 0);
+        assert!(!s.is_done());
+    });
+}
+
+#[gpui::test]
+fn hash_keyword_filter_preserves_expiring_only(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+
+    let carrier = ScriptedRespCarrier::standalone("7.4.0");
+    carrier.on_command(&["TYPE", "hash:exp"], b"+hash\r\n".to_vec());
+    carrier.on_command(&["HLEN", "hash:exp"], b":3\r\n".to_vec());
+
+    // Initial HSCAN + HTTL
+    carrier.enqueue_reply(
+        &["HSCAN"],
+        resp_array(&[
+            &resp_bulk(b"0"),
+            &resp_array(&[
+                &resp_bulk(b"f1"),
+                &resp_bulk(b"v1"),
+                &resp_bulk(b"f2"),
+                &resp_bulk(b"v2"),
+                &resp_bulk(b"other"),
+                &resp_bulk(b"v3"),
+            ]),
+        ]),
+    );
+    carrier.enqueue_reply(&["HTTL"], resp_array(&[b":60\r\n", b":-1\r\n", b":120\r\n"]));
+
+    // Filtered HSCAN + HTTL
+    carrier.enqueue_reply(
+        &["HSCAN"],
+        resp_array(&[
+            &resp_bulk(b"0"),
+            &resp_array(&[
+                &resp_bulk(b"f1"),
+                &resp_bulk(b"v1"),
+                &resp_bulk(b"f2"),
+                &resp_bulk(b"v2"),
+            ]),
+        ]),
+    );
+    carrier.enqueue_reply(&["HTTL"], resp_array(&[b":60\r\n", b":-1\r\n"]));
+
+    let _guard = register_test_server(test_server_config(None), carrier.clone());
+    let server_id: SharedString = _guard.server_id().to_string().into();
+    let state = cx.new(|_| ZedisServerState::default());
+    state.update(cx, |state, cx| state.select(server_id, 0, cx));
+
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state.link.server_status == RedisServerStatus::Idle && !state.scanning() && state.features().probed
+        })
+    });
+
+    state.update(cx, |state, cx| state.select_key("hash:exp".into(), cx));
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state.value().is_some_and(|v| {
+                v.status == RedisValueStatus::Idle && v.hash_value().is_some_and(|h| h.values().len() == 3)
+            })
+        })
+    });
+
+    state.update(cx, |state, cx| {
+        state.toggle_hash_expiring_only(cx);
+        assert!(state.hash_expiring_only());
+        assert!(state.filter_hash_value("f".into(), cx));
+    });
+
+    wait_until(cx, |cx| {
+        count_commands(&carrier, "HSCAN") >= 2
+            && state.read_with(cx, |state, _| {
+                state.value().is_some_and(|v| {
+                    v.status == RedisValueStatus::Idle && v.hash_value().is_some_and(|h| h.values().len() == 2)
+                })
+            })
+    });
+
+    state.read_with(cx, |state, _| {
+        let hash = state.value().and_then(|v| v.hash_value()).expect("hash");
+        assert!(hash.expiring_only);
+        assert!(hash.page.is_client_filtered());
+        assert_eq!(hash.page.loaded_len(), 2);
+        assert_eq!(hash.page.visible_len(), 1);
+        assert_eq!(hash.page.visible_row(0).map(|(f, _)| f.text().as_ref()), Some("f1"));
+    });
+}
+
+#[gpui::test]
+fn zset_range_pagination_advances_past_concurrent_head_inserts(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+
+    let zrange_reply = |start: usize, count: usize| {
+        let mut items: Vec<Vec<u8>> = Vec::with_capacity(count * 2);
+        for i in start..start + count {
+            items.push(resp_bulk(format!("m{i}").as_bytes()));
+            items.push(resp_bulk(format!("{i}").as_bytes()));
+        }
+        let refs: Vec<&[u8]> = items.iter().map(Vec::as_slice).collect();
+        resp_array(&refs)
+    };
+
+    let carrier = ScriptedRespCarrier::standalone("7.2.4");
+    carrier.on_command(&["TYPE", "zset:head"], b"+zset\r\n".to_vec());
+    carrier.on_command(&["ZCARD", "zset:head"], b":200\r\n".to_vec());
+    // Page 1 (0..99): m0..m99
+    carrier.enqueue_reply(&["ZRANGE"], zrange_reply(0, 100));
+    // Page 2 (100..199): 100 concurrent head inserts shifted m0..m99 into 100..199 (all duplicates!)
+    carrier.enqueue_reply(&["ZRANGE"], zrange_reply(0, 100));
+    // Page 3 (200..299): m100..m149 (short page -> done)
+    carrier.enqueue_reply(&["ZRANGE"], zrange_reply(100, 50));
+
+    let _guard = register_test_server(test_server_config(None), carrier.clone());
+    let server_id: SharedString = _guard.server_id().to_string().into();
+    let state = cx.new(|_| ZedisServerState::default());
+    state.update(cx, |state, cx| state.select(server_id, 0, cx));
+
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state.link.server_status == RedisServerStatus::Idle && !state.scanning() && state.features().probed
+        })
+    });
+
+    state.update(cx, |state, cx| state.select_key("zset:head".into(), cx));
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state.value().is_some_and(|v| {
+                v.status == RedisValueStatus::Idle && v.zset_value().is_some_and(|z| z.values().len() == 100)
+            })
+        })
+    });
+
+    // Page 2 returns 100 duplicates: offset must still advance from 100 to 200.
+    state.update(cx, |state, cx| {
+        assert!(state.load_more_zset_value(cx));
+    });
+    wait_until(cx, |cx| {
+        count_commands(&carrier, "ZRANGE") >= 2
+            && state.read_with(cx, |state, _| {
+                state.value().is_some_and(|v| v.status == RedisValueStatus::Idle)
+            })
+    });
+    state.read_with(cx, |state, _| {
+        let zset = state.value().and_then(|v| v.zset_value()).expect("zset");
+        assert_eq!(zset.values().len(), 100);
+        assert_eq!(zset.page.range_offset(), 200);
+        assert!(!zset.is_done());
+    });
+
+    // Page 3 must query ZRANGE 200 299 (not stall at 100) and finish on short page.
+    state.update(cx, |state, cx| {
+        assert!(state.load_more_zset_value(cx));
+    });
+    wait_until(cx, |cx| {
+        count_commands(&carrier, "ZRANGE") >= 3
+            && state.read_with(cx, |state, _| {
+                state.value().is_some_and(|v| {
+                    v.status == RedisValueStatus::Idle && v.zset_value().is_some_and(|z| z.values().len() == 150)
+                })
+            })
+    });
+
+    let zrange_cmds: Vec<Vec<String>> = carrier
+        .recorded_commands()
+        .into_iter()
+        .filter(|args| args.first().map(String::as_str) == Some("ZRANGE"))
+        .collect();
+    assert_eq!(zrange_cmds[1][2..4], ["100", "199"]);
+    assert_eq!(zrange_cmds[2][2..4], ["200", "299"]);
+    state.read_with(cx, |state, _| {
+        let zset = state.value().and_then(|v| v.zset_value()).expect("zset");
+        assert!(zset.is_done());
+        assert_eq!(zset.page.range_offset(), 250);
+    });
+}
+
+#[gpui::test]
+fn offline_collection_ops_do_not_wedge_loading_or_wipe_data(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let state = cx.new(|_| ZedisServerState::default());
+
+    let no_pagination_events = |log: &EventLog| {
+        take_events(log)
+            .into_iter()
+            .filter(|e| e.contains("Pagination"))
+            .collect::<Vec<_>>()
+    };
+
+    let log = record_events(cx, &state);
+    state.update(cx, |state, cx| {
+        state.link.manually_offline = true;
+        state.link.last_offline_notice = unix_ts();
+
+        // Hash
+        state.open.key = Some("h:1".into());
+        state.open.value = Some(RedisValue {
+            key_type: KeyType::Hash,
+            data: Some(RedisValueData::Hash(Arc::new(RedisHashValue::from_loaded(
+                vec![(KvElement::from_text("f"), KvElement::from_text("v"))],
+                5,
+                false,
+            )))),
+            ..Default::default()
+        });
+        assert!(!state.load_more_hash_value(cx));
+        assert!(!state.filter_hash_value("k".into(), cx));
+        let v = state.value().expect("hash value");
+        assert_eq!(v.status, RedisValueStatus::Idle);
+        assert_eq!(v.hash_value().map(|h| h.values().len()), Some(1));
+
+        // Set
+        state.open.key = Some("s:1".into());
+        state.open.value = Some(RedisValue {
+            key_type: KeyType::Set,
+            data: Some(RedisValueData::Set(Arc::new(RedisSetValue::from_loaded(
+                vec![KvElement::from_text("m1")],
+                5,
+                false,
+            )))),
+            ..Default::default()
+        });
+        assert!(!state.load_more_set_value(cx));
+        assert!(!state.filter_set_value("k".into(), cx));
+        let v = state.value().expect("set value");
+        assert_eq!(v.status, RedisValueStatus::Idle);
+        assert_eq!(v.set_value().map(|s| s.values().len()), Some(1));
+
+        // ZSet
+        state.open.key = Some("z:1".into());
+        state.open.value = Some(RedisValue {
+            key_type: KeyType::Zset,
+            data: Some(RedisValueData::Zset(Arc::new(RedisZsetValue::from_loaded(
+                vec![(KvElement::from_text("a"), 1.0)],
+                5,
+                false,
+            )))),
+            ..Default::default()
+        });
+        assert!(!state.load_more_zset_value(cx));
+        assert!(!state.filter_zset_value("k".into(), cx));
+        state.set_zset_sort_order(SortOrder::Desc, cx);
+        state.filter_zset_by_score("1".into(), "10".into(), cx);
+        let v = state.value().expect("zset value");
+        assert_eq!(v.status, RedisValueStatus::Idle);
+        let z = v.zset_value().expect("zset");
+        assert_eq!(z.values().len(), 1);
+        assert_eq!(z.sort_order, SortOrder::Asc);
+        assert_eq!(z.score_range, None);
+
+        // List
+        state.open.key = Some("l:1".into());
+        state.open.value = Some(RedisValue {
+            key_type: KeyType::List,
+            data: Some(RedisValueData::List(Arc::new(RedisListValue::from_loaded(
+                vec![KvElement::from_text("x")],
+                5,
+                false,
+            )))),
+            ..Default::default()
+        });
+        assert!(!state.load_more_list_value(cx));
+        let v = state.value().expect("list value");
+        assert_eq!(v.status, RedisValueStatus::Idle);
+
+        // Stream
+        state.open.key = Some("st:1".into());
+        state.open.value = Some(RedisValue {
+            key_type: KeyType::Stream,
+            data: Some(RedisValueData::Stream(Arc::new(RedisStreamValue::from_loaded(
+                vec![("1-0".into(), vec![("f".into(), "v".into())])],
+                5,
+                false,
+            )))),
+            ..Default::default()
+        });
+        assert!(!state.load_more_stream_value(cx));
+        state.reload_stream_value(true, cx);
+        let v = state.value().expect("stream value");
+        assert_eq!(v.status, RedisValueStatus::Idle);
+        assert_eq!(v.stream_value().map(|s| s.values().len()), Some(1));
+        assert!(!v.stream_value().expect("stream").reverse);
+    });
+
+    assert!(
+        no_pagination_events(&log).is_empty(),
+        "offline calls must not emit pagination events"
+    );
 }

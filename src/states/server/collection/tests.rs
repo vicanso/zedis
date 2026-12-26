@@ -60,7 +60,7 @@ fn scan_pages_deduplicate_repeated_and_optimistically_added_keys() {
 }
 
 #[test]
-fn range_pages_terminate_on_short_page_or_reaching_target_size() {
+fn range_pages_advance_raw_offset_and_terminate_on_short_page() {
     // List allows duplicate items and terminates immediately when LRANGE returns fewer rows than page_limit.
     let short_list = PagedCollection::from_range_page(
         vec![row("item", "a"), row("item", "a")],
@@ -70,16 +70,98 @@ fn range_pages_terminate_on_short_page_or_reaching_target_size() {
     );
     assert!(short_list.is_done());
     assert_eq!(short_list.loaded_len(), 2);
+    assert_eq!(short_list.range_offset(), 2);
 
     // Full page with higher server cardinality stays open until a short follow-up page arrives.
     let full_first: Vec<Row> = (0..COLLECTION_PAGE_SIZE).map(|_| row("dup", "x")).collect();
     let mut paged_list = PagedCollection::from_range_page(full_first, 150, COLLECTION_PAGE_SIZE, None);
     assert!(!paged_list.is_done());
     assert_eq!(paged_list.loaded_len(), COLLECTION_PAGE_SIZE);
+    assert_eq!(paged_list.range_offset(), COLLECTION_PAGE_SIZE);
 
-    paged_list.append_range_page(vec![row("dup", "y")], COLLECTION_PAGE_SIZE, 150, None, None);
+    paged_list.append_range_page(vec![row("dup", "y")], COLLECTION_PAGE_SIZE, None, None);
     assert!(paged_list.is_done());
     assert_eq!(paged_list.loaded_len(), COLLECTION_PAGE_SIZE + 1);
+    assert_eq!(paged_list.range_offset(), COLLECTION_PAGE_SIZE + 1);
+}
+
+#[test]
+fn range_pages_advance_past_concurrent_head_inserts_and_adjust_on_mutations() {
+    // Page 1 loads m0..m9 (page_limit = 10), raw offset becomes 10.
+    let page1: Vec<Row> = (0..10)
+        .map(|i| {
+            let key: &'static str = Box::leak(format!("m{i}").into_boxed_str());
+            row(key, "v")
+        })
+        .collect();
+    let mut zset = PagedCollection::from_range_page(page1, 20, 10, Some(&row_key));
+    assert!(!zset.is_done());
+    assert_eq!(zset.loaded_len(), 10);
+    assert_eq!(zset.range_offset(), 10);
+
+    // Concurrent head inserts cause page 2 (10..19) to return 100% duplicate keys:
+    // loaded_len stays 10, but raw offset must advance to 20 and pagination stays open.
+    let dup_page: Vec<Row> = (0..10)
+        .map(|i| {
+            let key: &'static str = Box::leak(format!("m{i}").into_boxed_str());
+            row(key, "v")
+        })
+        .collect();
+    zset.append_range_page(dup_page, 10, Some(&row_key), None);
+    assert!(!zset.is_done());
+    assert_eq!(zset.loaded_len(), 10);
+    assert_eq!(zset.range_offset(), 20);
+
+    // Local insert shifts raw server offset +1; local remove shifts -1.
+    zset.mutate_rows(Some(&row_key), None, |rows| rows.insert(0, row("local_head", "v")));
+    assert_eq!(zset.range_offset(), 21);
+    zset.mutate_rows(Some(&row_key), None, |rows| {
+        rows.remove(0);
+    });
+    assert_eq!(zset.range_offset(), 20);
+
+    // Even if deduplicated loaded_len reaches initial `size` (20) on a full page,
+    // pagination stays open until a short page arrives (`fetched < page_limit`).
+    let page3: Vec<Row> = (10..20)
+        .map(|i| {
+            let key: &'static str = Box::leak(format!("m{i}").into_boxed_str());
+            row(key, "v")
+        })
+        .collect();
+    zset.append_range_page(page3, 10, Some(&row_key), None);
+    assert!(!zset.is_done());
+    assert_eq!(zset.loaded_len(), 20);
+    assert_eq!(zset.range_offset(), 30);
+
+    zset.append_range_page(vec![row("m20", "v")], 10, Some(&row_key), None);
+    assert!(zset.is_done());
+    assert_eq!(zset.loaded_len(), 21);
+    assert_eq!(zset.range_offset(), 31);
+}
+
+#[test]
+fn push_rows_dedup_initializes_visible_indexes_when_filter_active() {
+    let only_keep = |r: &Row| r.val == "keep";
+
+    // Starting from an empty reset collection with `visible_indexes: None`.
+    let mut from_empty = PagedCollection::reset_for_scan(5, Some("k".into()));
+    assert!(!from_empty.is_client_filtered());
+    from_empty.append_scan_page(vec![row("a", "drop"), row("b", "keep")], 1, row_key, Some(&only_keep));
+    assert!(from_empty.is_client_filtered());
+    assert_eq!(from_empty.loaded_len(), 2);
+    assert_eq!(from_empty.visible_len(), 1);
+    assert_eq!(from_empty.visible_row(0), Some(&row("b", "keep")));
+
+    // Starting from a non-empty collection with `visible_indexes: None` reprojects existing rows too.
+    let mut with_existing =
+        PagedCollection::from_scan_page(vec![row("a", "drop"), row("b", "keep")], 5, 1, None, row_key);
+    assert!(!with_existing.is_client_filtered());
+    with_existing.append_scan_page(vec![row("c", "drop"), row("d", "keep")], 0, row_key, Some(&only_keep));
+    assert!(with_existing.is_client_filtered());
+    assert_eq!(with_existing.loaded_len(), 4);
+    assert_eq!(with_existing.visible_len(), 2);
+    assert_eq!(with_existing.visible_row(0), Some(&row("b", "keep")));
+    assert_eq!(with_existing.visible_row(1), Some(&row("d", "keep")));
 }
 
 #[test]

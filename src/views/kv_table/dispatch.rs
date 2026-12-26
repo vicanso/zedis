@@ -88,7 +88,7 @@ pub(in crate::views) fn parse_stream_add_submission(
 }
 
 impl ZedisKvTable {
-    pub(super) fn dispatch_load_more(&self, cx: &mut App) {
+    pub(super) fn dispatch_load_more(&self, cx: &mut App) -> bool {
         let key_type = self.projection.key_type();
         self.server_state.update(cx, |state, cx| match key_type {
             KeyType::Hash => state.load_more_hash_value(cx),
@@ -96,11 +96,11 @@ impl ZedisKvTable {
             KeyType::Set => state.load_more_set_value(cx),
             KeyType::Zset => state.load_more_zset_value(cx),
             KeyType::Stream => state.load_more_stream_value(cx),
-            _ => {}
-        });
+            _ => false,
+        })
     }
 
-    pub(super) fn dispatch_filter(&self, keyword: SharedString, cx: &mut App) {
+    pub(super) fn dispatch_filter(&self, keyword: SharedString, cx: &mut App) -> bool {
         let key_type = self.projection.key_type();
         self.server_state.update(cx, |state, cx| match key_type {
             KeyType::Hash => state.filter_hash_value(keyword, cx),
@@ -108,8 +108,8 @@ impl ZedisKvTable {
             KeyType::Set => state.filter_set_value(keyword, cx),
             KeyType::Zset => state.filter_zset_value(keyword, cx),
             KeyType::Stream => state.filter_stream_value(keyword, cx),
-            _ => {}
-        });
+            _ => false,
+        })
     }
 
     pub(super) fn dispatch_toggle_reverse(&self, reverse: bool, cx: &mut App) {

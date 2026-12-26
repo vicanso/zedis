@@ -1276,3 +1276,83 @@ fn kv_table_detail_panel_applies_and_updates_persisted_view_as_rules(cx: &mut Te
         assert_eq!(table.edit_element_view_as, DecodeFormat::Auto);
     });
 }
+
+#[gpui::test]
+fn kv_table_offline_filter_and_load_more_clear_loading_state(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let server_state = cx.new(|_| ZedisServerState::new_for_test("srv-offline"));
+    let rows = vec![
+        (KvElement::from_text("f1"), KvElement::from_text("v1")),
+        (KvElement::from_text("f2"), KvElement::from_text("v2")),
+    ];
+    server_state.update(cx, |state, cx| state.select_key("hash:offline".into(), cx));
+    cx.run_until_parked();
+    server_state.update(cx, |state, cx| {
+        state.show_value_for_test(RedisValue {
+            key_type: KeyType::Hash,
+            data: Some(RedisValueData::Hash(Arc::new(RedisHashValue::from_loaded(
+                rows, 10, false,
+            )))),
+            ..Default::default()
+        });
+        state.disconnect(cx);
+    });
+
+    let mut table_slot = None;
+    let handle: AnyWindowHandle = cx
+        .open_window(size(px(900.), px(500.)), |window, cx| {
+            let cols = vec![
+                KvTableColumn::new("Field", Some(160.)),
+                KvTableColumn::new_flex("Value"),
+            ];
+            let table = cx.new(|cx| ZedisKvTable::new(cols, server_state.clone(), window, cx));
+            table_slot = Some(table.clone());
+            Root::new(table, window, cx)
+        })
+        .into();
+    let table = table_slot.expect("open table");
+
+    let table_state = table.read_with(cx, |table, _| table.table_state.clone());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        table.update(cx, |table, cx| {
+            table
+                .keyword_state
+                .update(cx, |input, cx| input.set_value("f1", window, cx));
+            table.handle_filter(cx);
+            assert!(!table.loading, "offline filter must not leave search button spinning");
+            assert_eq!(table.applied_keyword.as_ref(), "");
+        });
+        table_state.update(cx, |state, cx| {
+            state.delegate_mut().load_more(window, cx);
+        });
+    })
+    .expect("offline filter and load_more");
+
+    server_state.read_with(cx, |state, _| {
+        let value = state.value().expect("value");
+        assert!(!value.is_loading());
+        assert_eq!(value.hash_value().map(|h| h.values().len()), Some(2));
+    });
+
+    // Verify delegate `processing` was cleared so a follow-up load_more can still fire.
+    let mut fired_after_reconnect = false;
+    cx.update_window(handle, |_, window, cx| {
+        table_state.update(cx, |state, cx| {
+            let delegate = state.delegate_mut();
+            let flag = std::rc::Rc::new(std::cell::Cell::new(false));
+            let flag_clone = flag.clone();
+            delegate.on_load_more(std::rc::Rc::new(move |_, _| {
+                flag_clone.set(true);
+                false
+            }));
+            delegate.load_more(window, cx);
+            fired_after_reconnect = flag.get();
+        });
+    })
+    .expect("delegate load_more fires again");
+    assert!(
+        fired_after_reconnect,
+        "delegate processing must not stay wedged after offline refusal"
+    );
+}

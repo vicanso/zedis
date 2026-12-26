@@ -360,7 +360,9 @@ impl ZedisKvTable {
             {
                 let table = table.clone();
                 delegate.on_load_more(Rc::new(move |_window, cx| {
-                    let _ = table.update(cx, |table, cx| table.dispatch_load_more(cx));
+                    table
+                        .update(cx, |table, cx| table.dispatch_load_more(cx))
+                        .unwrap_or(false)
                 }));
             }
             delegate.on_toggle_reverse(Rc::new(move |reverse, cx| {

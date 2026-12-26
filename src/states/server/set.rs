@@ -121,7 +121,7 @@ fn apply_set_added(
 }
 
 fn continue_load_more_set(state: &mut ZedisServerState, cx: &mut Context<ZedisServerState>) {
-    state.load_more_set_value(cx);
+    let _ = state.load_more_set_value(cx);
 }
 
 impl ZedisServerState {
@@ -261,12 +261,15 @@ impl ZedisServerState {
     }
 
     /// Applies a filter to SET members by resetting the scan state with a keyword.
-    pub fn filter_set_value(&mut self, keyword: SharedString, cx: &mut Context<Self>) {
+    pub fn filter_set_value(&mut self, keyword: SharedString, cx: &mut Context<Self>) -> bool {
+        if self.refuse_while_offline(cx) {
+            return false;
+        }
         let Some(value) = self.open.value.as_mut() else {
-            return;
+            return false;
         };
         let Some(set) = value.set_value() else {
-            return;
+            return false;
         };
 
         let new_set = RedisSetValue {
@@ -275,13 +278,13 @@ impl ZedisServerState {
         value.data = Some(RedisValueData::Set(Arc::new(new_set)));
         value.status = RedisValueStatus::Idle;
         self.open.next_epoch();
-        self.load_more_set_value(cx);
+        self.load_more_set_value(cx)
     }
 
     /// Loads the next batch of SET members via `SSCAN`, deduplicating across pages.
-    pub fn load_more_set_value(&mut self, cx: &mut Context<Self>) {
+    pub fn load_more_set_value(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(set) = self.open.value.as_ref().and_then(|v| v.set_value()) else {
-            return;
+            return false;
         };
         let cursor = set.page.scan_cursor();
         let keyword = set.keyword().cloned();
@@ -306,7 +309,7 @@ impl ZedisServerState {
                 set.page.needs_auto_continue(has_keyword)
             },
             continue_load_more_set,
-        );
+        )
     }
 
     /// Removes a single member from the Redis SET.

@@ -62,7 +62,7 @@ pub enum KvRowAction {
 }
 
 pub type KvRowActionHandler = Rc<dyn Fn(KvRowAction, &mut Window, &mut App)>;
-pub type KvLoadMoreHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type KvLoadMoreHandler = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
 pub type KvToggleReverseHandler = Rc<dyn Fn(bool, &mut App)>;
 
 /// Non-generic table delegate bridging gpui-kit `DataTable` and [`CollectionProjection`].
@@ -652,8 +652,9 @@ impl TableDelegate for ZedisKvDelegate {
         if self.projection.is_done() || self.processing.replace(true) {
             return;
         }
-        if let Some(handler) = self.on_load_more.as_ref() {
-            handler(window, cx);
+        let started = self.on_load_more.as_ref().is_some_and(|handler| handler(window, cx));
+        if !started {
+            self.processing.set(false);
         }
     }
 }

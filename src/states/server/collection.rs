@@ -53,9 +53,9 @@ pub const AUTO_CONTINUE_MIN_ROWS: usize = 50;
 pub enum PageCursor {
     /// Redis `SCAN` family (`HSCAN`, `SSCAN`, `ZSCAN`) cursor; `0` means complete.
     Scan(u64),
-    /// Range/offset pagination (`LRANGE`, `ZRANGE`, `ZRANGEBYSCORE`); next offset
-    /// is derived from `rows.len()`.
-    Range,
+    /// Range/offset pagination (`LRANGE`, `ZRANGE`, `ZRANGEBYSCORE`); stores the
+    /// next 0-based raw server offset to request.
+    Range(usize),
     /// Redis Stream entry ID cursor for `XRANGE` / `XREVRANGE`; empty string when complete.
     StreamId(String),
 }
@@ -139,7 +139,7 @@ impl<R> PagedCollection<R> {
         let mut collection = Self {
             rows: Vec::with_capacity(rows.len()),
             size,
-            cursor: PageCursor::Range,
+            cursor: PageCursor::Range(fetched),
             done: false,
             keyword: None,
             seen_keys: if key_of.is_some() {
@@ -208,7 +208,7 @@ impl<R> PagedCollection<R> {
     pub fn reset_for_range(size: usize) -> Self {
         Self {
             size,
-            cursor: PageCursor::Range,
+            cursor: PageCursor::Range(0),
             done: false,
             ..Self::default()
         }
@@ -269,6 +269,13 @@ impl<R> PagedCollection<R> {
         }
     }
 
+    pub fn range_offset(&self) -> usize {
+        match self.cursor {
+            PageCursor::Range(offset) => offset,
+            _ => self.rows.len(),
+        }
+    }
+
     pub fn stream_cursor(&self) -> &str {
         match &self.cursor {
             PageCursor::StreamId(id) => id.as_str(),
@@ -305,20 +312,23 @@ impl<R> PagedCollection<R> {
         }
     }
 
-    /// Appends a range/score-window page, terminating when fewer rows than
-    /// `page_limit` arrive or loaded count reaches `target_size`.
+    /// Appends a range/score-window page, advancing the raw server offset and
+    /// terminating when fewer rows than `page_limit` arrive.
     pub fn append_range_page(
         &mut self,
         new_rows: Vec<R>,
         page_limit: usize,
-        target_size: usize,
         key_of: Option<&dyn Fn(&R) -> Bytes>,
         filter_pred: Option<&dyn Fn(&R) -> bool>,
     ) {
         let fetched = new_rows.len();
+        let next_offset = match self.cursor {
+            PageCursor::Range(offset) => offset.saturating_add(fetched),
+            _ => self.rows.len().saturating_add(fetched),
+        };
         self.push_rows_dedup(new_rows, key_of, filter_pred);
-        self.cursor = PageCursor::Range;
-        if fetched < page_limit || self.rows.len() >= target_size {
+        self.cursor = PageCursor::Range(next_offset);
+        if fetched < page_limit {
             self.done = true;
         }
     }
@@ -357,14 +367,24 @@ impl<R> PagedCollection<R> {
         });
     }
 
-    /// Mutates rows in place, keeping `seen_keys` and client filter indices synchronized.
+    /// Mutates rows in place, keeping `seen_keys`, range offset, and client
+    /// filter indices synchronized.
     pub fn mutate_rows<T>(
         &mut self,
         key_of: Option<&dyn Fn(&R) -> Bytes>,
         filter_pred: Option<&dyn Fn(&R) -> bool>,
         mutate: impl FnOnce(&mut Vec<R>) -> T,
     ) -> T {
+        let before = self.rows.len();
         let out = mutate(&mut self.rows);
+        let after = self.rows.len();
+        if let PageCursor::Range(offset) = &mut self.cursor {
+            if after >= before {
+                *offset = offset.saturating_add(after - before);
+            } else {
+                *offset = offset.saturating_sub(before - after);
+            }
+        }
         if let Some(key_of) = key_of {
             self.rebuild_seen_keys(key_of);
         }
@@ -386,6 +406,9 @@ impl<R> PagedCollection<R> {
         key_of: Option<&dyn Fn(&R) -> Bytes>,
         filter_pred: Option<&dyn Fn(&R) -> bool>,
     ) {
+        if filter_pred.is_some() && self.visible_indexes.is_none() {
+            self.reproject_filter(filter_pred);
+        }
         self.rows.reserve(new_rows.len());
         for row in new_rows {
             if let Some(key_of) = key_of
@@ -402,6 +425,8 @@ impl<R> PagedCollection<R> {
         }
     }
 }
+
+pub(super) fn continue_noop(_: &mut ZedisServerState, _: &mut Context<ZedisServerState>) {}
 
 impl ZedisServerState {
     /// Optimistically mutates the open collection, sends the write to Redis
@@ -516,20 +541,25 @@ impl ZedisServerState {
 
     /// Fetches the next collection page under `value_epoch` protection and runs
     /// `apply_page`, optionally triggering `continue_load` when more rows are needed.
+    /// Returns `true` when a background page task was spawned.
     pub(super) fn spawn_collection_page<F, Fut, P>(
         &mut self,
         cx: &mut Context<Self>,
         fetch_page: F,
         apply_page: impl FnOnce(&mut Self, P, &mut Context<Self>) -> bool + Send + 'static,
         continue_load: fn(&mut Self, &mut Context<Self>),
-    ) where
+    ) -> bool
+    where
         F: FnOnce(String, ServerDb) -> Fut + Send + 'static,
         Fut: Future<Output = Result<P>> + Send + 'static,
         P: Send + 'static,
     {
+        if self.refuse_while_offline(cx) {
+            return false;
+        }
         let epoch = self.open.value_epoch;
         let Some((key, value)) = self.open.try_get_mut_key_value() else {
-            return;
+            return false;
         };
         let key_arg = key.clone();
         let key_str = key.to_string();
@@ -562,5 +592,6 @@ impl ZedisServerState {
             },
             cx,
         );
+        true
     }
 }

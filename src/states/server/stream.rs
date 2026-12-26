@@ -14,7 +14,7 @@
 
 use super::{
     KeyType, RedisValueData, ServerEvent, ServerTask, ZedisServerState,
-    collection::{COLLECTION_PAGE_SIZE, PagedCollection, RowFilterPredicate},
+    collection::{COLLECTION_PAGE_SIZE, PagedCollection, RowFilterPredicate, continue_noop},
     element::decode_element,
     value::{
         RedisStreamEntry, RedisStreamValue, RedisValue, RedisValueStatus, StreamConsumerDetail, StreamGroupDetail,
@@ -177,10 +177,6 @@ pub(crate) async fn first_load_stream_value(at: &ServerDb, key: &str, reverse: b
     })
 }
 
-fn continue_load_more_stream(state: &mut ZedisServerState, cx: &mut Context<ZedisServerState>) {
-    state.load_more_stream_value(cx);
-}
-
 impl ZedisServerState {
     fn exec_stream_command<F, Fut, R>(
         &mut self,
@@ -251,6 +247,9 @@ impl ZedisServerState {
 
     /// Clears the current stream entries and reloads under `reverse` order with epoch guard.
     pub fn reload_stream_value(&mut self, reverse: bool, cx: &mut Context<Self>) {
+        if self.refuse_while_offline(cx) {
+            return;
+        }
         let Some(key) = self.open.key.clone() else { return };
         let at = self.at();
         self.open.next_epoch();
@@ -322,24 +321,25 @@ impl ZedisServerState {
     }
 
     /// Applies a client-side keyword filter to stream entries without cloning rows.
-    pub fn filter_stream_value(&mut self, keyword: SharedString, cx: &mut Context<Self>) {
-        let Some((_, value)) = self.open.try_get_mut_key_value() else {
-            return;
+    pub fn filter_stream_value(&mut self, keyword: SharedString, cx: &mut Context<Self>) -> bool {
+        let Some(value) = self.open.value.as_mut() else {
+            return false;
         };
         let Some(RedisValueData::Stream(stream_data)) = value.data.as_mut() else {
-            return;
+            return false;
         };
         let stream = Arc::make_mut(stream_data);
         let kw = (!keyword.is_empty()).then_some(keyword);
         let pred = stream_filter_predicate(kw.as_ref());
         stream.page.set_client_filter(kw, pred.as_deref());
         cx.emit(ServerEvent::ValueUpdated);
+        true
     }
 
     /// Loads the next stream page under `value_epoch` guard and deduplicates entry IDs.
-    pub fn load_more_stream_value(&mut self, cx: &mut Context<Self>) {
+    pub fn load_more_stream_value(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(stream) = self.open.value.as_ref().and_then(|v| v.stream_value()) else {
-            return;
+            return false;
         };
         let cursor = stream.page.stream_cursor().to_string();
         let reverse = stream.reverse;
@@ -359,10 +359,10 @@ impl ZedisServerState {
                 stream
                     .page
                     .append_stream_page(new_values, new_cursor, stream_entry_key, pred.as_deref());
-                stream.page.needs_auto_continue(true)
+                false
             },
-            continue_load_more_stream,
-        );
+            continue_noop,
+        )
     }
 
     pub fn add_stream_value(
@@ -912,5 +912,42 @@ mod tests {
         });
         assert_eq!(exact.loaded_len(), 2);
         assert_eq!(exact.rows()[1].0.as_ref(), "101-0");
+    }
+
+    #[gpui::test]
+    fn filter_stream_value_updates_while_loading(cx: &mut gpui::TestAppContext) {
+        use crate::test_support::init_ui;
+        init_ui(cx);
+
+        let state = cx.new(|_| ZedisServerState::default());
+        state.update(cx, |state, cx| {
+            let mut stream = RedisStreamValue::from_loaded(
+                vec![
+                    ("1-0".into(), vec![("msg".into(), "alpha".into())]),
+                    ("2-0".into(), vec![("msg".into(), "beta".into())]),
+                ],
+                10,
+                false,
+            );
+            stream.page.set_client_filter(None, None);
+            state.open.key = Some("stream:loading".into());
+            state.open.value = Some(RedisValue {
+                status: RedisValueStatus::Loading,
+                key_type: KeyType::Stream,
+                data: Some(RedisValueData::Stream(Arc::new(stream))),
+                ..Default::default()
+            });
+
+            assert!(state.filter_stream_value("alpha".into(), cx));
+            let s = state.value().and_then(|v| v.stream_value()).expect("stream");
+            assert_eq!(s.keyword().map(SharedString::as_ref), Some("alpha"));
+            assert_eq!(s.page.visible_len(), 1);
+            assert_eq!(s.page.visible_row(0).map(|(id, _)| id.as_ref()), Some("1-0"));
+
+            assert!(state.filter_stream_value(SharedString::default(), cx));
+            let s = state.value().and_then(|v| v.stream_value()).expect("stream");
+            assert_eq!(s.keyword(), None);
+            assert_eq!(s.page.visible_len(), 2);
+        });
     }
 }

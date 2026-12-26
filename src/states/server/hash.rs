@@ -192,7 +192,7 @@ fn apply_hash_added_items(
 }
 
 fn continue_load_more_hash(state: &mut ZedisServerState, cx: &mut Context<ZedisServerState>) {
-    state.load_more_hash_value(cx);
+    let _ = state.load_more_hash_value(cx);
 }
 
 impl ZedisServerState {
@@ -444,23 +444,29 @@ impl ZedisServerState {
     }
 
     /// Applies a filter to HASH fields by resetting the scan state with a keyword.
-    pub fn filter_hash_value(&mut self, keyword: SharedString, cx: &mut Context<Self>) {
+    pub fn filter_hash_value(&mut self, keyword: SharedString, cx: &mut Context<Self>) -> bool {
+        if self.refuse_while_offline(cx) {
+            return false;
+        }
         let Some(value) = self.open.value.as_mut() else {
-            return;
+            return false;
         };
         let Some(hash) = value.hash_value() else {
-            return;
+            return false;
         };
 
-        let new_hash = RedisHashValue {
+        let mut new_hash = RedisHashValue {
             page: PagedCollection::reset_for_scan(hash.size(), Some(keyword)),
             field_ttls: HashMap::new(),
             expiring_only: hash.expiring_only,
         };
+        if new_hash.expiring_only {
+            new_hash.refresh_expiring_filter();
+        }
         value.data = Some(RedisValueData::Hash(Arc::new(new_hash)));
         value.status = RedisValueStatus::Idle;
         self.open.next_epoch();
-        self.load_more_hash_value(cx);
+        self.load_more_hash_value(cx)
     }
 
     /// Whether the open Hash key currently filters to expiring fields only.
@@ -487,7 +493,7 @@ impl ZedisServerState {
         cx.emit(ServerEvent::ValueUpdated);
         cx.notify();
         if should_scan_more {
-            self.load_more_hash_value(cx);
+            let _ = self.load_more_hash_value(cx);
         }
     }
 
@@ -588,9 +594,9 @@ impl ZedisServerState {
     }
 
     /// Loads the next batch of HASH field-value pairs via `HSCAN` (+ optional `HTTL`).
-    pub fn load_more_hash_value(&mut self, cx: &mut Context<Self>) {
+    pub fn load_more_hash_value(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(hash) = self.open.value.as_ref().and_then(|v| v.hash_value()) else {
-            return;
+            return false;
         };
         let cursor = hash.page.scan_cursor();
         let keyword = hash.keyword().cloned();
@@ -641,7 +647,7 @@ impl ZedisServerState {
                 hash.page.needs_auto_continue(auto_fill)
             },
             continue_load_more_hash,
-        );
+        )
     }
 }
 

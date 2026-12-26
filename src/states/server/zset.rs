@@ -208,7 +208,7 @@ fn apply_zset_put_sizes(
 }
 
 fn continue_load_more_zset(state: &mut ZedisServerState, cx: &mut Context<ZedisServerState>) {
-    state.load_more_zset_value(cx);
+    let _ = state.load_more_zset_value(cx);
 }
 
 impl ZedisServerState {
@@ -405,12 +405,15 @@ impl ZedisServerState {
     }
 
     /// Applies a keyword filter to ZSET members by switching to `ZSCAN`, preserving true `ZCARD`.
-    pub fn filter_zset_value(&mut self, keyword: SharedString, cx: &mut Context<Self>) {
+    pub fn filter_zset_value(&mut self, keyword: SharedString, cx: &mut Context<Self>) -> bool {
+        if self.refuse_while_offline(cx) {
+            return false;
+        }
         let Some(value) = self.open.value.as_mut() else {
-            return;
+            return false;
         };
         let Some(zset) = value.zset_value() else {
-            return;
+            return false;
         };
 
         let page = if keyword.is_empty() {
@@ -427,11 +430,14 @@ impl ZedisServerState {
         value.data = Some(RedisValueData::Zset(Arc::new(new_zset)));
         value.status = RedisValueStatus::Idle;
         self.open.next_epoch();
-        self.load_more_zset_value(cx);
+        self.load_more_zset_value(cx)
     }
 
     /// Re-walks the sorted set in `order` (`ZRANGE` / `ZREVRANGE`), keeping any active filter or window.
     pub fn set_zset_sort_order(&mut self, order: SortOrder, cx: &mut Context<Self>) {
+        if self.refuse_while_offline(cx) {
+            return;
+        }
         let Some((_, value)) = self.open.try_get_mut_key_value() else {
             return;
         };
@@ -454,12 +460,15 @@ impl ZedisServerState {
         };
         value.data = Some(RedisValueData::Zset(Arc::new(new_zset)));
         self.open.next_epoch();
-        self.load_more_zset_value(cx);
+        let _ = self.load_more_zset_value(cx);
     }
 
     /// Narrows the table to a score window (`ZRANGEBYSCORE`), preserving `ZCARD`
     /// while storing the window count separately in `window_size`.
     pub fn filter_zset_by_score(&mut self, min: SharedString, max: SharedString, cx: &mut Context<Self>) {
+        if self.refuse_while_offline(cx) {
+            return;
+        }
         let Some((key, value)) = self.open.try_get_mut_key_value() else {
             return;
         };
@@ -506,13 +515,8 @@ impl ZedisServerState {
                 {
                     let zset = Arc::make_mut(zset_data);
                     zset.window_size = Some(window_count);
-                    zset.page.append_range_page(
-                        values,
-                        COLLECTION_PAGE_SIZE,
-                        window_count,
-                        Some(&zset_member_key),
-                        None,
-                    );
+                    zset.page
+                        .append_range_page(values, COLLECTION_PAGE_SIZE, Some(&zset_member_key), None);
                 }
                 cx.emit(ServerEvent::ValueUpdated);
                 cx.notify();
@@ -546,11 +550,11 @@ impl ZedisServerState {
     }
 
     /// Loads the next batch of ZSET members using rank range, score range, or `ZSCAN`.
-    pub fn load_more_zset_value(&mut self, cx: &mut Context<Self>) {
+    pub fn load_more_zset_value(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(zset) = self.open.value.as_ref().and_then(|v| v.zset_value()) else {
-            return;
+            return false;
         };
-        let start = zset.page.loaded_len();
+        let start = zset.page.range_offset();
         let stop = start + COLLECTION_PAGE_SIZE - 1;
         let sort_order = zset.sort_order;
         let keyword = zset.keyword().cloned().unwrap_or_default();
@@ -584,18 +588,12 @@ impl ZedisServerState {
                         .append_scan_page(new_values, new_cursor, zset_member_key, None);
                     return zset.page.needs_auto_continue(true);
                 }
-                let target_size = zset.effective_size();
-                zset.page.append_range_page(
-                    new_values,
-                    COLLECTION_PAGE_SIZE,
-                    target_size,
-                    Some(&zset_member_key),
-                    None,
-                );
+                zset.page
+                    .append_range_page(new_values, COLLECTION_PAGE_SIZE, Some(&zset_member_key), None);
                 false
             },
             continue_load_more_zset,
-        );
+        )
     }
 
     /// Removes a single member from the Redis ZSET.
@@ -913,5 +911,39 @@ mod placement_tests {
         apply_zset_put_sizes(&mut zset, 0, true, true, true, 50.0);
         assert_eq!(zset.size(), 11);
         assert_eq!(zset.effective_size(), 1);
+    }
+
+    #[test]
+    fn local_zset_member_add_and_eviction_adjust_range_offset() {
+        let mut zset = RedisZsetValue {
+            page: PagedCollection::from_range_page(
+                vec![(KvElement::from_text("a"), 1.0), (KvElement::from_text("b"), 2.0)],
+                20,
+                2,
+                Some(&zset_member_key),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(zset.page.range_offset(), 2);
+
+        // Adding a member inside the loaded prefix increments range_offset.
+        place_zset_member(&mut zset, KvElement::from_text("mid"), 1.5, None);
+        assert_eq!(names(&zset), ["a", "mid", "b"]);
+        assert_eq!(zset.page.range_offset(), 3);
+
+        // Adding beyond the loaded range does not enter `rows` and leaves range_offset intact.
+        place_zset_member(&mut zset, KvElement::from_text("tail"), 99.0, None);
+        assert_eq!(names(&zset), ["a", "mid", "b"]);
+        assert_eq!(zset.page.range_offset(), 3);
+
+        // Moving an existing loaded member beyond the loaded range drops it from `rows` and decrements range_offset.
+        place_zset_member(
+            &mut zset,
+            KvElement::from_text("mid"),
+            99.0,
+            Some(&KvElement::from_text("mid")),
+        );
+        assert_eq!(names(&zset), ["a", "b"]);
+        assert_eq!(zset.page.range_offset(), 2);
     }
 }
