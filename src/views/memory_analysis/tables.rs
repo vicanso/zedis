@@ -20,7 +20,7 @@
 use super::*;
 use crate::views::open_pattern_ops_dialog_with_pattern;
 use gpui::WeakEntity;
-use rust_i18n::{locale, t};
+use rust_i18n::t;
 use std::cell::Cell;
 use std::rc::Rc;
 use zedis_ui::{CellAction, CellActionProvider, TextColumn, ZedisTextTable};
@@ -149,10 +149,6 @@ pub(super) fn format_heat_for_locale(heat: HeatMetric, target_locale: &str) -> S
     }
 }
 
-pub(super) fn format_heat(heat: HeatMetric) -> SharedString {
-    format_heat_for_locale(heat, &locale())
-}
-
 /// What to sort the TopN single-key list by. Hot/Cold only meaningful when
 /// the heat metric is available; the toggle hides those when it is not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -228,10 +224,6 @@ impl PrefixRow {
 }
 
 impl SingleKeyRow {
-    pub(super) fn cells(&self) -> Vec<SharedString> {
-        self.cells_with_heat(self.heat_display.clone())
-    }
-
     pub(super) fn cells_for_locale(&self, locale: &str) -> Vec<SharedString> {
         let heat_display = match self.heat {
             HeatMetric::None => self.heat_display.clone(),

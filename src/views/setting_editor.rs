@@ -599,9 +599,8 @@ impl ZedisSettingEditor {
                     .when(is_active, |this| this.bg(list_active))
                     .when(!is_active, |this| this.hover(move |s| s.bg(list_hover)))
                     .child(Label::new(label).text_sm())
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_click(cx.listener(move |this, _, _window, cx| {
                         this.section = section;
-                        this.focus_handle.focus(window, cx);
                         cx.notify();
                     }))
             }));
@@ -1602,6 +1601,7 @@ mod tests {
             window.press("enter", cx);
             window.render_frame(cx);
             assert_eq!(view.read(cx).section, SettingsSection::System);
+            assert_eq!(window.find("section_system").focused(), Some(true));
         })
         .expect("settings window open");
     }

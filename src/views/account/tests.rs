@@ -913,6 +913,8 @@ fn nav_and_signup_focus_buttons_support_keyboard_tab_and_enter(cx: &mut TestAppC
         }
         assert_eq!(window.find("section_online").focused(), Some(true));
         window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("section_online").focused(), Some(true));
     })
     .expect("the window is open");
     cx.run_until_parked();

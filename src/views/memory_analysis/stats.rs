@@ -399,7 +399,7 @@ impl AnalysisAccumulators {
             ttl: format_ttl(ttl as f64).into(),
             ttl_secs: ttl,
             heat,
-            heat_display: format_heat(heat),
+            heat_display: format_heat_for_locale(heat, "en"),
         };
         if self.single_groups.by_size.should_insert(memory_score) {
             self.single_groups

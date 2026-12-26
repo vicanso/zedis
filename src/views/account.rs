@@ -223,7 +223,7 @@ impl ZedisAccount {
         .detach();
     }
 
-    fn select_section(&mut self, section: AccountSection, window: &mut Window, cx: &mut Context<Self>) {
+    fn select_section(&mut self, section: AccountSection, _window: &mut Window, cx: &mut Context<Self>) {
         self.section = section;
         // The audit is read when it is first looked at, not with the page;
         // the requests and who is online every time, since they change
@@ -237,7 +237,6 @@ impl ZedisAccount {
         if section == AccountSection::Online {
             self.load_online(cx);
         }
-        self.focus_handle.focus(window, cx);
         cx.notify();
     }
 

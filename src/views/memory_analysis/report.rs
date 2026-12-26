@@ -46,6 +46,7 @@ impl ZedisMemoryAnalysis {
     }
 
     fn report_section(&self, cx: &gpui::App) -> Section {
+        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
         let k = |key: &str| i18n_memory_analysis(cx, key).to_string();
         let mut facts = vec![(i18n_troubleshoot(cx, "fact_recorded").to_string(), now_datetime())];
         if let Some((_, db)) = &self.analyzed {
@@ -103,7 +104,7 @@ impl ZedisMemoryAnalysis {
                 rows: keys
                     .iter()
                     .take(TOP_N)
-                    .map(|row| drawn_cells(row.cells(), KEY_COLUMNS.len()))
+                    .map(|row| drawn_cells(row.cells_for_locale(&locale), KEY_COLUMNS.len()))
                     .collect(),
             });
         }
@@ -117,4 +118,59 @@ impl ZedisMemoryAnalysis {
 /// A row's drawn cells, without the payload cells after them.
 fn drawn_cells(cells: Vec<SharedString>, columns: usize) -> Vec<String> {
     cells.into_iter().take(columns).map(|cell| cell.to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, TestAppContext, px, size};
+    use gpui_kit::component::Root;
+
+    #[gpui::test]
+    fn report_section_localizes_idle_heat_from_active_store_locale(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| {
+            cx.global::<ZedisGlobalStore>()
+                .clone()
+                .update(cx, |state, _| state.set_locale("zh".to_string()));
+        });
+        let server_state = cx.new(|_| ZedisServerState::new_for_test("srv-mem-report"));
+        let mut analysis_slot = None;
+        let _handle = cx.open_window(size(px(1080.), px(720.)), |window, cx| {
+            let view = cx.new(|cx| ZedisMemoryAnalysis::new(server_state.clone(), window, cx));
+            analysis_slot = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let analysis = analysis_slot.expect("memory analysis view");
+
+        analysis.update(cx, |this, cx| {
+            let mut acc = AnalysisAccumulators::new();
+            acc.add(
+                KeySample {
+                    key: "session:cold",
+                    memory_bytes: 2048,
+                    ttl: -1,
+                    key_type: "string",
+                    encoding: "raw",
+                    heat: HeatMetric::IdleTime(125),
+                },
+                HeatProbe::IdleTime,
+                ":",
+            );
+            this.single_groups = acc.single_groups;
+            this.status = AnalysisStatus::Finished;
+            let section = this.report_section(cx);
+            let table_rows = section
+                .blocks
+                .iter()
+                .find_map(|block| match block {
+                    Block::Table { rows, .. } => Some(rows),
+                    _ => None,
+                })
+                .expect("single-key table block present");
+            assert_eq!(table_rows.len(), 1);
+            assert_eq!(table_rows[0][4], "空闲 2.0m");
+        });
+    }
 }
