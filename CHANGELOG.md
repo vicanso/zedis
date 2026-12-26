@@ -48,7 +48,7 @@
 - *(codec,ttl,clients,docs)* Add nested wrapper peel & CBOR, batch TTL jitter, client aggregation, and docs sync - ([6ff52b0](https://github.com/vicanso/zedis/commit/6ff52b0270b8a95e1c552adc2b6d6de252035067))
 - *(ui)* Add friendly error formatting, dismissible status bar errors, and decision-oriented confirm dialogs - ([2bfd6f7](https://github.com/vicanso/zedis/commit/2bfd6f73044d39c8d124efd15d0eb52fda52bc89))
 - *(ui)* Overhaul key tree filtering, multi-select, truncation, and sidebar UX - ([94015af](https://github.com/vicanso/zedis/commit/94015af367ff12ab34e53872c6e55a48181309fb))
-- *(ui)* Add hex ASCII dump and readable text preview for binary values ([#300](https://github.com/orhun/git-cliff/issues/300)) - ([b48c1d0](https://github.com/vicanso/zedis/commit/b48c1d0eaafbf632403ae244d3eeff1a7a683396))
+- *(ui)* Add hex ASCII dump and readable text preview for binary values ([#300](https://github.com/vicanso/zedis/issues/300)) - ([b48c1d0](https://github.com/vicanso/zedis/commit/b48c1d0eaafbf632403ae244d3eeff1a7a683396))
 
 ### 🐛 Bug Fixes
 
@@ -92,12 +92,12 @@
 
 ### Build
 
-- *(deps)* Bump the minor-and-patch group with 4 updates ([#306](https://github.com/orhun/git-cliff/issues/306)) - ([2f27aa5](https://github.com/vicanso/zedis/commit/2f27aa5516f137bbb380ee5273db565652640c85))
-- *(deps)* Bump the minor-and-patch group across 1 directory with 5 updates ([#305](https://github.com/orhun/git-cliff/issues/305)) - ([babf548](https://github.com/vicanso/zedis/commit/babf5482d9a45ccc8fcbe0f061e02b5a20a1f747))
-- *(deps)* Bump tray-icon from 0.26.1 to 0.27.0 ([#304](https://github.com/orhun/git-cliff/issues/304)) - ([c76cbe4](https://github.com/vicanso/zedis/commit/c76cbe4c4add81d236300deb7dbec6910f48fc67))
-- *(deps)* Bump curve25519-dalek to 5.1.0 ([#302](https://github.com/orhun/git-cliff/issues/302)) - ([cd5ba06](https://github.com/vicanso/zedis/commit/cd5ba0697ff7896dd274ed284a63b97203d6d38c))
-- *(deps)* Update redb to 5.0.0 and bump workspace dependencies ([#296](https://github.com/orhun/git-cliff/issues/296)) - ([e351ed1](https://github.com/vicanso/zedis/commit/e351ed141fcf760e9aa49e49b0593837c7822060))
-- *(deps)* Bump the minor-and-patch group across 1 directory with 9 updates ([#301](https://github.com/orhun/git-cliff/issues/301)) - ([dd453c9](https://github.com/vicanso/zedis/commit/dd453c9b47bc1842d743b5c45a3ecf5f49d78d81))
+- *(deps)* Bump the minor-and-patch group with 4 updates ([#306](https://github.com/vicanso/zedis/issues/306)) - ([2f27aa5](https://github.com/vicanso/zedis/commit/2f27aa5516f137bbb380ee5273db565652640c85))
+- *(deps)* Bump the minor-and-patch group across 1 directory with 5 updates ([#305](https://github.com/vicanso/zedis/issues/305)) - ([babf548](https://github.com/vicanso/zedis/commit/babf5482d9a45ccc8fcbe0f061e02b5a20a1f747))
+- *(deps)* Bump tray-icon from 0.26.1 to 0.27.0 ([#304](https://github.com/vicanso/zedis/issues/304)) - ([c76cbe4](https://github.com/vicanso/zedis/commit/c76cbe4c4add81d236300deb7dbec6910f48fc67))
+- *(deps)* Bump curve25519-dalek to 5.1.0 ([#302](https://github.com/vicanso/zedis/issues/302)) - ([cd5ba06](https://github.com/vicanso/zedis/commit/cd5ba0697ff7896dd274ed284a63b97203d6d38c))
+- *(deps)* Update redb to 5.0.0 and bump workspace dependencies ([#296](https://github.com/vicanso/zedis/issues/296)) - ([e351ed1](https://github.com/vicanso/zedis/commit/e351ed141fcf760e9aa49e49b0593837c7822060))
+- *(deps)* Bump the minor-and-patch group across 1 directory with 9 updates ([#301](https://github.com/vicanso/zedis/issues/301)) - ([dd453c9](https://github.com/vicanso/zedis/commit/dd453c9b47bc1842d743b5c45a3ecf5f49d78d81))
 - *(deps)* Upgrade gpui-kit to 0.11.0 and add libxkbcommon-x11-0 deb dep - ([671b0a2](https://github.com/vicanso/zedis/commit/671b0a242f7d5e6af1777557046f0a5438b013b3))
 
 ## [0.18.0](https://github.com/vicanso/zedis/compare/v0.17.0..v0.18.0) - 2026-11-22
@@ -106,9 +106,9 @@
 
 - *(core,ui,connection,deps)* Migrate chrono/humantime to jiff, improve delete confirm keyboard UX, add KiviDB smoke lane, and bump libz-sys (fixes #270, fixes #280, fixes #281, fixes #282, fixes #283) - ([40b3d25](https://github.com/vicanso/zedis/commit/40b3d25f618d556cb232eaafe1c3c27fd2024129))
 - *(key-tree)* Sort numeric keys and folders in natural order - ([f5bf29c](https://github.com/vicanso/zedis/commit/f5bf29c63f742f03d04288d10eceaaa0d381c263))
-- *(key-tree)* Support deleting selected folders via delete_key shortcut ([#285](https://github.com/orhun/git-cliff/issues/285)) - ([60d84a6](https://github.com/vicanso/zedis/commit/60d84a6185f38b316d10a392eb380de8ddc10ce8))
+- *(key-tree)* Support deleting selected folders via delete_key shortcut ([#285](https://github.com/vicanso/zedis/issues/285)) - ([60d84a6](https://github.com/vicanso/zedis/commit/60d84a6185f38b316d10a392eb380de8ddc10ce8))
 - *(key-tree)* Persist flat list display preference - ([4c75be6](https://github.com/vicanso/zedis/commit/4c75be64906799f15f27d421ecccd12d82137d68))
-- *(servers)* Fill the connection form from a pasted connection string ([#279](https://github.com/orhun/git-cliff/issues/279)) - ([65bef9b](https://github.com/vicanso/zedis/commit/65bef9b36b3218e58637d7ce24a49b49c2cfcb1b))
+- *(servers)* Fill the connection form from a pasted connection string ([#279](https://github.com/vicanso/zedis/issues/279)) - ([65bef9b](https://github.com/vicanso/zedis/commit/65bef9b36b3218e58637d7ce24a49b49c2cfcb1b))
 - *(settings,editor)* Support configurable editor font size - ([1f704c5](https://github.com/vicanso/zedis/commit/1f704c59a24be4d088e3089431a20781fdd359e7))
 - *(ui)* Add open and copy row actions to hotkeys panel - ([d7ac993](https://github.com/vicanso/zedis/commit/d7ac993a7417a31a08e3a01b15b46d74722faead))
 - *(ui)* Add JSON editor and tree preview to value search - ([be95231](https://github.com/vicanso/zedis/commit/be95231fcddf725be80b26f857c449416f2c48ec))
@@ -141,8 +141,8 @@
 
 ### Build
 
-- *(deps)* Bump the minor-and-patch group across 1 directory with 4 updates ([#284](https://github.com/orhun/git-cliff/issues/284)) - ([58ecc39](https://github.com/vicanso/zedis/commit/58ecc391eed44b0782e1899292721156ebf50f57))
-- *(deps)* Bump quick-xml from 0.41.0 to 0.42.0 ([#278](https://github.com/orhun/git-cliff/issues/278)) - ([8a7d7e2](https://github.com/vicanso/zedis/commit/8a7d7e26c4a769f6910ef60e031836e7e33af485))
+- *(deps)* Bump the minor-and-patch group across 1 directory with 4 updates ([#284](https://github.com/vicanso/zedis/issues/284)) - ([58ecc39](https://github.com/vicanso/zedis/commit/58ecc391eed44b0782e1899292721156ebf50f57))
+- *(deps)* Bump quick-xml from 0.41.0 to 0.42.0 ([#278](https://github.com/vicanso/zedis/issues/278)) - ([8a7d7e2](https://github.com/vicanso/zedis/commit/8a7d7e26c4a769f6910ef60e031836e7e33af485))
 
 ## [0.17.0](https://github.com/vicanso/zedis/compare/v0.16.0..v0.17.0) - 2026-11-15
 
@@ -156,7 +156,7 @@
 - *(stream)* Add pending entries filter, batch XACK, entry jump, and consumer quick-pick - ([b19e434](https://github.com/vicanso/zedis/commit/b19e434014fbce4eb9fbf073991d0ba16ad7b285))
 - *(ui)* Wire LCS, SMISMEMBER, and HRANDFIELD dialogs into key editors - ([89ac8a7](https://github.com/vicanso/zedis/commit/89ac8a78fe74fd0534c7907159b35763aba6cf4f))
 - *(ui)* Auto-split multi-line and delimited paste across collection add-item rows - ([36f8fc4](https://github.com/vicanso/zedis/commit/36f8fc439f379b93ddc5eb8ab85979b1d17cc18d))
-- *(ui,connection)* Support batch multi-element creation and paste splitting for collections ([#269](https://github.com/orhun/git-cliff/issues/269)) - ([5c132bb](https://github.com/vicanso/zedis/commit/5c132bbe1097838f4a70934bae4c18aacf73711a))
+- *(ui,connection)* Support batch multi-element creation and paste splitting for collections ([#269](https://github.com/vicanso/zedis/issues/269)) - ([5c132bb](https://github.com/vicanso/zedis/commit/5c132bbe1097838f4a70934bae4c18aacf73711a))
 - *(ui,connection)* Add XML/YAML codecs, pattern bulk ops, BITFIELD_RO, sentinel replicas, and LCS/SMISMEMBER/HRANDFIELD - ([645f2c6](https://github.com/vicanso/zedis/commit/645f2c661e213eee52f374477cf615ec274ef5cc))
 - *(ui,connection,db)* Add query workbench, chunked string paging, cli script export, memory remediation, and module/queue ops - ([c9fb665](https://github.com/vicanso/zedis/commit/c9fb665ceb06f2caa72a8a835d029733e4cc3c28))
 - *(web,bridge)* Support diagnosing unsaved and edited connections in server form - ([8bbd5a4](https://github.com/vicanso/zedis/commit/8bbd5a4633ff42dc249bf6667fb79f88c6ebadc5))
@@ -180,7 +180,7 @@
 
 ### Build
 
-- *(deps)* Bump the minor-and-patch group with 4 updates ([#271](https://github.com/orhun/git-cliff/issues/271)) - ([1c64436](https://github.com/vicanso/zedis/commit/1c64436332c0f6852a98a3bfcdabc1f8cb354bef))
+- *(deps)* Bump the minor-and-patch group with 4 updates ([#271](https://github.com/vicanso/zedis/issues/271)) - ([1c64436](https://github.com/vicanso/zedis/commit/1c64436332c0f6852a98a3bfcdabc1f8cb354bef))
 
 ## [0.16.0](https://github.com/vicanso/zedis/compare/v0.15.2..v0.16.0) - 2026-11-03
 
@@ -295,7 +295,7 @@
 - *(connection, gui)* A bridge error reply is an error in the browser, and the empty editor offers New key only where a key can be made - ([55f5eca](https://github.com/vicanso/zedis/commit/55f5ecaf979840da8104c129463c0e1e03ef519c))
 - *(gui, docs)* The audit's new search clears the picked line and its event field shows its placeholder whole; ADR 18 records the bridge's measured size - ([f50b223](https://github.com/vicanso/zedis/commit/f50b22367e15b5958804a2b373f716e07cda16ae))
 - *(topology, locales)* Localize the Sentinel failover, reset and remove confirm bodies - ([f02a4de](https://github.com/vicanso/zedis/commit/f02a4de42c8f786105da69bbec927bb7272fb714))
-- *(value-search, deps, locales)* Name the match cap when the match list fills ([#230](https://github.com/orhun/git-cliff/issues/230)) and bump rustls-webpki to 0.103.16 ([#231](https://github.com/orhun/git-cliff/issues/231)) - ([e8ac49c](https://github.com/vicanso/zedis/commit/e8ac49c4b3ba69927aea2edbd32a6c692e1eb5f7))
+- *(value-search, deps, locales)* Name the match cap when the match list fills ([#230](https://github.com/vicanso/zedis/issues/230)) and bump rustls-webpki to 0.103.16 ([#231](https://github.com/vicanso/zedis/issues/231)) - ([e8ac49c](https://github.com/vicanso/zedis/commit/e8ac49c4b3ba69927aea2edbd32a6c692e1eb5f7))
 - *(web)* Every glyph is antialiased grayscale, so Latin words and digits in a Chinese line no longer show colour fringes - ([3df2281](https://github.com/vicanso/zedis/commit/3df2281da4ae337ca0ad1824bb34f616682ae197))
 
 ### 🚜 Refactor
@@ -335,29 +335,29 @@
 - *(bridge)* Count who is online — a client goes offline after five minutes without a request, logged as it comes and goes, listed for full accounts by GET /v1/clients - ([7c1a582](https://github.com/vicanso/zedis/commit/7c1a58252435cedabe52f4c0fa1c62304556cb03))
 - *(bridge, mcp)* Per-account MCP tokens — zedis-bridge token new, Bearer accepted at /v1/mcp only, hashed in the users file, named in the audit log - ([649fa05](https://github.com/vicanso/zedis/commit/649fa05e6025955e6197e77d51963c3b179c1aa4))
 - *(build)* Bump gpui-kit to 0.7.3 and ship a GPUI Fast image on macOS - ([f5c9cf4](https://github.com/vicanso/zedis/commit/f5c9cf477f9d7e7ed668c0573299d0f96e7c4e65))
-- *(bytes-editor, topology)* Open Hex on a read-only dump with offset and ASCII and edit it on request, keep the viewer across a save, red confirms for REPLICAOF and forced failovers ([#215](https://github.com/orhun/git-cliff/issues/215)) - ([49d283b](https://github.com/vicanso/zedis/commit/49d283b68055ecffb99042ae854959fea18fef67))
+- *(bytes-editor, topology)* Open Hex on a read-only dump with offset and ASCII and edit it on request, keep the viewer across a save, red confirms for REPLICAOF and forced failovers ([#215](https://github.com/vicanso/zedis/issues/215)) - ([49d283b](https://github.com/vicanso/zedis/commit/49d283b68055ecffb99042ae854959fea18fef67))
 - *(key-tree, kv-table, hash, connection)* Set and remove a hash field's TTL from its row menu, Set TTL / Remove TTL on one key, no name tooltip over an open key menu, one shared TTL dialog (#225 #226) - ([15fe385](https://github.com/vicanso/zedis/commit/15fe385513796221d4fc4c03bd6bf9db6f89f79e))
-- *(sidebar)* Right-click menu on a connection — open, new tab, edit, clone, diagnose, move to group, disconnect / reconnect, delete ([#204](https://github.com/orhun/git-cliff/issues/204)) - ([904534c](https://github.com/vicanso/zedis/commit/904534c04d760c4669eed538e4d6d7dac77eefcb))
+- *(sidebar)* Right-click menu on a connection — open, new tab, edit, clone, diagnose, move to group, disconnect / reconnect, delete ([#204](https://github.com/vicanso/zedis/issues/204)) - ([904534c](https://github.com/vicanso/zedis/commit/904534c04d760c4669eed538e4d6d7dac77eefcb))
 - *(value-diff)* Draw the diff with gpui-kit's Diff component, side by side or unified - ([5085f51](https://github.com/vicanso/zedis/commit/5085f51ccd0ca339be08dede152b6fb6c9542aa0))
 
 ### 🐛 Bug Fixes
 
-- *(charts, metrics)* Tick line charts at round values their labels can tell apart and keep the x labels' last pair from touching ([#200](https://github.com/orhun/git-cliff/issues/200)) - ([39bb667](https://github.com/vicanso/zedis/commit/39bb667fded787ab26c57435de89fd24319bbc08))
-- *(config-editor, connection)* List each config alias once under the server's own name, the alias beside it ([#202](https://github.com/orhun/git-cliff/issues/202)) - ([fcfbbba](https://github.com/vicanso/zedis/commit/fcfbbba0ae9493e1683349dff1d3513321575d7c))
+- *(charts, metrics)* Tick line charts at round values their labels can tell apart and keep the x labels' last pair from touching ([#200](https://github.com/vicanso/zedis/issues/200)) - ([39bb667](https://github.com/vicanso/zedis/commit/39bb667fded787ab26c57435de89fd24319bbc08))
+- *(config-editor, connection)* List each config alias once under the server's own name, the alias beside it ([#202](https://github.com/vicanso/zedis/issues/202)) - ([fcfbbba](https://github.com/vicanso/zedis/commit/fcfbbba0ae9493e1683349dff1d3513321575d7c))
 - *(dialogs, editor, key-tree, i18n)* Red destructive confirms with Return as Cancel, one recycle-bin name, Close on info dialogs, duration TTLs for hash fields and GETEX, multi-line Add Key value, keep focus after setting a TTL (#210 #213 #214 #216 #218 #220) - ([0705788](https://github.com/vicanso/zedis/commit/0705788e49f5bab7b5a1031ac95227e679f53472))
-- *(i18n, terminal)* Re-word kept views' placeholders on a language change and translate the terminal's own labels ([#198](https://github.com/orhun/git-cliff/issues/198)) - ([b32ea82](https://github.com/vicanso/zedis/commit/b32ea82ddd0baff5b2eae85efd581ddbbffa29a2))
-- *(key-tree)* One cleanup for every key delete, so a folder delete also closes the open key and leaves recent keys ([#197](https://github.com/orhun/git-cliff/issues/197)) - ([3003099](https://github.com/vicanso/zedis/commit/30030994a7ed37fd31c54caaadd8dd8b5873a9b9))
-- *(key-tree)* Make the multi-select checkbox a real checkbox and keep the inline delete off its rows ([#196](https://github.com/orhun/git-cliff/issues/196)) - ([849272c](https://github.com/vicanso/zedis/commit/849272c2c354226853c44bfc6007faf92c31709e))
-- *(key-tree, trash)* Keep a multi-selection deleted together in the recycle bin, up to 100 keys ([#195](https://github.com/orhun/git-cliff/issues/195)) - ([7b45e3c](https://github.com/vicanso/zedis/commit/7b45e3c6b49e14168cf476e794b7d071084d3fdd))
-- *(kv-table, clients)* Show every row again when a filter box is cleared with × or Escape ([#194](https://github.com/orhun/git-cliff/issues/194)) - ([34a621a](https://github.com/vicanso/zedis/commit/34a621a33bfda116dc927e5649b6087930c076a7))
+- *(i18n, terminal)* Re-word kept views' placeholders on a language change and translate the terminal's own labels ([#198](https://github.com/vicanso/zedis/issues/198)) - ([b32ea82](https://github.com/vicanso/zedis/commit/b32ea82ddd0baff5b2eae85efd581ddbbffa29a2))
+- *(key-tree)* One cleanup for every key delete, so a folder delete also closes the open key and leaves recent keys ([#197](https://github.com/vicanso/zedis/issues/197)) - ([3003099](https://github.com/vicanso/zedis/commit/30030994a7ed37fd31c54caaadd8dd8b5873a9b9))
+- *(key-tree)* Make the multi-select checkbox a real checkbox and keep the inline delete off its rows ([#196](https://github.com/vicanso/zedis/issues/196)) - ([849272c](https://github.com/vicanso/zedis/commit/849272c2c354226853c44bfc6007faf92c31709e))
+- *(key-tree, trash)* Keep a multi-selection deleted together in the recycle bin, up to 100 keys ([#195](https://github.com/vicanso/zedis/issues/195)) - ([7b45e3c](https://github.com/vicanso/zedis/commit/7b45e3c6b49e14168cf476e794b7d071084d3fdd))
+- *(kv-table, clients)* Show every row again when a filter box is cleared with × or Escape ([#194](https://github.com/vicanso/zedis/issues/194)) - ([34a621a](https://github.com/vicanso/zedis/commit/34a621a33bfda116dc927e5649b6087930c076a7))
 - *(palette, recent-keys, multi-search, key-tree, editor)* Placeholders follow a language change, folder tag tooltip in the chosen language, a viewer picked on the status bar leaves the bitmap grid (#222 #224) - ([d967f26](https://github.com/vicanso/zedis/commit/d967f262aa406ea106a123e8d73139d3e9e886ff))
 - *(root, palette, sidebar, kv-table, connection)* Close a deleted connection's tabs and keep an emptied server list empty, recycle bin and tool dialogs in ⌘K, New Group… in Move to Group, row menu on collection tables (#209 #217 #219 #221) - ([3384981](https://github.com/vicanso/zedis/commit/33849810a57fb35a41728634b1cecdaa35a1746f))
-- *(server-load, connection)* Order Command Stats rows by name within ties so a refresh no longer reshuffles them ([#199](https://github.com/orhun/git-cliff/issues/199)) - ([90329c6](https://github.com/vicanso/zedis/commit/90329c679d147312c6a3393d9ef069a2addce4c8))
+- *(server-load, connection)* Order Command Stats rows by name within ties so a refresh no longer reshuffles them ([#199](https://github.com/vicanso/zedis/issues/199)) - ([90329c6](https://github.com/vicanso/zedis/commit/90329c679d147312c6a3393d9ef069a2addce4c8))
 - *(settings)* Follow a language change in the Settings window's title and its lists - ([d272e39](https://github.com/vicanso/zedis/commit/d272e394b1ca724586b4113d81d51e9e3ea71c7b))
 - *(status-bar, key-bar)* Fold the editor controls and drop the link label in order as the bar narrows, widen the Viewer menu, re-read encoding and heat after a write - ([df1e452](https://github.com/vicanso/zedis/commit/df1e45227657f7cbc9cef03ef506a90ec0354f82))
-- *(status-bar, metrics)* Show clients as connected / blocked in both places, under one label ([#201](https://github.com/orhun/git-cliff/issues/201)) - ([f5136c5](https://github.com/vicanso/zedis/commit/f5136c5dc0d10275148a9e0b0820cf88b172088b))
-- *(terminal)* Put the banner's name under the logo so the smallest window does not wrap through it ([#203](https://github.com/orhun/git-cliff/issues/203)) - ([c8dc963](https://github.com/vicanso/zedis/commit/c8dc96386d6bdd0f620a75da8049b036adba5231))
-- *(terminal, pubsub)* Refuse SUBSCRIBE / MONITOR in the terminal and close it when Pubsub Mode opens ([#191](https://github.com/orhun/git-cliff/issues/191)) - ([805d69f](https://github.com/vicanso/zedis/commit/805d69f6482ef4c4ada70de273699487e673ee4b))
+- *(status-bar, metrics)* Show clients as connected / blocked in both places, under one label ([#201](https://github.com/vicanso/zedis/issues/201)) - ([f5136c5](https://github.com/vicanso/zedis/commit/f5136c5dc0d10275148a9e0b0820cf88b172088b))
+- *(terminal)* Put the banner's name under the logo so the smallest window does not wrap through it ([#203](https://github.com/vicanso/zedis/issues/203)) - ([c8dc963](https://github.com/vicanso/zedis/commit/c8dc96386d6bdd0f620a75da8049b036adba5231))
+- *(terminal, pubsub)* Refuse SUBSCRIBE / MONITOR in the terminal and close it when Pubsub Mode opens ([#191](https://github.com/vicanso/zedis/issues/191)) - ([805d69f](https://github.com/vicanso/zedis/commit/805d69f6482ef4c4ada70de273699487e673ee4b))
 
 ### 📚 Documentation
 
@@ -374,8 +374,8 @@
 
 ### Build
 
-- *(deps)* Bump protox from 0.9.1 to 0.10.0 ([#193](https://github.com/orhun/git-cliff/issues/193)) - ([91bd70d](https://github.com/vicanso/zedis/commit/91bd70dab6ec75409cb8d0fc8ef411dad1543ee8))
-- *(deps)* Bump russh from 0.63.3 to 0.64.1 ([#192](https://github.com/orhun/git-cliff/issues/192)) - ([ea8c708](https://github.com/vicanso/zedis/commit/ea8c708480b09ec4a834d2d537df2686cecee0f1))
+- *(deps)* Bump protox from 0.9.1 to 0.10.0 ([#193](https://github.com/vicanso/zedis/issues/193)) - ([91bd70d](https://github.com/vicanso/zedis/commit/91bd70dab6ec75409cb8d0fc8ef411dad1543ee8))
+- *(deps)* Bump russh from 0.63.3 to 0.64.1 ([#192](https://github.com/vicanso/zedis/issues/192)) - ([ea8c708](https://github.com/vicanso/zedis/commit/ea8c708480b09ec4a834d2d537df2686cecee0f1))
 
 ## [0.13.0](https://github.com/vicanso/zedis/compare/v0.12.4..v0.13.0) - 2026-10-11
 
@@ -389,32 +389,32 @@
 
 ### 🐛 Bug Fixes
 
-- *(bridge)* Close pooled connections after their idle window ([#176](https://github.com/orhun/git-cliff/issues/176)) - ([1222bdf](https://github.com/vicanso/zedis/commit/1222bdf193b7e38dec44fc3f1d8bd854b35b9317))
+- *(bridge)* Close pooled connections after their idle window ([#176](https://github.com/vicanso/zedis/issues/176)) - ([1222bdf](https://github.com/vicanso/zedis/commit/1222bdf193b7e38dec44fc3f1d8bd854b35b9317))
 - *(connection)* Connect to Dragonfly and name it in its own version - ([6999630](https://github.com/vicanso/zedis/commit/699963013d1c1d577530d7efc3485c4576f4d07d))
 - *(dialogs)* Label non-delete confirms "Confirm" and keep the confirm open for Kill by filter and Set Stream ID - ([d55bc56](https://github.com/vicanso/zedis/commit/d55bc561bb036930c607470527d75432629f7c18))
-- *(editor)* Give the key name priority in the key bar and fit the TTL field's placeholder ([#178](https://github.com/orhun/git-cliff/issues/178)) - ([990d186](https://github.com/vicanso/zedis/commit/990d186cc1497e47da7e94597c50251ff0bb312d))
-- *(editor)* Refresh MEMORY USAGE after a collection write ([#169](https://github.com/orhun/git-cliff/issues/169)) - ([1e471ee](https://github.com/vicanso/zedis/commit/1e471ee3b0b76a3596e9e052dc2ab0f94b5784ec))
-- *(editor)* Drop the previous key's payload when switching ([#166](https://github.com/orhun/git-cliff/issues/166)) - ([eef1492](https://github.com/vicanso/zedis/commit/eef1492567c4e5707faf054ffd9d50ed8387299d))
-- *(editor)* Close the ops form before the destructive confirm ([#164](https://github.com/orhun/git-cliff/issues/164)) - ([7f594cc](https://github.com/vicanso/zedis/commit/7f594cc7752e48db09909d6cc612cecc53b10aaa))
-- *(editor)* Add Remove TTL to the key-bar dropdown ([#160](https://github.com/orhun/git-cliff/issues/160)) - ([c3b727c](https://github.com/vicanso/zedis/commit/c3b727c44dcab74bd0437101e7db70368f0d08ce))
-- *(features)* List the limited commands first in the capabilities dialog ([#174](https://github.com/orhun/git-cliff/issues/174)) - ([46c662a](https://github.com/vicanso/zedis/commit/46c662ab215341246a59108a09761132a608c890))
-- *(key-tree)* Scan a regex keyword in every query mode and across the whole keyspace ([#167](https://github.com/orhun/git-cliff/issues/167)) - ([3193c6d](https://github.com/vicanso/zedis/commit/3193c6da887cdd8af64b45e32820207fce52893e))
+- *(editor)* Give the key name priority in the key bar and fit the TTL field's placeholder ([#178](https://github.com/vicanso/zedis/issues/178)) - ([990d186](https://github.com/vicanso/zedis/commit/990d186cc1497e47da7e94597c50251ff0bb312d))
+- *(editor)* Refresh MEMORY USAGE after a collection write ([#169](https://github.com/vicanso/zedis/issues/169)) - ([1e471ee](https://github.com/vicanso/zedis/commit/1e471ee3b0b76a3596e9e052dc2ab0f94b5784ec))
+- *(editor)* Drop the previous key's payload when switching ([#166](https://github.com/vicanso/zedis/issues/166)) - ([eef1492](https://github.com/vicanso/zedis/commit/eef1492567c4e5707faf054ffd9d50ed8387299d))
+- *(editor)* Close the ops form before the destructive confirm ([#164](https://github.com/vicanso/zedis/issues/164)) - ([7f594cc](https://github.com/vicanso/zedis/commit/7f594cc7752e48db09909d6cc612cecc53b10aaa))
+- *(editor)* Add Remove TTL to the key-bar dropdown ([#160](https://github.com/vicanso/zedis/issues/160)) - ([c3b727c](https://github.com/vicanso/zedis/commit/c3b727c44dcab74bd0437101e7db70368f0d08ce))
+- *(features)* List the limited commands first in the capabilities dialog ([#174](https://github.com/vicanso/zedis/issues/174)) - ([46c662a](https://github.com/vicanso/zedis/commit/46c662ab215341246a59108a09761132a608c890))
+- *(key-tree)* Scan a regex keyword in every query mode and across the whole keyspace ([#167](https://github.com/vicanso/zedis/issues/167)) - ([3193c6d](https://github.com/vicanso/zedis/commit/3193c6da887cdd8af64b45e32820207fce52893e))
 - *(key-tree)* Refresh the TTL chip when a key is selected - ([55ea547](https://github.com/vicanso/zedis/commit/55ea5474cca3796a2ee838d4a54c96666b8b0e05))
-- *(key-tree)* Rescan when the keyword filter is cleared ([#165](https://github.com/orhun/git-cliff/issues/165)) - ([ab477e2](https://github.com/vicanso/zedis/commit/ab477e236340cc731443eead61b396d49711a52a))
-- *(key-tree, about)* Cap the TTL chip at ">99y" and copy system info in one press ([#190](https://github.com/orhun/git-cliff/issues/190)) - ([d65ee9d](https://github.com/vicanso/zedis/commit/d65ee9d2ad3907932c1b91a03bfac3403cf3aedd))
-- *(kv-table)* Fit columns to the table's own width and draw the copy button over the cell ([#182](https://github.com/orhun/git-cliff/issues/182)) - ([96a1de0](https://github.com/vicanso/zedis/commit/96a1de06b514b1fcad89ecad91876a5a9c4337ab))
-- *(kv-table)* Size the entry panel from its own pane and keep the table's naming column ([#182](https://github.com/orhun/git-cliff/issues/182)) - ([c03d779](https://github.com/vicanso/zedis/commit/c03d779adafce54038f9a0006f2e2e0d8f8c0f4a))
-- *(memory-analysis)* Tick count axes in whole numbers and keep the results across navigation ([#175](https://github.com/orhun/git-cliff/issues/175)) - ([7265c99](https://github.com/vicanso/zedis/commit/7265c99766432ec4f1a3a9aef30d7bcfcb14077c))
+- *(key-tree)* Rescan when the keyword filter is cleared ([#165](https://github.com/vicanso/zedis/issues/165)) - ([ab477e2](https://github.com/vicanso/zedis/commit/ab477e236340cc731443eead61b396d49711a52a))
+- *(key-tree, about)* Cap the TTL chip at ">99y" and copy system info in one press ([#190](https://github.com/vicanso/zedis/issues/190)) - ([d65ee9d](https://github.com/vicanso/zedis/commit/d65ee9d2ad3907932c1b91a03bfac3403cf3aedd))
+- *(kv-table)* Fit columns to the table's own width and draw the copy button over the cell ([#182](https://github.com/vicanso/zedis/issues/182)) - ([96a1de0](https://github.com/vicanso/zedis/commit/96a1de06b514b1fcad89ecad91876a5a9c4337ab))
+- *(kv-table)* Size the entry panel from its own pane and keep the table's naming column ([#182](https://github.com/vicanso/zedis/issues/182)) - ([c03d779](https://github.com/vicanso/zedis/commit/c03d779adafce54038f9a0006f2e2e0d8f8c0f4a))
+- *(memory-analysis)* Tick count axes in whole numbers and keep the results across navigation ([#175](https://github.com/vicanso/zedis/issues/175)) - ([7265c99](https://github.com/vicanso/zedis/commit/7265c99766432ec4f1a3a9aef30d7bcfcb14077c))
 - *(palette, value-search)* Leave the focus in the page after a ⌘K / ⌘P jump and keep value-search hits across navigation - ([c2b9c6a](https://github.com/vicanso/zedis/commit/c2b9c6af6515fd498843ed691cca0bb04a8b8230))
 - *(server-info)* Wrap the toolbar instead of scrolling it sideways - ([63b18c8](https://github.com/vicanso/zedis/commit/63b18c8ee527c158540e5f1a9a6a12165cc60d07))
-- *(settings)* Clamp key scan count to 1000–100000 ([#170](https://github.com/orhun/git-cliff/issues/170)) - ([2997830](https://github.com/vicanso/zedis/commit/2997830d873fca095a7f20802b6b489f78286340))
-- *(settings)* Replace the font-size slider with a NumberInput ([#163](https://github.com/orhun/git-cliff/issues/163)) - ([c52b250](https://github.com/vicanso/zedis/commit/c52b250e4cbf3426a615f4eccecffd333d354c28))
-- *(settings)* Export local data through a save dialog ([#161](https://github.com/orhun/git-cliff/issues/161)) - ([1953894](https://github.com/vicanso/zedis/commit/1953894dc63c8cb590fe74cf92f1ea780de349bc))
-- *(shortcuts)* Draw workspace tab 1–8 with one modifier name ([#172](https://github.com/orhun/git-cliff/issues/172)) - ([78e4a42](https://github.com/vicanso/zedis/commit/78e4a420e9c2cc80fe4e32d537945ca9fe9b84a1))
-- *(status-bar)* Count the keys the tree lists, not the keys loaded ([#189](https://github.com/orhun/git-cliff/issues/189)) - ([bd85793](https://github.com/vicanso/zedis/commit/bd857939e76f291ebb5970fdd89536c57b1bc139))
-- *(status-bar)* Refresh DBSIZE immediately after add/delete ([#159](https://github.com/orhun/git-cliff/issues/159)) - ([ea21748](https://github.com/vicanso/zedis/commit/ea217486d94e8b66e319c923a951c4e9eb4bc0fd))
+- *(settings)* Clamp key scan count to 1000–100000 ([#170](https://github.com/vicanso/zedis/issues/170)) - ([2997830](https://github.com/vicanso/zedis/commit/2997830d873fca095a7f20802b6b489f78286340))
+- *(settings)* Replace the font-size slider with a NumberInput ([#163](https://github.com/vicanso/zedis/issues/163)) - ([c52b250](https://github.com/vicanso/zedis/commit/c52b250e4cbf3426a615f4eccecffd333d354c28))
+- *(settings)* Export local data through a save dialog ([#161](https://github.com/vicanso/zedis/issues/161)) - ([1953894](https://github.com/vicanso/zedis/commit/1953894dc63c8cb590fe74cf92f1ea780de349bc))
+- *(shortcuts)* Draw workspace tab 1–8 with one modifier name ([#172](https://github.com/vicanso/zedis/issues/172)) - ([78e4a42](https://github.com/vicanso/zedis/commit/78e4a420e9c2cc80fe4e32d537945ca9fe9b84a1))
+- *(status-bar)* Count the keys the tree lists, not the keys loaded ([#189](https://github.com/vicanso/zedis/issues/189)) - ([bd85793](https://github.com/vicanso/zedis/commit/bd857939e76f291ebb5970fdd89536c57b1bc139))
+- *(status-bar)* Refresh DBSIZE immediately after add/delete ([#159](https://github.com/vicanso/zedis/issues/159)) - ([ea21748](https://github.com/vicanso/zedis/commit/ea217486d94e8b66e319c923a951c4e9eb4bc0fd))
 - *(stream, key-tree, editor, db)* Place a new entry by sort order, refresh the open key after a batch TTL, carry local records across a rename, name the confirm buttons (#180 #185 #186 #188) - ([55f9822](https://github.com/vicanso/zedis/commit/55f98221d850751ecf59c8b5432034b0e2df1a9e))
-- *(trash)* Show a restored key in the tree and recount ([#173](https://github.com/orhun/git-cliff/issues/173)) - ([1f3f63b](https://github.com/vicanso/zedis/commit/1f3f63b041f0dd6d9ef13a8015c807ff01679f89))
+- *(trash)* Show a restored key in the tree and recount ([#173](https://github.com/vicanso/zedis/issues/173)) - ([1f3f63b](https://github.com/vicanso/zedis/commit/1f3f63b041f0dd6d9ef13a8015c807ff01679f89))
 - *(ui)* Focus the rename field, fit tool-page tables to their width, and keep focus when overlays close - ([7d31fb0](https://github.com/vicanso/zedis/commit/7d31fb0ea5f9b72c139663044f6fe69d3ab1e461))
 
 ### 📚 Documentation
@@ -505,8 +505,8 @@
 ### Build
 
 - *(deps)* Bump gpui-kit to 0.7.1 (gpui-pre 0.3.8) - ([a47e33d](https://github.com/vicanso/zedis/commit/a47e33d518efe4bbc81235c891ec3c96f15eeed3))
-- *(deps)* Bump tray-icon from 0.25.1 to 0.26.0 ([#157](https://github.com/orhun/git-cliff/issues/157)) - ([569bb75](https://github.com/vicanso/zedis/commit/569bb758a6ed91fb84b1a11cb8c489a12580c3e8))
-- *(deps)* Bump rust-i18n ([#156](https://github.com/orhun/git-cliff/issues/156)) - ([a84a49a](https://github.com/vicanso/zedis/commit/a84a49aa3c79579d9a91f947f7a4f18507248ac2))
+- *(deps)* Bump tray-icon from 0.25.1 to 0.26.0 ([#157](https://github.com/vicanso/zedis/issues/157)) - ([569bb75](https://github.com/vicanso/zedis/commit/569bb758a6ed91fb84b1a11cb8c489a12580c3e8))
+- *(deps)* Bump rust-i18n ([#156](https://github.com/vicanso/zedis/issues/156)) - ([a84a49a](https://github.com/vicanso/zedis/commit/a84a49aa3c79579d9a91f947f7a4f18507248ac2))
 - Size-optimize the cold SSH, TLS, storage, protobuf and HTTP crates, and split the server state's task helper - ([da29c25](https://github.com/vicanso/zedis/commit/da29c253f516e54f8531434b56558769eb956f88))
 
 ## [0.12.1](https://github.com/vicanso/zedis/compare/v0.12.0..v0.12.1) - 2026-09-30
@@ -601,7 +601,7 @@
 
 ### Build
 
-- *(deps)* Bump tray-icon from 0.24.2 to 0.25.1 ([#152](https://github.com/orhun/git-cliff/issues/152)) - ([8b5d8c9](https://github.com/vicanso/zedis/commit/8b5d8c99499322df15fd186a5d3123f655698143))
+- *(deps)* Bump tray-icon from 0.24.2 to 0.25.1 ([#152](https://github.com/vicanso/zedis/issues/152)) - ([8b5d8c9](https://github.com/vicanso/zedis/commit/8b5d8c99499322df15fd186a5d3123f655698143))
 - *(web)* Keep the page's built asset map out of commits - ([205d039](https://github.com/vicanso/zedis/commit/205d039312d47fa68076ae51fbf40823d8d1a9dc))
 
 ## [0.11.0](https://github.com/vicanso/zedis/compare/v0.10.0..v0.11.0) - 2026-09-20
@@ -609,21 +609,21 @@
 ### ⛰️  Features
 
 - *(bridge)* Mount the page and the API under a base path - ([0fef5ec](https://github.com/vicanso/zedis/commit/0fef5ec8c1a5e961c5f2f0bd988434e871011555))
-- *(editor)* Text / Tree switch for JSON elements in collection panels ([#141](https://github.com/orhun/git-cliff/issues/141)) - ([feebdbe](https://github.com/vicanso/zedis/commit/feebdbe49fae50e50c78ef3e6d2d7ea862e0372b))
+- *(editor)* Text / Tree switch for JSON elements in collection panels ([#141](https://github.com/vicanso/zedis/issues/141)) - ([feebdbe](https://github.com/vicanso/zedis/commit/feebdbe49fae50e50c78ef3e6d2d7ea862e0372b))
 - *(update)* A second address for every update request - ([a7e1272](https://github.com/vicanso/zedis/commit/a7e1272c16dfe5e0df415ffea2d521dd89f2b4cf))
 
 ### 🐛 Bug Fixes
 
 - *(ci)* Keep the nightly release when only the web image is built - ([3c7edd9](https://github.com/vicanso/zedis/commit/3c7edd975a880e5b8b6eecb9926c018f4c105b18))
 - *(ci)* Restore contents: write on the Windows publish job - ([1830df1](https://github.com/vicanso/zedis/commit/1830df1eba01874a67605ed03d72e1549473266a))
-- *(editor)* Show the full image without cropping or upscaling ([#147](https://github.com/orhun/git-cliff/issues/147)) - ([e90a178](https://github.com/vicanso/zedis/commit/e90a178fc010e2827b8c24222d6ac271ab9da3e0))
+- *(editor)* Show the full image without cropping or upscaling ([#147](https://github.com/vicanso/zedis/issues/147)) - ([e90a178](https://github.com/vicanso/zedis/commit/e90a178fc010e2827b8c24222d6ac271ab9da3e0))
 - *(editor)* Keep the line-number gutter and fonts steady on gpui-kit 0.6.1 - ([15cef64](https://github.com/vicanso/zedis/commit/15cef6406d4c171a5b652a58999682f59ec8d0c1))
 - *(key-tree)* Stop the tree blanking on refresh and going stale behind it - ([74159d3](https://github.com/vicanso/zedis/commit/74159d3cedf35c9243d3534f5cdb30ca40ef1e3f))
-- *(ssh)* Negotiate the RSA signature algorithm for key-file authentication ([#146](https://github.com/orhun/git-cliff/issues/146)) - ([7637ed8](https://github.com/vicanso/zedis/commit/7637ed84db1f5b31517d5da821e1f35f7655e17e))
+- *(ssh)* Negotiate the RSA signature algorithm for key-file authentication ([#146](https://github.com/vicanso/zedis/issues/146)) - ([7637ed8](https://github.com/vicanso/zedis/commit/7637ed84db1f5b31517d5da821e1f35f7655e17e))
 - *(timeseries)* A window's buckets align to the window, not to the epoch - ([ea3005c](https://github.com/vicanso/zedis/commit/ea3005cd1c7f2be16a8c5039d514104752432808))
 - Withhold CLIENT NO-TOUCH from the Redis versions it crashes - ([d83e069](https://github.com/vicanso/zedis/commit/d83e069ff781fccf54ce355e48bc017627dd4ae5))
 - An operation's future no longer carries its connection chain - ([e01ef64](https://github.com/vicanso/zedis/commit/e01ef649fb6cbc8e613d857ca1f0659ea8f0a00f))
-- Rustls tls handshake ([#145](https://github.com/orhun/git-cliff/issues/145)) - ([e9f730c](https://github.com/vicanso/zedis/commit/e9f730c21e0bb4dca659a17d8a3a3d705ef42ca5))
+- Rustls tls handshake ([#145](https://github.com/vicanso/zedis/issues/145)) - ([e9f730c](https://github.com/vicanso/zedis/commit/e9f730c21e0bb4dca659a17d8a3a3d705ef42ca5))
 
 ### 🚜 Refactor
 
@@ -653,11 +653,11 @@
 ### Build
 
 - *(deps)* Gpui-kit 0.6.4, and raise the floors to what already ships - ([4346882](https://github.com/vicanso/zedis/commit/4346882d453f0be1dac294fcb37601a962633e90))
-- *(deps)* Bump the minor-and-patch group with 2 updates ([#150](https://github.com/orhun/git-cliff/issues/150)) - ([d4bc6dd](https://github.com/vicanso/zedis/commit/d4bc6ddedc33dbad240cec27961fc1308a6776b3))
-- *(deps)* Bump tray-icon from 0.24.2 to 0.25.1 ([#151](https://github.com/orhun/git-cliff/issues/151)) - ([679170b](https://github.com/vicanso/zedis/commit/679170bb41196626de8c557832ed007ad36cf11f))
-- *(deps)* Bump gpui-kit from 0.6.0 to 0.6.1 in the gpui group ([#143](https://github.com/orhun/git-cliff/issues/143)) - ([38d0ff5](https://github.com/vicanso/zedis/commit/38d0ff540bd9a8059ee10205e6ac391199e10a1e))
-- *(deps)* Bump the minor-and-patch group with 11 updates ([#144](https://github.com/orhun/git-cliff/issues/144)) - ([0af2c8b](https://github.com/vicanso/zedis/commit/0af2c8b9d9405003a39eceec62d7440f60a9a241))
-- *(deps)* Bump signpath/github-action-submit-signing-request ([#142](https://github.com/orhun/git-cliff/issues/142)) - ([4d1b3d0](https://github.com/vicanso/zedis/commit/4d1b3d00b85a5aa897404eabf7531173022ac547))
+- *(deps)* Bump the minor-and-patch group with 2 updates ([#150](https://github.com/vicanso/zedis/issues/150)) - ([d4bc6dd](https://github.com/vicanso/zedis/commit/d4bc6ddedc33dbad240cec27961fc1308a6776b3))
+- *(deps)* Bump tray-icon from 0.24.2 to 0.25.1 ([#151](https://github.com/vicanso/zedis/issues/151)) - ([679170b](https://github.com/vicanso/zedis/commit/679170bb41196626de8c557832ed007ad36cf11f))
+- *(deps)* Bump gpui-kit from 0.6.0 to 0.6.1 in the gpui group ([#143](https://github.com/vicanso/zedis/issues/143)) - ([38d0ff5](https://github.com/vicanso/zedis/commit/38d0ff540bd9a8059ee10205e6ac391199e10a1e))
+- *(deps)* Bump the minor-and-patch group with 11 updates ([#144](https://github.com/vicanso/zedis/issues/144)) - ([0af2c8b](https://github.com/vicanso/zedis/commit/0af2c8b9d9405003a39eceec62d7440f60a9a241))
+- *(deps)* Bump signpath/github-action-submit-signing-request ([#142](https://github.com/vicanso/zedis/issues/142)) - ([4d1b3d0](https://github.com/vicanso/zedis/commit/4d1b3d00b85a5aa897404eabf7531173022ac547))
 - Make lint checks formatting, because CI does - ([1f9a26f](https://github.com/vicanso/zedis/commit/1f9a26fe10dc304446bb5b00293558de60000261))
 
 
@@ -668,7 +668,7 @@
 - *(acl)* Security log, dry-run tester, GENPASS and aclfile save/load - ([cc0ee6c](https://github.com/vicanso/zedis/commit/cc0ee6c86e2d0820528bfeffaac9e159b6456e3b))
 - *(cluster)* Slot repairs, Valkey 9 atomic migration, and rebalance - ([2070be9](https://github.com/vicanso/zedis/commit/2070be9dcf0db661fccb1ed7f9962139d60599e4))
 - *(config)* CONFIG REWRITE, so an edit survives a restart - ([8ecf19f](https://github.com/vicanso/zedis/commit/8ecf19f25c0cdcf34822261d872eb32dbaaeeb1a))
-- *(editor)* Decode Hash/List/Set/ZSet elements like strings, editing their stored bytes ([#141](https://github.com/orhun/git-cliff/issues/141)) - ([93596f9](https://github.com/vicanso/zedis/commit/93596f920c8998f7a1aa67d08db89c5ea30b001a))
+- *(editor)* Decode Hash/List/Set/ZSet elements like strings, editing their stored bytes ([#141](https://github.com/vicanso/zedis/issues/141)) - ([93596f9](https://github.com/vicanso/zedis/commit/93596f920c8998f7a1aa67d08db89c5ea30b001a))
 - *(editor)* JSON tree view, path-level JSON.* ops, and validation with format & minify before save - ([eb5b758](https://github.com/vicanso/zedis/commit/eb5b758df988f2b8a7ac3e4eaea3d3a421d50288))
 - *(editor)* Find & replace, a collection change log, and bounded key histories - ([f7ca4e9](https://github.com/vicanso/zedis/commit/f7ca4e9a91c74deb2ce83175af274a4e8269dd8c))
 - *(editor)* TimeSeries writes and explorer, Geo/HLL/Bitmap writes, stream admin - ([5e553ab](https://github.com/vicanso/zedis/commit/5e553ab15ed67bbbb60679d70cf4582ed1b4c5b3))
@@ -690,7 +690,7 @@
 
 - *(geo)* Send GEODIST's unit lowercase — Redis 6.2 rejects M - ([4f850f5](https://github.com/vicanso/zedis/commit/4f850f54416be42fbf06277a009335b52c9ccb2e))
 - *(key-tree)* Make the multi-selection visible and reversible - ([2a3ffa2](https://github.com/vicanso/zedis/commit/2a3ffa232a8008f906cd980998c53928f46f3fb2))
-- *(persistence)* Confirm BGSAVE with Run BGSAVE, not Delete ([#140](https://github.com/orhun/git-cliff/issues/140)) - ([6f05ba1](https://github.com/vicanso/zedis/commit/6f05ba1820ed9782f7820785c20ff70a72144d49))
+- *(persistence)* Confirm BGSAVE with Run BGSAVE, not Delete ([#140](https://github.com/vicanso/zedis/issues/140)) - ([6f05ba1](https://github.com/vicanso/zedis/commit/6f05ba1820ed9782f7820785c20ff70a72144d49))
 
 ### 🚜 Refactor
 
@@ -712,7 +712,7 @@
 
 ### Build
 
-- *(deps)* Bump toml in the minor-and-patch group ([#139](https://github.com/orhun/git-cliff/issues/139)) - ([96e6a1a](https://github.com/vicanso/zedis/commit/96e6a1a142be9245f77a4e2f41b964f59a0fc7cc))
+- *(deps)* Bump toml in the minor-and-patch group ([#139](https://github.com/vicanso/zedis/issues/139)) - ([96e6a1a](https://github.com/vicanso/zedis/commit/96e6a1a142be9245f77a4e2f41b964f59a0fc7cc))
 
 ## [0.9.0](https://github.com/vicanso/zedis/compare/v0.8.3..v0.9.0) - 2026-09-05
 
@@ -743,7 +743,7 @@
 
 - *(connection)* CLIENT KILL MAXAGE floor is Redis 7.4 / Valkey 8.0; steady the cluster DBSIZE check - ([ffab416](https://github.com/vicanso/zedis/commit/ffab4162004d0dc51a9e477b290b391023d063ac))
 - *(connection)* Dedicated terminal connection, no-op read-only probe, Redis Insight clusters import as clusters - ([9a30a52](https://github.com/vicanso/zedis/commit/9a30a52527f095f6356d4df4b6f24f01ad9b7550))
-- *(delete)* Fall back to DEL for bulk deletes on servers without UNLINK ([#131](https://github.com/orhun/git-cliff/issues/131)) - ([ba4ee6e](https://github.com/vicanso/zedis/commit/ba4ee6ee488af12d039dd7eb61aa1655ef53a125))
+- *(delete)* Fall back to DEL for bulk deletes on servers without UNLINK ([#131](https://github.com/vicanso/zedis/issues/131)) - ([ba4ee6e](https://github.com/vicanso/zedis/commit/ba4ee6ee488af12d039dd7eb61aa1655ef53a125))
 - *(editor)* JSONPath bar — fold gutter off, line centered; 10px inset needs upstream - ([9fed8e3](https://github.com/vicanso/zedis/commit/9fed8e3a030209806f0cd33bb01546e5ba76a741))
 - *(heartbeat)* Back off while the server is unreachable, one attempt at a time - ([22c8991](https://github.com/vicanso/zedis/commit/22c8991c78512c096a8323e0592beebfaa7e1a9e))
 - *(notify)* Connection-restored toast gets a title and the server name; empty titles filtered - ([c7a08a2](https://github.com/vicanso/zedis/commit/c7a08a2bb744a9cb79221566252e8960569aadca))
@@ -766,13 +766,13 @@
 ### Build
 
 - *(deps)* Move the build-dependency toml onto the workspace version - ([7dbd6e7](https://github.com/vicanso/zedis/commit/7dbd6e72446874fd43cd7f572979fec0d206ba6a))
-- *(deps)* Bump toml from 0.9.12+spec-1.1.0 to 1.1.4+spec-1.1.0 ([#138](https://github.com/orhun/git-cliff/issues/138)) - ([6a198a7](https://github.com/vicanso/zedis/commit/6a198a73f6abf03791de4a575b07ab97679a423b))
-- *(deps)* Bump actions/stale from 10 to 11 ([#133](https://github.com/orhun/git-cliff/issues/133)) - ([29392d1](https://github.com/vicanso/zedis/commit/29392d17933352de270249a6e3864c7868e22201))
-- *(deps)* Bump softprops/action-gh-release from 2 to 3 ([#132](https://github.com/orhun/git-cliff/issues/132)) - ([907b24d](https://github.com/vicanso/zedis/commit/907b24d47d31ae709bc7f078989721fa5d28d24e))
-- *(deps)* Bump actions/upload-artifact from 4 to 7 ([#134](https://github.com/orhun/git-cliff/issues/134)) - ([2c31dae](https://github.com/vicanso/zedis/commit/2c31daeebdeeeaa723fec82c6348327de00ebd64))
-- *(deps)* Bump the minor-and-patch group with 9 updates ([#137](https://github.com/orhun/git-cliff/issues/137)) - ([8fc724c](https://github.com/vicanso/zedis/commit/8fc724c16a25a33c93e4a2a6a829d3b33282c9f1))
-- *(deps)* Bump actions/download-artifact from 4 to 8 ([#135](https://github.com/orhun/git-cliff/issues/135)) - ([54508d3](https://github.com/vicanso/zedis/commit/54508d3947a5a99deadb27b64cf2162fdc4dca65))
-- *(deps)* Bump actions/setup-node from 6 to 7 ([#136](https://github.com/orhun/git-cliff/issues/136)) - ([9e13023](https://github.com/vicanso/zedis/commit/9e13023dfebe0442a07c3c7a91c47e75aa7ab2da))
+- *(deps)* Bump toml from 0.9.12+spec-1.1.0 to 1.1.4+spec-1.1.0 ([#138](https://github.com/vicanso/zedis/issues/138)) - ([6a198a7](https://github.com/vicanso/zedis/commit/6a198a73f6abf03791de4a575b07ab97679a423b))
+- *(deps)* Bump actions/stale from 10 to 11 ([#133](https://github.com/vicanso/zedis/issues/133)) - ([29392d1](https://github.com/vicanso/zedis/commit/29392d17933352de270249a6e3864c7868e22201))
+- *(deps)* Bump softprops/action-gh-release from 2 to 3 ([#132](https://github.com/vicanso/zedis/issues/132)) - ([907b24d](https://github.com/vicanso/zedis/commit/907b24d47d31ae709bc7f078989721fa5d28d24e))
+- *(deps)* Bump actions/upload-artifact from 4 to 7 ([#134](https://github.com/vicanso/zedis/issues/134)) - ([2c31dae](https://github.com/vicanso/zedis/commit/2c31daeebdeeeaa723fec82c6348327de00ebd64))
+- *(deps)* Bump the minor-and-patch group with 9 updates ([#137](https://github.com/vicanso/zedis/issues/137)) - ([8fc724c](https://github.com/vicanso/zedis/commit/8fc724c16a25a33c93e4a2a6a829d3b33282c9f1))
+- *(deps)* Bump actions/download-artifact from 4 to 8 ([#135](https://github.com/vicanso/zedis/issues/135)) - ([54508d3](https://github.com/vicanso/zedis/commit/54508d3947a5a99deadb27b64cf2162fdc4dca65))
+- *(deps)* Bump actions/setup-node from 6 to 7 ([#136](https://github.com/vicanso/zedis/issues/136)) - ([9e13023](https://github.com/vicanso/zedis/commit/9e13023dfebe0442a07c3c7a91c47e75aa7ab2da))
 - *(deps)* Move to gpui-kit 0.6.0 and vendor its agent skills - ([ad219ee](https://github.com/vicanso/zedis/commit/ad219ee344609f7c76a3f4228b794119779ebc0f))
 
 ## [0.8.3](https://github.com/vicanso/zedis/compare/v0.8.2..v0.8.3) - 2026-08-30
@@ -837,13 +837,13 @@
 
 ### ⛰️  Features
 
-- *(tools)* Flush the current or every database from the Tools menu ([#129](https://github.com/orhun/git-cliff/issues/129)) - ([2007f38](https://github.com/vicanso/zedis/commit/2007f383a471f9e87fa3ae2af270ac12da23d544))
+- *(tools)* Flush the current or every database from the Tools menu ([#129](https://github.com/vicanso/zedis/issues/129)) - ([2007f38](https://github.com/vicanso/zedis/commit/2007f383a471f9e87fa3ae2af270ac12da23d544))
 
 ### 🐛 Bug Fixes
 
-- *(key-tree)* Keep timestamps whole instead of folding folder chains ([#127](https://github.com/orhun/git-cliff/issues/127)) - ([c7b8f0e](https://github.com/vicanso/zedis/commit/c7b8f0e5f9dc3eb5d90ddf669142104b252f82b4))
-- *(key-tree)* Fold single-child folder chains into one row ([#127](https://github.com/orhun/git-cliff/issues/127)) - ([28d12eb](https://github.com/vicanso/zedis/commit/28d12ebb2aaced5ee196168c87cf87c9abf3b811))
-- RUSTSEC-2026-0258: h2 unbounded empty DATA frames ([#128](https://github.com/orhun/git-cliff/issues/128)) - ([4185bda](https://github.com/vicanso/zedis/commit/4185bdaf2bebb09868b34765112e94c161f5376d))
+- *(key-tree)* Keep timestamps whole instead of folding folder chains ([#127](https://github.com/vicanso/zedis/issues/127)) - ([c7b8f0e](https://github.com/vicanso/zedis/commit/c7b8f0e5f9dc3eb5d90ddf669142104b252f82b4))
+- *(key-tree)* Fold single-child folder chains into one row ([#127](https://github.com/vicanso/zedis/issues/127)) - ([28d12eb](https://github.com/vicanso/zedis/commit/28d12ebb2aaced5ee196168c87cf87c9abf3b811))
+- RUSTSEC-2026-0258: h2 unbounded empty DATA frames ([#128](https://github.com/vicanso/zedis/issues/128)) - ([4185bda](https://github.com/vicanso/zedis/commit/4185bdaf2bebb09868b34765112e94c161f5376d))
 
 ### ⚙️ Miscellaneous Tasks
 
@@ -855,12 +855,12 @@
 
 - *(onboarding)* First-launch welcome card and one-time feature hints - ([256edbd](https://github.com/vicanso/zedis/commit/256edbd70e6cc6c4e5bd11e69ac68168b6ce5b50))
 - *(script-editor)* Starter template chips for the shell-command field - ([6426a57](https://github.com/vicanso/zedis/commit/6426a5723c5a4b226ccd0456f71fb60e48449d5c))
-- *(servers)* Pin the database a server connects to ([#126](https://github.com/orhun/git-cliff/issues/126)) - ([19ef372](https://github.com/vicanso/zedis/commit/19ef3729e41aeb1f5e08d0bcaffd967d3044adfe))
+- *(servers)* Pin the database a server connects to ([#126](https://github.com/vicanso/zedis/issues/126)) - ([19ef372](https://github.com/vicanso/zedis/commit/19ef3729e41aeb1f5e08d0bcaffd967d3044adfe))
 - *(terminal)* Link each command suggestion to its redis.io docs page - ([d9f537e](https://github.com/vicanso/zedis/commit/d9f537e38c9b1f139228e103a260d660986ee14e))
 
 ### 🐛 Bug Fixes
 
-- *(settings)* Let the proxy field type through intermediate URI states ([#122](https://github.com/orhun/git-cliff/issues/122)) - ([a8d32e0](https://github.com/vicanso/zedis/commit/a8d32e05dba302055382dfdf5678c78259c8ef9d))
+- *(settings)* Let the proxy field type through intermediate URI states ([#122](https://github.com/vicanso/zedis/issues/122)) - ([a8d32e0](https://github.com/vicanso/zedis/commit/a8d32e05dba302055382dfdf5678c78259c8ef9d))
 - *(update)* Stop the window-bounds save from reverting last_update_check - ([afaa4ce](https://github.com/vicanso/zedis/commit/afaa4ce141139b884c21a91650da21a93d2cfe06))
 
 ### 📚 Documentation
@@ -884,12 +884,12 @@
 - *(pubsub)* Support sharded Pub/Sub (SSUBSCRIBE/SPUBLISH, Redis 7+) - ([aeca4d3](https://github.com/vicanso/zedis/commit/aeca4d3fd753f5ded841243c374aadff8beb4881))
 - *(release)* Ship deb/rpm packages, finish Flathub prep, automate version bumps - ([d5528d6](https://github.com/vicanso/zedis/commit/d5528d6e0ec4d5a9075f9bc936410461e2e42894))
 - *(servers)* Import connections from ARDM and Tiny RDM exports - ([d339750](https://github.com/vicanso/zedis/commit/d33975077cde696f2b0fbe6fc0f9b8f65d37a3e9))
-- *(settings)* User-configurable HTTP/SOCKS proxy with encrypted credentials ([#122](https://github.com/orhun/git-cliff/issues/122)) - ([2a77da2](https://github.com/vicanso/zedis/commit/2a77da25bf883bdf875ea6185035a48fa9c112a5))
+- *(settings)* User-configurable HTTP/SOCKS proxy with encrypted credentials ([#122](https://github.com/vicanso/zedis/issues/122)) - ([2a77da2](https://github.com/vicanso/zedis/commit/2a77da25bf883bdf875ea6185035a48fa9c112a5))
 - *(terminal)* Add an AI command assistant behind the "?" prefix - ([9e924ae](https://github.com/vicanso/zedis/commit/9e924ae3d71318587ccd0ce44cef3eac26d9d57a))
 - *(ui)* Surface replication state for plain master-replica setups - ([c28e29b](https://github.com/vicanso/zedis/commit/c28e29bc9b2ae8a9146d828047853683dd4f2288))
 - *(ui)* Monitor rate guard, slowlog Top Commands, INFO snapshot diff, live progress - ([53c18ab](https://github.com/vicanso/zedis/commit/53c18ab3c763ff22e2f4a290c9205749f3d3cf22))
 - *(ui)* Multi-search export/copy, scroll-to-key on jump, subset export note - ([b3c1282](https://github.com/vicanso/zedis/commit/b3c1282a88c48af2313e32b69405402fc12c6a9f))
-- *(ui)* Show per-db key counts in the DB dropdown ([#116](https://github.com/orhun/git-cliff/issues/116)) - ([4667c27](https://github.com/vicanso/zedis/commit/4667c2785b962bdc8bbd5fa53c66fc263d8eadb2))
+- *(ui)* Show per-db key counts in the DB dropdown ([#116](https://github.com/vicanso/zedis/issues/116)) - ([4667c27](https://github.com/vicanso/zedis/commit/4667c2785b962bdc8bbd5fa53c66fc263d8eadb2))
 
 ### 🐛 Bug Fixes
 
@@ -901,7 +901,7 @@
 
 ### 🚜 Refactor
 
-- *(keys)* Stop splitting the key tree inside hash tags and quoted blobs ([#119](https://github.com/orhun/git-cliff/issues/119)) - ([7e89c5a](https://github.com/vicanso/zedis/commit/7e89c5a93eb5544e287303a9400bcbd3daeacc85))
+- *(keys)* Stop splitting the key tree inside hash tags and quoted blobs ([#119](https://github.com/vicanso/zedis/issues/119)) - ([7e89c5a](https://github.com/vicanso/zedis/commit/7e89c5a93eb5544e287303a9400bcbd3daeacc85))
 
 ### 📚 Documentation
 
@@ -911,13 +911,13 @@
 
 ### ⛰️  Features
 
-- *(net)* Route update checks and AI requests through the system proxy ([#122](https://github.com/orhun/git-cliff/issues/122)) - ([11ed780](https://github.com/vicanso/zedis/commit/11ed78096225f4dafbf8b77fef38df2bf93b1466))
-- *(ssh)* Support passphrase-protected SSH keys for tunnels ([#121](https://github.com/orhun/git-cliff/issues/121)) - ([bad574a](https://github.com/vicanso/zedis/commit/bad574a47bfcc9f2a513632126562ec96da19b9b))
+- *(net)* Route update checks and AI requests through the system proxy ([#122](https://github.com/vicanso/zedis/issues/122)) - ([11ed780](https://github.com/vicanso/zedis/commit/11ed78096225f4dafbf8b77fef38df2bf93b1466))
+- *(ssh)* Support passphrase-protected SSH keys for tunnels ([#121](https://github.com/vicanso/zedis/issues/121)) - ([bad574a](https://github.com/vicanso/zedis/commit/bad574a47bfcc9f2a513632126562ec96da19b9b))
 
 ### 🐛 Bug Fixes
 
 - *(keys)* Let the code editor's ⌘F search win over the global filter hotkey - ([058c169](https://github.com/vicanso/zedis/commit/058c1698d1ee9ce313c41ee91f86fad79e0a6e24))
-- *(ui)* Repair form dialog scrollbar and pin action footer ([#123](https://github.com/orhun/git-cliff/issues/123)) - ([ce70e61](https://github.com/vicanso/zedis/commit/ce70e61a8fda69f3890d8c0644b3045b164b7459))
+- *(ui)* Repair form dialog scrollbar and pin action footer ([#123](https://github.com/vicanso/zedis/issues/123)) - ([ce70e61](https://github.com/vicanso/zedis/commit/ce70e61a8fda69f3890d8c0644b3045b164b7459))
 
 ## [0.6.5](https://github.com/vicanso/zedis/compare/v0.6.4..v0.6.5) - 2026-07-29
 
@@ -941,12 +941,12 @@
 ### ⛰️  Features
 
 - *(editor)* Enrich the no-key empty state with actions and tips - ([3330bcb](https://github.com/vicanso/zedis/commit/3330bcbadace3b09e80369ec3d1127eb4bb348be))
-- *(security)* Encrypt config secrets with a per-machine key ([#117](https://github.com/orhun/git-cliff/issues/117)) - ([012fe59](https://github.com/vicanso/zedis/commit/012fe596249d208efbfa5b4543ab8b56a5b4939e))
+- *(security)* Encrypt config secrets with a per-machine key ([#117](https://github.com/vicanso/zedis/issues/117)) - ([012fe59](https://github.com/vicanso/zedis/commit/012fe596249d208efbfa5b4543ab8b56a5b4939e))
 
 ### 🐛 Bug Fixes
 
 - *(dialog)* Dismiss open dialog on Esc instead of swallowing it - ([bd0c683](https://github.com/vicanso/zedis/commit/bd0c683aae95c8ec03a25e98aa19672257ca9433))
-- *(i18n)* Repair mojibake in translations and guard against it in build.rs ([#118](https://github.com/orhun/git-cliff/issues/118)) - ([1edc42f](https://github.com/vicanso/zedis/commit/1edc42f06519874a4fe42433a7e5c5fb56935bda))
+- *(i18n)* Repair mojibake in translations and guard against it in build.rs ([#118](https://github.com/vicanso/zedis/issues/118)) - ([1edc42f](https://github.com/vicanso/zedis/commit/1edc42f06519874a4fe42433a7e5c5fb56935bda))
 - *(kv-table)* Account for the workspace tab strip in edit-form height - ([9739ff1](https://github.com/vicanso/zedis/commit/9739ff1c334855c55f75d4ab15f425bd0aef2f3d))
 - *(tabs)* Persist Home tabs so they survive a restart - ([db7eee2](https://github.com/vicanso/zedis/commit/db7eee235d6ab083d902e4cd8802041f8089a682))
 
@@ -1037,7 +1037,7 @@
 - *(search)* Smarter query chips, examples, pagination, SORTBY/DIALECT - ([b46de6e](https://github.com/vicanso/zedis/commit/b46de6e12f54b4b369f5c126bb58f65fd62c7512))
 - *(sidebar)* Label on the collapse toggle when expanded - ([33e623d](https://github.com/vicanso/zedis/commit/33e623dc4922c3660d3c025bfbf522025ca91db1))
 - *(slowlog)* Keyword filter; commands as a checkable dropdown - ([a922ce1](https://github.com/vicanso/zedis/commit/a922ce14af217488981ec08a90979bf8170b7d99))
-- *(status-bar)* Show connection health as a link/unlink icon ([#111](https://github.com/orhun/git-cliff/issues/111)) - ([23e0e73](https://github.com/vicanso/zedis/commit/23e0e735168c495844c51721d6e4a2fa96c9cbd3))
+- *(status-bar)* Show connection health as a link/unlink icon ([#111](https://github.com/vicanso/zedis/issues/111)) - ([23e0e73](https://github.com/vicanso/zedis/commit/23e0e735168c495844c51721d6e4a2fa96c9cbd3))
 - *(ui)* Primary blue, full-height sidebar, filter shortcuts - ([5d47713](https://github.com/vicanso/zedis/commit/5d477135ffc20ab03f4e1d5d89cdf2e579999b85))
 - *(views)* Memory-analysis dropdown + Analyze fix; MONITOR production warning - ([baef9a0](https://github.com/vicanso/zedis/commit/baef9a054f8454aa75637f7d003c9f3ce6e39976))
 - *(views)* Split the four largest view files into submodules - ([656eccf](https://github.com/vicanso/zedis/commit/656eccf8b51c27f987ab715ba412c5b7053ec038))
@@ -1087,7 +1087,7 @@
 - *(settings)* Configurable UI and monospace fonts - ([5194ee5](https://github.com/vicanso/zedis/commit/5194ee51267059407a314e15459ed2e09977412e))
 - *(sidebar)* Theme-aware logo (light variant on dark themes) - ([e3b5fbe](https://github.com/vicanso/zedis/commit/e3b5fbe394ccb92bf6ed94d9785d801c81b6c3d1))
 - *(sidebar)* Rework home row and collapse toggle - ([d803c95](https://github.com/vicanso/zedis/commit/d803c95a6ea8c88f09925a669a50f5779fb299f3))
-- *(status-bar)* Connect/disconnect toggle on the health dot ([#111](https://github.com/orhun/git-cliff/issues/111)) - ([1e9a13c](https://github.com/vicanso/zedis/commit/1e9a13c547662231121706eeb84535d4c3fe1aa7))
+- *(status-bar)* Connect/disconnect toggle on the health dot ([#111](https://github.com/vicanso/zedis/issues/111)) - ([1e9a13c](https://github.com/vicanso/zedis/commit/1e9a13c547662231121706eeb84535d4c3fe1aa7))
 - *(tabs)* Multi-connection workspace tabs - ([07cfab9](https://github.com/vicanso/zedis/commit/07cfab9ba08aeaa4cc9f1c60de2e8ad3ae137de8))
 - *(theme)* Brand-blue primary for default light/dark themes - ([00f371f](https://github.com/vicanso/zedis/commit/00f371fa2f13375c11f5bae4a1fadcd77d2b2509))
 - *(topology)* Slot map, node load heatmap, and reshard wizard - ([c5fa55f](https://github.com/vicanso/zedis/commit/c5fa55fa9802178e438298b48aaa70377d3aea32))
@@ -1099,9 +1099,9 @@
 - *(content)* Clear startup loading skeleton when server load finishes - ([b40a999](https://github.com/vicanso/zedis/commit/b40a999c17f599e8aa36e3640e2b429008c4d58e))
 - *(docs)* Make Download button label high-contrast on dark landing page - ([72ef324](https://github.com/vicanso/zedis/commit/72ef324109a17785026ee6bbcfb92da5b14ff16d))
 - *(docs)* Host screenshots in docs/images and brand ZEDIS - ([5f75918](https://github.com/vicanso/zedis/commit/5f7591828bae27a7ae6ab7bb46d8ad8895d20f19))
-- *(key-tree)* Keep folder refresh in read-only context menu ([#114](https://github.com/orhun/git-cliff/issues/114)) - ([76916cb](https://github.com/vicanso/zedis/commit/76916cb0bed0834b60f4c80b00ead8f42cfcf6ce))
-- *(linux)* Set window title and app_id so Wayland shows name and icon ([#106](https://github.com/orhun/git-cliff/issues/106)) - ([8edb191](https://github.com/vicanso/zedis/commit/8edb191a7365ce2a2db34c117867b0967689ffab))
-- *(startup)* Load proto/script/lua caches before the window opens ([#105](https://github.com/orhun/git-cliff/issues/105)) - ([011c0dd](https://github.com/vicanso/zedis/commit/011c0dd4a1726975d56ec068a424a7d702c23901))
+- *(key-tree)* Keep folder refresh in read-only context menu ([#114](https://github.com/vicanso/zedis/issues/114)) - ([76916cb](https://github.com/vicanso/zedis/commit/76916cb0bed0834b60f4c80b00ead8f42cfcf6ce))
+- *(linux)* Set window title and app_id so Wayland shows name and icon ([#106](https://github.com/vicanso/zedis/issues/106)) - ([8edb191](https://github.com/vicanso/zedis/commit/8edb191a7365ce2a2db34c117867b0967689ffab))
+- *(startup)* Load proto/script/lua caches before the window opens ([#105](https://github.com/vicanso/zedis/issues/105)) - ([011c0dd](https://github.com/vicanso/zedis/commit/011c0dd4a1726975d56ec068a424a7d702c23901))
 - *(titlebar)* Baseline-align server name and host - ([8d5904c](https://github.com/vicanso/zedis/commit/8d5904c3984d36f9802b8f6802d2c22278860996))
 - *(tray)* Sync quick-connect with main window via GlobalEvent - ([5a3f498](https://github.com/vicanso/zedis/commit/5a3f498775062009b7c13b21de2eaf8872662c23))
 - *(update)* Show scrollbar for long release notes in the update dialog - ([15abde2](https://github.com/vicanso/zedis/commit/15abde2540a4e92c22c12c1a7a4f25f900ec74c3))
@@ -1111,8 +1111,8 @@
 
 - *(content)* Keep key-tree across server tool routes - ([aa7aa55](https://github.com/vicanso/zedis/commit/aa7aa557e77c9a3ead682cb9f2c2825f6274e377))
 - *(kv-table)* Gate modes through the capability matrix - ([5fbecbb](https://github.com/vicanso/zedis/commit/5fbecbbb07ead909f7b461190e667984735b5a85))
-- *(kv-table)* Scale edit-form field heights with the font size ([#108](https://github.com/orhun/git-cliff/issues/108)) - ([f9c5e92](https://github.com/vicanso/zedis/commit/f9c5e92665bfa77fb109ff3e56972e58bc96e749))
-- *(kv-table)* Allow entry preview on read-only connections ([#109](https://github.com/orhun/git-cliff/issues/109)) - ([3acd890](https://github.com/vicanso/zedis/commit/3acd8903ba04c3e03273e5e7ad1f4f8a897926e2))
+- *(kv-table)* Scale edit-form field heights with the font size ([#108](https://github.com/vicanso/zedis/issues/108)) - ([f9c5e92](https://github.com/vicanso/zedis/commit/f9c5e92665bfa77fb109ff3e56972e58bc96e749))
+- *(kv-table)* Allow entry preview on read-only connections ([#109](https://github.com/vicanso/zedis/issues/109)) - ([3acd890](https://github.com/vicanso/zedis/commit/3acd8903ba04c3e03273e5e7ad1f4f8a897926e2))
 - *(views)* Split oversized view files into submodules - ([390695d](https://github.com/vicanso/zedis/commit/390695d37c34e4ec0e97e91dcd39e06af04478df))
 
 ### ⚙️ Miscellaneous Tasks
@@ -1145,7 +1145,7 @@
 
 - *(key-tree)* Sticky ancestor breadcrumb and large-tree polish - ([ea27724](https://github.com/vicanso/zedis/commit/ea277240a0cf6d4856524c8abf5c45d6c10f2a4d))
 - *(servers)* Passphrase-encrypted share tokens for config export/import - ([4d849aa](https://github.com/vicanso/zedis/commit/4d849aa6995f561ee3fb3ad76acfb6d8b26b17dd))
-- *(ssh)* Smarter agent auth — pinned .pub key, success memory, fail fast on disconnect ([#107](https://github.com/orhun/git-cliff/issues/107)) - ([2597385](https://github.com/vicanso/zedis/commit/2597385e250d05f4852714a6b78235dcd3ce02a6))
+- *(ssh)* Smarter agent auth — pinned .pub key, success memory, fail fast on disconnect ([#107](https://github.com/vicanso/zedis/issues/107)) - ([2597385](https://github.com/vicanso/zedis/commit/2597385e250d05f4852714a6b78235dcd3ce02a6))
 - *(status-bar)* Full-width bottom bar with design-aligned styling - ([7dad4ac](https://github.com/vicanso/zedis/commit/7dad4acadbf46d86a74bb021a9713f674256b745))
 - Bundle a monospace font across data views and restructure + persist routing - ([c57ca19](https://github.com/vicanso/zedis/commit/c57ca191fda4e034764ff45fc631a85b28c189b7))
 
@@ -1154,7 +1154,7 @@
 - *(editor)* Honor the read-only toggle on already-open value editors - ([cbcd50d](https://github.com/vicanso/zedis/commit/cbcd50da83f56e8b51c07273b69257677471eebe))
 - *(key-tree)* Attribute and order nested "Load more" rows - ([6467bed](https://github.com/vicanso/zedis/commit/6467bed2b665db146943820b18f3ba185c45db7e))
 - *(views)* Guard config load on empty server, brighten RediSearch schema text - ([4965a96](https://github.com/vicanso/zedis/commit/4965a96e11c97babd4d1a89b47a3f887da517b2e))
-- Fixed the issue where the main window would not appear after Windows startup. ([#98](https://github.com/orhun/git-cliff/issues/98)) - ([30ff3a7](https://github.com/vicanso/zedis/commit/30ff3a75a383b0c33d9e24953e3b97a7665e7380))
+- Fixed the issue where the main window would not appear after Windows startup. ([#98](https://github.com/vicanso/zedis/issues/98)) - ([30ff3a7](https://github.com/vicanso/zedis/commit/30ff3a75a383b0c33d9e24953e3b97a7665e7380))
 
 ### 🚜 Refactor
 
@@ -1216,7 +1216,7 @@
 
 ### ⛰️  Features
 
-- *(config)* Loading indicator + type-aware editing ([#97](https://github.com/orhun/git-cliff/issues/97)) - ([f2730e9](https://github.com/vicanso/zedis/commit/f2730e9b35242f5c4bb1bcd7d7cb4d70ce39540e))
+- *(config)* Loading indicator + type-aware editing ([#97](https://github.com/vicanso/zedis/issues/97)) - ([f2730e9](https://github.com/vicanso/zedis/commit/f2730e9b35242f5c4bb1bcd7d7cb4d70ce39540e))
 - *(startup)* Show a clear error and exit when the database is locked - ([16de150](https://github.com/vicanso/zedis/commit/16de150a2a8267ee6199a744bc60f3752b99017f))
 - *(updater)* Add download progress and refine update logic - ([2e58908](https://github.com/vicanso/zedis/commit/2e58908a736663abf39d8a64350196efc59d5dba))
 - *(window)* Remember window position per display (uuid-anchored) - ([74272bc](https://github.com/vicanso/zedis/commit/74272bc1aa7bc24324bbab414bd19bcb07712ac9))
@@ -1255,7 +1255,7 @@
 
 ### ⛰️  Features
 
-- *(config)* Loading indicator + type-aware editing ([#97](https://github.com/orhun/git-cliff/issues/97)) - ([f2730e9](https://github.com/vicanso/zedis/commit/f2730e9b35242f5c4bb1bcd7d7cb4d70ce39540e))
+- *(config)* Loading indicator + type-aware editing ([#97](https://github.com/vicanso/zedis/issues/97)) - ([f2730e9](https://github.com/vicanso/zedis/commit/f2730e9b35242f5c4bb1bcd7d7cb4d70ce39540e))
 - *(startup)* Show a clear error and exit when the database is locked - ([16de150](https://github.com/vicanso/zedis/commit/16de150a2a8267ee6199a744bc60f3752b99017f))
 - *(updater)* Add download progress and refine update logic - ([2e58908](https://github.com/vicanso/zedis/commit/2e58908a736663abf39d8a64350196efc59d5dba))
 - *(window)* Remember window position per display (uuid-anchored) - ([74272bc](https://github.com/vicanso/zedis/commit/74272bc1aa7bc24324bbab414bd19bcb07712ac9))
@@ -1309,7 +1309,7 @@
 - Server env tags as a fixed preset (None/Dev/UAT/Prod) - ([a968b50](https://github.com/vicanso/zedis/commit/a968b5058bf532f76bc32c75c1f5c1a1e9f50cfc))
 - Shortcuts overlay, Slow Log export, per-server timeouts; faster conn failure - ([c43a0c9](https://github.com/vicanso/zedis/commit/c43a0c9c0de83ba10bbd519c3abb8762025d4caa))
 - Cross-server config diff (CONFIG GET *) - ([311e56c](https://github.com/vicanso/zedis/commit/311e56cd94e4a442c1b3710ece92d58f11833a3d))
-- Reuse key_type_badge as component in editor select key titlebar ([#91](https://github.com/orhun/git-cliff/issues/91)) - ([280e172](https://github.com/vicanso/zedis/commit/280e172d419a65152de0f303eab506a8053c81ec))
+- Reuse key_type_badge as component in editor select key titlebar ([#91](https://github.com/vicanso/zedis/issues/91)) - ([280e172](https://github.com/vicanso/zedis/commit/280e172d419a65152de0f303eab506a8053c81ec))
 - Value search, command stats, cross-server diff, batch TTL & CSV export - ([0026c5b](https://github.com/vicanso/zedis/commit/0026c5b993388379ea518c37eb0fd561d4c1fda3))
 - Command Stats page + Tools menu grouping + persistence card fix - ([fef2517](https://github.com/vicanso/zedis/commit/fef25179807189980f0bc0c33877dcd65a5df2c5))
 - HyperLogLog + Bitmap viewers, key rename / cross-server copy - ([891117a](https://github.com/vicanso/zedis/commit/891117ac1d97027fcaa209554f4e83254ad99112))
@@ -1323,11 +1323,11 @@
 - Key type badge sizes to content instead of wrapping - ([f456e28](https://github.com/vicanso/zedis/commit/f456e289acae17a2758466816fc7ccd3c4929539))
 - Retry server load after failure when re-selecting from home - ([30476d0](https://github.com/vicanso/zedis/commit/30476d0ed2897d9a021f1b82c84b1de790b39b99))
 - Fix lint - ([2db2b23](https://github.com/vicanso/zedis/commit/2db2b234364a5d0df9c810a6d5d8250aeae163e6))
-- User-configurable db count + INFO keyspace fallback when CONFIG is blocked ([#88](https://github.com/orhun/git-cliff/issues/88)) - ([bafb01f](https://github.com/vicanso/zedis/commit/bafb01f5c7f82eb68bc21c8a16d509b9642516fe))
+- User-configurable db count + INFO keyspace fallback when CONFIG is blocked ([#88](https://github.com/vicanso/zedis/issues/88)) - ([bafb01f](https://github.com/vicanso/zedis/commit/bafb01f5c7f82eb68bc21c8a16d509b9642516fe))
 
 ### 🚜 Refactor
 
-- Move caret to end after selecting a terminal command suggestion ([#90](https://github.com/orhun/git-cliff/issues/90)) - ([ed84df6](https://github.com/vicanso/zedis/commit/ed84df6c4b40942a0cf40b38b16c5590e8a0abc8))
+- Move caret to end after selecting a terminal command suggestion ([#90](https://github.com/vicanso/zedis/issues/90)) - ([ed84df6](https://github.com/vicanso/zedis/commit/ed84df6c4b40942a0cf40b38b16c5590e8a0abc8))
 - Environment-oriented tag colors - ([e465c96](https://github.com/vicanso/zedis/commit/e465c967e3dfc82dc7927ec8abedd9914bb5957d))
 
 ### ⚡ Performance
@@ -1407,7 +1407,7 @@
 
 ### 🐛 Bug Fixes
 
-- Resolve issue where table fails to load more data ([#82](https://github.com/orhun/git-cliff/issues/82)) - ([015930b](https://github.com/vicanso/zedis/commit/015930b0c90ccbaa34c805e4e12fee812d55ae15))
+- Resolve issue where table fails to load more data ([#82](https://github.com/vicanso/zedis/issues/82)) - ([015930b](https://github.com/vicanso/zedis/commit/015930b0c90ccbaa34c805e4e12fee812d55ae15))
 
 ### 🚜 Refactor
 
@@ -1417,12 +1417,12 @@
 
 ### ⛰️  Features
 
-- *(keytree)* Add reload support for directory ([#67](https://github.com/orhun/git-cliff/issues/67)) - ([3e8a7ba](https://github.com/vicanso/zedis/commit/3e8a7baa27c7c561d3a0e5b6334d7de6978a9bbb))
+- *(keytree)* Add reload support for directory ([#67](https://github.com/vicanso/zedis/issues/67)) - ([3e8a7ba](https://github.com/vicanso/zedis/commit/3e8a7baa27c7c561d3a0e5b6334d7de6978a9bbb))
 
 ### 🐛 Bug Fixes
 
 - Fix cargo fmt - ([9967a91](https://github.com/vicanso/zedis/commit/9967a911c8aa5ec21da184cf86937cd0aa0950f0))
-- Fix rustls-webpki ([#70](https://github.com/orhun/git-cliff/issues/70)) - ([44f533b](https://github.com/vicanso/zedis/commit/44f533bdc9dcca1a73681f746d649c75f1a34eda))
+- Fix rustls-webpki ([#70](https://github.com/vicanso/zedis/issues/70)) - ([44f533b](https://github.com/vicanso/zedis/commit/44f533bdc9dcca1a73681f746d649c75f1a34eda))
 
 ### 🚜 Refactor
 
@@ -1439,14 +1439,14 @@
 
 ### ⛰️  Features
 
-- Support custom scripts for data parsing ([#66](https://github.com/orhun/git-cliff/issues/66)) - ([c231d7b](https://github.com/vicanso/zedis/commit/c231d7bc9935cf332a52275f2426f0f4a2f26359))
+- Support custom scripts for data parsing ([#66](https://github.com/vicanso/zedis/issues/66)) - ([c231d7b](https://github.com/vicanso/zedis/commit/c231d7bc9935cf332a52275f2426f0f4a2f26359))
 - Support field-level ttl for hash (redis 7.4+) - ([2f93fb4](https://github.com/vicanso/zedis/commit/2f93fb40b983458e5ec3bb8c21bff3038b69d9e9))
 - Display loaded redis modules in the status bar - ([a4eb85a](https://github.com/vicanso/zedis/commit/a4eb85a70cbe1658dca5f683ff8904558161f32d))
-- Dynamically render database list based on server info ([#66](https://github.com/orhun/git-cliff/issues/66)) - ([eeea878](https://github.com/vicanso/zedis/commit/eeea8784e59b3bf5ab571ae3e34a163516e55281))
+- Dynamically render database list based on server info ([#66](https://github.com/vicanso/zedis/issues/66)) - ([eeea878](https://github.com/vicanso/zedis/commit/eeea8784e59b3bf5ab571ae3e34a163516e55281))
 
 ### 🐛 Bug Fixes
 
-- Limit to a single secondary window per unique page ([#64](https://github.com/orhun/git-cliff/issues/64)) - ([3086053](https://github.com/vicanso/zedis/commit/3086053e98f9961bce75b3ced2b693d26c12ed60))
+- Limit to a single secondary window per unique page ([#64](https://github.com/vicanso/zedis/issues/64)) - ([3086053](https://github.com/vicanso/zedis/commit/3086053e98f9961bce75b3ced2b693d26c12ed60))
 
 ### 🚜 Refactor
 
@@ -1461,16 +1461,16 @@
 ### ⛰️  Features
 
 - Add action_button_factory support to kv table for custom actions - ([746f6b8](https://github.com/vicanso/zedis/commit/746f6b802f53807f153c2d5af8ed9d5f1f43c95e))
-- Support sorting and status inspection for redis streams ([#61](https://github.com/orhun/git-cliff/issues/61)) - ([d487f89](https://github.com/vicanso/zedis/commit/d487f89fae1e4cc41359852912f65871794aa198))
+- Support sorting and status inspection for redis streams ([#61](https://github.com/vicanso/zedis/issues/61)) - ([d487f89](https://github.com/vicanso/zedis/commit/d487f89fae1e4cc41359852912f65871794aa198))
 - Add i18n support for more languages - ([ac9c618](https://github.com/vicanso/zedis/commit/ac9c618586516f95396d454d6b5c6afae01e69d9))
-- Add support for creating new ReJSON-RL keys ([#59](https://github.com/orhun/git-cliff/issues/59)) - ([3fc70c6](https://github.com/vicanso/zedis/commit/3fc70c659c4c94a9be7e826f760816f6395235b8))
+- Add support for creating new ReJSON-RL keys ([#59](https://github.com/vicanso/zedis/issues/59)) - ([3fc70c6](https://github.com/vicanso/zedis/commit/3fc70c659c4c94a9be7e826f760816f6395235b8))
 - Support partial field updates for redis json using JSON.MERGE - ([eb4ed3d](https://github.com/vicanso/zedis/commit/eb4ed3dd44312717f903cdd52aa4e18cf23a86cf))
 - Support overwriting ReJSON-RL data - ([512c69f](https://github.com/vicanso/zedis/commit/512c69f6fb62c0887d063f8784e9665bdce0004b))
 
 ### 🐛 Bug Fixes
 
 - Fix loading status of kvtable - ([56bb544](https://github.com/vicanso/zedis/commit/56bb544f79f239bd0437a14461e52eeb1dddff79))
-- Fix libcrux-sha3 ([#62](https://github.com/orhun/git-cliff/issues/62)) - ([b6b266a](https://github.com/vicanso/zedis/commit/b6b266aebeb8feb3a048c673d6e65170d4a805fa))
+- Fix libcrux-sha3 ([#62](https://github.com/vicanso/zedis/issues/62)) - ([b6b266a](https://github.com/vicanso/zedis/commit/b6b266aebeb8feb3a048c673d6e65170d4a805fa))
 - Fix build for macod x86 - ([f3a721c](https://github.com/vicanso/zedis/commit/f3a721c538dc2b835d2cba827abfd106549b2bf6))
 
 ### 🚜 Refactor
@@ -1502,7 +1502,7 @@
 
 ### ⛰️  Features
 
-- Add read-only support for ReJSON-RL data type ([#59](https://github.com/orhun/git-cliff/issues/59)) - ([e38d0c3](https://github.com/vicanso/zedis/commit/e38d0c3debe2d77c1ff17bef7bda1eec9458fb91))
+- Add read-only support for ReJSON-RL data type ([#59](https://github.com/vicanso/zedis/issues/59)) - ([e38d0c3](https://github.com/vicanso/zedis/commit/e38d0c3debe2d77c1ff17bef7bda1eec9458fb91))
 - Implement Live Monitor for real-time command streaming - ([b2bd846](https://github.com/vicanso/zedis/commit/b2bd846a89078ed255701ecb61a1f6f1fc87a1bc))
 - Add client management dashboard - ([713ed0d](https://github.com/vicanso/zedis/commit/713ed0d10be1b2c38395644f4d9861d6ee3d547b))
 - Add system tray support for quick server status monitoring - ([8bf8d67](https://github.com/vicanso/zedis/commit/8bf8d67edb9bca53afbba3706bbe0b08e3b03247))
@@ -1512,7 +1512,7 @@
 - Fix clippy error - ([55d7197](https://github.com/vicanso/zedis/commit/55d719708f511f08947871ff958089f674a45d87))
 - Resolve single command execution in cli mode - ([f977ff7](https://github.com/vicanso/zedis/commit/f977ff7431ffe67631815baef4739673f7e00b01))
 - Resolve incorrect rendering of proto editor - ([02d5f46](https://github.com/vicanso/zedis/commit/02d5f4654dfc3b5745ba3db24c933a4369156a25))
-- Fix lz4_flex ([#58](https://github.com/orhun/git-cliff/issues/58)) - ([98ab121](https://github.com/vicanso/zedis/commit/98ab1215b64f8198387a98094143b0768a7f38c1))
+- Fix lz4_flex ([#58](https://github.com/vicanso/zedis/issues/58)) - ([98ab121](https://github.com/vicanso/zedis/commit/98ab1215b64f8198387a98094143b0768a7f38c1))
 
 ### 🚜 Refactor
 
@@ -1537,7 +1537,7 @@
 
 ### ⚙️ Miscellaneous Tasks
 
-- Update Windows build to generate both MSI and EXE installers ([#49](https://github.com/orhun/git-cliff/issues/49)) - ([07da2d4](https://github.com/vicanso/zedis/commit/07da2d4f67e1bea15d6bbbdc7aa579f1c4d288e2))
+- Update Windows build to generate both MSI and EXE installers ([#49](https://github.com/vicanso/zedis/issues/49)) - ([07da2d4](https://github.com/vicanso/zedis/commit/07da2d4f67e1bea15d6bbbdc7aa579f1c4d288e2))
 
 ## [0.2.7](https://github.com/vicanso/zedis/compare/v0.2.6..v0.2.7) - 2026-03-15
 
@@ -1553,7 +1553,7 @@
 ### 🐛 Bug Fixes
 
 - *(windows)* Resolve missing icon for application shortcuts - ([9e49211](https://github.com/vicanso/zedis/commit/9e492117adcb8782a3457fbd44f8f6d89fdcd26d))
-- Fix git2 ([#32](https://github.com/orhun/git-cliff/issues/32)) - ([39d2af0](https://github.com/vicanso/zedis/commit/39d2af0d2c578696e90ad5f975a3b4048fc00c6e))
+- Fix git2 ([#32](https://github.com/vicanso/zedis/issues/32)) - ([39d2af0](https://github.com/vicanso/zedis/commit/39d2af0d2c578696e90ad5f975a3b4048fc00c6e))
 
 ### 🚜 Refactor
 
@@ -1588,7 +1588,7 @@
 - Update wix script - ([c168de9](https://github.com/vicanso/zedis/commit/c168de9b984851bcd4e2841145a1be945eed25d3))
 - Update wix script - ([6c39e08](https://github.com/vicanso/zedis/commit/6c39e08420179f4585bdf5f46c07235bbc7da974))
 - Add build script for wix - ([6263856](https://github.com/vicanso/zedis/commit/626385674317c46fb94be3359c74db3eaf12294b))
-- Use rustls-pki-types instead of rustls-pemfile ([#4](https://github.com/orhun/git-cliff/issues/4)) - ([d31000e](https://github.com/vicanso/zedis/commit/d31000e1a4c4ab7ffcacc7603490fc362c91cf29))
+- Use rustls-pki-types instead of rustls-pemfile ([#4](https://github.com/vicanso/zedis/issues/4)) - ([d31000e](https://github.com/vicanso/zedis/commit/d31000e1a4c4ab7ffcacc7603490fc362c91cf29))
 
 ## [0.2.6](https://github.com/vicanso/zedis/compare/v0.2.5..v0.2.6) - 2026-03-08
 
@@ -1642,10 +1642,10 @@
 
 ### ⛰️  Features
 
-- *(cli)* Support command history navigation ([#37](https://github.com/orhun/git-cliff/issues/37)) - ([4d858d6](https://github.com/vicanso/zedis/commit/4d858d6fa647fa398ba40e6842bae0ce90c59d47))
+- *(cli)* Support command history navigation ([#37](https://github.com/vicanso/zedis/issues/37)) - ([4d858d6](https://github.com/vicanso/zedis/commit/4d858d6fa647fa398ba40e6842bae0ce90c59d47))
 - *(metrics)* Implement server metrics dashboard - ([07657f5](https://github.com/vicanso/zedis/commit/07657f5bc5bb7e33b9b33e344495de3d2a4578bb))
 - *(slowlog)* Display slow log count for current period - ([5e99e81](https://github.com/vicanso/zedis/commit/5e99e81013de5ad93369cd9be287ff739b973837))
-- Support redis stream data type ([#35](https://github.com/orhun/git-cliff/issues/35)) - ([a4c3f61](https://github.com/vicanso/zedis/commit/a4c3f61642bd21c58d44711f52e981088ac47ab0))
+- Support redis stream data type ([#35](https://github.com/vicanso/zedis/issues/35)) - ([a4c3f61](https://github.com/vicanso/zedis/commit/a4c3f61642bd21c58d44711f52e981088ac47ab0))
 
 ### 🐛 Bug Fixes
 
@@ -1659,8 +1659,8 @@
 - *(metrics)* Optimize chart tick display logic - ([031a3e2](https://github.com/vicanso/zedis/commit/031a3e2e9ddc16a94065cfbdd0efc491441324e4))
 - *(metrics)* Add more server metric charts - ([ceb18bb](https://github.com/vicanso/zedis/commit/ceb18bbe3169bb2db0706732c4315ef0f1bd6135))
 - *(metrics)* Optimize Redis metrics collection and caching - ([7e0996f](https://github.com/vicanso/zedis/commit/7e0996fc9b250f6fa2de4fca54671630fefe38e4))
-- *(redis)* Ignore `role` command error then use standalone mode ([#41](https://github.com/orhun/git-cliff/issues/41)) - ([9558c8b](https://github.com/vicanso/zedis/commit/9558c8bcb514e18b673f9608520305c3afe710b3))
-- *(redis)* Estimate memory usage for Redis < 4.0 ([#40](https://github.com/orhun/git-cliff/issues/40)) - ([85442c4](https://github.com/vicanso/zedis/commit/85442c47dd23a6222d0d147005d493455ba5daa6))
+- *(redis)* Ignore `role` command error then use standalone mode ([#41](https://github.com/vicanso/zedis/issues/41)) - ([9558c8b](https://github.com/vicanso/zedis/commit/9558c8bcb514e18b673f9608520305c3afe710b3))
+- *(redis)* Estimate memory usage for Redis < 4.0 ([#40](https://github.com/vicanso/zedis/issues/40)) - ([85442c4](https://github.com/vicanso/zedis/commit/85442c47dd23a6222d0d147005d493455ba5daa6))
 - Optimize slow log display - ([b71d7e0](https://github.com/vicanso/zedis/commit/b71d7e0536db0969b5a276b2b08eb83823f33f96))
 - Adjust memory usage for redis < 4.0 - ([8139731](https://github.com/vicanso/zedis/commit/8139731c56656995f8b780961b880b3a9248eec3))
 
@@ -1668,8 +1668,8 @@
 
 ### ⛰️  Features
 
-- *(keytree)* Support periodic auto-refresh ([#39](https://github.com/orhun/git-cliff/issues/39)) - ([d49b58a](https://github.com/vicanso/zedis/commit/d49b58a2345836a4e9c52e05c22aabc3574186e2))
-- *(value)* Support configurable auto-refresh for key values ([#39](https://github.com/orhun/git-cliff/issues/39)) - ([54064a5](https://github.com/vicanso/zedis/commit/54064a5c4bab4a9d99a8c57c3f9208633d0f6377))
+- *(keytree)* Support periodic auto-refresh ([#39](https://github.com/vicanso/zedis/issues/39)) - ([d49b58a](https://github.com/vicanso/zedis/commit/d49b58a2345836a4e9c52e05c22aabc3574186e2))
+- *(value)* Support configurable auto-refresh for key values ([#39](https://github.com/vicanso/zedis/issues/39)) - ([54064a5](https://github.com/vicanso/zedis/commit/54064a5c4bab4a9d99a8c57c3f9208633d0f6377))
 
 ### 🐛 Bug Fixes
 
@@ -1685,7 +1685,7 @@
 - *(keytree)* Refine collapse and multi-selection logic - ([3787d29](https://github.com/vicanso/zedis/commit/3787d29ce4a4635beb1eb73a4dcd16894fa77715))
 - *(keytree)* Refine styling - ([7adb6e4](https://github.com/vicanso/zedis/commit/7adb6e411b891fdb329a055e29e297e27a8c9805))
 - *(keytree)* Restore search button icon - ([700f020](https://github.com/vicanso/zedis/commit/700f0204fbce7cf6d24fe396d83da59e1c5b9e92))
-- *(keytree)* Optimize collapse all logic ([#36](https://github.com/orhun/git-cliff/issues/36)) - ([2fccb87](https://github.com/vicanso/zedis/commit/2fccb871a2fd0ef0bc484644e99e89e91f35e22a))
+- *(keytree)* Optimize collapse all logic ([#36](https://github.com/vicanso/zedis/issues/36)) - ([2fccb87](https://github.com/vicanso/zedis/commit/2fccb871a2fd0ef0bc484644e99e89e91f35e22a))
 - *(kvtable)* Reuse edit logic for adding kv elements - ([85b2cdd](https://github.com/vicanso/zedis/commit/85b2cdddedb90e93edc202c6da883d1fac62164f))
 - *(kvtable)* Refine editor for kv table - ([1438335](https://github.com/vicanso/zedis/commit/1438335954acd1110ee42647f731620d79476e4e))
 - *(statusbar)* Optimize status bar layout - ([248843c](https://github.com/vicanso/zedis/commit/248843c86d57e0a97ceacdb02081a91757d75234))
@@ -1711,18 +1711,18 @@
 
 - *(keyscan)* Support configuring scan count - ([9118149](https://github.com/vicanso/zedis/commit/911814990676bdfe4b30154c52494a8f59fa75b4))
 - *(proto)* Support selecting target message - ([52f34c1](https://github.com/vicanso/zedis/commit/52f34c1b7d4ce435c4e408cfdce1899fc593bd7b))
-- *(ssh)* Support ssh-agent authentication ([#29](https://github.com/orhun/git-cliff/issues/29)) - ([88e9adb](https://github.com/vicanso/zedis/commit/88e9adb83920d9a48334b9f43cfdccf24c562cfb))
+- *(ssh)* Support ssh-agent authentication ([#29](https://github.com/vicanso/zedis/issues/29)) - ([88e9adb](https://github.com/vicanso/zedis/commit/88e9adb83920d9a48334b9f43cfdccf24c562cfb))
 - *(ui)* Add advanced section to redis server config - ([527a049](https://github.com/vicanso/zedis/commit/527a04938a0812cd04128ac971ed527d5abb447c))
 
 ### 🐛 Bug Fixes
 
-- *(bytes)* Fix integer overflow ([#30](https://github.com/orhun/git-cliff/issues/30)) - ([be9d683](https://github.com/vicanso/zedis/commit/be9d683329fb3ed532993d0d57f486397d8055a3))
+- *(bytes)* Fix integer overflow ([#30](https://github.com/vicanso/zedis/issues/30)) - ([be9d683](https://github.com/vicanso/zedis/commit/be9d683329fb3ed532993d0d57f486397d8055a3))
 - *(cluster)* Fix multi-key deletion - ([ccb5f50](https://github.com/vicanso/zedis/commit/ccb5f50e406c4e7437e1954b578259a2e3842200))
 - *(dialog)* Localize confirmation dialog button text - ([a305da4](https://github.com/vicanso/zedis/commit/a305da475f61ac17d40993d1a0bbfb20fe6d487b))
 - *(keytree)* Disable delete action in read-only mode - ([9a75fce](https://github.com/vicanso/zedis/commit/9a75fce6de0ced2ab44eb52c57923c9be19e587e))
 - *(ssh)* Fix public key path parsing - ([c718c29](https://github.com/vicanso/zedis/commit/c718c299befee16e03fd92bfdeb59f655a7bc1a0))
-- *(ssh)* Restrict ssh-agent support to unix platforms ([#29](https://github.com/orhun/git-cliff/issues/29)) - ([7d5eb00](https://github.com/vicanso/zedis/commit/7d5eb006a2f1429b825b8190cb5c1f2293cccc1a))
-- Fix denial of service via stack exhaustion ([#34](https://github.com/orhun/git-cliff/issues/34)) - ([39bef06](https://github.com/vicanso/zedis/commit/39bef061ef473f0748801081a7a29f5f096cb157))
+- *(ssh)* Restrict ssh-agent support to unix platforms ([#29](https://github.com/vicanso/zedis/issues/29)) - ([7d5eb00](https://github.com/vicanso/zedis/commit/7d5eb006a2f1429b825b8190cb5c1f2293cccc1a))
+- Fix denial of service via stack exhaustion ([#34](https://github.com/vicanso/zedis/issues/34)) - ([39bef06](https://github.com/vicanso/zedis/commit/39bef061ef473f0748801081a7a29f5f096cb157))
 
 ### 🚜 Refactor
 
@@ -1746,9 +1746,9 @@
 - *(ci)* Add support for linux aarch64 - ([29f07ee](https://github.com/vicanso/zedis/commit/29f07eeb124fc4f8bc16925236ecc6bbccf0810f))
 - *(ci)* Add support for Windows aarch64 - ([36d9fcd](https://github.com/vicanso/zedis/commit/36d9fcd6b9dbe77919c3e0ee2c742871fc949020))
 - *(ci)* Adjust rust cache key - ([1b0757c](https://github.com/vicanso/zedis/commit/1b0757cd790444f4e267875bc54eae33ff573cca))
-- *(ci)* Downgrade build runner to ubuntu-22.04 ([#33](https://github.com/orhun/git-cliff/issues/33)) - ([d66483d](https://github.com/vicanso/zedis/commit/d66483d17485b1fc0f45a7add034e5e80dc11b30))
-- *(ci)* Downgrade build runner to ubuntu-20.04 ([#33](https://github.com/orhun/git-cliff/issues/33)) - ([c812c92](https://github.com/vicanso/zedis/commit/c812c92dd5f5d80eaf26c34a74d8b3531954b670))
-- *(ci)* Downgrade build runner to ubuntu-20.04 ([#33](https://github.com/orhun/git-cliff/issues/33)) - ([b41e22b](https://github.com/vicanso/zedis/commit/b41e22b03ab1456957617fcfa9d79edf9fa9beaa))
+- *(ci)* Downgrade build runner to ubuntu-22.04 ([#33](https://github.com/vicanso/zedis/issues/33)) - ([d66483d](https://github.com/vicanso/zedis/commit/d66483d17485b1fc0f45a7add034e5e80dc11b30))
+- *(ci)* Downgrade build runner to ubuntu-20.04 ([#33](https://github.com/vicanso/zedis/issues/33)) - ([c812c92](https://github.com/vicanso/zedis/commit/c812c92dd5f5d80eaf26c34a74d8b3531954b670))
+- *(ci)* Downgrade build runner to ubuntu-20.04 ([#33](https://github.com/vicanso/zedis/issues/33)) - ([b41e22b](https://github.com/vicanso/zedis/commit/b41e22b03ab1456957617fcfa9d79edf9fa9beaa))
 - Version 0.2.2 - ([899997c](https://github.com/vicanso/zedis/commit/899997c4ce46defddcf03ca2c9b28ece2223e610))
 - Add debug log - ([db31b34](https://github.com/vicanso/zedis/commit/db31b343bdf008f4dbb04ec1a651c5564ff99007))
 
@@ -1758,14 +1758,14 @@
 
 - *(keyscan)* Support configuring scan count - ([9118149](https://github.com/vicanso/zedis/commit/911814990676bdfe4b30154c52494a8f59fa75b4))
 - *(proto)* Support selecting target message - ([52f34c1](https://github.com/vicanso/zedis/commit/52f34c1b7d4ce435c4e408cfdce1899fc593bd7b))
-- *(ssh)* Support ssh-agent authentication ([#29](https://github.com/orhun/git-cliff/issues/29)) - ([88e9adb](https://github.com/vicanso/zedis/commit/88e9adb83920d9a48334b9f43cfdccf24c562cfb))
+- *(ssh)* Support ssh-agent authentication ([#29](https://github.com/vicanso/zedis/issues/29)) - ([88e9adb](https://github.com/vicanso/zedis/commit/88e9adb83920d9a48334b9f43cfdccf24c562cfb))
 - *(ui)* Add advanced section to redis server config - ([527a049](https://github.com/vicanso/zedis/commit/527a04938a0812cd04128ac971ed527d5abb447c))
 
 ### 🐛 Bug Fixes
 
-- *(bytes)* Fix integer overflow ([#30](https://github.com/orhun/git-cliff/issues/30)) - ([be9d683](https://github.com/vicanso/zedis/commit/be9d683329fb3ed532993d0d57f486397d8055a3))
+- *(bytes)* Fix integer overflow ([#30](https://github.com/vicanso/zedis/issues/30)) - ([be9d683](https://github.com/vicanso/zedis/commit/be9d683329fb3ed532993d0d57f486397d8055a3))
 - *(cluster)* Fix multi-key deletion - ([ccb5f50](https://github.com/vicanso/zedis/commit/ccb5f50e406c4e7437e1954b578259a2e3842200))
-- *(ssh)* Restrict ssh-agent support to unix platforms ([#29](https://github.com/orhun/git-cliff/issues/29)) - ([7d5eb00](https://github.com/vicanso/zedis/commit/7d5eb006a2f1429b825b8190cb5c1f2293cccc1a))
+- *(ssh)* Restrict ssh-agent support to unix platforms ([#29](https://github.com/vicanso/zedis/issues/29)) - ([7d5eb00](https://github.com/vicanso/zedis/commit/7d5eb006a2f1429b825b8190cb5c1f2293cccc1a))
 
 ### 🚜 Refactor
 
@@ -1782,9 +1782,9 @@
 
 - *(cargo)* Rename package to zedis-gui - ([946fe5a](https://github.com/vicanso/zedis/commit/946fe5a2951c077fb529bc3c2713c6fb32426935))
 - *(ci)* Adjust rust cache key - ([1b0757c](https://github.com/vicanso/zedis/commit/1b0757cd790444f4e267875bc54eae33ff573cca))
-- *(ci)* Downgrade build runner to ubuntu-22.04 ([#33](https://github.com/orhun/git-cliff/issues/33)) - ([d66483d](https://github.com/vicanso/zedis/commit/d66483d17485b1fc0f45a7add034e5e80dc11b30))
-- *(ci)* Downgrade build runner to ubuntu-20.04 ([#33](https://github.com/orhun/git-cliff/issues/33)) - ([c812c92](https://github.com/vicanso/zedis/commit/c812c92dd5f5d80eaf26c34a74d8b3531954b670))
-- *(ci)* Downgrade build runner to ubuntu-20.04 ([#33](https://github.com/orhun/git-cliff/issues/33)) - ([b41e22b](https://github.com/vicanso/zedis/commit/b41e22b03ab1456957617fcfa9d79edf9fa9beaa))
+- *(ci)* Downgrade build runner to ubuntu-22.04 ([#33](https://github.com/vicanso/zedis/issues/33)) - ([d66483d](https://github.com/vicanso/zedis/commit/d66483d17485b1fc0f45a7add034e5e80dc11b30))
+- *(ci)* Downgrade build runner to ubuntu-20.04 ([#33](https://github.com/vicanso/zedis/issues/33)) - ([c812c92](https://github.com/vicanso/zedis/commit/c812c92dd5f5d80eaf26c34a74d8b3531954b670))
+- *(ci)* Downgrade build runner to ubuntu-20.04 ([#33](https://github.com/vicanso/zedis/issues/33)) - ([b41e22b](https://github.com/vicanso/zedis/commit/b41e22b03ab1456957617fcfa9d79edf9fa9beaa))
 - Add debug log - ([db31b34](https://github.com/vicanso/zedis/commit/db31b343bdf008f4dbb04ec1a651c5564ff99007))
 
 ## [0.2.1](https://github.com/vicanso/zedis/compare/v0.1.9..v0.2.1) - 2026-01-31
@@ -1792,7 +1792,7 @@
 ### ⛰️  Features
 
 - *(cli)* Support redis command completion - ([019f38a](https://github.com/vicanso/zedis/commit/019f38a791651f063843e2568e3797dd6fbc8726))
-- *(key)* Support batch deletion of keys ([#25](https://github.com/orhun/git-cliff/issues/25)) - ([4c531f2](https://github.com/vicanso/zedis/commit/4c531f2019c3918077658cf23a9b0f3280fe87b3))
+- *(key)* Support batch deletion of keys ([#25](https://github.com/vicanso/zedis/issues/25)) - ([4c531f2](https://github.com/vicanso/zedis/commit/4c531f2019c3918077658cf23a9b0f3280fe87b3))
 - *(search)* Support clearing search history - ([a0dce97](https://github.com/vicanso/zedis/commit/a0dce9790d02b6b088b795dafddaf2aa2d799b9d))
 - Support proto parsing - ([c921d82](https://github.com/vicanso/zedis/commit/c921d829492afed3ab1eea5851c77bc90fad34c6))
 - Support specifying run mode - ([293b9c9](https://github.com/vicanso/zedis/commit/293b9c9f80fd332c37ae551bdfeb5c4661241e24))
@@ -1825,7 +1825,7 @@
 ### ⛰️  Features
 
 - *(cli)* Support redis command completion - ([019f38a](https://github.com/vicanso/zedis/commit/019f38a791651f063843e2568e3797dd6fbc8726))
-- *(key)* Support batch deletion of keys ([#25](https://github.com/orhun/git-cliff/issues/25)) - ([4c531f2](https://github.com/vicanso/zedis/commit/4c531f2019c3918077658cf23a9b0f3280fe87b3))
+- *(key)* Support batch deletion of keys ([#25](https://github.com/vicanso/zedis/issues/25)) - ([4c531f2](https://github.com/vicanso/zedis/commit/4c531f2019c3918077658cf23a9b0f3280fe87b3))
 - *(search)* Support clearing search history - ([a0dce97](https://github.com/vicanso/zedis/commit/a0dce9790d02b6b088b795dafddaf2aa2d799b9d))
 - Support proto parsing - ([c921d82](https://github.com/vicanso/zedis/commit/c921d829492afed3ab1eea5851c77bc90fad34c6))
 - Support specifying run mode - ([293b9c9](https://github.com/vicanso/zedis/commit/293b9c9f80fd332c37ae551bdfeb5c4661241e24))
@@ -1861,17 +1861,17 @@
 - *(editor)* Support read-only mode - ([95d1ba0](https://github.com/vicanso/zedis/commit/95d1ba0e7237b0ccec41fbe10362f994802454eb))
 - *(keytree)* Support search history - ([8ee5460](https://github.com/vicanso/zedis/commit/8ee5460eea5cb38bbd11c3ea2a80ef0d67f88cc0))
 - *(keytree)* Disable new button in read-only mode - ([6077a63](https://github.com/vicanso/zedis/commit/6077a6322d75f8faa569107731fb56cdf16ff6fd))
-- *(redis)* Use MEMORY USAGE to query value memory ([#21](https://github.com/orhun/git-cliff/issues/21)) - ([81491ee](https://github.com/vicanso/zedis/commit/81491eea711881d4d09cb5698388daa5d9e36573))
-- *(ssh)* Support tunnel for cluster ([#17](https://github.com/orhun/git-cliff/issues/17)) - ([6398c92](https://github.com/vicanso/zedis/commit/6398c92d069874e5c3ca4f972c7cb04b4fc33efa))
-- *(ssh)* Support tunnel for Standalone and Sentinel ([#17](https://github.com/orhun/git-cliff/issues/17)) - ([c207a94](https://github.com/vicanso/zedis/commit/c207a94e7e2d956fea6e814850040637ff1649a1))
-- *(ui)* Add skeleton loading for key tree ([#19](https://github.com/orhun/git-cliff/issues/19)) - ([97a0f83](https://github.com/vicanso/zedis/commit/97a0f83e5dd78c7e4ee9ebf7c6452a632ae3cd59))
+- *(redis)* Use MEMORY USAGE to query value memory ([#21](https://github.com/vicanso/zedis/issues/21)) - ([81491ee](https://github.com/vicanso/zedis/commit/81491eea711881d4d09cb5698388daa5d9e36573))
+- *(ssh)* Support tunnel for cluster ([#17](https://github.com/vicanso/zedis/issues/17)) - ([6398c92](https://github.com/vicanso/zedis/commit/6398c92d069874e5c3ca4f972c7cb04b4fc33efa))
+- *(ssh)* Support tunnel for Standalone and Sentinel ([#17](https://github.com/vicanso/zedis/issues/17)) - ([c207a94](https://github.com/vicanso/zedis/commit/c207a94e7e2d956fea6e814850040637ff1649a1))
+- *(ui)* Add skeleton loading for key tree ([#19](https://github.com/vicanso/zedis/issues/19)) - ([97a0f83](https://github.com/vicanso/zedis/commit/97a0f83e5dd78c7e4ee9ebf7c6452a632ae3cd59))
 
 ### 🐛 Bug Fixes
 
 - *(bytes)* Fix incorrect key memory calculation - ([bccd5fe](https://github.com/vicanso/zedis/commit/bccd5fee57c4c3afa066d66aba034a253b871c02))
 - *(config)* Fix global config cache - ([c977931](https://github.com/vicanso/zedis/commit/c977931e15580c96e20bfee57954c2d253924cf8))
 - *(ui)* Fix directory tree toggle icon - ([2c8fffb](https://github.com/vicanso/zedis/commit/2c8fffb71eb300cd92fb2eb36c5cfc4b49af940c))
-- *(ui)* Shorten text display to fix layout ([#20](https://github.com/orhun/git-cliff/issues/20)) - ([c9765e5](https://github.com/vicanso/zedis/commit/c9765e580567a9b5fab296491e1ab2bc26ccfc3b))
+- *(ui)* Shorten text display to fix layout ([#20](https://github.com/vicanso/zedis/issues/20)) - ([c9765e5](https://github.com/vicanso/zedis/commit/c9765e580567a9b5fab296491e1ab2bc26ccfc3b))
 - Fix clippy error - ([e1c4d68](https://github.com/vicanso/zedis/commit/e1c4d683ed3cf1ec37d58abfbca55e5e193a2f9e))
 
 ### 🚜 Refactor
@@ -1889,8 +1889,8 @@
 
 ### 📚 Documentation
 
-- *(readme)* Add arch linux installation instructions ([#24](https://github.com/orhun/git-cliff/issues/24)) - ([d021b4e](https://github.com/vicanso/zedis/commit/d021b4e576a9d633fa71a146702a778989da49cf))
-- *(readme)* Add windows installation instructions ([#23](https://github.com/orhun/git-cliff/issues/23)) - ([c91715f](https://github.com/vicanso/zedis/commit/c91715f336d69bc5919544fed5b69d593892bf4c))
+- *(readme)* Add arch linux installation instructions ([#24](https://github.com/vicanso/zedis/issues/24)) - ([d021b4e](https://github.com/vicanso/zedis/commit/d021b4e576a9d633fa71a146702a778989da49cf))
+- *(readme)* Add windows installation instructions ([#23](https://github.com/vicanso/zedis/issues/23)) - ([c91715f](https://github.com/vicanso/zedis/commit/c91715f336d69bc5919544fed5b69d593892bf4c))
 - Update feature list with ssh and tls support - ([387e924](https://github.com/vicanso/zedis/commit/387e92429771161c984461f40e0e400f73a7da65))
 
 ### ⚙️ Miscellaneous Tasks
@@ -1902,9 +1902,9 @@
 
 ### ⛰️  Features
 
-- *(cli)* Support redis-cli style interactive mode ([#14](https://github.com/orhun/git-cliff/issues/14)) - ([2c36916](https://github.com/vicanso/zedis/commit/2c369163bad518a40c9e57c30525bb1226e16fd3))
-- *(connection)* Support insecure tls mode (skip certificate verification) ([#12](https://github.com/orhun/git-cliff/issues/12)) - ([95c25cd](https://github.com/vicanso/zedis/commit/95c25cdcc46aadb5a3c1b22dbd0387ef02ca20d6))
-- *(connection)* Implement full tls support (standard tls  & mTls) ([#12](https://github.com/orhun/git-cliff/issues/12)) - ([3cfa099](https://github.com/vicanso/zedis/commit/3cfa099bfb7e2f0e5c0610966523dbb8f19638c1))
+- *(cli)* Support redis-cli style interactive mode ([#14](https://github.com/vicanso/zedis/issues/14)) - ([2c36916](https://github.com/vicanso/zedis/commit/2c369163bad518a40c9e57c30525bb1226e16fd3))
+- *(connection)* Support insecure tls mode (skip certificate verification) ([#12](https://github.com/vicanso/zedis/issues/12)) - ([95c25cd](https://github.com/vicanso/zedis/commit/95c25cdcc46aadb5a3c1b22dbd0387ef02ca20d6))
+- *(connection)* Implement full tls support (standard tls  & mTls) ([#12](https://github.com/vicanso/zedis/issues/12)) - ([3cfa099](https://github.com/vicanso/zedis/commit/3cfa099bfb7e2f0e5c0610966523dbb8f19638c1))
 - *(json)* Support json truncated format - ([be70525](https://github.com/vicanso/zedis/commit/be705255fee09126fd1e10babb30cdce2adfa83d))
 - *(value)* Support lz4 and snappy formats - ([6c9b598](https://github.com/vicanso/zedis/commit/6c9b598a353527346ed3d25a7aee286448062883))
 
@@ -1931,12 +1931,12 @@
 
 ### ⛰️  Features
 
-- *(connection)* Support tls connection ([#12](https://github.com/orhun/git-cliff/issues/12)) - ([818c64e](https://github.com/vicanso/zedis/commit/818c64ebc89ef0cdd8819b5f43db961d5ebf63fc))
+- *(connection)* Support tls connection ([#12](https://github.com/vicanso/zedis/issues/12)) - ([818c64e](https://github.com/vicanso/zedis/commit/818c64ebc89ef0cdd8819b5f43db961d5ebf63fc))
 - *(db)* Support database selection - ([896c33e](https://github.com/vicanso/zedis/commit/896c33ede689f6d8f9f77d5f534c256dab8b8f66))
 
 ### 🐛 Bug Fixes
 
-- *(linux)* Fix crash when window opens ([#10](https://github.com/orhun/git-cliff/issues/10)) - ([117c23a](https://github.com/vicanso/zedis/commit/117c23aba544b8dc699a87223f958f36083e2dd2))
+- *(linux)* Fix crash when window opens ([#10](https://github.com/vicanso/zedis/issues/10)) - ([117c23a](https://github.com/vicanso/zedis/commit/117c23aba544b8dc699a87223f958f36083e2dd2))
 
 ### 🚜 Refactor
 
@@ -1945,7 +1945,7 @@
 
 ### 📚 Documentation
 
-- Add Homebrew installation guide ([#8](https://github.com/orhun/git-cliff/issues/8)) - ([7af91a5](https://github.com/vicanso/zedis/commit/7af91a55d964a5f9361c4981a0a832707ff2dd13))
+- Add Homebrew installation guide ([#8](https://github.com/vicanso/zedis/issues/8)) - ([7af91a5](https://github.com/vicanso/zedis/commit/7af91a55d964a5f9361c4981a0a832707ff2dd13))
 - Update readme - ([6c0b20a](https://github.com/vicanso/zedis/commit/6c0b20a6f11f17ee42a707d4bb337debd1e552a5))
 
 ### ⚙️ Miscellaneous Tasks

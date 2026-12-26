@@ -58,7 +58,7 @@ footer = """
 trim = true
 # postprocessors
 postprocessors = [
-    { pattern = '<REPO>', replace = "https://github.com/orhun/git-cliff" }, # replace repository URL
+    { pattern = '<REPO>', replace = "https://github.com/vicanso/zedis" }, # replace repository URL
 ]
 
 [git]
@@ -70,6 +70,12 @@ filter_unconventional = true
 split_commits = false
 # regex for preprocessing the commit messages
 commit_preprocessors = [
+    # Strip accidental leading horizontal whitespace on the first line.
+    { pattern = '^[ \t]+', replace = "" },
+    # Collapse soft-wrapped commit header continuation lines onto line 1 without touching bodies after blank lines.
+    { pattern = '^([^\r\n]+?)[ \t]*\r?\n[ \t]*([^\r\n]+)', replace = "${1} ${2}" },
+    { pattern = '^([^\r\n]+?)[ \t]*\r?\n[ \t]*([^\r\n]+)', replace = "${1} ${2}" },
+    { pattern = '^([^\r\n]+?)[ \t]*\r?\n[ \t]*([^\r\n]+)', replace = "${1} ${2}" },
     { pattern = '\((\w+\s)?#([0-9]+)\)', replace = "([#${2}](<REPO>/issues/${2}))" },
     # Check spelling of the commit with https://github.com/crate-ci/typos
     # If the spelling is incorrect, it will be automatically fixed.
