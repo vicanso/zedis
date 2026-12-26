@@ -26,3 +26,39 @@
 //! receiver ends, and the loop is gone.
 
 pub use async_channel::{Receiver, RecvError, SendError, Sender, TryRecvError, TrySendError, bounded, unbounded};
+
+/// Waits for the next item on `rx` (answering `false` once closed and empty),
+/// then drains every immediately queued item into `out` in FIFO order.
+pub async fn recv_coalesced<T>(rx: &Receiver<T>, out: &mut Vec<T>) -> bool {
+    out.clear();
+    let Ok(first) = rx.recv().await else {
+        return false;
+    };
+    out.push(first);
+    while let Ok(more) = rx.try_recv() {
+        out.push(more);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recv_coalesced_drains_queued_items_in_fifo_order() {
+        futures::executor::block_on(async {
+            let (tx, rx) = unbounded();
+            tx.send(1).await.expect("send 1");
+            tx.send(2).await.expect("send 2");
+            tx.send(3).await.expect("send 3");
+            drop(tx);
+
+            let mut batch = Vec::new();
+            assert!(recv_coalesced(&rx, &mut batch).await);
+            assert_eq!(batch, vec![1, 2, 3]);
+            assert!(!recv_coalesced(&rx, &mut batch).await);
+            assert!(batch.is_empty());
+        });
+    }
+}

@@ -12,46 +12,41 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! State for export / import / copy migration jobs.
+//! State for desktop export / import / copy migration jobs.
 //!
-//! Drives a single background worker that runs a [`MigrationJob`], checkpoints
-//! batch progress to [`JobManager`] (`jobs` redb table) so interrupted runs
-//! can be resumed, and posts incremental progress back to the foreground entity.
+//! Spawns the portable [`crate::states::transfer`] runners on GPUI's background
+//! executor, persists batch checkpoints to [`JobManager`] (`jobs` redb table),
+//! and folds coalesced progress + log batches onto the foreground entity
+//! using [`PacedNotifier`].
 
 use crate::connection::{
-    ConflictMode, DumpEntry, DumpHeader, DumpReader, DumpWriter, ImportFormat, ReadLimits, ReadableEntry,
-    ReadableWriteStatus, RestoreStatus, ServerDb, csv_header, detect_import_format, dump_keys_chunk, entry_to_csv,
-    entry_to_json, entry_to_redis_commands, get_server, is_foreign_payload, parse_readable_entries,
-    read_readable_chunk, restore_keys_chunk, restore_or_recreate_chunk, scan_pattern_batch, server_summary, ttl_left,
-    write_readable_chunk,
+    ConflictMode, ImportFormat, ServerDb, detect_import_format, get_server, parse_readable_entries, server_summary,
 };
 use crate::db::{JobManager, StoredJobRecord};
 use crate::error::Error;
-use ahash::AHashSet;
+use crate::helpers::channel::{self, recv_coalesced};
+use crate::states::transfer::{
+    BinaryExportSpec, BinaryImportSpec, CopyTransferSpec, DesktopFileBinarySink, DesktopFileBinarySource,
+    DesktopFileReadableSink, ExportFormat, KeySource, LogLine, MigrationProgress, MigrationResumeCursor,
+    MigrationThrottle, ReadableExportSpec, ReadableImportSpec, SyncCheckpoint, TransferBatchUpdate, TransferControl,
+    TransferOutcome, run_binary_export_transfer, run_binary_import_transfer, run_copy_transfer,
+    run_readable_export_transfer, run_readable_import_transfer,
+};
+use crate::states::{ExecutorTimer, PaceDecision, PacedNotifier};
 use gpui::SharedString;
 use gpui::prelude::*;
 use gpui::{EventEmitter, Task};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Write};
+use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 use tracing::{debug, error, info, warn};
-use web_time::Instant;
 
-mod workers;
-
-use workers::{CopySpec, ExportSpec, WorkerControl, run_copy, run_export, run_import};
-
-const DUMP_BATCH_SIZE: usize = 64;
-const RESTORE_BATCH_SIZE: usize = 64;
 const LOG_RING_CAPACITY: usize = 500;
 const COPIED_KEYS_CAP: usize = 10_000;
-const PAUSE_POLL_INTERVAL: Duration = Duration::from_millis(100);
-pub const MIGRATION_JOB_KIND: &str = "migration";
+const MIGRATION_JOB_KIND: &str = "migration";
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -67,121 +62,12 @@ pub enum MigrationPhase {
     Cancelled,
 }
 
-/// Optional throughput cap (keys/s) so a bulk export, import, or copy does
-/// not saturate a shared or production server.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MigrationThrottle {
-    #[default]
-    Unlimited,
-    Rate1000,
-    Rate200,
-    Rate50,
-}
-
-impl MigrationThrottle {
-    pub const ALL: [MigrationThrottle; 4] = [
-        MigrationThrottle::Unlimited,
-        MigrationThrottle::Rate1000,
-        MigrationThrottle::Rate200,
-        MigrationThrottle::Rate50,
-    ];
-
-    pub fn index(self) -> usize {
-        Self::ALL.iter().position(|&t| t == self).unwrap_or(0)
-    }
-
-    pub fn from_index(index: usize) -> Self {
-        Self::ALL.get(index).copied().unwrap_or(MigrationThrottle::Unlimited)
-    }
-
-    pub fn keys_per_sec(self) -> u32 {
-        match self {
-            Self::Unlimited => 0,
-            Self::Rate1000 => 1000,
-            Self::Rate200 => 200,
-            Self::Rate50 => 50,
-        }
-    }
-}
-
-/// Source of keys for an Export or Copy job: an explicit key list (selection /
-/// loaded tree) or a streaming `SCAN` over one or more glob patterns and
-/// optional Redis types.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum KeySource {
-    Keys {
-        keys: Vec<SharedString>,
-    },
-    Patterns {
-        patterns: Vec<SharedString>,
-        /// Optional Redis key types (e.g. `"string"`, `"hash"`, `"list"`,
-        /// `"set"`, `"zset"`, `"stream"`, `"ReJSON-RL"`). Empty means all types.
-        #[serde(default)]
-        types: Vec<SharedString>,
-    },
-}
-
-impl Default for KeySource {
-    fn default() -> Self {
-        Self::Keys { keys: Vec::new() }
-    }
-}
-
-impl KeySource {
-    pub fn keys(keys: Vec<SharedString>) -> Self {
-        Self::Keys { keys }
-    }
-
-    pub fn patterns(patterns: Vec<SharedString>, types: Vec<SharedString>) -> Self {
-        Self::Patterns { patterns, types }
-    }
-
-    pub fn is_patterns(&self) -> bool {
-        matches!(self, Self::Patterns { .. })
-    }
-
-    /// Parses comma- or whitespace-separated glob patterns from a text input.
-    /// Defaults to `["*"]` when the input is blank.
-    pub fn parse_patterns_input(input: &str) -> Vec<SharedString> {
-        let parsed: Vec<SharedString> = input
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| SharedString::from(s.to_string()))
-            .collect();
-        if parsed.is_empty() {
-            vec![SharedString::from("*")]
-        } else {
-            parsed
-        }
-    }
-}
-
-/// Persisted batch cursor for resuming an interrupted Export or Copy job.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct MigrationResumeCursor {
-    /// For `KeySource::Keys`: offset into `keys` already processed.
-    pub completed_offset: usize,
-    /// For `KeySource::Patterns`: active pattern index in `patterns`.
-    pub pattern_index: usize,
-    /// For `KeySource::Patterns`: active type index in `types`.
-    pub type_index: usize,
-    /// For `KeySource::Patterns`: per-master SCAN cursors (`empty` means start
-    /// from cursor 0 on `(pattern_index, type_index)`).
-    pub node_cursors: Vec<u64>,
-    /// Total keys processed across completed batches.
-    pub processed_count: usize,
-}
-
 /// Serializable job specification stored inside a [`MigrationCheckpoint`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "job_type", rename_all = "snake_case")]
 pub enum MigrationCheckpointJob {
     Export {
-        server_id: SharedString,
+        server_id: String,
         db: usize,
         source: KeySource,
         output_path: PathBuf,
@@ -189,9 +75,9 @@ pub enum MigrationCheckpointJob {
         throttle: MigrationThrottle,
     },
     Copy {
-        source_id: SharedString,
+        source_id: String,
         source_db: usize,
-        target_id: SharedString,
+        target_id: String,
         target_db: usize,
         source: KeySource,
         conflict: ConflictMode,
@@ -202,7 +88,7 @@ pub enum MigrationCheckpointJob {
 impl Default for MigrationCheckpointJob {
     fn default() -> Self {
         Self::Export {
-            server_id: SharedString::default(),
+            server_id: String::new(),
             db: 0,
             source: KeySource::default(),
             output_path: PathBuf::new(),
@@ -236,7 +122,7 @@ impl MigrationCheckpoint {
                 format,
                 throttle,
             } => MigrationJob::Export {
-                server_id,
+                server_id: server_id.into(),
                 db,
                 source,
                 output_path,
@@ -253,9 +139,9 @@ impl MigrationCheckpoint {
                 conflict,
                 throttle,
             } => MigrationJob::Copy {
-                source_id,
+                source_id: source_id.into(),
                 source_db,
-                target_id,
+                target_id: target_id.into(),
                 target_db,
                 source,
                 conflict,
@@ -307,30 +193,6 @@ pub fn delete_migration_checkpoint(id: &str) {
     let _ = JobManager::delete(id);
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LogStatus {
-    Ok,
-    Skipped,
-    Failed,
-}
-
-#[derive(Debug, Clone)]
-pub struct LogLine {
-    pub key: SharedString,
-    pub bytes: u64,
-    pub status: LogStatus,
-    pub message: Option<SharedString>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct MigrationProgress {
-    pub keys_total: u64,
-    pub keys_done: u64,
-    pub keys_skipped: u64,
-    pub keys_failed: u64,
-    pub bytes_done: u64,
-}
-
 /// Events the view subscribes to. The view re-renders on any of them, but
 /// distinct variants make it easy to add finer-grained subscribers later.
 #[derive(Debug, Clone)]
@@ -338,48 +200,6 @@ pub enum MigrationEvent {
     Progress,
     PhaseChanged,
     LogAppended,
-}
-
-/// Output format for export jobs. `Binary` is the framed DUMP/RESTORE
-/// bundle (machine migration, re-importable); `Json` / `Csv` are the
-/// human-readable value exports for eyes and downstream tools.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExportFormat {
-    #[default]
-    Binary,
-    Json,
-    Csv,
-    CommandScript,
-}
-
-impl ExportFormat {
-    /// Position in the format radio group.
-    pub fn index(self) -> usize {
-        match self {
-            ExportFormat::Binary => 0,
-            ExportFormat::Json => 1,
-            ExportFormat::Csv => 2,
-            ExportFormat::CommandScript => 3,
-        }
-    }
-    pub fn from_index(index: usize) -> Self {
-        match index {
-            1 => ExportFormat::Json,
-            2 => ExportFormat::Csv,
-            3 => ExportFormat::CommandScript,
-            _ => ExportFormat::Binary,
-        }
-    }
-    /// Suggested file extension.
-    pub fn extension(self) -> &'static str {
-        match self {
-            ExportFormat::Binary => "zedis-dump",
-            ExportFormat::Json => "json",
-            ExportFormat::Csv => "csv",
-            ExportFormat::CommandScript => "redis",
-        }
-    }
 }
 
 /// Job specification handed to `start`.
@@ -423,7 +243,11 @@ pub struct MigrationState {
     copied_keys: Vec<SharedString>,
     cancel: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    pacer: PacedNotifier,
+    pending_progress_emit: bool,
+    pending_log_emit: bool,
     worker: Option<Task<()>>,
+    drainer: Option<Task<()>>,
 }
 
 impl MigrationState {
@@ -477,19 +301,42 @@ impl MigrationState {
 
     /// Starts a new job. If one is already running, it is cancelled first.
     pub fn start(&mut self, job: MigrationJob, cx: &mut Context<Self>) {
-        // Drop any previous worker handle so the old task is not retained.
         self.worker = None;
+        self.drainer = None;
         self.cancel = Arc::new(AtomicBool::new(false));
         self.paused = Arc::new(AtomicBool::new(false));
+        self.pacer.reset();
+        self.pending_progress_emit = false;
+        self.pending_log_emit = false;
         self.progress = MigrationProgress::default();
         self.log.clear();
         self.copied_keys.clear();
+
+        // Seed known total / resumed processed count immediately for responsive UI.
+        match &job {
+            MigrationJob::Export { source, resume, .. } | MigrationJob::Copy { source, resume, .. } => {
+                self.progress.keys_total = source.known_total();
+                self.progress.keys_done = resume.as_ref().map(|(_, c)| c.processed_count as u64).unwrap_or(0);
+            }
+            MigrationJob::Import { .. } => {}
+        }
         self.set_phase(MigrationPhase::Running, cx);
 
-        let cancel = self.cancel.clone();
-        let paused = self.paused.clone();
+        let ctl = TransferControl {
+            throttle: match &job {
+                MigrationJob::Export { throttle, .. }
+                | MigrationJob::Import { throttle, .. }
+                | MigrationJob::Copy { throttle, .. } => *throttle,
+            },
+            paused: self.paused.clone(),
+            cancel: self.cancel.clone(),
+        };
+        let (tx, rx) = channel::unbounded::<TransferBatchUpdate>();
+        let timer = ExecutorTimer(cx.background_executor().clone());
 
-        let worker = cx.spawn(async move |handle, cx| match job {
+        // Create and save any resumable checkpoint up front, returning its id so the
+        // worker deletes it once finished cleanly.
+        let mut checkpoint = match &job {
             MigrationJob::Export {
                 server_id,
                 db,
@@ -499,31 +346,19 @@ impl MigrationState {
                 throttle,
                 resume,
             } => {
-                let spec = ExportSpec {
-                    server_id,
-                    db,
-                    source,
-                    output_path,
-                    format,
-                    throttle,
-                    paused,
-                    resume,
-                };
-                run_export(handle, cx, spec, cancel).await;
-            }
-            MigrationJob::Import {
-                server_id,
-                db,
-                input_path,
-                conflict,
-                throttle,
-            } => {
-                let ctl = WorkerControl {
-                    throttle,
-                    paused,
-                    cancel,
-                };
-                run_import(handle, cx, server_id, db, input_path, conflict, ctl).await;
+                let cp = new_checkpoint(
+                    MigrationCheckpointJob::Export {
+                        server_id: server_id.to_string(),
+                        db: *db,
+                        source: source.clone(),
+                        output_path: output_path.clone(),
+                        format: *format,
+                        throttle: *throttle,
+                    },
+                    resume.clone(),
+                );
+                save_migration_checkpoint(&cp);
+                Some(cp)
             }
             MigrationJob::Copy {
                 source_id,
@@ -535,21 +370,126 @@ impl MigrationState {
                 throttle,
                 resume,
             } => {
-                let spec = CopySpec {
-                    source_id,
-                    source_db,
-                    target_id,
-                    target_db,
-                    source,
-                    conflict,
-                    throttle,
-                    paused,
-                    resume,
-                };
-                run_copy(handle, cx, spec, cancel).await;
+                let cp = new_checkpoint(
+                    MigrationCheckpointJob::Copy {
+                        source_id: source_id.to_string(),
+                        source_db: *source_db,
+                        target_id: target_id.to_string(),
+                        target_db: *target_db,
+                        source: source.clone(),
+                        conflict: *conflict,
+                        throttle: *throttle,
+                    },
+                    resume.clone(),
+                );
+                save_migration_checkpoint(&cp);
+                Some(cp)
             }
+            MigrationJob::Import { .. } => None,
+        };
+        let job_id = checkpoint.as_ref().map(|cp| cp.id.clone());
+
+        self.drainer = Some(cx.spawn(async move |handle, cx| {
+            let mut updates = Vec::new();
+            while recv_coalesced(&rx, &mut updates).await {
+                if handle
+                    .update(cx, |state, cx| state.apply_updates(&updates, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+
+        let bg_task = cx.background_spawn(async move {
+            let mut cp_sink = SyncCheckpoint(move |cursor| {
+                if let Some(cp) = checkpoint.as_mut() {
+                    update_checkpoint(cp, cursor);
+                }
+            });
+            let result = execute_job(job, ctl, &timer, &mut cp_sink, &tx).await;
+            drop(tx);
+            (result, job_id)
         });
-        self.worker = Some(worker);
+
+        self.worker = Some(cx.spawn(async move |handle, cx| {
+            let (result, job_id) = bg_task.await;
+            // Ensure the drainer observes channel closure and finishes before terminal phase.
+            if let Ok(task) = handle.update(cx, |state, _| state.drainer.take())
+                && let Some(task) = task
+            {
+                task.await;
+            }
+            let _ = handle.update(cx, |state, cx| {
+                state.pacer.flush_now();
+                state.flush_pending_events(cx);
+                match result {
+                    Ok(outcome) => {
+                        if !outcome.cancelled
+                            && let Some(id) = &job_id
+                        {
+                            delete_migration_checkpoint(id);
+                        }
+                        let phase = if outcome.cancelled {
+                            MigrationPhase::Cancelled
+                        } else {
+                            MigrationPhase::Finished
+                        };
+                        state.set_phase(phase, cx);
+                    }
+                    Err(e) => {
+                        error!(error = %e, "migration job failed");
+                        state.set_phase(MigrationPhase::Failed(e.to_string().into()), cx);
+                    }
+                }
+            });
+        }));
+    }
+
+    fn apply_updates(&mut self, updates: &[TransferBatchUpdate], cx: &mut Context<Self>) {
+        let mut added_logs = false;
+        for update in updates {
+            self.progress.apply_batch(update);
+            if !update.copied_keys.is_empty() {
+                self.record_copied_keys(&update.copied_keys);
+            }
+            if !update.log_lines.is_empty() {
+                added_logs = true;
+                for line in &update.log_lines {
+                    if self.log.len() >= LOG_RING_CAPACITY {
+                        self.log.pop_front();
+                    }
+                    self.log.push_back(line.clone());
+                }
+            }
+        }
+        self.pending_progress_emit = true;
+        self.pending_log_emit |= added_logs;
+        if matches!(self.pacer.tick(cx, Self::on_paced_flush), PaceDecision::NotifyNow) {
+            self.flush_pending_events(cx);
+        }
+    }
+
+    fn on_paced_flush(&mut self, cx: &mut Context<Self>) {
+        self.pacer.flush_now();
+        self.flush_pending_events(cx);
+    }
+
+    fn flush_pending_events(&mut self, cx: &mut Context<Self>) {
+        let mut emitted = false;
+        if self.pending_progress_emit {
+            self.pending_progress_emit = false;
+            cx.emit(MigrationEvent::Progress);
+            emitted = true;
+        }
+        if self.pending_log_emit {
+            self.pending_log_emit = false;
+            cx.emit(MigrationEvent::LogAppended);
+            emitted = true;
+        }
+        if emitted {
+            cx.notify();
+        }
     }
 
     fn set_phase(&mut self, phase: MigrationPhase, cx: &mut Context<Self>) {
@@ -563,24 +503,6 @@ impl MigrationState {
         self.set_phase(phase, cx);
     }
 
-    /// Pushes a batch of log lines and notifies the view exactly once.
-    ///
-    /// Workers post one batch per chunk (~64 keys); calling `cx.notify()` per line
-    /// would queue dozens of redraws per chunk and starve the UI thread.
-    fn extend_log<I: IntoIterator<Item = LogLine>>(&mut self, lines: I, cx: &mut Context<Self>) {
-        let before = self.log.len();
-        for line in lines {
-            if self.log.len() >= LOG_RING_CAPACITY {
-                self.log.pop_front();
-            }
-            self.log.push_back(line);
-        }
-        if self.log.len() != before {
-            cx.emit(MigrationEvent::LogAppended);
-            cx.notify();
-        }
-    }
-
     fn record_copied_keys(&mut self, keys: &[String]) {
         for key in keys {
             if self.copied_keys.len() >= COPIED_KEYS_CAP {
@@ -592,3 +514,210 @@ impl MigrationState {
 }
 
 impl EventEmitter<MigrationEvent> for MigrationState {}
+
+fn new_checkpoint(job: MigrationCheckpointJob, resume: Option<(String, MigrationResumeCursor)>) -> MigrationCheckpoint {
+    let now = jiff::Timestamp::now().as_second();
+    let summary = match &job {
+        MigrationCheckpointJob::Export {
+            server_id,
+            db,
+            source,
+            output_path,
+            ..
+        } => {
+            let src_name = get_server(server_id.as_str())
+                .map(|s| s.name)
+                .unwrap_or_else(|_| server_id.clone());
+            let scope = match source {
+                KeySource::Keys { keys } => format!("{} keys", keys.len()),
+                KeySource::Patterns { patterns, .. } => patterns.join(", "),
+            };
+            format!("Export {src_name}/db{db} ({scope}) → {}", output_path.display())
+        }
+        MigrationCheckpointJob::Copy {
+            source_id,
+            source_db,
+            target_id,
+            target_db,
+            source,
+            ..
+        } => {
+            let src_name = get_server(source_id.as_str())
+                .map(|s| s.name)
+                .unwrap_or_else(|_| source_id.clone());
+            let dst_name = get_server(target_id.as_str())
+                .map(|s| s.name)
+                .unwrap_or_else(|_| target_id.clone());
+            let scope = match source {
+                KeySource::Keys { keys } => format!("{} keys", keys.len()),
+                KeySource::Patterns { patterns, .. } => patterns.join(", "),
+            };
+            format!("Copy {src_name}/db{source_db} → {dst_name}/db{target_db} ({scope})")
+        }
+    };
+    let (id, cursor) = match resume {
+        Some((id, cursor)) => (id, cursor),
+        None => (
+            format!("mig-{}", jiff::Timestamp::now().as_nanosecond()),
+            MigrationResumeCursor::default(),
+        ),
+    };
+    MigrationCheckpoint {
+        id,
+        created_at: now,
+        updated_at: now,
+        summary,
+        job,
+        cursor,
+    }
+}
+
+fn update_checkpoint(cp: &mut MigrationCheckpoint, cursor: MigrationResumeCursor) {
+    cp.updated_at = jiff::Timestamp::now().as_second();
+    cp.cursor = cursor;
+    save_migration_checkpoint(cp);
+}
+
+async fn execute_job(
+    job: MigrationJob,
+    ctl: TransferControl,
+    timer: &ExecutorTimer,
+    cp_sink: &mut SyncCheckpoint<impl FnMut(MigrationResumeCursor) + Send>,
+    tx: &channel::Sender<TransferBatchUpdate>,
+) -> Result<TransferOutcome> {
+    match job {
+        MigrationJob::Export {
+            server_id,
+            db,
+            source,
+            output_path,
+            format,
+            resume,
+            ..
+        } => {
+            let initial_cursor = resume.map(|(_, c)| c).unwrap_or_default();
+            let at = ServerDb::new(server_id.as_str(), db);
+            if let Some(readable_format) = format.readable() {
+                let sink = DesktopFileReadableSink::open(output_path, readable_format).await?;
+                let (outcome, ()) = run_readable_export_transfer(
+                    ReadableExportSpec {
+                        source: at,
+                        key_source: source,
+                        initial_cursor,
+                        sink,
+                    },
+                    ctl,
+                    timer,
+                    cp_sink,
+                    Some(tx),
+                )
+                .await?;
+                info!(server = %server_id, db, format = ?format, "readable export finished");
+                Ok(outcome)
+            } else {
+                let server_name = get_server(server_id.as_str())
+                    .map(|s| s.name)
+                    .unwrap_or_else(|_| server_id.to_string());
+                let redis_version = server_summary(&at).await?.version;
+                let header = crate::connection::DumpHeader {
+                    format_version: 1,
+                    source_server_name: server_name,
+                    source_redis_version: redis_version,
+                    source_db: db as u32,
+                    key_count: source.known_total(),
+                    created_at_ms: jiff::Timestamp::now().as_millisecond(),
+                };
+                let sink = DesktopFileBinarySink::open(output_path.clone(), header).await?;
+                let (outcome, ()) = run_binary_export_transfer(
+                    BinaryExportSpec {
+                        source: at,
+                        key_source: source,
+                        initial_cursor,
+                        sink,
+                    },
+                    ctl,
+                    timer,
+                    cp_sink,
+                    Some(tx),
+                )
+                .await?;
+                debug!(path = %output_path.display(), "export finished");
+                info!(server = %server_id, db, "export finished");
+                Ok(outcome)
+            }
+        }
+        MigrationJob::Import {
+            server_id,
+            db,
+            input_path,
+            conflict,
+            ..
+        } => {
+            let path_for_sniff = input_path.clone();
+            let format = smol::unblock(move || detect_import_format(&path_for_sniff)).await?;
+            let target = ServerDb::new(server_id.as_str(), db);
+            match format {
+                ImportFormat::Binary => {
+                    let source = DesktopFileBinarySource::open(input_path).await?;
+                    run_binary_import_transfer(
+                        BinaryImportSpec {
+                            target,
+                            source,
+                            conflict,
+                        },
+                        ctl,
+                        timer,
+                        Some(tx),
+                    )
+                    .await
+                }
+                ImportFormat::Json | ImportFormat::Csv => {
+                    let entries = smol::unblock(move || -> Result<_> {
+                        let text = fs::read_to_string(&input_path)?;
+                        Ok(parse_readable_entries(&text, format)?)
+                    })
+                    .await?;
+                    run_readable_import_transfer(
+                        ReadableImportSpec {
+                            target,
+                            entries,
+                            conflict,
+                        },
+                        ctl,
+                        timer,
+                        Some(tx),
+                    )
+                    .await
+                }
+            }
+        }
+        MigrationJob::Copy {
+            source_id,
+            source_db,
+            target_id,
+            target_db,
+            source,
+            conflict,
+            resume,
+            ..
+        } => {
+            let initial_cursor = resume.map(|(_, c)| c).unwrap_or_default();
+            let outcome = run_copy_transfer(
+                CopyTransferSpec {
+                    source: ServerDb::new(source_id.as_str(), source_db),
+                    target: ServerDb::new(target_id.as_str(), target_db),
+                    key_source: source,
+                    initial_cursor,
+                    conflict,
+                },
+                ctl,
+                timer,
+                cp_sink,
+                Some(tx),
+            )
+            .await?;
+            info!(source = %source_id, source_db, target = %target_id, target_db, "copy finished");
+            Ok(outcome)
+        }
+    }
+}

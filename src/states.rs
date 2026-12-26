@@ -20,6 +20,8 @@ mod migration;
 mod page_data;
 mod server;
 mod session;
+pub mod transfer;
+mod transfer_gpui;
 pub mod trash_store;
 
 pub use crate::error::ConnectionErrorKind;
@@ -90,9 +92,8 @@ pub use i18n::save_ui_locale;
 pub use i18n::{command_status_label, command_unavailable_message, server_view_title};
 #[cfg(not(target_family = "wasm"))]
 pub use migration::{
-    ExportFormat, KeySource, LogStatus, MigrationCheckpoint, MigrationCheckpointJob, MigrationEvent, MigrationJob,
-    MigrationPhase, MigrationResumeCursor, MigrationState, MigrationThrottle, delete_migration_checkpoint,
-    load_migration_checkpoints, save_migration_checkpoint,
+    MigrationCheckpoint, MigrationCheckpointJob, MigrationEvent, MigrationJob, MigrationPhase, MigrationState,
+    delete_migration_checkpoint, load_migration_checkpoints, save_migration_checkpoint,
 };
 #[cfg(test)]
 pub(crate) use page_data::pretend_account_read_only;
@@ -121,6 +122,11 @@ pub use server::module_create::ModuleKeyCreateSpec;
 pub use server::report::ReportFinding;
 pub use server::stream::project_stream_entries;
 pub use server::{FolderScanSnapshot, KeyQuerySpec, KeywordMatch, LoadMoreTarget};
+pub use transfer::{
+    ExportFormat, KeySource, LogLine, LogStatus, MigrationProgress, MigrationResumeCursor, MigrationThrottle,
+    ReadableExportFormat,
+};
+pub(crate) use transfer_gpui::{ExecutorTimer, PaceDecision, PacedNotifier};
 // Used by the value-diff view to render the same RFC 7396 merge patch
 // document the Save path sends as JSON.MERGE — single source of truth.
 pub use server::stat::{

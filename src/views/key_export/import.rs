@@ -16,12 +16,18 @@
 
 use super::*;
 
+use crate::states::transfer::{
+    MigrationProgress, MigrationThrottle, ReadableImportSpec, TransferBatchUpdate, TransferControl,
+    preview_readable_entries_conflicts, run_readable_import_transfer,
+};
+use crate::states::{ExecutorTimer, PaceDecision, PacedNotifier};
+
 pub(super) struct LoadedImportFile {
     pub(super) name: SharedString,
     pub(super) entries: Vec<ReadableEntry>,
 }
 
-enum ImportPhase {
+pub(super) enum ImportPhase {
     Idle,
     Running {
         done: usize,
@@ -49,7 +55,9 @@ pub struct ZedisKeyImport {
     preview_running: bool,
     preview_error: Option<SharedString>,
     cancel: Arc<AtomicBool>,
-    phase: ImportPhase,
+    pub(super) phase: ImportPhase,
+    pacer: PacedNotifier,
+    _progress_task: Option<Task<()>>,
     _task: Option<Task<()>>,
 }
 
@@ -66,8 +74,15 @@ impl ZedisKeyImport {
             preview_error: None,
             cancel: Arc::new(AtomicBool::new(false)),
             phase: ImportPhase::Idle,
+            pacer: PacedNotifier::default(),
+            _progress_task: None,
             _task: None,
         }
+    }
+
+    fn on_paced_notify(&mut self, cx: &mut Context<Self>) {
+        self.pacer.flush_now();
+        cx.notify();
     }
 
     fn is_running(&self) -> bool {
@@ -141,9 +156,8 @@ impl ZedisKeyImport {
         if self.is_running() || self.preview_running || loaded.entries.is_empty() {
             return;
         }
-        let keys: Vec<String> = loaded.entries.iter().map(|e| e.key.clone()).collect();
-        let server_id = self.server_id.to_string();
-        let db = self.db;
+        let entries = loaded.entries.clone();
+        let at = ServerDb::new(self.server_id.as_str(), self.db);
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
         let superseded = cancel.clone();
@@ -153,7 +167,11 @@ impl ZedisKeyImport {
         cx.notify();
 
         self._task = Some(cx.spawn(async move |this, cx| {
-            let result = preview_key_conflicts(&server_id, db, &keys, PREVIEW_SAMPLE_LIMIT, &cancel).await;
+            let result = cx
+                .background_spawn(async move {
+                    preview_readable_entries_conflicts(&at, &entries, PREVIEW_SAMPLE_LIMIT, &cancel).await
+                })
+                .await;
             let _ = this.update(cx, |view, cx| {
                 if superseded.load(Ordering::Acquire) && !result.as_ref().is_ok_and(|p| p.cancelled) {
                     return;
@@ -174,7 +192,7 @@ impl ZedisKeyImport {
         }));
     }
 
-    fn start_import(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn start_import(&mut self, cx: &mut Context<Self>) {
         let Some(loaded) = &self.chosen_file else {
             return;
         };
@@ -184,6 +202,8 @@ impl ZedisKeyImport {
         let entries = loaded.entries.clone();
         let total = entries.len();
         self.drop_preview();
+        self._progress_task = None;
+        self.pacer.reset();
         let at = ServerDb::new(self.server_id.as_str(), self.db);
         let conflict = self.conflict_mode;
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -197,60 +217,77 @@ impl ZedisKeyImport {
         };
         cx.notify();
 
-        self._task = Some(cx.spawn(async move |this, cx| {
+        let (tx, rx) = channel::unbounded::<TransferBatchUpdate>();
+        self._progress_task = Some(cx.spawn(async move |this, cx| {
+            let mut updates = Vec::new();
             let mut done = 0usize;
-            let mut written = 0u64;
-            let mut skipped = 0u64;
-            let mut failed = 0u64;
-
-            for chunk in entries.chunks(CHUNK_KEYS) {
-                if cancel.load(Ordering::Acquire) {
+            let mut progress = MigrationProgress::default();
+            while recv_coalesced(&rx, &mut updates).await {
+                for update in &updates {
+                    done += update.chunks_processed;
+                    progress.apply_batch(update);
+                }
+                if this
+                    .update(cx, |view, cx| {
+                        view.phase = ImportPhase::Running {
+                            done,
+                            total,
+                            written: progress.keys_done,
+                            skipped: progress.keys_skipped,
+                            failed: progress.keys_failed,
+                        };
+                        if matches!(view.pacer.tick(cx, Self::on_paced_notify), PaceDecision::NotifyNow) {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
                     break;
                 }
-                let statuses = match write_readable_chunk(&at, chunk, conflict).await {
-                    Ok(statuses) => statuses,
-                    Err(e) => {
-                        let _ = this.update(cx, |view, cx| {
-                            view.phase = ImportPhase::Failed(e.to_string().into());
-                            cx.notify();
-                        });
-                        return;
-                    }
-                };
-                for status in statuses {
-                    match status {
-                        ReadableWriteStatus::Written => written += 1,
-                        ReadableWriteStatus::SkippedExists
-                        | ReadableWriteStatus::SkippedTruncated
-                        | ReadableWriteStatus::SkippedUnsupported
-                        | ReadableWriteStatus::SkippedEmpty => skipped += 1,
-                        ReadableWriteStatus::Failed(_) => failed += 1,
-                    }
-                }
-                done += chunk.len();
-                let progressed = this.update(cx, |view, cx| {
-                    view.phase = ImportPhase::Running {
-                        done,
-                        total,
-                        written,
-                        skipped,
-                        failed,
-                    };
-                    cx.notify();
-                });
-                if progressed.is_err() {
-                    return;
-                }
             }
+        }));
 
-            let cancelled = cancel.load(Ordering::Acquire);
+        let timer = ExecutorTimer(cx.background_executor().clone());
+        let bg_task = cx.background_spawn(async move {
+            let result = run_readable_import_transfer(
+                ReadableImportSpec {
+                    target: at,
+                    entries,
+                    conflict,
+                },
+                TransferControl {
+                    throttle: MigrationThrottle::Unlimited,
+                    paused: Arc::new(AtomicBool::new(false)),
+                    cancel,
+                },
+                &timer,
+                Some(&tx),
+            )
+            .await;
+            drop(tx);
+            result
+        });
+
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let result = bg_task.await;
+            if let Ok(Some(progress_task)) = this.update(cx, |view, _| view._progress_task.take()) {
+                progress_task.await;
+            }
             let _ = this.update(cx, |view, cx| {
-                view.phase = ImportPhase::Finished {
-                    written,
-                    skipped,
-                    failed,
-                    cancelled,
-                };
+                view.pacer.flush_now();
+                match result {
+                    Ok(outcome) => {
+                        view.phase = ImportPhase::Finished {
+                            written: outcome.progress.keys_done,
+                            skipped: outcome.progress.keys_skipped,
+                            failed: outcome.progress.keys_failed,
+                            cancelled: outcome.cancelled,
+                        };
+                    }
+                    Err(e) => {
+                        view.phase = ImportPhase::Failed(e.to_string().into());
+                    }
+                }
                 cx.notify();
             });
         }));

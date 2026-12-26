@@ -25,12 +25,18 @@
 
 use super::export::{CopyPreset, ExportSource, export_filename_with, export_to_file_global, open_file};
 use crate::connection::{
-    ConflictMode, ConflictPreview, ImportFormat, ReadLimits, ReadableDocument, ReadableEntry, ReadableWriteStatus,
-    RestoreStatus, ServerDb, dump_keys_chunk, get_server, get_servers, parse_readable_entries, preview_key_conflicts,
-    read_readable_chunk, restore_or_recreate_chunk, sniff_import_format, write_readable_chunk,
+    ConflictMode, ConflictPreview, ImportFormat, ReadableEntry, ServerDb, get_server, get_servers,
+    parse_readable_entries, preview_key_conflicts, sniff_import_format,
 };
+use crate::helpers::channel::{self, recv_coalesced};
 use crate::helpers::{PickFailure, PickedFile};
-use crate::states::{ZedisGlobalStore, i18n_common, i18n_copy, i18n_migration};
+use crate::states::i18n_copy;
+use crate::states::transfer::{
+    CopyTransferSpec, KeySource, MemoryReadableSink, MigrationProgress, MigrationResumeCursor, MigrationThrottle,
+    NoopCheckpoint, ReadableExportFormat, ReadableExportSpec, TransferBatchUpdate, TransferControl, run_copy_transfer,
+    run_readable_export_transfer,
+};
+use crate::states::{ExecutorTimer, PaceDecision, PacedNotifier, ZedisGlobalStore, i18n_common, i18n_migration};
 use gpui::{AnyElement, App, Entity, SharedString, Subscription, Task, Window, prelude::*, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -56,8 +62,6 @@ mod render;
 
 pub(crate) use import::open_key_import_dialog;
 
-/// Keys read or copied per round trip to the bridge.
-const CHUNK_KEYS: usize = 64;
 /// The most a download is built up to: the tab holds it whole, and twice
 /// over while the browser takes it.
 const MAX_EXPORT_BYTES: usize = 64_000_000;
@@ -137,6 +141,8 @@ pub struct ZedisKeyExport {
     preview_error: Option<SharedString>,
     cancel: Arc<AtomicBool>,
     phase: Phase,
+    pacer: PacedNotifier,
+    _progress_task: Option<Task<()>>,
     /// The export or copy under way; dropped with the dialog, which stops it.
     _task: Option<Task<()>>,
     _subs: Vec<Subscription>,
@@ -222,6 +228,8 @@ impl ZedisKeyExport {
             preview_error: None,
             cancel: Arc::new(AtomicBool::new(false)),
             phase: Phase::Idle,
+            pacer: PacedNotifier::default(),
+            _progress_task: None,
             _task: None,
             _subs: subs,
         }
@@ -274,6 +282,11 @@ impl ZedisKeyExport {
         cx.notify();
     }
 
+    fn on_paced_notify(&mut self, cx: &mut Context<Self>) {
+        self.pacer.flush_now();
+        cx.notify();
+    }
+
     fn start_file_export(&mut self, format: Format, cx: &mut Context<Self>) {
         if self.is_running() {
             return;
@@ -282,57 +295,92 @@ impl ZedisKeyExport {
         if keys.is_empty() {
             return;
         }
+        self.drop_preview();
+        self._progress_task = None;
+        self.pacer.reset();
         let total = keys.len();
         let at = ServerDb::new(self.server_id.as_str(), self.db);
         let file_name = export_filename_with(&format!("{}-db{}", self.server_name, self.db), format.extension());
         let success = i18n_migration(cx, "export_title");
         let failure = i18n_migration(cx, "phase_failed");
+        let readable_format = match format {
+            Format::Json => ReadableExportFormat::Json,
+            Format::Csv => ReadableExportFormat::Csv,
+            Format::CommandScript => ReadableExportFormat::CommandScript,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = cancel.clone();
         self.phase = Phase::RunningFile { format, done: 0, total };
         cx.notify();
-        self._task = Some(cx.spawn(async move |this, cx| {
-            let mut document = match format {
-                Format::Json => ReadableDocument::json(),
-                Format::Csv => ReadableDocument::csv(),
-                Format::CommandScript => ReadableDocument::redis(),
-            };
-            let mut stopped_early = false;
-            let mut done = 0;
-            'chunks: for chunk in keys.chunks(CHUNK_KEYS) {
-                let entries = match read_readable_chunk(&at, chunk, ReadLimits::default()).await {
-                    Ok(entries) => entries,
-                    Err(e) => {
-                        let _ = this.update(cx, |view, cx| {
-                            view.phase = Phase::Failed(e.to_string().into());
-                            cx.notify();
-                        });
-                        return;
-                    }
-                };
-                for entry in &entries {
-                    if !document.push(entry, MAX_EXPORT_BYTES) {
-                        stopped_early = true;
-                        break 'chunks;
-                    }
+
+        let (tx, rx) = channel::unbounded::<TransferBatchUpdate>();
+        self._progress_task = Some(cx.spawn(async move |this, cx| {
+            let mut updates = Vec::new();
+            let mut done = 0usize;
+            while recv_coalesced(&rx, &mut updates).await {
+                for update in &updates {
+                    done += update.chunks_processed;
                 }
-                done += chunk.len();
-                let progressed = this.update(cx, |view, cx| {
-                    view.phase = Phase::RunningFile { format, done, total };
-                    cx.notify();
-                });
-                if progressed.is_err() {
-                    return;
+                if this
+                    .update(cx, |view, cx| {
+                        view.phase = Phase::RunningFile { format, done, total };
+                        if matches!(view.pacer.tick(cx, Self::on_paced_notify), PaceDecision::NotifyNow) {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
                 }
             }
-            let exported = document.entries();
-            let text = document.finish();
-            let bytes = text.len();
+        }));
+
+        let timer = ExecutorTimer(cx.background_executor().clone());
+        let bg_task = cx.background_spawn(async move {
+            let mut cp = NoopCheckpoint;
+            let sink = MemoryReadableSink::new(readable_format, MAX_EXPORT_BYTES);
+            let result = run_readable_export_transfer(
+                ReadableExportSpec {
+                    source: at,
+                    key_source: KeySource::keys(keys),
+                    initial_cursor: MigrationResumeCursor::default(),
+                    sink,
+                },
+                TransferControl {
+                    throttle: MigrationThrottle::Unlimited,
+                    paused: Arc::new(AtomicBool::new(false)),
+                    cancel,
+                },
+                &timer,
+                &mut cp,
+                Some(&tx),
+            )
+            .await;
+            drop(tx);
+            result
+        });
+
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let result = bg_task.await;
+            if let Ok(Some(progress_task)) = this.update(cx, |view, _| view._progress_task.take()) {
+                progress_task.await;
+            }
             let _ = this.update(cx, |view, cx| {
-                export_to_file_global(cx, text.into_bytes(), &file_name, success, failure);
-                view.phase = Phase::FinishedFile {
-                    exported,
-                    bytes,
-                    stopped_early,
-                };
+                view.pacer.flush_now();
+                match result {
+                    Ok((_outcome, output)) => {
+                        let bytes = output.text.len();
+                        export_to_file_global(cx, output.text.into_bytes(), &file_name, success, failure);
+                        view.phase = Phase::FinishedFile {
+                            exported: output.exported,
+                            bytes,
+                            stopped_early: output.stopped_early,
+                        };
+                    }
+                    Err(e) => {
+                        view.phase = Phase::Failed(e.to_string().into());
+                    }
+                }
                 cx.notify();
             });
         }));
@@ -360,7 +408,11 @@ impl ZedisKeyExport {
         cx.notify();
 
         self._task = Some(cx.spawn(async move |this, cx| {
-            let result = preview_key_conflicts(&target_id, target_db, &keys, PREVIEW_SAMPLE_LIMIT, &cancel).await;
+            let result = cx
+                .background_spawn(async move {
+                    preview_key_conflicts(&target_id, target_db, &keys, PREVIEW_SAMPLE_LIMIT, &cancel).await
+                })
+                .await;
             let _ = this.update(cx, |view, cx| {
                 if superseded.load(Ordering::Acquire) && !result.as_ref().is_ok_and(|p| p.cancelled) {
                     return;
@@ -393,6 +445,8 @@ impl ZedisKeyExport {
             return;
         }
         self.drop_preview();
+        self._progress_task = None;
+        self.pacer.reset();
         let total = keys.len();
         let src = ServerDb::new(self.server_id.as_str(), self.db);
         let dst = ServerDb::new(target_id.as_str(), self.target_db(cx));
@@ -409,84 +463,83 @@ impl ZedisKeyExport {
         };
         cx.notify();
 
-        self._task = Some(cx.spawn(async move |this, cx| {
+        let (tx, rx) = channel::unbounded::<TransferBatchUpdate>();
+        self._progress_task = Some(cx.spawn(async move |this, cx| {
+            let mut updates = Vec::new();
             let mut done = 0usize;
-            let mut written = 0u64;
-            let mut skipped = 0u64;
-            let mut failed = 0u64;
-            let mut bytes = 0u64;
-
-            for chunk in keys.chunks(CHUNK_KEYS) {
-                if cancel.load(Ordering::Acquire) {
+            let mut progress = MigrationProgress::default();
+            while recv_coalesced(&rx, &mut updates).await {
+                for update in &updates {
+                    done += update.chunks_processed;
+                    progress.apply_batch(update);
+                }
+                if this
+                    .update(cx, |view, cx| {
+                        view.phase = Phase::RunningCopy {
+                            done,
+                            total,
+                            written: progress.keys_done,
+                            skipped: progress.keys_skipped,
+                            failed: progress.keys_failed,
+                            bytes: progress.bytes_done,
+                        };
+                        if matches!(view.pacer.tick(cx, Self::on_paced_notify), PaceDecision::NotifyNow) {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
                     break;
                 }
-                let entries = match dump_keys_chunk(&src, chunk).await {
-                    Ok(entries) => entries,
-                    Err(e) => {
-                        let _ = this.update(cx, |view, cx| {
-                            view.phase = Phase::Failed(e.to_string().into());
-                            cx.notify();
-                        });
-                        return;
-                    }
-                };
-                let missing = chunk.len().saturating_sub(entries.len()) as u64;
-                skipped += missing;
-
-                if !entries.is_empty() {
-                    let statuses = match restore_or_recreate_chunk(&src, &dst, &entries, conflict).await {
-                        Ok(statuses) => statuses,
-                        Err(e) => {
-                            let _ = this.update(cx, |view, cx| {
-                                view.phase = Phase::Failed(e.to_string().into());
-                                cx.notify();
-                            });
-                            return;
-                        }
-                    };
-                    for (entry, status) in entries.iter().zip(statuses.iter()) {
-                        let size = entry.payload.len() as u64;
-                        match status {
-                            RestoreStatus::Written | RestoreStatus::Recreated => {
-                                written += 1;
-                                bytes += size;
-                            }
-                            RestoreStatus::Skipped => {
-                                skipped += 1;
-                            }
-                            RestoreStatus::Failed(_) => {
-                                failed += 1;
-                            }
-                        }
-                    }
-                }
-
-                done += chunk.len();
-                let progressed = this.update(cx, |view, cx| {
-                    view.phase = Phase::RunningCopy {
-                        done,
-                        total,
-                        written,
-                        skipped,
-                        failed,
-                        bytes,
-                    };
-                    cx.notify();
-                });
-                if progressed.is_err() {
-                    return;
-                }
             }
+        }));
 
-            let cancelled = cancel.load(Ordering::Acquire);
+        let timer = ExecutorTimer(cx.background_executor().clone());
+        let bg_task = cx.background_spawn(async move {
+            let mut cp = NoopCheckpoint;
+            let result = run_copy_transfer(
+                CopyTransferSpec {
+                    source: src,
+                    target: dst,
+                    key_source: KeySource::keys(keys),
+                    initial_cursor: MigrationResumeCursor::default(),
+                    conflict,
+                },
+                TransferControl {
+                    throttle: MigrationThrottle::Unlimited,
+                    paused: Arc::new(AtomicBool::new(false)),
+                    cancel,
+                },
+                &timer,
+                &mut cp,
+                Some(&tx),
+            )
+            .await;
+            drop(tx);
+            result
+        });
+
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let result = bg_task.await;
+            if let Ok(Some(progress_task)) = this.update(cx, |view, _| view._progress_task.take()) {
+                progress_task.await;
+            }
             let _ = this.update(cx, |view, cx| {
-                view.phase = Phase::FinishedCopy {
-                    written,
-                    skipped,
-                    failed,
-                    bytes,
-                    cancelled,
-                };
+                view.pacer.flush_now();
+                match result {
+                    Ok(outcome) => {
+                        view.phase = Phase::FinishedCopy {
+                            written: outcome.progress.keys_done,
+                            skipped: outcome.progress.keys_skipped,
+                            failed: outcome.progress.keys_failed,
+                            bytes: outcome.progress.bytes_done,
+                            cancelled: outcome.cancelled,
+                        };
+                    }
+                    Err(e) => {
+                        view.phase = Phase::Failed(e.to_string().into());
+                    }
+                }
                 cx.notify();
             });
         }));
@@ -668,7 +721,7 @@ pub(crate) fn open_key_copy_dialog(
 
 #[cfg(test)]
 mod tests {
-    use super::import::{LoadedImportFile, ZedisKeyImport};
+    use super::import::{ImportPhase, LoadedImportFile, ZedisKeyImport};
     use super::*;
     use crate::connection::{ReadableValue, RedisServer, set_servers_cache};
     use crate::test_support::{hold_the_server_list, init_ui};
@@ -860,6 +913,120 @@ mod tests {
         });
         frame(cx, handle, |window, cx| {
             assert!(!window.has_active_dialog(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn web_key_export_copy_and_import_run_through_shared_transfer_runner(cx: &mut TestAppContext) {
+        use crate::connection::{ReadableValue, ScriptedRespCarrier, register_test_server, resp_bulk};
+
+        init_ui(cx);
+        let src_carrier = ScriptedRespCarrier::standalone("8.0.0");
+        let dst_carrier = ScriptedRespCarrier::standalone("8.0.0");
+        let src_guard = register_test_server(RedisServer::default(), src_carrier.clone());
+        let dst_guard = register_test_server(RedisServer::default(), dst_carrier.clone());
+
+        src_carrier.on_command(&["TYPE", "user:1"], b"+string\r\n");
+        src_carrier.on_command(&["PTTL", "user:1"], b":-1\r\n");
+        src_carrier.on_command(&["GET", "user:1"], resp_bulk(b"alice"));
+        src_carrier.on_command(&["DUMP", "user:1"], resp_bulk(b"dump-alice"));
+        dst_carrier.on_command(&["RESTORE", "user:1"], b"+OK\r\n");
+
+        let _lock = hold_the_server_list();
+        let _restore = setup_servers();
+        let handle = open_host_window(cx);
+        cx.run_until_parked();
+
+        // Readable export + copy through ZedisKeyExport view entity.
+        let mut captured_export: Option<Entity<ZedisKeyExport>> = None;
+        frame(cx, handle, |window, cx| {
+            let view = cx.new(|cx| {
+                ZedisKeyExport::new(
+                    KeyExportOptions {
+                        server_id: src_guard.server_id().to_string().into(),
+                        server_name: "Src".into(),
+                        db: 0,
+                        keys: vec!["user:1".into()],
+                        source: ExportSource::Selection,
+                        preset: None,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            captured_export = Some(view.clone());
+            view.update(cx, |v, cx| v.start_file_export(Format::Json, cx));
+        });
+        let export_view = captured_export.expect("export view created");
+        export_view.read_with(cx, |v, _| {
+            assert!(
+                matches!(
+                    v.phase,
+                    Phase::FinishedFile {
+                        exported: 1,
+                        stopped_early: false,
+                        ..
+                    }
+                ),
+                "unexpected file export phase"
+            );
+        });
+
+        // Server-to-server copy through ZedisKeyExport view entity.
+        export_view.update(cx, |v, cx| {
+            v.set_destination(Destination::Server, cx);
+            v.select_target(dst_guard.server_id().to_string().into(), cx);
+            v.start_copy(cx);
+        });
+        cx.run_until_parked();
+        export_view.read_with(cx, |v, _| {
+            assert!(
+                matches!(
+                    v.phase,
+                    Phase::FinishedCopy {
+                        written: 1,
+                        skipped: 0,
+                        failed: 0,
+                        cancelled: false,
+                        ..
+                    }
+                ),
+                "unexpected copy phase"
+            );
+        });
+
+        // Readable import through ZedisKeyImport view entity.
+        dst_carrier.on_command(&["EXISTS", "imp:1"], b":0\r\n");
+        dst_carrier.on_command(&["SET", "imp:1"], b"+OK\r\n");
+        let import_view = cx.new(|_| {
+            let mut import = ZedisKeyImport::new(dst_guard.server_id().to_string().into(), "Dst".into(), 0);
+            import.chosen_file = Some(LoadedImportFile {
+                name: "imp.json".into(),
+                entries: vec![ReadableEntry {
+                    key: "imp:1".to_string(),
+                    key_type: "string".to_string(),
+                    pttl_ms: -1,
+                    value: Some(ReadableValue::Text("v1".to_string())),
+                    truncated: false,
+                }],
+            });
+            import
+        });
+        import_view.update(cx, |v, cx| v.start_import(cx));
+        cx.run_until_parked();
+        import_view.read_with(cx, |v, _| {
+            assert!(
+                matches!(
+                    v.phase,
+                    ImportPhase::Finished {
+                        written: 1,
+                        skipped: 0,
+                        failed: 0,
+                        cancelled: false,
+                    }
+                ),
+                "unexpected import phase"
+            );
         });
     }
 }

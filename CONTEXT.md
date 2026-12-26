@@ -76,6 +76,9 @@ Architecture and conventions live in `CLAUDE.md`; decisions in `docs/adr/`.
 - **Logical copy** — re-creating a key by type from its source when
   `RESTORE` refuses the other flavor's payload; module types, consumer groups
   and field TTLs are named as lost (ADR 16).
+- **Key transfer** — a bulk export, import, or server-to-server copy over a
+  key list or `SCAN` patterns, with conflict policy (skip, overwrite, abort),
+  optional rate cap, and resumable batch checkpoints on the desktop.
 
 ## App
 

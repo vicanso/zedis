@@ -1,0 +1,537 @@
+// Copyright 2026 Tree xie.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Headless unit tests exercising [`super::runner`] and [`super::sinks`] over
+//! [`ScriptedRespCarrier`] and in-memory sinks/timers.
+
+use super::*;
+use crate::connection::{
+    ConflictMode, DumpEntry, DumpHeader, DumpReader, DumpWriter, ImportFormat, RedisServer, ScriptedRespCarrier,
+    parse_readable_entries, register_test_server, resp_array, resp_bulk,
+};
+use futures::executor::block_on;
+use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use web_time::Instant;
+
+#[derive(Default)]
+struct MemoryCheckpointSink {
+    cursors: Vec<MigrationResumeCursor>,
+}
+
+impl CheckpointSink for MemoryCheckpointSink {
+    fn on_checkpoint(&mut self, cursor: MigrationResumeCursor) {
+        self.cursors.push(cursor);
+    }
+}
+
+struct InstantRecordingTimer {
+    sleeps: Mutex<Vec<Duration>>,
+    on_sleep: Option<Box<dyn Fn(usize, Duration) + Send + Sync>>,
+}
+
+impl InstantRecordingTimer {
+    fn new() -> Self {
+        Self {
+            sleeps: Mutex::new(Vec::new()),
+            on_sleep: None,
+        }
+    }
+
+    fn with_hook(hook: impl Fn(usize, Duration) + Send + Sync + 'static) -> Self {
+        Self {
+            sleeps: Mutex::new(Vec::new()),
+            on_sleep: Some(Box::new(hook)),
+        }
+    }
+
+    fn recorded(&self) -> Vec<Duration> {
+        self.sleeps.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+impl TransferTimer for InstantRecordingTimer {
+    fn sleep(&self, duration: Duration) -> BoxFuture<'_, ()> {
+        let count = {
+            let mut guard = self.sleeps.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.push(duration);
+            guard.len()
+        };
+        if let Some(hook) = &self.on_sleep {
+            hook(count, duration);
+        }
+        Box::pin(async {})
+    }
+}
+
+struct MemoryBinarySink {
+    writer: DumpWriter<Vec<u8>>,
+}
+
+impl MemoryBinarySink {
+    fn new(header: &DumpHeader) -> Result<Self> {
+        Ok(Self {
+            writer: DumpWriter::new(Vec::new(), header)?,
+        })
+    }
+}
+
+impl BinaryDumpSink for MemoryBinarySink {
+    type Output = Vec<u8>;
+
+    fn write_batch<'a>(&'a mut self, entries: &'a [DumpEntry]) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            for entry in entries {
+                self.writer.write_entry(entry)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn finish(self) -> BoxFuture<'static, Result<Self::Output>> {
+        Box::pin(async move { Ok(self.writer.finish()?) })
+    }
+}
+
+struct MemoryBinarySource {
+    reader: DumpReader<Cursor<Vec<u8>>>,
+    header: DumpHeader,
+}
+
+impl MemoryBinarySource {
+    fn open(bytes: Vec<u8>) -> Result<Self> {
+        let reader = DumpReader::open(Cursor::new(bytes))?;
+        let header = reader.header().clone();
+        Ok(Self { reader, header })
+    }
+}
+
+impl BinaryDumpSource for MemoryBinarySource {
+    fn header(&self) -> &DumpHeader {
+        &self.header
+    }
+
+    fn read_batch(&mut self, max_entries: usize) -> BoxFuture<'_, Result<(Vec<DumpEntry>, bool)>> {
+        Box::pin(async move {
+            let mut batch = Vec::with_capacity(max_entries);
+            let mut eof = false;
+            while batch.len() < max_entries {
+                match self.reader.read_entry()? {
+                    Some(entry) => batch.push(entry),
+                    None => {
+                        eof = true;
+                        break;
+                    }
+                }
+            }
+            Ok((batch, eof))
+        })
+    }
+}
+
+fn new_carrier_pair() -> (
+    Arc<ScriptedRespCarrier>,
+    crate::connection::TestServerGuard,
+    Arc<ScriptedRespCarrier>,
+    crate::connection::TestServerGuard,
+) {
+    let src_carrier = ScriptedRespCarrier::standalone("8.0.0");
+    let dst_carrier = ScriptedRespCarrier::standalone("8.0.0");
+    let src_guard = register_test_server(RedisServer::default(), src_carrier.clone());
+    let dst_guard = register_test_server(RedisServer::default(), dst_carrier.clone());
+    (src_carrier, src_guard, dst_carrier, dst_guard)
+}
+
+#[test]
+fn copy_handles_written_recreated_skipped_and_missing_keys() {
+    let (src_carrier, src_guard, dst_carrier, dst_guard) = new_carrier_pair();
+
+    // k1: plain DUMP/RESTORE Written
+    src_carrier.on_command(&["PTTL", "k1"], b":-1\r\n");
+    src_carrier.on_command(&["TYPE", "k1"], b"+string\r\n");
+    src_carrier.on_command(&["DUMP", "k1"], resp_bulk(b"payload-1"));
+    dst_carrier.on_command(&["RESTORE", "k1"], b"+OK\r\n");
+
+    // k2: foreign payload triggers logical copy (re-created by type from source)
+    src_carrier.on_command(&["PTTL", "k2"], b":5000\r\n");
+    src_carrier.on_command(&["TYPE", "k2"], b"+string\r\n");
+    src_carrier.on_command(&["DUMP", "k2"], resp_bulk(b"foreign-payload"));
+    src_carrier.on_command(&["GET", "k2"], resp_bulk(b"logical-val"));
+    dst_carrier.on_command(
+        &["RESTORE", "k2"],
+        b"-ERR DUMP payload version or checksum are wrong\r\n",
+    );
+    dst_carrier.on_command(&["SET", "k2"], b"+OK\r\n");
+    dst_carrier.on_command(&["PEXPIRE", "k2"], b":1\r\n");
+
+    // k3: BUSYKEY skipped when ConflictMode::Skip
+    src_carrier.on_command(&["PTTL", "k3"], b":-1\r\n");
+    src_carrier.on_command(&["TYPE", "k3"], b"+string\r\n");
+    src_carrier.on_command(&["DUMP", "k3"], resp_bulk(b"payload-3"));
+    dst_carrier.on_command(&["RESTORE", "k3"], b"-BUSYKEY Target key name already exists.\r\n");
+
+    // k4: vanished on source (DUMP -> nil)
+    src_carrier.on_command(&["DUMP", "k4"], b"$-1\r\n");
+
+    let timer = InstantRecordingTimer::new();
+    let mut cp = MemoryCheckpointSink::default();
+    let (tx, rx) = crate::helpers::channel::unbounded();
+
+    let outcome = block_on(run_copy_transfer(
+        CopyTransferSpec {
+            source: ServerDb::new(src_guard.server_id(), 0),
+            target: ServerDb::new(dst_guard.server_id(), 0),
+            key_source: KeySource::keys(vec!["k1".into(), "k2".into(), "k3".into(), "k4".into()]),
+            initial_cursor: MigrationResumeCursor::default(),
+            conflict: ConflictMode::Skip,
+        },
+        TransferControl::default(),
+        &timer,
+        &mut cp,
+        Some(&tx),
+    ))
+    .expect("copy succeeds");
+    drop(tx);
+
+    assert!(!outcome.cancelled);
+    assert_eq!(outcome.progress.keys_total, 4);
+    assert_eq!(outcome.progress.keys_done, 2);
+    assert_eq!(outcome.progress.keys_skipped, 2);
+    assert_eq!(outcome.progress.keys_failed, 0);
+    assert_eq!(cp.cursors.len(), 1);
+    assert_eq!(cp.cursors[0].completed_offset, 4);
+
+    let mut batches = Vec::new();
+    while let Ok(u) = rx.try_recv() {
+        batches.push(u);
+    }
+    let logs: Vec<&LogLine> = batches.iter().flat_map(|b| b.log_lines.iter()).collect();
+    assert!(logs.iter().any(|l| l.key == "k2"
+        && l.status == LogStatus::Ok
+        && l.message.as_deref().is_some_and(|m| m.contains("re-created"))));
+    assert!(
+        logs.iter()
+            .any(|l| l.key == "k3" && l.status == LogStatus::Skipped && l.message.as_deref() == Some("already exists"))
+    );
+    assert!(
+        logs.iter()
+            .any(|l| l.key == "k4" && l.status == LogStatus::Skipped && l.message.as_deref() == Some("missing"))
+    );
+}
+
+#[test]
+fn pattern_copy_cancels_at_checkpoint_and_resumes_without_duplicates() {
+    let (src_carrier, src_guard, dst_carrier, dst_guard) = new_carrier_pair();
+
+    // First SCAN page returns cursor "42" and ["p:1", "p:2"]; second SCAN page returns cursor "0" and ["p:3"].
+    src_carrier.enqueue_reply(
+        &["SCAN", "0"],
+        resp_array(&[
+            resp_bulk(b"42").as_slice(),
+            resp_array(&[resp_bulk(b"p:1").as_slice(), resp_bulk(b"p:2").as_slice()]).as_slice(),
+        ]),
+    );
+    src_carrier.enqueue_reply(
+        &["SCAN", "42"],
+        resp_array(&[
+            resp_bulk(b"0").as_slice(),
+            resp_array(&[resp_bulk(b"p:2").as_slice(), resp_bulk(b"p:3").as_slice()]).as_slice(),
+        ]),
+    );
+    for key in ["p:1", "p:2", "p:3"] {
+        src_carrier.on_command(&["PTTL", key], b":-1\r\n");
+        src_carrier.on_command(&["TYPE", key], b"+string\r\n");
+        src_carrier.on_command(&["DUMP", key], resp_bulk(b"payload"));
+        dst_carrier.on_command(&["RESTORE", key], b"+OK\r\n");
+    }
+
+    // Cancel after the first batch completes by hooking checkpoint save on pattern scan.
+    let ctl = TransferControl::default();
+    let cancel_after_first = ctl.cancel.clone();
+    struct CancellingCheckpoint {
+        recorded: Vec<MigrationResumeCursor>,
+        cancel: Arc<AtomicBool>,
+    }
+    impl CheckpointSink for CancellingCheckpoint {
+        fn on_checkpoint(&mut self, cursor: MigrationResumeCursor) {
+            self.recorded.push(cursor);
+            self.cancel.store(true, Ordering::Release);
+        }
+    }
+    let mut cp = CancellingCheckpoint {
+        recorded: Vec::new(),
+        cancel: cancel_after_first,
+    };
+    let timer = InstantRecordingTimer::new();
+
+    let first_outcome = block_on(run_copy_transfer(
+        CopyTransferSpec {
+            source: ServerDb::new(src_guard.server_id(), 0),
+            target: ServerDb::new(dst_guard.server_id(), 0),
+            key_source: KeySource::patterns(vec!["p:*".into()], Vec::new()),
+            initial_cursor: MigrationResumeCursor::default(),
+            conflict: ConflictMode::Skip,
+        },
+        ctl,
+        &timer,
+        &mut cp,
+        None,
+    ))
+    .expect("first run succeeds");
+
+    assert!(first_outcome.cancelled);
+    assert_eq!(first_outcome.progress.keys_done, 2);
+    assert_eq!(cp.recorded.len(), 1);
+    let resume_cursor = cp.recorded[0].clone();
+    assert_eq!(resume_cursor.node_cursors, vec![42]);
+    assert_eq!(resume_cursor.processed_count, 2);
+
+    // Resume from checkpoint: should scan cursor 42 once and restore p:2/p:3 cleanly without re-running p:1.
+    let mut resume_cp = MemoryCheckpointSink::default();
+    let second_outcome = block_on(run_copy_transfer(
+        CopyTransferSpec {
+            source: ServerDb::new(src_guard.server_id(), 0),
+            target: ServerDb::new(dst_guard.server_id(), 0),
+            key_source: KeySource::patterns(vec!["p:*".into()], Vec::new()),
+            initial_cursor: resume_cursor,
+            conflict: ConflictMode::Skip,
+        },
+        TransferControl::default(),
+        &timer,
+        &mut resume_cp,
+        None,
+    ))
+    .expect("resume succeeds");
+
+    assert!(!second_outcome.cancelled);
+    assert_eq!(second_outcome.progress.keys_done, 4); // 2 resumed + 2 written on resume page
+    let dst_restores: Vec<String> = dst_carrier
+        .recorded_commands()
+        .into_iter()
+        .filter(|args| args.first().map(String::as_str) == Some("RESTORE"))
+        .filter_map(|args| args.get(1).cloned())
+        .collect();
+    assert_eq!(dst_restores, vec!["p:1", "p:2", "p:2", "p:3"]);
+    assert!(!dst_restores[2..].contains(&"p:1".to_string()));
+}
+
+#[test]
+fn readable_json_round_trip_and_memory_cap_stop_early() {
+    let (src_carrier, src_guard, dst_carrier, dst_guard) = new_carrier_pair();
+
+    // s1: string, r1: module (value None), s2: string
+    src_carrier.on_command(&["TYPE", "s1"], b"+string\r\n");
+    src_carrier.on_command(&["PTTL", "s1"], b":-1\r\n");
+    src_carrier.on_command(&["GET", "s1"], resp_bulk(b"hello"));
+
+    src_carrier.on_command(&["TYPE", "r1"], b"+ReJSON-RL\r\n");
+    src_carrier.on_command(&["PTTL", "r1"], b":-1\r\n");
+
+    src_carrier.on_command(&["TYPE", "s2"], b"+string\r\n");
+    src_carrier.on_command(&["PTTL", "s2"], b":10000\r\n");
+    src_carrier.on_command(&["GET", "s2"], resp_bulk(b"world"));
+
+    let timer = InstantRecordingTimer::new();
+    let mut cp = NoopCheckpoint;
+
+    let (export_outcome, output) = block_on(run_readable_export_transfer(
+        ReadableExportSpec {
+            source: ServerDb::new(src_guard.server_id(), 0),
+            key_source: KeySource::keys(vec!["s1".into(), "r1".into(), "s2".into()]),
+            initial_cursor: MigrationResumeCursor::default(),
+            sink: MemoryReadableSink::new(ReadableExportFormat::Json, 64_000_000),
+        },
+        TransferControl::default(),
+        &timer,
+        &mut cp,
+        None,
+    ))
+    .expect("readable export succeeds");
+
+    assert!(!export_outcome.stopped_early);
+    assert_eq!(export_outcome.progress.keys_done, 2);
+    assert_eq!(export_outcome.progress.keys_skipped, 1);
+    assert_eq!(output.exported, 3);
+
+    // Import exported JSON back into destination where s1 already exists (Skip).
+    let mut entries = parse_readable_entries(&output.text, ImportFormat::Json).expect("parse exported json");
+    assert_eq!(entries.len(), 3);
+    // Add one truncated entry to verify SkippedTruncated handling too.
+    entries.push(ReadableEntry {
+        key: "trunc:1".to_string(),
+        key_type: "list".to_string(),
+        pttl_ms: -1,
+        value: Some(crate::connection::ReadableValue::List(vec!["a".into()])),
+        truncated: true,
+    });
+
+    dst_carrier.on_command(&["EXISTS", "s1"], b":1\r\n");
+    dst_carrier.on_command(&["EXISTS", "s2"], b":0\r\n");
+    dst_carrier.on_command(&["SET", "s2"], b"+OK\r\n");
+    dst_carrier.on_command(&["PEXPIRE", "s2"], b":1\r\n");
+
+    let import_outcome = block_on(run_readable_import_transfer(
+        ReadableImportSpec {
+            target: ServerDb::new(dst_guard.server_id(), 0),
+            entries,
+            conflict: ConflictMode::Skip,
+        },
+        TransferControl::default(),
+        &timer,
+        None,
+    ))
+    .expect("readable import succeeds");
+
+    assert_eq!(import_outcome.progress.keys_total, 4);
+    assert_eq!(import_outcome.progress.keys_done, 1); // s2
+    assert_eq!(import_outcome.progress.keys_skipped, 3); // s1 exists, r1 unsupported, trunc:1 truncated
+
+    // Capped export stops early once max_bytes is reached and still produces valid JSON.
+    let (capped_outcome, capped_out) = block_on(run_readable_export_transfer(
+        ReadableExportSpec {
+            source: ServerDb::new(src_guard.server_id(), 0),
+            key_source: KeySource::keys(vec!["s1".into(), "r1".into(), "s2".into()]),
+            initial_cursor: MigrationResumeCursor::default(),
+            sink: MemoryReadableSink::new(ReadableExportFormat::Json, 90),
+        },
+        TransferControl::default(),
+        &timer,
+        &mut cp,
+        None,
+    ))
+    .expect("capped export succeeds");
+    assert!(capped_outcome.stopped_early);
+    assert!(capped_out.stopped_early);
+    assert_eq!(capped_out.exported, 1);
+    let parsed: serde_json::Value = serde_json::from_str(&capped_out.text).expect("valid closing json array");
+    assert_eq!(parsed.as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn binary_dump_and_import_skips_expired_keys_using_ttl_left() {
+    let (src_carrier, src_guard, dst_carrier, dst_guard) = new_carrier_pair();
+
+    // k-live: persistent TTL (-1)
+    src_carrier.on_command(&["PTTL", "k-live"], b":-1\r\n");
+    src_carrier.on_command(&["TYPE", "k-live"], b"+string\r\n");
+    src_carrier.on_command(&["DUMP", "k-live"], resp_bulk(b"live-dump"));
+
+    // k-exp: 500ms left when dumped at t = 1_000_000 -> expired by t = 1_002_000
+    src_carrier.on_command(&["PTTL", "k-exp"], b":500\r\n");
+    src_carrier.on_command(&["TYPE", "k-exp"], b"+string\r\n");
+    src_carrier.on_command(&["DUMP", "k-exp"], resp_bulk(b"exp-dump"));
+
+    let header = DumpHeader {
+        format_version: 1,
+        source_server_name: "src".to_string(),
+        source_redis_version: "8.0.0".to_string(),
+        source_db: 0,
+        key_count: 2,
+        created_at_ms: 1_000_000,
+    };
+    let timer = InstantRecordingTimer::new();
+    let mut cp = MemoryCheckpointSink::default();
+
+    let (export_outcome, archive_bytes) = block_on(run_binary_export_transfer(
+        BinaryExportSpec {
+            source: ServerDb::new(src_guard.server_id(), 0),
+            key_source: KeySource::keys(vec!["k-live".into(), "k-exp".into()]),
+            initial_cursor: MigrationResumeCursor::default(),
+            sink: MemoryBinarySink::new(&header).expect("sink"),
+        },
+        TransferControl::default(),
+        &timer,
+        &mut cp,
+        None,
+    ))
+    .expect("binary export succeeds");
+    assert_eq!(export_outcome.progress.keys_done, 2);
+
+    dst_carrier.on_command(&["RESTORE", "k-live"], b"+OK\r\n");
+    let import_outcome = block_on(run_binary_import_transfer_at(
+        BinaryImportSpec {
+            target: ServerDb::new(dst_guard.server_id(), 0),
+            source: MemoryBinarySource::open(archive_bytes).expect("open archive"),
+            conflict: ConflictMode::Skip,
+        },
+        TransferControl::default(),
+        &timer,
+        None,
+        Some(1_002_000),
+    ))
+    .expect("binary import succeeds");
+
+    assert_eq!(import_outcome.progress.keys_total, 2);
+    assert_eq!(import_outcome.progress.keys_done, 1);
+    assert_eq!(import_outcome.progress.keys_skipped, 1);
+
+    let restored_keys: Vec<String> = dst_carrier
+        .recorded_commands()
+        .into_iter()
+        .filter(|args| args.first().map(String::as_str) == Some("RESTORE"))
+        .filter_map(|args| args.get(1).cloned())
+        .collect();
+    assert_eq!(restored_keys, vec!["k-live"]);
+}
+
+#[test]
+fn throttle_and_pause_poll_timer_without_real_waiting() {
+    let ctl = TransferControl {
+        throttle: MigrationThrottle::Rate50,
+        paused: Arc::new(AtomicBool::new(true)),
+        cancel: Arc::new(AtomicBool::new(false)),
+    };
+    let paused_flag = ctl.paused.clone();
+    let timer = InstantRecordingTimer::with_hook(move |count, _| {
+        // First sleep is the throttle wait, second is the first pause poll -> unpause.
+        if count >= 2 {
+            paused_flag.store(false, Ordering::Release);
+        }
+    });
+    let started = Instant::now();
+    block_on(super::runner::pace_and_wait_if_paused(&ctl, 50, started, &timer));
+
+    let sleeps = timer.recorded();
+    assert_eq!(sleeps.len(), 2);
+    // Rate50 for 50 keys -> ~1s minus tiny sub-ms elapsed; pause poll -> TRANSFER_PAUSE_POLL.
+    assert!(sleeps[0] >= Duration::from_millis(900));
+    assert_eq!(sleeps[1], crate::helpers::pacing::TRANSFER_PAUSE_POLL);
+}
+
+#[test]
+fn follow_event_routes_deletes_and_mutations() {
+    let (src_carrier, src_guard, dst_carrier, dst_guard) = new_carrier_pair();
+    let src = ServerDb::new(src_guard.server_id(), 0);
+    let dst = ServerDb::new(dst_guard.server_id(), 0);
+
+    src_carrier.on_command(&["PTTL", "k1"], b":-1\r\n");
+    src_carrier.on_command(&["TYPE", "k1"], b"+string\r\n");
+    src_carrier.on_command(&["DUMP", "k1"], resp_bulk(b"payload"));
+    dst_carrier.on_command(&["RESTORE", "k1"], b"+OK\r\n");
+    dst_carrier.on_command(&["UNLINK", "k2"], b":1\r\n");
+    dst_carrier.on_command(&["DEL", "k2"], b":1\r\n");
+
+    block_on(apply_follow_event(&src, &dst, "k1".to_string(), "set")).expect("follow set");
+    block_on(apply_follow_event(&src, &dst, "k2".to_string(), "expired")).expect("follow expired");
+
+    let cmds = dst_carrier.recorded_commands();
+    assert!(cmds.iter().any(
+        |args| args.first().map(String::as_str) == Some("RESTORE") && args.get(1).map(String::as_str) == Some("k1")
+    ));
+    assert!(cmds.iter().any(|args| {
+        matches!(args.first().map(String::as_str), Some("UNLINK") | Some("DEL"))
+            && args.get(1).map(String::as_str) == Some("k2")
+    }));
+}

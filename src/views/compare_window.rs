@@ -26,11 +26,11 @@ use crate::connection::{
     compare_prefix, get_servers,
 };
 use crate::error::Error;
-use crate::helpers::channel;
+use crate::helpers::channel::{self, recv_coalesced};
 use crate::helpers::get_mono_font_family;
 #[cfg(not(target_family = "wasm"))]
 use crate::helpers::{apply_font_fallbacks, with_app_identity};
-use crate::states::{ZedisGlobalStore, i18n_common, i18n_compare, i18n_copy};
+use crate::states::{PaceDecision, PacedNotifier, ZedisGlobalStore, i18n_common, i18n_compare, i18n_copy};
 use crate::views::{CopyPreset, open_key_copy};
 use gpui::{
     AnyElement, App, ClipboardItem, Entity, FocusHandle, Focusable, KeyDownEvent, SharedString, Subscription, Task,
@@ -54,7 +54,7 @@ use gpui_kit::component::{
 use rust_i18n::t;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_family = "wasm")]
+#[cfg(any(test, target_family = "wasm"))]
 use zedis_ui::ZedisDialog;
 use zedis_ui::{TextColumn, ZedisTextTable};
 
@@ -134,6 +134,7 @@ pub struct ZedisCompareWindow {
     cancel: Arc<AtomicBool>,
     /// One table per list, refilled by every run.
     tables: [Entity<TableState<ZedisTextTable>>; 3],
+    pacer: PacedNotifier,
     _run_task: Option<Task<()>>,
     _progress_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
@@ -234,6 +235,7 @@ impl ZedisCompareWindow {
             report: None,
             cancel: Arc::new(AtomicBool::new(false)),
             tables,
+            pacer: PacedNotifier::default(),
             _run_task: None,
             _progress_task: None,
             _subs: subs,
@@ -302,6 +304,7 @@ impl ZedisCompareWindow {
         let cancel = self.cancel.clone();
         self.report = None;
         self.progress = CompareProgress::default();
+        self.pacer.reset();
         self.state = RunState::Running;
         for table in &self.tables {
             table.update(cx, |state, _| state.delegate_mut().clear());
@@ -320,7 +323,7 @@ impl ZedisCompareWindow {
         let run_target = (target.server_id.clone(), target.db);
         let options = CompareOptions { prefix, limit };
         // Progress crosses from the background task on a channel; a
-        // foreground task folds it into the view.
+        // foreground task folds it into the view, paced per frame.
         let (tx, rx) = channel::unbounded::<CompareProgress>();
         let task = cx.background_spawn(async move {
             compare_prefix(&source, &target, &options, &cancel, move |progress| {
@@ -329,10 +332,16 @@ impl ZedisCompareWindow {
             .await
         });
         self._progress_task = Some(cx.spawn(async move |this, cx| {
-            while let Ok(progress) = rx.recv().await {
+            let mut updates = Vec::new();
+            while recv_coalesced(&rx, &mut updates).await {
+                let Some(progress) = updates.pop() else {
+                    continue;
+                };
                 let alive = this.update(cx, |view, cx| {
                     view.progress = progress;
-                    cx.notify();
+                    if matches!(view.pacer.tick(cx, Self::on_paced_notify), PaceDecision::NotifyNow) {
+                        cx.notify();
+                    }
                 });
                 if alive.is_err() {
                     break;
@@ -341,7 +350,11 @@ impl ZedisCompareWindow {
         }));
         self._run_task = Some(cx.spawn(async move |this, cx| {
             let result: Result<CompareReport, Error> = task.await.map_err(Into::into);
+            if let Ok(Some(progress_task)) = this.update(cx, |view, _| view._progress_task.take()) {
+                progress_task.await;
+            }
             let _ = this.update(cx, |view, cx| {
+                view.pacer.flush_now();
                 // The form moved on while it ran: this report is for a
                 // target the form no longer names, and "Copy to target"
                 // would send its keys to the new one.
@@ -357,6 +370,11 @@ impl ZedisCompareWindow {
                 view.finish(result, cx)
             });
         }));
+    }
+
+    fn on_paced_notify(&mut self, cx: &mut Context<Self>) {
+        self.pacer.flush_now();
+        cx.notify();
     }
 
     fn finish(&mut self, result: Result<CompareReport, Error>, cx: &mut Context<Self>) {
@@ -547,6 +565,7 @@ impl ZedisCompareWindow {
         if keys.is_empty() {
             return;
         }
+        prepare_copy_handoff(window, cx);
         open_key_copy(
             self.source_id.clone(),
             self.source_name.clone(),
@@ -576,6 +595,17 @@ impl ZedisCompareWindow {
                 .into_any_element(),
         )
     }
+}
+
+/// Desktop keeps the Compare window open alongside the independent Copy window;
+/// the browser closes the Compare dialog before opening Copy so modal dialogs
+/// never stack (ADR 9).
+#[cfg(not(target_family = "wasm"))]
+fn prepare_copy_handoff(_window: &mut Window, _cx: &mut App) {}
+
+#[cfg(target_family = "wasm")]
+fn prepare_copy_handoff(window: &mut Window, cx: &mut App) {
+    window.close_dialog(cx);
 }
 
 /// Close the comparison: its window on the desktop…
@@ -924,6 +954,7 @@ mod tests {
     use crate::connection::{DifferingKey, RedisServer, set_servers_cache};
     use crate::helpers::DEFAULT_UI_FONT_SIZE;
     use crate::test_support::{hold_the_server_list, init_ui};
+    use crate::views::key_export::open_key_copy_dialog;
     use gpui::{AnyWindowHandle, TestAppContext};
     use gpui_kit::component::Theme;
     use gpui_kit::test::TestWindowExt;
@@ -1112,6 +1143,103 @@ mod tests {
         });
 
         let _ = handle;
+        set_servers_cache(prev);
+    }
+
+    #[gpui::test]
+    fn browser_dialog_compare_closes_before_opening_copy_without_stacking(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let _list = hold_the_server_list();
+        let prev = get_servers().unwrap_or_default();
+        let server = |id: &str| RedisServer {
+            id: id.into(),
+            name: id.into(),
+            host: "127.0.0.1".into(),
+            port: 6379,
+            ..Default::default()
+        };
+        set_servers_cache(vec![server("cmp-a"), server("cmp-b")]);
+
+        struct Host;
+        impl Render for Host {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let handle: AnyWindowHandle = cx
+            .open_window(size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), |window, cx| {
+                let host = cx.new(|_| Host);
+                Root::new(host, window, cx)
+            })
+            .into();
+        cx.run_until_parked();
+
+        let mut compare_view: Option<Entity<ZedisCompareWindow>> = None;
+        cx.update_window(handle, |_, window, cx| {
+            let view = cx.new(|cx| ZedisCompareWindow::new("cmp-a".into(), "cmp-a".into(), 0, window, cx));
+            view.update(cx, |compare, cx| {
+                compare.finish(
+                    Ok(CompareReport {
+                        only_source: vec![("user:1".to_string(), "string".to_string())],
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            });
+            compare_view = Some(view.clone());
+            ZedisDialog::new(i18n_compare(cx, "title"))
+                .w(px(WINDOW_WIDTH))
+                .child(move || div().w_full().h(px(480.)).child(view.clone()).into_any_element())
+                .open(window, cx);
+        })
+        .expect("open compare dialog");
+        cx.run_until_parked();
+
+        let compare_view = compare_view.expect("compare view");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx));
+            assert!(window.try_find("compare-copy-to-target").is_some());
+
+            // Simulate the wasm hand-off: close the active Compare dialog first, then open Copy.
+            window.close_dialog(cx);
+            let (source_id, source_name, source_db, target_id, target_db, keys) =
+                compare_view.read_with(cx, |v, cx| {
+                    (
+                        v.source_id.clone(),
+                        v.source_name.clone(),
+                        v.source_db,
+                        v.target_server_id.clone().expect("target"),
+                        v.target_db(cx),
+                        v.keys_for_target(),
+                    )
+                });
+            open_key_copy_dialog(
+                source_id,
+                source_name,
+                source_db,
+                keys,
+                CopyPreset {
+                    target_id,
+                    target_db,
+                    conflict: ConflictMode::Overwrite,
+                },
+                window,
+                cx,
+            );
+        })
+        .expect("handoff to copy dialog");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx));
+            assert!(window.try_find("compare-copy-to-target").is_none());
+            assert!(window.try_find("key-export-start-copy").is_some());
+        })
+        .expect("verify unstacked copy dialog");
+
         set_servers_cache(prev);
     }
 }

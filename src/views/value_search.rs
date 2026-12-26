@@ -40,16 +40,18 @@
 //! matching.
 
 mod preview;
+mod runner;
+#[cfg(test)]
+mod tests;
 
 use crate::components::KeyTypeBadge;
-use crate::connection::{
-    MatchLocation, SearchableType, ServerDb, ValueMatch, ValueSearchRound, ValueSearchSpec, scan_values_round,
-    value_preview,
-};
+use crate::connection::{MatchLocation, SearchableType, ServerDb, ValueMatch, ValueSearchSpec, value_preview};
+use crate::helpers::channel::{self, recv_coalesced};
 use crate::helpers::{ValueSearchTypeFilter, saves_files};
 use crate::helpers::{build_csv, get_mono_font_family, group_thousands};
 use crate::states::{
-    KeyType, ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, i18n_common, i18n_value_search,
+    KeyType, PaceDecision, PacedNotifier, ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, i18n_common,
+    i18n_value_search,
 };
 use crate::views::ZedisJsonTree;
 use crate::views::export_to_file;
@@ -71,95 +73,20 @@ use gpui_kit::component::{
     v_flex,
 };
 use preview::{Preview, new_preview_editor, opens_as_tree};
-use std::{cell::Cell, mem::take, rc::Rc, sync::Arc, time::Duration};
-use web_time::Instant;
+use runner::{
+    MAX_CONTAINER_ELEMS, MAX_VALUE_BYTES, PAGE_COUNT, Resume, SearchBudget, StopReason, ValueSearchRoundBatch,
+    ValueSearchRunRequest, admit_up_to, run_value_search_rounds,
+};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::{cell::Cell, mem::take, rc::Rc};
 use zedis_ui::{panel_header, stat_chip};
-
-// The scan cap, time budget and match cap are user-tunable (Settings →
-// Key Behavior; `ZedisAppState::value_search_*`, clamped there). The
-// constants below stay fixed: they bound what one round asks the server
-// for, not how deep a search may go.
-
-/// Values larger than this (bytes) are skipped, not read.
-const MAX_VALUE_BYTES: u64 = 1024 * 1024;
-/// Containers (hash/list/set/zset) with more than this many elements are
-/// skipped, not read whole.
-const MAX_CONTAINER_ELEMS: u64 = 10_000;
-/// `SCAN COUNT` per master per round — kept modest so cancellation / the time
-/// check stay responsive between rounds.
-const PAGE_COUNT: u64 = 128;
 
 /// The status row's Continue button, which a test looks for.
 const CONTINUE_BUTTON_ID: &str = "vs-continue";
 
 /// Example prefixes offered on the empty state (fill the prefix field only).
 const EXAMPLE_PREFIXES: &[&str] = &["session:", "user:", "cache:", "job:"];
-
-/// Why a search loop stopped — drives the honest summary line.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum StopReason {
-    /// Whole (prefix-scoped) keyspace covered.
-    Done,
-    /// Scanned as many keys as one run may.
-    ScanCapped,
-    /// Listed as many matches as one run may — that number. The keys
-    /// scanned can be far under their own cap then, and a continue lists
-    /// more matches rather than scanning further (#230: both caps used to
-    /// read "hit scan cap").
-    MatchCapped(usize),
-    /// Ran out the time budget.
-    Timeout,
-    /// User pressed Stop.
-    Cancelled,
-}
-
-/// The guardrails one run of a search is held to, each counted from the
-/// run's start.
-#[derive(Clone, Copy)]
-struct SearchBudget {
-    scan_cap: usize,
-    time_budget_secs: u64,
-    max_matches: usize,
-}
-
-impl SearchBudget {
-    /// Whether a round ends the run, and why. The match cap comes first:
-    /// the hits past it are held for a continue, so even the end of the
-    /// keyspace is not the end of the list.
-    fn stop_after_round(&self, truncated: bool, done: bool, scanned: usize, elapsed: Duration) -> Option<StopReason> {
-        if truncated {
-            Some(StopReason::MatchCapped(self.max_matches))
-        } else if done {
-            Some(StopReason::Done)
-        } else if scanned >= self.scan_cap {
-            Some(StopReason::ScanCapped)
-        } else if elapsed.as_secs() >= self.time_budget_secs {
-            Some(StopReason::Timeout)
-        } else {
-            None
-        }
-    }
-}
-
-/// Where a stopped search can go on from: what it was asked, as typed, and
-/// the cursors past the last page whose hits are on screen.
-struct Resume {
-    prefix: String,
-    query: String,
-    spec: ValueSearchSpec,
-    /// `None` until a first round has answered.
-    cursors: Option<Vec<u64>>,
-    /// Hits of the round that reached the match cap, past it: the cursors
-    /// are already beyond their page, so a continue starts with them.
-    held: Vec<ValueMatch>,
-}
-
-impl Resume {
-    /// Whether anything is left to read: keys past the cursors, or hits held.
-    fn has_more(&self) -> bool {
-        !self.held.is_empty() || !self.cursors.as_ref().is_some_and(|c| c.iter().all(|&c| c == 0))
-    }
-}
 
 /// Snapshot of one filtered result row for the virtualized list —
 /// `uniform_list`'s range closure is `'static` and only receives
@@ -193,6 +120,9 @@ pub struct ZedisValueSearch {
     truncated: bool,
     stop_reason: Option<StopReason>,
     error: Option<SharedString>,
+    cancel: Arc<AtomicBool>,
+    pacer: PacedNotifier,
+    progress_task: Option<Task<()>>,
     task: Option<Task<()>>,
     /// The server and database the search on screen ran in. The panel is
     /// kept while the route is elsewhere (`ServerView::survives_navigation`),
@@ -355,6 +285,9 @@ impl ZedisValueSearch {
             truncated: false,
             stop_reason: None,
             error: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            pacer: PacedNotifier::default(),
+            progress_task: None,
             task: None,
             searched: None,
             matches_rev: 0,
@@ -467,7 +400,7 @@ impl ZedisValueSearch {
             return;
         };
         let spec = resume.spec.clone();
-        let mut cursors = resume.cursors.clone();
+        let initial_cursors = resume.cursors.clone();
         let held = take(&mut resume.held);
         let Some((server_id, db)) = self.searched.clone() else {
             return;
@@ -484,62 +417,71 @@ impl ZedisValueSearch {
         };
         let limit = self.matches.len() + budget.max_matches;
         self.running = true;
+        self.pacer.reset();
         self.admit(held, limit);
         if self.truncated {
+            self.pacer.flush_now();
             self.finish(StopReason::MatchCapped(budget.max_matches), cx);
             return;
         }
+        let match_room = limit.saturating_sub(self.matches.len());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = cancel.clone();
         cx.notify();
 
-        self.task = Some(cx.spawn(async move |this, cx| {
-            let at = ServerDb::new(&*server_id, db);
-            let start = Instant::now();
-            let mut scanned_here = 0;
-            loop {
-                // Off the UI thread: a round decodes and lower-cases every
-                // value it reads to match it, which is CPU work that grows
-                // with the values, not just a wait on the server.
-                let round = cx.background_spawn({
-                    let (at, spec, cursors) = (at.clone(), spec.clone(), cursors.clone());
-                    async move { scan_values_round(&at, &spec, cursors).await }
+        let (tx, rx) = channel::unbounded::<ValueSearchRoundBatch>();
+        self.progress_task = Some(cx.spawn(async move |this, cx| {
+            let mut updates = Vec::new();
+            while recv_coalesced(&rx, &mut updates).await {
+                let alive = this.update(cx, |this, cx| {
+                    for batch in &updates {
+                        this.scanned += batch.scanned;
+                        this.skipped += batch.skipped_oversized;
+                        if let Some(resume) = this.resume.as_mut() {
+                            resume.cursors = Some(batch.next_cursors.clone());
+                        }
+                        this.admit(batch.matches.clone(), limit);
+                    }
+                    if matches!(this.pacer.tick(cx, Self::on_paced_notify), PaceDecision::NotifyNow) {
+                        cx.notify();
+                    }
                 });
-                let round = match round.await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = this.update(cx, |this, cx| this.finish_error(e.to_string().into(), cx));
-                        return;
-                    }
-                };
-                let ValueSearchRound {
-                    cursors: next,
-                    matches,
-                    scanned,
-                    skipped_oversized,
-                    done,
-                } = round;
-                scanned_here += scanned;
-                let stop = this.update(cx, |this, cx| {
-                    this.scanned += scanned;
-                    this.skipped += skipped_oversized;
-                    // The cursors move with the hits they were read with, so
-                    // a Stop between rounds leaves no page half counted.
-                    if let Some(resume) = this.resume.as_mut() {
-                        resume.cursors = Some(next.clone());
-                    }
-                    this.admit(matches, limit);
-                    cx.notify();
-                    budget.stop_after_round(this.truncated, done, scanned_here, start.elapsed())
-                });
-                match stop {
-                    Ok(Some(reason)) => {
-                        let _ = this.update(cx, |this, cx| this.finish(reason, cx));
-                        return;
-                    }
-                    Ok(None) => cursors = Some(next),
-                    Err(_) => return, // view dropped
+                if alive.is_err() {
+                    break;
                 }
             }
         }));
+
+        let bg_task = cx.background_spawn(run_value_search_rounds(
+            ValueSearchRunRequest {
+                at: ServerDb::new(&*server_id, db),
+                spec,
+                initial_cursors,
+                budget,
+                match_room,
+                cancel,
+            },
+            tx,
+        ));
+
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let outcome = bg_task.await;
+            if let Ok(Some(progress_task)) = this.update(cx, |this, _| this.progress_task.take()) {
+                progress_task.await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.pacer.flush_now();
+                match outcome {
+                    Ok(reason) => this.finish(reason, cx),
+                    Err(e) => this.finish_error(e.to_string().into(), cx),
+                }
+            });
+        }));
+    }
+
+    fn on_paced_notify(&mut self, cx: &mut Context<Self>) {
+        self.pacer.flush_now();
+        cx.notify();
     }
 
     /// Put `found` on the list up to `limit` hits; past it they are held for
@@ -555,6 +497,9 @@ impl ZedisValueSearch {
 
     /// Forget the previous search's hits, summary and preview.
     fn clear_results(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.progress_task = None;
+        self.pacer.flush_now();
         self.resume = None;
         self.matches.clear();
         self.matches_rev += 1;
@@ -585,7 +530,10 @@ impl ZedisValueSearch {
     }
 
     fn stop_search(&mut self, cx: &mut Context<Self>) {
+        self.cancel.store(true, Ordering::Release);
         self.task = None; // drop → the loop ends at its next await
+        self.progress_task = None;
+        self.pacer.flush_now();
         self.running = false;
         self.stop_reason = Some(StopReason::Cancelled);
         cx.notify();
@@ -1002,14 +950,6 @@ impl ZedisValueSearch {
     }
 }
 
-/// Move `found` onto `matches` until it holds `limit`, and answer the rest.
-fn admit_up_to(matches: &mut Vec<ValueMatch>, found: Vec<ValueMatch>, limit: usize) -> Vec<ValueMatch> {
-    let room = limit.saturating_sub(matches.len());
-    let mut found = found.into_iter();
-    matches.extend(found.by_ref().take(room));
-    found.collect()
-}
-
 /// The type filter as the panel's action names it.
 fn type_filter(only: Option<SearchableType>) -> ValueSearchTypeFilter {
     match only {
@@ -1218,302 +1158,5 @@ impl Render for ZedisValueSearch {
                     // its viewport from it.
                     .child(v_flex().flex_1().min_h_0().w_full().child(body)),
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::helpers::DEFAULT_UI_FONT_SIZE;
-    use crate::test_support::init_ui;
-    use gpui::{AppContext, TestAppContext, size};
-    use gpui_kit::component::{Root, Theme};
-    use gpui_kit::test::TestWindowExt;
-
-    fn hit(key: &str) -> ValueMatch {
-        ValueMatch {
-            key: key.to_string(),
-            key_type: "string".to_string(),
-            location: MatchLocation::Value,
-        }
-    }
-
-    /// The hits past the match cap are answered, not dropped: their page is
-    /// behind the cursors, so a continue is the only way back to them.
-    #[test]
-    fn hits_past_the_cap_are_held_for_a_continue() {
-        let mut matches = vec![hit("a")];
-        let held = admit_up_to(&mut matches, vec![hit("b"), hit("c"), hit("d")], 3);
-        let keys = |hits: &[ValueMatch]| hits.iter().map(|m| m.key.clone()).collect::<Vec<_>>();
-        assert_eq!(keys(&matches), ["a", "b", "c"]);
-        assert_eq!(keys(&held), ["d"]);
-        assert!(
-            admit_up_to(&mut matches, vec![hit("e")], 3).len() == 1,
-            "a full list takes none"
-        );
-    }
-
-    /// A run that fills its match list stops for that, not for the scan cap
-    /// it may be far from: the status read "hit scan cap" after 1,024 of
-    /// 10,000 keys (#230).
-    #[test]
-    fn a_full_match_list_stops_for_the_match_cap_not_the_scan_cap() {
-        let budget = SearchBudget {
-            scan_cap: 10_000,
-            time_budget_secs: 10,
-            max_matches: 500,
-        };
-        let early = Duration::from_secs(1);
-        assert_eq!(
-            budget.stop_after_round(true, false, 1_024, early),
-            Some(StopReason::MatchCapped(500))
-        );
-        assert_eq!(
-            budget.stop_after_round(true, true, 1_024, early),
-            Some(StopReason::MatchCapped(500)),
-            "hits held past the cap outlast the keyspace's end"
-        );
-        assert_eq!(
-            budget.stop_after_round(false, false, 10_000, early),
-            Some(StopReason::ScanCapped)
-        );
-        assert_eq!(
-            budget.stop_after_round(false, true, 10_000, early),
-            Some(StopReason::Done)
-        );
-        assert_eq!(
-            budget.stop_after_round(false, false, 1_024, Duration::from_secs(10)),
-            Some(StopReason::Timeout)
-        );
-        assert_eq!(budget.stop_after_round(false, false, 1_024, early), None);
-    }
-
-    /// The status names the cap that stopped the search, and the match cap
-    /// its number.
-    #[gpui::test]
-    fn the_status_names_the_cap_that_stopped_the_search(cx: &mut TestAppContext) {
-        init_ui(cx);
-        cx.update(|cx| {
-            let store = cx.global::<ZedisGlobalStore>().clone();
-            store.update(cx, |state, _| state.set_locale("en".to_string()));
-        });
-        let server_state = cx.new(|_| ZedisServerState::default());
-        let mut panel = None;
-        cx.open_window(size(px(1000.), px(600.)), |window, cx| {
-            let view = cx.new(|cx| ZedisValueSearch::new(server_state.clone(), window, cx));
-            panel = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let panel = panel.expect("the window built the panel");
-        let status = |reason: StopReason, cx: &mut TestAppContext| {
-            panel.update(cx, |this, cx| {
-                this.stop_reason = Some(reason);
-                this.reason_label(cx).to_string()
-            })
-        };
-        assert_eq!(status(StopReason::MatchCapped(500), cx), "hit match cap (500)");
-        assert_eq!(status(StopReason::MatchCapped(2_000), cx), "hit match cap (2,000)");
-        assert_eq!(status(StopReason::ScanCapped, cx), "hit scan cap");
-    }
-
-    /// Continue is offered for a search that stopped with something left to
-    /// read, and only while the form still asks what that search asked.
-    #[gpui::test]
-    fn continue_is_offered_while_the_form_asks_what_the_stopped_search_did(cx: &mut TestAppContext) {
-        init_ui(cx);
-        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
-        let server_state = cx.new(|_| ZedisServerState::default());
-        let mut panel = None;
-        let handle = cx.open_window(size(px(1000.), px(600.)), |window, cx| {
-            let view = cx.new(|cx| ZedisValueSearch::new(server_state.clone(), window, cx));
-            panel = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let panel = panel.expect("the window built the panel");
-        let shows_continue = |cx: &mut TestAppContext| {
-            cx.update_window(handle.into(), |_, window, cx| {
-                window.render_frame(cx);
-                window.try_find(CONTINUE_BUTTON_ID).is_some()
-            })
-            .expect("the window is open")
-        };
-        let type_into = |cx: &mut TestAppContext, prefix: &'static str, query: &'static str| {
-            cx.update_window(handle.into(), |_, window, cx| {
-                panel.update(cx, |this, cx| {
-                    this.prefix_input.update(cx, |i, cx| i.set_value(prefix, window, cx));
-                    this.query_input.update(cx, |i, cx| i.set_value(query, window, cx));
-                });
-            })
-            .expect("the window is open");
-        };
-
-        type_into(cx, "user:", "alice");
-        assert!(!shows_continue(cx), "nothing has been searched");
-        panel.update(cx, |this, _| {
-            this.searched = Some((String::new(), 0));
-            this.stop_reason = Some(StopReason::Timeout);
-            this.resume = Some(Resume {
-                prefix: "user:".to_string(),
-                query: "alice".to_string(),
-                spec: ValueSearchSpec {
-                    pattern: "user:*".to_string(),
-                    needle_lower: "alice".to_string(),
-                    only: None,
-                    max_value_bytes: MAX_VALUE_BYTES,
-                    max_container_elems: MAX_CONTAINER_ELEMS,
-                    page_count: PAGE_COUNT,
-                },
-                cursors: Some(vec![42]),
-                held: Vec::new(),
-            });
-        });
-        assert!(shows_continue(cx), "a search the budget stopped");
-
-        type_into(cx, "user:", "bob");
-        assert!(!shows_continue(cx), "another query is a new search");
-        type_into(cx, "user:", "alice");
-        assert!(shows_continue(cx));
-
-        // The type is picked from the dropdown, whose items dispatch this.
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.dispatch_action(Box::new(ValueSearchTypeFilter::Hash), cx);
-        })
-        .expect("the window is open");
-        cx.run_until_parked();
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            assert_eq!(window.find("vs-type").label(), Some("Hash"));
-            let (prefix_id, query_id, filter_id) = {
-                let state = panel.read(cx);
-                (
-                    ("input", state.prefix_input.entity_id()),
-                    ("input", state.query_input.entity_id()),
-                    ("input", state.filter_input.entity_id()),
-                )
-            };
-            let vs_type = window.find("vs-type").bounds();
-            assert_eq!(vs_type.size.height, px(28.));
-            assert_eq!(window.find("vs-search").bounds().size.height, px(28.));
-            for id in [prefix_id, query_id] {
-                let b = window.find(id).bounds();
-                assert_eq!(b.size.height, px(28.));
-                assert!((b.center().y - vs_type.center().y).abs() < px(1.0));
-            }
-            assert_eq!(window.find(filter_id).bounds().size.height, px(28.));
-        })
-        .expect("the window is open");
-        // And the query field says what a hash is searched for (#239).
-        let placeholder = |cx: &mut TestAppContext| {
-            panel.read_with(cx, |this, cx| {
-                this.query_input.read(cx).presentation().placeholder().to_string()
-            })
-        };
-        assert_eq!(placeholder(cx), "Text to find in hash field names or values");
-        assert!(!shows_continue(cx), "another type is a new search");
-        panel.update(cx, |this, _| this.only = None);
-        assert!(shows_continue(cx));
-
-        panel.update(cx, |this, _| {
-            if let Some(resume) = this.resume.as_mut() {
-                resume.cursors = Some(vec![0]);
-            }
-        });
-        assert!(!shows_continue(cx), "the keyspace is covered");
-        panel.update(cx, |this, _| {
-            if let Some(resume) = this.resume.as_mut() {
-                resume.held = vec![hit("user:9")];
-            }
-        });
-        assert!(shows_continue(cx), "hits held past the cap are still to come");
-        panel.update(cx, |this, _| this.stop_reason = Some(StopReason::Done));
-        assert!(!shows_continue(cx), "a finished search");
-    }
-
-    #[test]
-    fn json_values_are_pretty_formatted_for_the_preview_editor() {
-        let compact = r#"{"cookie":{"httpOnly":true,"path":"/"},"ticket":"abc"}"#.to_string();
-        let payload = preview::prepare_preview_payload(compact);
-        assert!(payload.is_json);
-        assert!(payload.json_doc.is_some());
-        assert!(payload.text.contains("\n  \"cookie\": {"));
-        assert!(payload.text.contains("\"ticket\": \"abc\""));
-
-        let plain = preview::prepare_preview_payload("field_a: hello\nfield_b: world".to_string());
-        assert!(!plain.is_json);
-        assert!(plain.json_doc.is_none());
-        assert_eq!(plain.text.as_ref(), "field_a: hello\nfield_b: world");
-
-        let huge_str = "x".repeat(preview::PREVIEW_MAX_BYTES + 128);
-        let huge_json = format!(r#"{{"payload":"{huge_str}"}}"#);
-        let clipped = preview::prepare_preview_payload(huge_json);
-        assert!(clipped.is_json);
-        assert!(
-            clipped.json_doc.is_none(),
-            "truncated JSON must not populate the tree document"
-        );
-        assert!(clipped.text.ends_with("\n… (truncated)"));
-    }
-
-    #[gpui::test]
-    fn preview_renders_json_in_code_editor_and_offers_tree_switch(cx: &mut TestAppContext) {
-        init_ui(cx);
-        let server_state = cx.new(|_| ZedisServerState::default());
-        let mut panel = None;
-        let handle = cx.open_window(size(px(1000.), px(600.)), |window, cx| {
-            let view = cx.new(|cx| ZedisValueSearch::new(server_state.clone(), window, cx));
-            panel = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let panel = panel.expect("the window built the panel");
-
-        panel.update(cx, |this, cx| {
-            this.matches = vec![hit("sess:1")];
-            this.matches_rev += 1;
-            this.stop_reason = Some(StopReason::Done);
-            this.selected = Some("sess:1".into());
-            this.selected_type = Some("string".into());
-            this.selected_location = Some(MatchLocation::Value);
-            this.preview_json_tree_mode = false;
-            let payload = preview::prepare_preview_payload(r#"{"cookie":{"path":"/"},"ticket":"t-1"}"#.to_string());
-            this.apply_preview_payload(payload, cx);
-            cx.notify();
-        });
-        cx.run_until_parked();
-
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            assert!(
-                window.try_find("vs-json-view-text").is_some(),
-                "JSON preview shows the Text/Tree switcher"
-            );
-            assert!(window.try_find("vs-json-view-tree").is_some());
-        })
-        .expect("the window is open");
-
-        let editor_value = panel.read_with(cx, |this, cx| this.preview_editor.read(cx).value().to_string());
-        assert!(
-            editor_value.contains("\n  \"cookie\": {"),
-            "editor holds formatted JSON: {editor_value}"
-        );
-
-        // Plain non-JSON previews hide the Text/Tree switcher while still populating the editor.
-        panel.update(cx, |this, cx| {
-            let payload = preview::prepare_preview_payload("plain text value".to_string());
-            this.apply_preview_payload(payload, cx);
-            cx.notify();
-        });
-        cx.run_until_parked();
-
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            assert!(
-                window.try_find("vs-json-view-text").is_none(),
-                "plain text preview hides the JSON view switcher"
-            );
-        })
-        .expect("the window is open");
-
-        let plain_value = panel.read_with(cx, |this, cx| this.preview_editor.read(cx).value().to_string());
-        assert_eq!(plain_value, "plain text value");
     }
 }

@@ -191,6 +191,19 @@ pub const PAGE_DATA_REFRESH: Duration = Duration::from_secs(60);
 #[cfg(target_family = "wasm")]
 pub const PAGE_DATA_RETRY: Duration = Duration::from_secs(2);
 
+/// How often a paused key-transfer worker polls its pause flag.
+#[cfg(not(target_family = "wasm"))]
+pub const TRANSFER_PAUSE_POLL: Duration = Duration::from_millis(100);
+#[cfg(target_family = "wasm")]
+pub const TRANSFER_PAUSE_POLL: Duration = Duration::from_millis(100);
+
+/// Frame-pace window for foreground UI repaints during streaming batch tasks
+/// (key transfer, prefix comparison, value search).
+#[cfg(not(target_family = "wasm"))]
+pub const BATCH_PROGRESS_PACE: Duration = Duration::from_millis(16);
+#[cfg(target_family = "wasm")]
+pub const BATCH_PROGRESS_PACE: Duration = Duration::from_millis(50);
+
 /// The longest a cluster's heartbeat is stretched to, however many masters.
 const HEARTBEAT_STRETCH_CAP: Duration = Duration::from_secs(30);
 
@@ -239,6 +252,8 @@ mod tests {
         assert_eq!(HOUSEKEEPING_TICK, Duration::from_secs(30));
         assert_eq!(HOUSEKEEPING_HOURLY_TICKS, 120);
         assert_eq!(WINDOW_IDLE_AFTER, Duration::from_secs(120));
+        assert_eq!(TRANSFER_PAUSE_POLL, Duration::from_millis(100));
+        assert_eq!(BATCH_PROGRESS_PACE, Duration::from_millis(16));
     }
 
     #[test]
