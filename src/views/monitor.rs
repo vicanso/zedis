@@ -19,27 +19,23 @@
 /// scrollable table.  Supports keyword and command-type filtering, and
 /// leaves out what Zedis's own connections send unless asked (#241).
 /// The buffer is capped at `MAX_RECORDS` entries.
+mod parser;
 mod replay;
+mod stream;
 mod summary;
 
-use crate::connection::{Capability, MonitorFeeds, ServerDb, get_server, open_monitor_feeds, zedis_client_addrs};
-use crate::error::Error;
-use crate::helpers::channel;
-use crate::helpers::{MonitorAction, format_clock, get_mono_font_family, group_thousands, pacing, saves_files};
+use crate::helpers::{MonitorAction, get_mono_font_family, group_thousands, saves_files};
 use crate::states::{
-    ConnectionErrorKind, GlobalEvent, NotificationAction, ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState,
-    content_area_width, escalate_dangerous_body, i18n_common, i18n_hotkeys, i18n_monitor, i18n_slowlog_editor,
-    i18n_status_bar, update_app_state_and_save,
+    ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, i18n_common, i18n_hotkeys, i18n_monitor,
+    i18n_slowlog_editor, update_app_state_and_save,
 };
-use crate::views::{BridgeMonitor, bridge_monitor, confirm_dangerous_command, open_key_in_editor};
-use gpui::{App, Entity, Render, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui::{Entity, Render, SharedString, Subscription, Task, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, Selectable, WindowExt,
+    ActiveTheme, Disableable, Icon, Selectable,
     button::{Button, ButtonGroup},
     checkbox::Checkbox,
-    dialog::DialogButtonProps,
     empty::{Empty, EmptyHeader, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -48,403 +44,25 @@ use gpui_kit::component::{
     table::{DataTable, TableState},
     v_flex,
 };
+use parser::{COLUMN_KEYS, RAW_LINE_CELL, build_table};
+#[cfg(test)]
+use parser::{IS_OWN_CELL, parse_monitor_line};
 use replay::MonitorReplayViewResult;
+use rust_i18n::t;
 use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use stream::AUTO_STOP_EVENTS_PER_SEC;
 use summary::{SampleCap, SampleResult, Sampling};
-use tracing::error;
 use web_time::Instant;
-use zedis_core::tally::MonitorTally;
-use zedis_ui::{
-    CellAction, CellActionProvider, CellStyle, CellStyleProvider, TextColumn, ZedisDialog, ZedisTextTable,
-    fitted_table, panel_header,
-};
+use zedis_ui::{ZedisTextTable, fitted_table, panel_header};
 
-type Result<T, E = Error> = std::result::Result<T, E>;
-
-/// Maximum number of monitor records to keep in memory.
-const MAX_RECORDS: usize = 10_000;
 const KEYWORD_INPUT_WIDTH: f32 = 200.0;
-/// Sliding window for the events/sec badge.
-const RATE_WINDOW_SECS: f64 = 5.0;
-/// Sustained event rate (over the sliding window) above which MONITOR is
-/// stopped automatically. MONITOR's cost is paid on the server's command
-/// thread, so a runaway stream is disconnected outright — pausing the UI
-/// alone would keep the server formatting every command for us.
-const AUTO_STOP_EVENTS_PER_SEC: f64 = 5000.0;
 /// How long a sample may run, in seconds: what the Sample menu offers.
 const SAMPLE_SECONDS: [u64; 3] = [5, 10, 30];
 /// How many commands a count-bounded sample may capture before stopping.
 const SAMPLE_COUNTS: [u64; 3] = [1_000, 5_000, 10_000];
-/// Safety wall-clock cap for a count-bounded sample on an idle server.
-const MAX_SAMPLE_COUNT_WAIT_SECS: u64 = 60;
-
-// ── Parsed MONITOR line ──────────────────────────────────────────────
-
-/// A single parsed MONITOR output line.
-///
-/// Redis MONITOR format:
-///   `+1339518083.107412 [0 127.0.0.1:60866] "keys" "*"`
-#[derive(Clone, Debug)]
-struct MonitorEntry {
-    timestamp: SharedString,
-    node: SharedString,
-    db: SharedString,
-    client: SharedString,
-    command: SharedString,
-    args: SharedString,
-    /// The first argument as the server printed it: the key, for most
-    /// commands — what a sample groups by prefix.
-    key: Option<SharedString>,
-    /// Unmodified wire line (kept in hidden cell [`RAW_LINE_CELL`] so replay
-    /// preserves timestamps and `sdscatrepr` quoted arguments).
-    raw_line: SharedString,
-    /// True when the line came from one of Zedis's own connections.
-    is_own: bool,
-}
-
-/// Inline-backed quoted-token buffer so `MONITOR` commands with <=8 tokens avoid
-/// a heap `Vec` per line.
-struct PartsBuf<'a> {
-    inline: [&'a str; 8],
-    len: usize,
-    spill: Option<Vec<&'a str>>,
-}
-
-impl<'a> PartsBuf<'a> {
-    fn new() -> Self {
-        Self {
-            inline: [""; 8],
-            len: 0,
-            spill: None,
-        }
-    }
-
-    fn push(&mut self, part: &'a str) {
-        if let Some(vec) = &mut self.spill {
-            vec.push(part);
-        } else if self.len < self.inline.len() {
-            self.inline[self.len] = part;
-            self.len += 1;
-        } else {
-            let mut vec = Vec::with_capacity(16);
-            vec.extend_from_slice(&self.inline);
-            vec.push(part);
-            self.spill = Some(vec);
-        }
-    }
-
-    fn as_slice(&self) -> &[&'a str] {
-        if let Some(vec) = &self.spill {
-            vec.as_slice()
-        } else {
-            &self.inline[..self.len]
-        }
-    }
-}
-
-fn intern_db(db: &str) -> SharedString {
-    match db {
-        "0" => SharedString::new_static("0"),
-        "1" => SharedString::new_static("1"),
-        "2" => SharedString::new_static("2"),
-        "3" => SharedString::new_static("3"),
-        "4" => SharedString::new_static("4"),
-        "5" => SharedString::new_static("5"),
-        "6" => SharedString::new_static("6"),
-        "7" => SharedString::new_static("7"),
-        "8" => SharedString::new_static("8"),
-        "9" => SharedString::new_static("9"),
-        "10" => SharedString::new_static("10"),
-        "11" => SharedString::new_static("11"),
-        "12" => SharedString::new_static("12"),
-        "13" => SharedString::new_static("13"),
-        "14" => SharedString::new_static("14"),
-        "15" => SharedString::new_static("15"),
-        _ => SharedString::from(db),
-    }
-}
-
-fn intern_command(cmd: &str) -> SharedString {
-    match cmd.len() {
-        3 => {
-            if cmd.eq_ignore_ascii_case("GET") {
-                return SharedString::new_static("GET");
-            }
-            if cmd.eq_ignore_ascii_case("SET") {
-                return SharedString::new_static("SET");
-            }
-            if cmd.eq_ignore_ascii_case("DEL") {
-                return SharedString::new_static("DEL");
-            }
-            if cmd.eq_ignore_ascii_case("TTL") {
-                return SharedString::new_static("TTL");
-            }
-        }
-        4 => {
-            for kw in [
-                "HGET", "HSET", "HDEL", "LPOP", "RPOP", "SADD", "SREM", "ZADD", "ZREM", "PING", "SCAN", "PTTL", "TYPE",
-                "INCR", "DECR", "MGET", "MSET", "EVAL", "INFO", "AUTH",
-            ] {
-                if cmd.eq_ignore_ascii_case(kw) {
-                    return SharedString::new_static(kw);
-                }
-            }
-        }
-        5 => {
-            for kw in ["HMGET", "HMSET", "LPUSH", "RPUSH", "HSCAN", "SSCAN", "ZSCAN"] {
-                if cmd.eq_ignore_ascii_case(kw) {
-                    return SharedString::new_static(kw);
-                }
-            }
-        }
-        6 => {
-            for kw in [
-                "LRANGE", "ZRANGE", "EXISTS", "EXPIRE", "SELECT", "CLIENT", "CONFIG", "UNLINK",
-            ] {
-                if cmd.eq_ignore_ascii_case(kw) {
-                    return SharedString::new_static(kw);
-                }
-            }
-        }
-        7 => {
-            for kw in ["HGETALL", "PEXPIRE", "PUBLISH", "EVALSHA"] {
-                if cmd.eq_ignore_ascii_case(kw) {
-                    return SharedString::new_static(kw);
-                }
-            }
-        }
-        8 => {
-            for kw in ["SMEMBERS", "JSON.GET", "JSON.SET"] {
-                if cmd.eq_ignore_ascii_case(kw) {
-                    return SharedString::new_static(kw);
-                }
-            }
-        }
-        9 => {
-            if cmd.eq_ignore_ascii_case("SISMEMBER") {
-                return SharedString::new_static("SISMEMBER");
-            }
-            if cmd.eq_ignore_ascii_case("SUBSCRIBE") {
-                return SharedString::new_static("SUBSCRIBE");
-            }
-        }
-        13 if cmd.eq_ignore_ascii_case("ZRANGEBYSCORE") => {
-            return SharedString::new_static("ZRANGEBYSCORE");
-        }
-        _ => {}
-    }
-    cmd.to_ascii_uppercase().into()
-}
-
-/// Parse a raw MONITOR output line into a `MonitorEntry`.
-///
-/// Format: `+<unix_ts> [<db> <client_addr>] "<cmd>" "<arg1>" ...`
-fn parse_monitor_line(line: &str, node_label: impl Into<SharedString>) -> Option<MonitorEntry> {
-    let raw_line = SharedString::from(line.trim());
-    // The RESP '+' prefix is already stripped by the redis library.
-    // Skip preamble lines like "OK".
-    let line = line.strip_prefix('+').unwrap_or(line);
-    if !line.contains('[') {
-        return None;
-    }
-
-    // Split at '[' to get timestamp and the rest. The client block ends at
-    // the `]` before the first quoted word, not the first `]`: an IPv6
-    // client is written `[::1]:60866`, which cut the address in two.
-    let (ts_part, rest) = line.split_once('[')?;
-    let (meta, cmd_part) = match rest.find("] \"") {
-        Some(end) => (&rest[..end], &rest[end + 1..]),
-        None => rest.split_once(']')?,
-    };
-
-    // Parse timestamp
-    let ts_str = ts_part.trim();
-    let timestamp: SharedString = if let Ok(secs) = ts_str.parse::<f64>() {
-        let dt = jiff::Timestamp::new(secs as i64, ((secs.fract()) * 1_000_000_000.0) as i32).ok();
-        dt.map(|d| SharedString::from(format_clock(d, true)))
-            .unwrap_or_else(|| SharedString::from(ts_str))
-    } else {
-        SharedString::from(ts_str)
-    };
-
-    // Parse db and client from meta: "0 127.0.0.1:60866"
-    let meta = meta.trim();
-    let (db, client) = meta.split_once(' ').unwrap_or((meta, ""));
-
-    // Parse command and args from the remainder: " "keys" "*""
-    let cmd_part = cmd_part.trim();
-    let mut parts = PartsBuf::new();
-    let mut in_quote = false;
-    let mut start = 0;
-    let bytes = cmd_part.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            // Inside a word the server escapes a quote (and a backslash)
-            // with a backslash: `\"` is part of the word, not its end —
-            // taking it as one shifted every later argument a column.
-            b'\\' if in_quote => i += 1,
-            b'"' if in_quote => {
-                parts.push(&cmd_part[start..i]);
-                in_quote = false;
-            }
-            b'"' => {
-                in_quote = true;
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-
-    let parts = parts.as_slice();
-    let (command, args, key) = match parts.len() {
-        0 => (SharedString::from(cmd_part), SharedString::default(), None),
-        1 => (intern_command(parts[0]), SharedString::default(), None),
-        2 => {
-            let first = SharedString::from(parts[1]);
-            (intern_command(parts[0]), first.clone(), Some(first))
-        }
-        _ => (
-            intern_command(parts[0]),
-            parts[1..].join(" ").into(),
-            Some(SharedString::from(parts[1])),
-        ),
-    };
-
-    Some(MonitorEntry {
-        timestamp,
-        node: node_label.into(),
-        db: intern_db(db),
-        client: SharedString::from(client),
-        command,
-        args,
-        key,
-        raw_line,
-        is_own: false,
-    })
-}
-
-// ── Table columns ────────────────────────────────────────────────────
-
-const COL_TIMESTAMP: &str = "timestamp";
-const COL_NODE: &str = "node";
-const COL_DB: &str = "db";
-const COL_CLIENT: &str = "client";
-const COL_COMMAND: &str = "command";
-const COL_ARGS: &str = "args";
-pub(super) const COLUMN_KEYS: [&str; 6] = [COL_TIMESTAMP, COL_NODE, COL_DB, COL_CLIENT, COL_COMMAND, COL_ARGS];
-/// Hidden payload cell index storing the raw captured MONITOR line for replay.
-pub(super) const RAW_LINE_CELL: usize = COLUMN_KEYS.len();
-/// Hidden payload cell index storing `"1"` when the line came from Zedis itself.
-pub(super) const IS_OWN_CELL: usize = RAW_LINE_CELL + 1;
-/// Index of the client column in [`COLUMN_KEYS`].
-const CLIENT_COLUMN: usize = 3;
-/// Index of the args column in [`COLUMN_KEYS`] — the cell with the
-/// open-first-arg-as-key jump.
-const ARGS_COLUMN: usize = 5;
-
-impl MonitorEntry {
-    fn cells(&self) -> Vec<SharedString> {
-        vec![
-            self.timestamp.clone(),
-            self.node.clone(),
-            self.db.clone(),
-            self.client.clone(),
-            self.command.clone(),
-            self.args.clone(),
-            self.raw_line.clone(),
-            if self.is_own {
-                "1".into()
-            } else {
-                SharedString::default()
-            },
-        ]
-    }
-}
-
-/// The MONITOR grid: six text columns, newest row first, capped at
-/// [`MAX_RECORDS`], with a hover jump from an args cell to its key.
-fn build_table(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &App) -> ZedisTextTable {
-    let content_width = content_area_width(window, cx);
-
-    // Cells are `[label ..flex_1..][copy button ..flex_none..]`, and the copy
-    // button only appears on hover — it takes ~36px out of the label's box, so
-    // text that fits at rest is clipped the moment the pointer lands on the
-    // row. These budget for it, on top of the 20px of side padding:
-    //   timestamp: "22:31:05.123" — 12 mono chars (~101px)
-    //   node:      "192.168.1.10:31545" — the master's host:port, ~18 (~151px)
-    //   client:    "127.0.0.1:60866" — ~15 (~126px)
-    let ts_width = 190.;
-    let node_width = 240.;
-    let db_width = 80.;
-    let client_width = 220.;
-    let cmd_width = 120.;
-    // The arguments have what the others leave, and no less than this.
-    let args_width = 200.;
-    let widths = [ts_width, node_width, db_width, client_width, cmd_width, args_width];
-
-    let columns = COLUMN_KEYS
-        .iter()
-        .zip(widths)
-        .enumerate()
-        .map(|(ix, (&key, width))| {
-            let column = TextColumn::new(key, i18n_monitor(cx, key), width).sortable();
-            if ix == ARGS_COLUMN { column.fills() } else { column }
-        })
-        .collect();
-
-    // Args cell: the first argument is the key for most commands — offer a
-    // hover jump straight to it in the editor (heuristic; args with spaces
-    // are ambiguous, so only the first token is used).
-    let open_key_tooltip = i18n_common(cx, "open_key_tooltip");
-    let jump: CellActionProvider = Rc::new(move |col_ix, cells| {
-        let action = || -> Option<CellAction> {
-            if col_ix != ARGS_COLUMN {
-                return None;
-            }
-            let key: SharedString = cells
-                .get(ARGS_COLUMN)?
-                .split(' ')
-                .next()
-                .filter(|s| !s.is_empty())?
-                .to_string()
-                .into();
-            let server_state = server_state.clone();
-            Some(CellAction {
-                icon: IconName::Search,
-                tooltip: open_key_tooltip.clone(),
-                on_click: Rc::new(move |_window, cx| open_key_in_editor(&server_state, key.clone(), cx)),
-            })
-        };
-        action().into_iter().collect()
-    });
-
-    let this_app_label = i18n_common(cx, "this_app");
-    let style: CellStyleProvider = Rc::new(move |col_ix, cells, _cx| {
-        if col_ix == CLIENT_COLUMN && cells.get(IS_OWN_CELL).is_some_and(|v| v.as_ref() == "1") {
-            CellStyle {
-                badge: Some(this_app_label.clone()),
-                ..Default::default()
-            }
-        } else {
-            CellStyle::default()
-        }
-    });
-
-    ZedisTextTable::new(columns, i18n_common(cx, "copied_to_clipboard"))
-        .copy_tooltip(i18n_common(cx, "copy_cell_tooltip"))
-        .max_rows(MAX_RECORDS)
-        // The timestamp is never what someone searches for.
-        .filter_columns(&[COL_NODE, COL_DB, COL_CLIENT, COL_COMMAND, COL_ARGS])
-        .cell_style(style)
-        .cell_action(jump)
-        .fitted_to(content_width)
-}
 
 // ── Main view ────────────────────────────────────────────────────────
 
@@ -543,16 +161,6 @@ impl ZedisMonitor {
         }
     }
 
-    /// The latest reading of which clients are ours.
-    fn set_own_clients(&mut self, own: HashSet<(String, String)>) {
-        self.own_clients = own.into_iter().map(|(node, addr)| (node.into(), addr.into())).collect();
-    }
-
-    /// A line from one of Zedis's own connections.
-    fn is_own(&self, entry: &MonitorEntry) -> bool {
-        self.own_clients.contains(&(entry.node.clone(), entry.client.clone()))
-    }
-
     /// The toggle: what it says is kept for the next visit.
     fn set_show_own(&mut self, show: bool, cx: &mut Context<Self>) {
         self.show_own = show;
@@ -560,32 +168,6 @@ impl ZedisMonitor {
             state.set_monitor_show_own_commands(show)
         });
         cx.notify();
-    }
-
-    fn events_per_sec(&self) -> f64 {
-        let now = Instant::now();
-        let window = std::time::Duration::from_secs_f64(RATE_WINDOW_SECS);
-        let n = self
-            .rate_ticks
-            .iter()
-            .filter(|t| now.duration_since(**t) <= window)
-            .count();
-        n as f64 / RATE_WINDOW_SECS
-    }
-
-    /// Record `n` freshly-ingested entries and answer whether the
-    /// sustained rate has crossed the auto-stop threshold. Ticks older
-    /// than twice the window are trimmed so the deque stays bounded.
-    fn record_rate(&mut self, n: usize) -> bool {
-        let now = Instant::now();
-        for _ in 0..n {
-            self.rate_ticks.push_back(now);
-        }
-        let window = std::time::Duration::from_secs_f64(RATE_WINDOW_SECS * 2.0);
-        while self.rate_ticks.front().is_some_and(|t| now.duration_since(*t) > window) {
-            self.rate_ticks.pop_front();
-        }
-        self.events_per_sec() > AUTO_STOP_EVENTS_PER_SEC
     }
 
     /// Focus the monitor keyword filter input (`⌘F`).
@@ -617,397 +199,13 @@ impl ZedisMonitor {
         cx.notify();
     }
 
-    /// Start, but confirm first on a high-risk (production-tagged) server.
-    ///
-    /// MONITOR is not the free read it looks like: the server formats *every*
-    /// command it executes into a string and pushes it to each MONITOR client,
-    /// on its single command thread — Redis's own docs measure a >50% throughput
-    /// drop from one attached client. On a cluster we attach to every master, so
-    /// each node pays it. Cheap servers start straight away; production gets one
-    /// sentence explaining the cost before anything is attached.
-    fn confirm_start(&mut self, sample_cap: Option<SampleCap>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.monitoring || !self.server_state.read(cx).can(Capability::Observe) {
-            return;
-        }
-        let server_id = self.server_state.read(cx).server_id().to_string();
-        // The bridge's answer first, where it has one: a refusal said here,
-        // where the bridge's would only be "failed"; its question stands in
-        // for the warning below, with the same weight, and its answer is
-        // what lets `MONITOR` start there.
-        let bridge = {
-            let state = self.server_state.read(cx);
-            bridge_monitor(state.strict_readonly(), state.write_gate())
-        };
-        if bridge == BridgeMonitor::Refused {
-            let message = i18n_monitor(cx, "needs_full_account");
-            cx.global::<ZedisGlobalStore>().clone().update(cx, |_, cx| {
-                cx.emit(GlobalEvent::Notification(NotificationAction::new_warning(message)));
-            });
-            return;
-        }
-        if let BridgeMonitor::Ask(kind) = bridge
-            && let Ok(server) = get_server(&server_id)
-        {
-            let db = self.server_state.read(cx).db();
-            let entity = cx.entity();
-            let answer = server.name.clone();
-            confirm_dangerous_command(&server, db, &kind, Some("MONITOR"), window, cx, move |_window, cx| {
-                entity.update(cx, |this, cx| this.handle_start(sample_cap, Some(answer.clone()), cx));
-            });
-            return;
-        }
-        let high_risk = get_server(&server_id).map(|s| s.is_high_risk_tag()).unwrap_or(false);
-        if !high_risk {
-            self.handle_start(sample_cap, None, cx);
-            return;
-        }
-
-        let body = escalate_dangerous_body(cx, &server_id, i18n_monitor(cx, "start_confirm_prompt"));
-        let button_props = DialogButtonProps::default()
-            .cancel_text(i18n_common(cx, "cancel"))
-            .ok_text(i18n_monitor(cx, "start"));
-        let entity = cx.entity();
-        ZedisDialog::new_alert(i18n_monitor(cx, "start_confirm_title"), body)
-            .button_props(button_props)
-            .on_ok(move |_, window, cx| {
-                entity.update(cx, |this, cx| this.handle_start(sample_cap, None, cx));
-                window.close_dialog(cx);
-                true
-            })
-            .open(window, cx);
-    }
-
-    /// Attach MONITOR. With `sample_cap`, it is a sample: the table starts
-    /// empty, every line is counted, and the stream ends by itself when the
-    /// time or command budget is up — then the summary is shown. `confirm` is
-    /// the answer to the bridge's question ([`bridge_monitor_question`]), when it asked.
-    fn handle_start(&mut self, sample_cap: Option<SampleCap>, confirm: Option<String>, cx: &mut Context<Self>) {
-        // Observe is a read-class capability (allowed on read-only
-        // connections); routed through the matrix so a stricter future mode
-        // can turn observation off in one place.
-        if self.monitoring || !self.server_state.read(cx).can(Capability::Observe) {
-            return;
-        }
-        let server_id = self.server_state.read(cx).server_id().to_string();
-        if server_id.is_empty() {
-            return;
-        }
-        let db = self.server_state.read(cx).db();
-
-        self.monitoring = true;
-        self.paused = false;
-        self.auto_stopped = false;
-        self.rate_ticks.clear();
-        if let Some(cap) = sample_cap {
-            self.handle_clear(cx);
-            self.sample = None;
-            self.show_summary = false;
-            let wait_secs = match cap {
-                SampleCap::Seconds(seconds) => seconds,
-                SampleCap::Commands(_) => MAX_SAMPLE_COUNT_WAIT_SECS,
-            };
-            let timer = cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(wait_secs)).await;
-                let _ = this.update(cx, |this, cx| this.handle_stop(cx));
-            });
-            self.sampling = Some(Sampling {
-                tally: MonitorTally::default(),
-                cap,
-                started: Instant::now(),
-                _timer: timer,
-            });
-        }
-        cx.notify();
-
-        // Our connections come and go — a pooled one expires after five idle
-        // minutes and is dialed again on another port — so which clients are
-        // ours is read again while the feed runs; dropped with it on Stop.
-        let refresh_at = ServerDb::new(server_id.clone(), db);
-        let refresh_entity = cx.entity().downgrade();
-        let refresh = cx.spawn(async move |_handle, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(pacing::MONITOR_OWN_CLIENTS_REFRESH)
-                    .await;
-                match refresh_entity.update(cx, |this: &mut ZedisMonitor, _| this.paused) {
-                    Ok(true) => continue,
-                    Ok(false) => {}
-                    Err(_) => break,
-                }
-                let at = refresh_at.clone();
-                let Ok(own) = cx.background_spawn(async move { zedis_client_addrs(&at).await }).await else {
-                    continue;
-                };
-                if refresh_entity
-                    .update(cx, |this: &mut ZedisMonitor, _| this.set_own_clients(own))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-        self.monitor_tasks.push(refresh);
-
-        let table_state = self.table_state.clone();
-        let entity = cx.entity().downgrade();
-        let (tx, rx) = channel::unbounded::<MonitorEntry>();
-
-        let task = cx.spawn(async move |_handle, cx| {
-            // One dedicated MONITOR connection per master, opened off the UI
-            // thread. Which nodes failed comes back with the feeds, so a
-            // failure is surfaced — it used to be opened inside the reader
-            // task, where a failed node vanished silently, and on a
-            // standalone that meant MONITOR appeared to do nothing at all.
-            let at = ServerDb::new(server_id, db);
-            let at = match confirm {
-                Some(answer) => at.confirmed(answer),
-                None => at,
-            };
-            // Which clients are ours, before the first line: the filter has
-            // nothing to go on until this answers. A refusal leaves the set
-            // empty and the feed unfiltered.
-            let own_at = at.clone();
-            let own = cx
-                .background_spawn(async move { zedis_client_addrs(&own_at).await })
-                .await
-                .unwrap_or_default();
-            let _ = entity.update(cx, |this: &mut ZedisMonitor, _| this.set_own_clients(own));
-            let opened: Result<MonitorFeeds> = cx
-                .background_spawn(async move { Ok(open_monitor_feeds(&at).await?) })
-                .await;
-
-            let MonitorFeeds { feeds, failures } = match opened {
-                Ok(opened) => opened,
-                Err(e) => {
-                    let kind = e.connection_kind();
-                    let _ = entity.update(cx, |this: &mut ZedisMonitor, cx| {
-                        this.monitoring = false;
-                        if !this.note_feature_error(&e, cx) {
-                            this.notify_monitor_failed(kind, cx);
-                        }
-                        cx.notify();
-                    });
-                    return;
-                }
-            };
-
-            let mut fail_kind: Option<ConnectionErrorKind> = None;
-            let mut fail_error: Option<Error> = None;
-            for (node, e) in failures {
-                error!(error = %e, node = %node, "failed to start MONITOR");
-                fail_kind.get_or_insert(e.connection_kind());
-                fail_error.get_or_insert(Error::Connection { source: e });
-            }
-
-            // One background reader per feed, each sending parsed entries
-            // into the shared channel.
-            let mut bg_tasks = Vec::new();
-            for mut feed in feeds {
-                let tx = tx.clone();
-                let bg = cx.background_spawn(async move {
-                    let node_label: SharedString = feed.node().to_string().into();
-                    while let Some(line) = feed.next_line().await {
-                        if let Some(entry) = parse_monitor_line(&line, node_label.clone())
-                            && tx.send(entry).await.is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-                bg_tasks.push(bg);
-            }
-            // Drop the original sender so rx completes when all bg senders drop
-            drop(tx);
-
-            // Surface any node that couldn't start; stop entirely if none did.
-            if let Some(kind) = fail_kind {
-                let any_started = !bg_tasks.is_empty();
-                let _ = entity.update(cx, |this: &mut ZedisMonitor, cx| {
-                    // MONITOR renamed away or ACL-denied: the feature matrix
-                    // takes it from here (one notice, then the placeholder).
-                    let explained = fail_error
-                        .as_ref()
-                        .is_some_and(|error| this.note_feature_error(error, cx));
-                    if !explained {
-                        this.notify_monitor_failed(kind, cx);
-                    }
-                    if !any_started {
-                        this.monitoring = false;
-                    }
-                    cx.notify();
-                });
-                if !any_started {
-                    return;
-                }
-            }
-
-            // Read entries from channel in batches to avoid per-message UI refreshes.
-            // After the first recv().await wakes us, drain all pending entries
-            // via try_recv (up to BATCH_LIMIT) before issuing a single cx.notify().
-            const BATCH_LIMIT: usize = 200;
-            while let Ok(first) = rx.recv().await {
-                let mut batch = Vec::with_capacity(BATCH_LIMIT);
-                batch.push(first);
-                while batch.len() < BATCH_LIMIT {
-                    match rx.try_recv() {
-                        Ok(entry) => batch.push(entry),
-                        Err(_) => break,
-                    }
-                }
-
-                let result = entity.update(cx, |this: &mut ZedisMonitor, cx| {
-                    // Paused: drain the channel but drop the batch, so the
-                    // background streams never back up an unbounded queue.
-                    if this.paused {
-                        return false;
-                    }
-                    // The rate guard counts every line the server sent —
-                    // ours cost it the same — so it is counted before the
-                    // filter; the table, the sample and the export see only
-                    // what is left.
-                    let n = batch.len();
-                    if !this.show_own {
-                        batch.retain(|entry| !this.is_own(entry));
-                    } else {
-                        for entry in &mut batch {
-                            entry.is_own = this.is_own(entry);
-                        }
-                    }
-                    let mut sample_reached_cap = false;
-                    if let Some(sampling) = this.sampling.as_mut() {
-                        let separator = this.server_state.read(cx).key_separator().to_string();
-                        let max_cmds = match sampling.cap {
-                            SampleCap::Commands(max) => Some(max),
-                            SampleCap::Seconds(_) => None,
-                        };
-                        let mut kept = 0usize;
-                        for entry in &batch {
-                            if let Some(max) = max_cmds
-                                && sampling.tally.total() >= max
-                            {
-                                sample_reached_cap = true;
-                                break;
-                            }
-                            sampling
-                                .tally
-                                .add(&entry.client, &entry.command, entry.key.as_deref(), &separator);
-                            kept += 1;
-                            if let Some(max) = max_cmds
-                                && sampling.tally.total() >= max
-                            {
-                                sample_reached_cap = true;
-                                break;
-                            }
-                        }
-                        if sample_reached_cap {
-                            batch.truncate(kept);
-                        }
-                    }
-                    // Through the keyword the table already holds (the input
-                    // sets it on every change), rather than setting it again
-                    // per batch, which re-filtered the whole buffer each time.
-                    table_state.update(cx, |state, _| {
-                        state
-                            .delegate_mut()
-                            .push_front_batch(batch.into_iter().map(|entry| entry.cells()));
-                    });
-                    this.row_count = table_state.read(cx).delegate().visible_len();
-                    let auto_stop = this.record_rate(n);
-                    if auto_stop && !sample_reached_cap {
-                        this.auto_stopped = true;
-                        this.notify_auto_stopped(cx);
-                    }
-                    cx.notify();
-                    auto_stop || sample_reached_cap
-                });
-                match result {
-                    // Rate guard tripped — fall through to the shared
-                    // cleanup below, which drops every MONITOR connection.
-                    Ok(true) => break,
-                    Ok(false) => {}
-                    Err(_) => break,
-                }
-            }
-
-            // All streams ended, rate guard tripped, or entity dropped
-            let _ = entity.update(cx, |this: &mut ZedisMonitor, cx| {
-                this.monitoring = false;
-                this.paused = false;
-                this.end_sampling();
-                cx.notify();
-            });
-
-            // Dropping bg_tasks cancels any remaining background monitor streams
-            drop(bg_tasks);
-        });
-        self.monitor_tasks.push(task);
-    }
-
-    fn handle_stop(&mut self, cx: &mut Context<Self>) {
-        self.monitor_tasks.clear();
-        self.monitoring = false;
-        self.paused = false;
-        self.end_sampling();
-        cx.notify();
-    }
-
-    /// Keep the MONITOR connections attached but drop inbound batches.
-    /// Note the server still pays the MONITOR cost while paused — the
-    /// toggle only freezes the table; Stop is the one that relieves the
-    /// server.
-    fn toggle_pause(&mut self, cx: &mut Context<Self>) {
-        if !self.monitoring {
-            return;
-        }
-        self.paused = !self.paused;
-        if self.paused {
-            self.rate_ticks.clear();
-        }
-        cx.notify();
-    }
-
-    /// Hands a start failure to the server's feature matrix; `true` when it
-    /// was a NOPERM / unknown-command reply the matrix now explains (so no
-    /// raw toast is needed).
-    fn note_feature_error(&self, error: &Error, cx: &mut Context<Self>) -> bool {
-        self.server_state
-            .update(cx, |state, cx| state.note_command_error(error, cx))
-    }
-
-    /// Toast that MONITOR couldn't start on one or more nodes, naming the
-    /// reason so a silently-dead monitor doesn't just look like an idle,
-    /// empty stream.
-    fn notify_monitor_failed(&self, kind: ConnectionErrorKind, cx: &mut Context<Self>) {
-        let reason = i18n_status_bar(cx, kind.reason_key());
-        let msg: SharedString = format!("{}: {}", i18n_monitor(cx, "monitor_failed"), reason).into();
-        cx.global::<ZedisGlobalStore>().clone().update(cx, |_, cx| {
-            cx.emit(GlobalEvent::Notification(NotificationAction::new_error(msg)));
-        });
-    }
-
-    /// Toast that the rate guard cut the stream, naming the threshold so
-    /// the sudden stop doesn't read as a crash.
-    fn notify_auto_stopped(&self, cx: &mut Context<Self>) {
-        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
-        let msg: SharedString = rust_i18n::t!(
-            "monitor.auto_stop_notice",
-            rate = format!("{AUTO_STOP_EVENTS_PER_SEC:.0}"),
-            locale = locale
-        )
-        .to_string()
-        .into();
-        cx.global::<ZedisGlobalStore>().clone().update(cx, |_, cx| {
-            cx.emit(GlobalEvent::Notification(NotificationAction::new_warning(msg)));
-        });
-    }
-
     /// Snapshot of the rows the table is currently showing (filtered rows
     /// when a keyword filter is active, the whole ring buffer otherwise).
     pub(super) fn visible_rows_snapshot(&self, cx: &Context<Self>) -> Vec<Vec<SharedString>> {
         self.table_state.read(cx).delegate().visible_rows()
     }
 
-    fn handle_clear(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn handle_clear(&mut self, cx: &mut Context<Self>) {
         self.table_state.update(cx, |state, _| state.delegate_mut().clear());
         self.row_count = 0;
         cx.notify();
@@ -1030,9 +228,9 @@ impl Render for ZedisMonitor {
             let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
             let text = match sampling.cap {
                 SampleCap::Seconds(seconds) => {
-                    rust_i18n::t!("monitor.sampling_badge", secs = seconds, locale = locale).to_string()
+                    t!("monitor.sampling_badge", secs = seconds, locale = locale).to_string()
                 }
-                SampleCap::Commands(max_cmds) => rust_i18n::t!(
+                SampleCap::Commands(max_cmds) => t!(
                     "monitor.sampling_count_badge",
                     done = group_thousands(sampling.tally.total()),
                     max = group_thousands(max_cmds),
@@ -1214,16 +412,12 @@ impl Render for ZedisMonitor {
                                         .dropdown_menu(move |menu, _window, cx| {
                                             let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
                                             let menu = SAMPLE_SECONDS.iter().fold(menu, |menu, seconds| {
-                                                let label = rust_i18n::t!(
-                                                    "monitor.sample_secs",
-                                                    secs = seconds,
-                                                    locale = locale
-                                                )
-                                                .to_string();
+                                                let label = t!("monitor.sample_secs", secs = seconds, locale = locale)
+                                                    .to_string();
                                                 menu.menu(label, Box::new(MonitorAction::Sample(*seconds)))
                                             });
                                             SAMPLE_COUNTS.iter().fold(menu.separator(), |menu, cmds| {
-                                                let label = rust_i18n::t!(
+                                                let label = t!(
                                                     "monitor.sample_cmds",
                                                     cmds = group_thousands(*cmds),
                                                     locale = locale
@@ -1363,7 +557,7 @@ impl Render for ZedisMonitor {
 mod tests {
     use super::replay::MonitorReplayDialog;
     use super::summary::{SampleResult, build_summary_csv, build_summary_json, format_csv_export};
-    use super::{IS_OWN_CELL, MonitorTally, RAW_LINE_CELL, ZedisMonitor, parse_monitor_line};
+    use super::{IS_OWN_CELL, RAW_LINE_CELL, ZedisMonitor, parse_monitor_line};
     use crate::connection::{RedisServer, get_servers, partition_replay_entries, set_servers_cache};
     use crate::helpers::DEFAULT_UI_FONT_SIZE;
     use crate::states::ZedisServerState;
@@ -1371,8 +565,8 @@ mod tests {
     use gpui::{AppContext, TestAppContext, px, size};
     use gpui_kit::component::{Root, Theme};
     use gpui_kit::test::TestWindowExt;
-
     use std::time::Duration;
+    use zedis_core::tally::MonitorTally;
 
     struct ServerCacheGuard(Vec<RedisServer>);
 
@@ -1380,33 +574,6 @@ mod tests {
         fn drop(&mut self) {
             set_servers_cache(std::mem::take(&mut self.0));
         }
-    }
-
-    #[test]
-    fn a_line_splits_into_its_columns() {
-        let entry = parse_monitor_line(r#"1339518083.107412 [0 127.0.0.1:60866] "keys" "*""#, "n").expect("a line");
-        assert_eq!((entry.db.as_ref(), entry.client.as_ref()), ("0", "127.0.0.1:60866"));
-        assert_eq!((entry.command.as_ref(), entry.args.as_ref()), ("KEYS", "*"));
-    }
-
-    /// A sample groups by the first argument, as the server printed it; a
-    /// command without one has none.
-    #[test]
-    fn the_first_argument_is_kept_for_a_sample() {
-        let entry = parse_monitor_line(r#"1.0 [0 10.0.0.1:5000] "hgetall" "user:profile:7""#, "n").expect("a line");
-        assert_eq!(entry.key.as_deref(), Some("user:profile:7"));
-        let entry = parse_monitor_line(r#"1.0 [0 10.0.0.1:5000] "ping""#, "n").expect("a line");
-        assert_eq!(entry.key, None);
-    }
-
-    /// An IPv6 client brings brackets of its own, and a quote inside a word
-    /// is escaped: neither may move a column.
-    #[test]
-    fn an_ipv6_client_and_an_escaped_quote_stay_in_their_columns() {
-        let entry = parse_monitor_line(r#"1339518083.1 [3 [::1]:60866] "set" "k" "a\"b" "c""#, "n").expect("a line");
-        assert_eq!((entry.db.as_ref(), entry.client.as_ref()), ("3", "[::1]:60866"));
-        assert_eq!(entry.command.as_ref(), "SET");
-        assert_eq!(entry.args.as_ref(), r#"k a\"b c"#);
     }
 
     #[test]
@@ -1535,76 +702,5 @@ mod tests {
             dialog.selected_target().map(|(id, _)| id.to_string()),
             Some("dev-local".into())
         );
-    }
-
-    #[test]
-    fn parse_monitor_line_interns_common_commands_and_handles_spill_tokens() {
-        let common = [
-            "get",
-            "set",
-            "del",
-            "ttl",
-            "hget",
-            "hset",
-            "hdel",
-            "lpop",
-            "rpop",
-            "sadd",
-            "srem",
-            "zadd",
-            "zrem",
-            "ping",
-            "scan",
-            "pttl",
-            "type",
-            "incr",
-            "decr",
-            "mget",
-            "mset",
-            "eval",
-            "info",
-            "auth",
-            "hmget",
-            "hmset",
-            "lpush",
-            "rpush",
-            "hscan",
-            "sscan",
-            "zscan",
-            "lrange",
-            "zrange",
-            "exists",
-            "expire",
-            "select",
-            "client",
-            "config",
-            "unlink",
-            "hgetall",
-            "pexpire",
-            "publish",
-            "evalsha",
-            "smembers",
-            "json.get",
-            "json.set",
-            "sismember",
-            "subscribe",
-            "zrangebyscore",
-        ];
-        for kw in common {
-            let line = format!(r#"1700000001.000 [15 127.0.0.1:5000] "{kw}" "k:1""#);
-            let parsed = parse_monitor_line(&line, "primary").expect("valid line");
-            assert_eq!(parsed.command.as_ref(), kw.to_ascii_uppercase());
-            assert_eq!(parsed.db.as_ref(), "15");
-            assert_eq!(parsed.args.as_ref(), "k:1");
-            assert_eq!(parsed.key.as_ref().map(|s| s.as_ref()), Some("k:1"));
-        }
-
-        // Uncommon command uppercases properly and >8 quoted tokens spill cleanly without truncation.
-        let spill = r#"1700000001.000 [16 127.0.0.1:5000] "xgroup" "k" "a" "b" "c" "d" "e" "f" "g" "h" "i""#;
-        let parsed = parse_monitor_line(spill, "primary").expect("spill line");
-        assert_eq!(parsed.db.as_ref(), "16");
-        assert_eq!(parsed.command.as_ref(), "XGROUP");
-        assert_eq!(parsed.key.as_ref().map(|s| s.as_ref()), Some("k"));
-        assert_eq!(parsed.args.as_ref(), "k a b c d e f g h i");
     }
 }

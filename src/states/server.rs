@@ -15,12 +15,12 @@
 #[cfg(not(target_family = "wasm"))]
 use crate::connection::SentinelMaster;
 use crate::connection::floors::{self, Floor};
+#[cfg(test)]
+use crate::connection::invalidate_server_features;
 use crate::connection::{
-    AccessMode, Capability, CommandErrorVerdict, CommandStatus, DEFAULT_KEY_SCAN_COUNT, MAX_KEY_SCAN_COUNT,
-    MIN_KEY_SCAN_COUNT, PauseMode, RedisClientDescription, ServerCommand, ServerDb, ServerFeatures, ServerSummary,
-    SlowLogEntry, WRITE_UNLOCK_SECS, classify_server_command_error, client_unpause, forget_client, get_server,
-    get_server_features, get_servers, invalidate_server_features, is_zedis_client_name, lock_writes,
-    probe_server_features, server_summary, unlock_writes,
+    AccessMode, Capability, CommandStatus, DEFAULT_KEY_SCAN_COUNT, MAX_KEY_SCAN_COUNT, MIN_KEY_SCAN_COUNT, PauseMode,
+    RedisClientDescription, ServerCommand, ServerDb, ServerFeatures, ServerSummary, SlowLogEntry, get_server,
+    get_server_features, is_zedis_client_name, server_summary,
 };
 use crate::db::get_search_history_manager;
 use crate::error::{ConnectionErrorKind, Error};
@@ -30,16 +30,16 @@ use crate::states::server::history::{KeyHistories, ValueHistoryEntry};
 use crate::states::server::report::ReportFinding;
 use crate::states::server::stat::{ClientPause, RedisInfo, client_pause_now, get_metrics_cache};
 use crate::states::{
-    QueryMode, ServerView, ZedisGlobalStore, ask_for_fresh_page_data, command_unavailable_message, get_session_option,
-    i18n_clients_manager, i18n_common, i18n_status_bar, save_session_option,
+    QueryMode, ServerView, ZedisGlobalStore, ask_for_fresh_page_data, get_session_option, save_session_option,
 };
+#[cfg(test)]
+use crate::states::{i18n_common, i18n_status_bar};
 #[cfg(test)]
 use ahash::AHashSet;
 use bytes::Bytes;
 use facts::ServerFacts;
 use gpui::prelude::*;
 use gpui::{SharedString, Task};
-use imbl::{GenericHashMap, OrdMap, shared_ptr::DefaultSharedPtr};
 use link::Link;
 use open_key::OpenKey;
 use parking_lot::RwLock;
@@ -51,7 +51,11 @@ use std::collections::VecDeque;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{debug, error, info};
+use tracing::{debug, info};
+pub use types::{
+    ConnectionHealth, ErrorMessage, InfoSnapshot, LinkProblem, LoadedKeyTtls, LoadedKeys, RedisServerStatus, WriteGate,
+};
+use types::{MAX_LOAD_RETRIES, heals_with_the_link, link_problem_for, write_gate_for};
 use value::{KeyType, RedisValue, RedisValueData};
 use web_time::Instant;
 use write_lock::WriteLock;
@@ -70,6 +74,7 @@ pub mod hash;
 pub mod history;
 pub mod json;
 pub mod key;
+mod lifecycle;
 mod link;
 pub mod list;
 pub mod module_create;
@@ -87,97 +92,14 @@ pub mod set;
 pub mod stat;
 pub mod stream;
 pub mod string;
+mod tasks;
+mod types;
 mod user_error;
 pub mod value;
 mod write_lock;
 pub mod zset;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
-
-// Constants for state management
-const MAX_ERROR_MESSAGES: usize = 10; // Maximum error messages to keep in memory
-/// Error message with categorization and timestamp
-#[derive(Debug, Clone)]
-pub struct ErrorMessage {
-    /// Category of error (e.g., task name like "ping", "scan_keys")
-    pub category: SharedString,
-
-    /// User-friendly error message
-    pub message: SharedString,
-
-    /// Optional raw/technical detail preserved for inspection and copy
-    pub detail: SharedString,
-}
-
-/// Redis server connection status
-#[derive(Clone, PartialEq, Default, Debug)]
-pub enum RedisServerStatus {
-    /// Server is idle and ready for operations
-    #[default]
-    Idle,
-
-    /// Server is loading initial data (connecting, fetching metadata)
-    Loading,
-
-    /// The last connection / metadata load failed (e.g. network down).
-    /// Tracked separately from `Idle` so a later re-select of the *same*
-    /// server retries the load instead of being swallowed by the
-    /// same-server guard in [`ZedisServerState::select`].
-    Failed,
-}
-
-/// A frozen `(section, field, value)` capture of the Server Info panel's
-/// parsed `INFO` rows, kept for before/after comparison. Stored on the
-/// server state so it survives the panel being dropped on navigation;
-/// scoped to the connection session (cleared by [`ZedisServerState::reset`]).
-#[derive(Debug, Clone, Default)]
-pub struct InfoSnapshot {
-    /// `(section, field, value)` rows exactly as the panel displayed them
-    /// (section carries the node address on clusters).
-    pub rows: Vec<(SharedString, SharedString, SharedString)>,
-    /// Wall-clock `HH:MM:SS` the capture was taken, for the banner.
-    pub taken_at: SharedString,
-}
-
-/// Health of the live connection, derived purely from the status-bar
-/// heartbeat's `PING` outcome (see `note_ping_result`). Distinct from
-/// [`RedisServerStatus`], which only tracks the *initial* connect/load and
-/// drives retry-on-reselect; this reflects the *ongoing* link so the UI can
-/// show an online / reconnecting / offline dot.
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
-pub enum ConnectionHealth {
-    /// No heartbeat result yet (just selected / still doing the first load).
-    #[default]
-    Unknown,
-    /// Last heartbeat PING succeeded.
-    Connected,
-    /// Recent PING(s) failed but still inside the retry window.
-    Reconnecting,
-    /// PING has failed past the threshold â treat the link as down.
-    Offline,
-}
-
-/// The loaded key set: every key the scans brought in, with its type, in
-/// key order.
-///
-/// A persistent B-tree rather than a hash map, for the key tree. It rebuilds
-/// about every 100ms while a scan runs, and each rebuild used to copy every
-/// loaded key out of this map on the UI thread — 11ms at a million keys —
-/// because the build runs on another thread and the map belongs to an
-/// entity; the build then sorted the copy, another 76ms of a worker. A clone
-/// of this map is a pointer copy, a write while a build still holds one
-/// copies only the path it touches (a 1,000-key page: 0.16ms), and it
-/// iterates in order, so the build sorts nothing. `Arc<AHashMap>` would not
-/// do: a scan page landing while a build holds the snapshot would copy the
-/// whole map right there, on the UI thread.
-pub type LoadedKeys = OrdMap<SharedString, KeyType>;
-
-/// Persistent HAMT of per-key TTLs (`-1` = persistent, `-2` = missing), paired
-/// with [`LoadedKeys`]. Cloning a snapshot for a background tree build is an
-/// `O(1)` root-pointer copy, and a `SCAN` page landing while a build is still
-/// running path-copies only the touched HAMT nodes (`O(B log_32 N)`) instead of
-/// `Arc::make_mut`-cloning a 1M-entry `AHashMap` on the UI thread.
-pub type LoadedKeyTtls = GenericHashMap<SharedString, i64, ahash::RandomState, DefaultSharedPtr>;
 
 /// One connection's state: which server and database it is, and what is
 /// known about it, a group a sub-struct of its own module, each with the
@@ -242,124 +164,6 @@ pub struct ZedisServerState {
     sentinel_watch: Option<sentinel::SentinelWatchHandle>,
 }
 
-/// Why a workspace has nothing to show: the link, not an empty database.
-/// The editor draws this in place of its "no key selected" screen, whose
-/// "New key" buttons promise what an unreachable server cannot do.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum LinkProblem {
-    /// The user took the connection offline.
-    Disconnected,
-    /// It could not be reached, or it stopped answering.
-    Failed {
-        kind: ConnectionErrorKind,
-        /// The error as the driver or the server worded it; empty when a
-        /// beat failed without one being kept.
-        detail: SharedString,
-        /// Another attempt is running now.
-        retrying: bool,
-    },
-}
-
-/// The decision behind [`ZedisServerState::link_problem`], on plain values.
-fn link_problem_for(
-    status: &RedisServerStatus,
-    health: ConnectionHealth,
-    manual: bool,
-    failure: Option<&(ConnectionErrorKind, SharedString)>,
-) -> Option<LinkProblem> {
-    if manual {
-        return Some(LinkProblem::Disconnected);
-    }
-    let retrying = matches!(status, RedisServerStatus::Loading);
-    let down = matches!(status, RedisServerStatus::Failed)
-        || matches!(health, ConnectionHealth::Offline | ConnectionHealth::Reconnecting)
-        // A retry of a connect that failed: still down until it lands.
-        || (retrying && failure.is_some());
-    if !down {
-        return None;
-    }
-    let (kind, detail) = failure.cloned().unwrap_or_default();
-    Some(LinkProblem::Failed { kind, detail, retrying })
-}
-
-/// What a write the user types — a terminal line — meets on a connection.
-/// The editors ask [`ZedisServerState::can`] per button; a typed command has
-/// no button to grey out, so it asks this before it is sent.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum WriteGate {
-    /// Writes go through.
-    Open,
-    /// Refused: read-only for the session or by the entry, a read-only ACL
-    /// user, a read-only account.
-    ReadOnly,
-    /// A write-locked entry outside its window (ADR 14): the lock's question
-    /// first, as the status bar's lock button asks it.
-    Locked,
-}
-
-/// `SafeMode` is two things under one name: the window of a write-locked
-/// entry, which the user opens, and plain read-only, which is refused.
-fn write_gate_for(mode: AccessMode, write_locked: bool) -> WriteGate {
-    match mode {
-        AccessMode::ReadWrite => WriteGate::Open,
-        AccessMode::StrictReadOnly => WriteGate::ReadOnly,
-        AccessMode::SafeMode if write_locked => WriteGate::Locked,
-        AccessMode::SafeMode => WriteGate::ReadOnly,
-    }
-}
-
-/// How many times in a row the heartbeat runs a failed load again before it
-/// is left for the user's Reconnect.
-const MAX_LOAD_RETRIES: u8 = 3;
-
-/// Whether a load that failed this way is worth running again by itself once
-/// the server answers: the link was down, slow or tunnelled through something
-/// that was, or the server was not ready — loading, busy, without its master.
-/// A wrong password, a missing permission or a TLS mismatch is the same on the
-/// next attempt.
-fn heals_with_the_link(kind: ConnectionErrorKind) -> bool {
-    use ConnectionErrorKind as K;
-    matches!(
-        kind,
-        K::Network | K::Timeout | K::Tunnel | K::Loading | K::Busy | K::ClusterDown | K::MasterDown
-    )
-}
-
-/// What a background task was launched against, for the stale-result guard
-/// and its log lines: everything about a task that does not depend on its
-/// types.
-///
-/// `spawn_with_arg` is compiled once per call site, because each passes its
-/// own closures. `begin_task`, `settle_task` and `log_completed` take this
-/// instead and are `#[inline(never)]`, so the offline check, the error
-/// reporting and the log lines exist once rather than in every instance —
-/// about 200 KiB of the release binary's code.
-struct TaskRun {
-    name: ServerTask,
-    arg: SharedString,
-    server_id: SharedString,
-    db: usize,
-    start: Instant,
-}
-
-impl TaskRun {
-    #[inline(never)]
-    fn log_completed(&self) {
-        if !matches!(
-            self.name,
-            ServerTask::RefreshRedisInfo | ServerTask::RefreshDbsize | ServerTask::RefreshValueHeader
-        ) {
-            info!(
-                task = self.name.as_str(),
-                arg = self.arg.as_str(),
-                server_id = self.server_id.as_str(),
-                latency_ms = self.start.elapsed().as_millis(),
-                "Task completed"
-            );
-        }
-    }
-}
-
 impl ZedisServerState {
     /// Create a new server state instance
     pub fn new() -> Self {
@@ -371,295 +175,6 @@ impl ZedisServerState {
         Self {
             server_id: server_id.into(),
             ..Self::default()
-        }
-    }
-
-    /// Mark this state as belonging to an inactive (background) workspace tab
-    /// — see the `background` field. Clearing the flag also resets the
-    /// throttle window so a re-activated tab refreshes on its next heartbeat
-    /// tick instead of waiting out the relaxed interval.
-    pub fn set_background(&mut self, background: bool) {
-        self.link.set_background(background);
-    }
-
-    /// Whether this state belongs to an inactive (background) workspace tab.
-    /// View-owned poll loops (e.g. the command-stats sampler) read this to
-    /// pause their own traffic while the tab is hidden.
-    ///
-    /// Also true while nobody is looking at the app at all
-    /// (`pacing::unattended`): a hidden browser page, or a desktop window that
-    /// has been inactive for a while.
-    pub fn is_background(&self) -> bool {
-        self.link.is_background()
-    }
-
-    /// Reset all scan-related state (clears keys, cursors, etc.)
-    ///
-    /// Called when switching servers or starting a new scan.
-    pub fn reset_scan(&mut self, cx: &mut Context<Self>) {
-        self.reset_scan_inner(SharedString::default(), false, cx);
-    }
-
-    pub fn begin_refresh_scan(&mut self, cx: &mut Context<Self>) {
-        let keyword = self.scan.query().keyword();
-        self.reset_scan_inner(keyword, true, cx);
-    }
-
-    pub(super) fn reset_scan_inner(&mut self, keyword: SharedString, keep_rows: bool, cx: &mut Context<Self>) {
-        self.scan.reset_for_query(keyword, keep_rows);
-        if !keep_rows {
-            // Both events describe rows that just went away: the tree
-            // collapses and scrolls back to the top, then rebuilds empty. A
-            // refresh has neither to report — the rows on screen are still
-            // the ones it was built from — and announcing it anyway would
-            // cost a full rebuild of the tree it already has.
-            cx.emit(ServerEvent::KeyScanReset);
-            cx.emit(ServerEvent::KeyTreeUpdated);
-        }
-    }
-
-    /// If the currently-tracked server has been removed from the
-    /// configured server list, drop our reference to it and clean up
-    /// the cached client / metrics. Without this the heartbeat keeps
-    /// firing against a phantom id and logs `Redis config not found`
-    /// once per tick.
-    pub fn clear_if_removed(&mut self, cx: &mut Context<Self>) {
-        if self.server_id.is_empty() {
-            return;
-        }
-        let still_exists = get_servers()
-            .map(|servers| servers.iter().any(|s| s.id == self.server_id.as_ref()))
-            .unwrap_or(true);
-        if still_exists {
-            return;
-        }
-        forget_client(&self.at());
-        get_metrics_cache().remove_server(self.server_id.as_str());
-        self.reset(cx);
-    }
-
-    /// Reset all state when switching to a different server
-    fn reset(&mut self, cx: &mut Context<Self>) {
-        let prev_server_id = self.server_id.clone();
-        // A window belongs to the server it was opened on.
-        self.lock.forget_window();
-        self.server_id = SharedString::default();
-        self.facts.reset();
-        self.scan.forget_server();
-        self.open.forget_server();
-        self.link.reset();
-        self.reset_scan(cx);
-        self.terminal = false;
-        self.report_findings.clear();
-        self.readings.reset();
-        // A reshard task from the previous server can no longer report back
-        // (its completion callback is stale-guarded) — drop its progress.
-        self.reshard_progress = None;
-        // An INFO snapshot from the previous connection would only produce
-        // a meaningless all-changed diff on the next server.
-        self.info_snapshot = None;
-        self.pending_keyspace_prefix = None;
-        #[cfg(not(target_family = "wasm"))]
-        self.stop_sentinel_watch();
-        if !prev_server_id.is_empty() && alerts::get_active_alerts_snapshot().remove_server(prev_server_id.as_ref()) {
-            Self::emit_alerts_updated(cx);
-        }
-    }
-
-    /// Add new keys with their types to the loaded ones ([`KeyScan::extend`]).
-    fn extend_keys(&mut self, keys: Vec<(SharedString, SharedString, i64)>) {
-        self.scan.extend(keys);
-    }
-
-    /// Add an error message to the history and emit error event.
-    ///
-    /// Maintains a rolling window of `MAX_ERROR_MESSAGES` most recent errors,
-    /// surfacing user-friendly guidance in `message` and keeping raw technical
-    /// detail (if any) in `detail`.
-    fn add_error_message(&mut self, category: String, message: String, detail: String, cx: &mut Context<Self>) {
-        let mut guard = self.error_messages.write();
-
-        // Remove oldest error if at capacity
-        if guard.len() >= MAX_ERROR_MESSAGES {
-            guard.remove(0);
-        }
-
-        let info = ErrorMessage {
-            category: category.into(),
-            message: message.into(),
-            detail: detail.into(),
-        };
-        guard.push(info.clone());
-        self.emit_error_notification(info.message.clone(), cx);
-        cx.emit(ServerEvent::ErrorOccurred(info));
-    }
-
-    fn add_task_error(&mut self, category: String, err: &Error, cx: &mut Context<Self>) {
-        let (summary, detail) = user_error::format_user_error(err, cx);
-        self.add_error_message(category, summary.to_string(), detail.to_string(), cx);
-    }
-    /// Spawn an async background task with error handling
-    ///
-    /// This is the core async task dispatcher that:
-    /// 1. Emits a Spawn event for UI feedback
-    /// 2. Runs the task in a background thread pool
-    /// 3. Captures errors and adds them to error history
-    /// 4. Calls the callback with the result
-    ///
-    /// # Type Parameters
-    /// * `T` - The success return type of the task
-    /// * `Fut` - The future type returned by the task closure
-    ///
-    /// # Arguments
-    /// * `name` - Task identifier for logging and error tracking
-    /// * `task` - Async closure that performs the operation
-    /// * `callback` - Called with the result when task completes
-    /// * `cx` - Context for spawning and state updates
-    fn spawn<T, Fut>(
-        &mut self,
-        name: ServerTask,
-        task: impl FnOnce() -> Fut + Send + 'static,
-        callback: impl FnOnce(&mut Self, Result<T>, &mut Context<Self>) + Send + 'static,
-        cx: &mut Context<Self>,
-    ) where
-        T: Send + 'static,
-        Fut: Future<Output = Result<T>> + Send + 'static,
-    {
-        self.spawn_with_arg(name, SharedString::default(), task, callback, cx);
-    }
-
-    /// Whether the user took this server offline, in which case nothing may
-    /// reach it: says why (throttled, so a background refresh loop can't
-    /// spam a notice every tick) and answers `true`. A write checks this
-    /// *before* its optimistic change — [`Self::spawn`] drops the task, and
-    /// the change it had already made was never taken back.
-    pub(crate) fn refuse_while_offline(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.link.manually_offline {
-            return false;
-        }
-        if self.link.offline_notice_due() {
-            self.emit_warning_notification(i18n_common(cx, "reconnect_first"), cx);
-        }
-        true
-    }
-
-    /// Like [`Self::spawn`] but records `arg` — the command's main argument
-    /// (key name, scan pattern, channel, …) — on the task's
-    /// completion/failure log lines so background tasks running against the
-    /// same server can be told apart in the logs.
-    fn spawn_with_arg<T, Fut>(
-        &mut self,
-        name: ServerTask,
-        arg: impl Into<SharedString>,
-        task: impl FnOnce() -> Fut + Send + 'static,
-        callback: impl FnOnce(&mut Self, Result<T>, &mut Context<Self>) + Send + 'static,
-        cx: &mut Context<Self>,
-    ) where
-        T: Send + 'static,
-        Fut: Future<Output = Result<T>> + Send + 'static,
-    {
-        let Some(run) = self.begin_task(name, arg.into(), cx) else {
-            return;
-        };
-        cx.spawn(async move |handle, cx| {
-            // Run task in background executor (thread pool)
-            let task = cx.background_spawn(async move { task().await });
-            let result: Result<T> = task.await;
-
-            // Update state with result on main thread
-            handle.update(cx, move |this, cx| {
-                if !this.settle_task(&run, result.as_ref().err(), cx) {
-                    return;
-                }
-                callback(this, result, cx);
-                run.log_completed();
-            })
-        })
-        .detach();
-    }
-
-    /// What [`Self::spawn_with_arg`] does before the task runs, or `None`
-    /// when it must not run. Out of line — see [`TaskRun`].
-    #[inline(never)]
-    fn begin_task(&mut self, name: ServerTask, arg: SharedString, cx: &mut Context<Self>) -> Option<TaskRun> {
-        // Manually disconnected: run no Redis query. Every op here calls
-        // get_client, which silently re-establishes the link the user just
-        // dropped (hence "offline but data still loads"). reconnect clears the
-        // flag first (via reset), so the reload after reconnect still runs.
-        if self.refuse_while_offline(cx) {
-            // If `select` already flipped us to Loading before calling spawn,
-            // leave Failed so the UI is not stuck on the busy skeleton with
-            // no in-flight task to clear it.
-            if matches!(self.link.server_status, RedisServerStatus::Loading) {
-                self.link.server_status = RedisServerStatus::Failed;
-                self.scan.abort_root_scan();
-                cx.emit(ServerEvent::ServerInfoUpdated);
-                cx.notify();
-            }
-            return None;
-        }
-        cx.emit(ServerEvent::TaskStarted(name.clone()));
-        debug!(name = name.as_str(), arg = arg.as_str(), "Spawning background task");
-        Some(TaskRun {
-            name,
-            arg,
-            server_id: self.server_id.clone(),
-            db: self.db,
-            start: Instant::now(),
-        })
-    }
-
-    /// Whether the task's callback should run: reports a failure and answers
-    /// `false` for a result that belongs to a target the user has left. Out
-    /// of line — see [`TaskRun`].
-    #[inline(never)]
-    fn settle_task(&mut self, run: &TaskRun, failure: Option<&Error>, cx: &mut Context<Self>) -> bool {
-        // Stale-result guard: the user may have switched server/db
-        // while this task was in flight. Every task here is scoped to
-        // the server+db that was current at launch, so applying its
-        // result now would inject the previous target's data into the
-        // freshly-reset state. The connection-level work already
-        // happened — we only skip the state-mutating callback.
-        let stale = self.server_id != run.server_id || self.db != run.db;
-        if let Some(e) = failure {
-            error!(
-                task = run.name.as_str(),
-                arg = run.arg.as_str(),
-                server_id = run.server_id.as_str(),
-                error = %e,
-                "Task failed"
-            );
-            // Surface a toast only for the still-active target, and
-            // never for background info refreshes or the feature
-            // probe itself. A `NOPERM` / `unknown command` reply goes
-            // to the feature matrix first: the first one becomes a
-            // "not available on this server" notice and degrades the
-            // UI; repeats stay quiet.
-            if !stale
-                && !run.name.is_background_refresh()
-                && run.name != ServerTask::ProbeFeatures
-                && !self.note_command_error(e, cx)
-                && !self.note_link_error(e, cx)
-            {
-                self.add_task_error(run.name.as_str().to_string(), e, cx);
-            }
-        }
-        if stale {
-            return false;
-        }
-        if failure.is_none() && run.name != ServerTask::RefreshRedisInfo {
-            self.link.reached();
-        }
-        true
-    }
-
-    /// After a write to the loaded value failed: the optimistic change never
-    /// reached the server, so read back what the server holds rather than
-    /// keep showing a write that did not happen — or guess at undoing it,
-    /// which for an `RPUSH` onto a partly loaded list popped a real element.
-    fn reload_after_failed_write(&mut self, cx: &mut Context<Self>) {
-        if let Some(key) = self.open.key.clone().filter(|key| !key.is_empty()) {
-            self.reload_value(key, cx);
         }
     }
 
@@ -796,251 +311,6 @@ impl ZedisServerState {
         cx.notify();
     }
 
-    /// Runs the command probe in the background. Skipped when a probed
-    /// matrix is already cached for this server (a db switch, a reconnect);
-    /// `force` discards the cache and probes again.
-    pub fn probe_features(&mut self, force: bool, cx: &mut Context<Self>) {
-        let server_id = self.server_id.clone();
-        if server_id.is_empty() {
-            return;
-        }
-        if force {
-            invalidate_server_features(server_id.as_str());
-            self.facts.set_features(Arc::default());
-            cx.emit(ServerEvent::FeaturesProbed);
-        } else if self.facts.feature_matrix().probed {
-            return;
-        }
-        let db = self.db;
-        let id = server_id.clone();
-        self.spawn(
-            ServerTask::ProbeFeatures,
-            move || async move { Ok(probe_server_features(id.as_str(), db).await?) },
-            move |this, result, cx| {
-                if let Ok(features) = result {
-                    this.facts.set_features(features);
-                    cx.emit(ServerEvent::FeaturesProbed);
-                    cx.notify();
-                }
-            },
-            cx,
-        );
-    }
-
-    /// Discards the cached matrix and probes again — the "Re-probe" button.
-    pub fn reprobe_features(&mut self, cx: &mut Context<Self>) {
-        self.probe_features(true, cx);
-    }
-
-    /// Handles the errors that mean "the link, not the command": a dropped
-    /// connection (laptop woke up, VPN flipped, server restarted), a server
-    /// that is loading / busy / cluster-down, or a topology change (`READONLY`
-    /// / `MASTERDOWN` after a Sentinel or Cluster failover, where the cached
-    /// client still points at the demoted master). Drops the stale client so
-    /// the next call — or the 2s heartbeat — rebuilds it, and replaces the
-    /// raw error with one throttled, localized notice. Returns `true` when
-    /// the error was taken care of here.
-    pub fn note_link_error(&mut self, error: &Error, cx: &mut Context<Self>) -> bool {
-        use ConnectionErrorKind as K;
-        let kind = error.connection_kind();
-        let message = match kind {
-            K::ReadOnly | K::MasterDown => {
-                // A standalone replica really is read-only — that's not a
-                // failover, let the raw error through.
-                let server_type = self.nodes_description().server_type.clone();
-                if server_type != "Sentinel" && server_type != "Cluster" {
-                    return false;
-                }
-                forget_client(&self.at());
-                i18n_status_bar(cx, "conn_master_changed")
-            }
-            K::Network => {
-                forget_client(&self.at());
-                match self.link.connection_health {
-                    // The status bar already shows "reconnecting" — no toast
-                    // per failed click on top of it.
-                    ConnectionHealth::Reconnecting | ConnectionHealth::Offline => return true,
-                    ConnectionHealth::Connected => i18n_status_bar(cx, "conn_lost"),
-                    // The empty editor already draws `link_problem()` with
-                    // host and error. A toast is window-global, so it would
-                    // follow the user onto every other tab.
-                    ConnectionHealth::Unknown => return true,
-                }
-            }
-            K::Timeout | K::Loading | K::Busy | K::ClusterDown => i18n_status_bar(cx, kind.reason_key()),
-            _ => return false,
-        };
-        if self.link.link_notice_due() {
-            self.emit_warning_notification(message, cx);
-        }
-        true
-    }
-
-    /// Feeds a failed command's error into the feature matrix. Returns
-    /// `true` when it was an unsupported/denied reply the matrix now accounts
-    /// for — newly learned (a localized notice is shown and `FeaturesProbed`
-    /// fires so panels degrade) or already known (silent) — so the caller can
-    /// skip its own raw-error toast. Views that run their own tasks (monitor,
-    /// pub/sub) call this too.
-    pub fn note_command_error(&mut self, error: &Error, cx: &mut Context<Self>) -> bool {
-        let Error::Connection { source } = error else {
-            return false;
-        };
-        match classify_server_command_error(self.server_id.as_str(), self.facts.feature_matrix(), source) {
-            CommandErrorVerdict::Updated { changed, features } => {
-                self.facts.set_features(features);
-                for (command, status) in changed {
-                    let message = command_unavailable_message(cx, command, status);
-                    self.emit_warning_notification(message, cx);
-                }
-                cx.emit(ServerEvent::FeaturesProbed);
-                cx.notify();
-                true
-            }
-            CommandErrorVerdict::AlreadyExplained => true,
-            CommandErrorVerdict::Unrelated => false,
-        }
-    }
-
-    /// Whether this entry's writes are locked by default (ADR 14): its own
-    /// setting, else its tag — production is.
-    pub fn write_locked(&self) -> bool {
-        get_server(&self.server_id).is_ok_and(|server| server.write_locked())
-    }
-
-    /// Remember the `CLIENT PAUSE` the clients panel just sent, so the
-    /// status bar can show it on a server that will not say (Redis).
-    pub fn note_client_pause(&mut self, mode: PauseMode, timeout_ms: u64, cx: &mut Context<Self>) {
-        self.readings.note_client_pause(mode, timeout_ms);
-        cx.notify();
-    }
-
-    /// The clients panel lifted the pause.
-    pub fn note_client_unpause(&mut self, cx: &mut Context<Self>) {
-        self.readings.clear_client_pause();
-        cx.notify();
-    }
-
-    /// Whether clients are paused right now, for how long and by whose
-    /// word — the server's (Valkey 8.1+), else this app's own record.
-    pub fn client_pause(&self) -> Option<ClientPause> {
-        self.readings.client_pause()
-    }
-
-    /// `CLIENT UNPAUSE` on every master — the status bar chip's click.
-    /// Idempotent and harmless where nothing is paused, so no question.
-    pub fn unpause_clients(&mut self, cx: &mut Context<Self>) {
-        if !self.can(Capability::KillClient) {
-            self.emit_warning_notification(i18n_clients_manager(cx, "readonly_blocked"), cx);
-            return;
-        }
-        self.readings.clear_client_pause();
-        let at = self.at();
-        self.spawn(
-            ServerTask::ClientUnpause,
-            move || async move { Ok(client_unpause(&at).await?) },
-            |this, result, cx| {
-                if result.is_ok() {
-                    this.emit_success_notification(
-                        i18n_clients_manager(cx, "unpause_success"),
-                        "CLIENT UNPAUSE".into(),
-                        cx,
-                    );
-                    this.refresh_redis_info(cx);
-                }
-            },
-            cx,
-        );
-    }
-
-    /// How much of the open write window is left, if one is open.
-    pub fn unlock_remaining(&self) -> Option<Duration> {
-        self.lock.remaining()
-    }
-
-    /// Open the write window: leave `SafeMode` for `WRITE_UNLOCK_SECS`, then
-    /// go back by a timer. The caller has had the lock's question answered
-    /// (`DangerKind::WriteLocked`, by name on production). In the browser
-    /// the bridge is told too, and a bridge that refuses closes the window
-    /// again here: a page that believes itself unlocked while the bridge
-    /// refuses every write would be the worse state.
-    pub fn unlock_writes(&mut self, cx: &mut Context<Self>) {
-        if self.lock.strict_readonly() {
-            return;
-        }
-        let window = Duration::from_secs(WRITE_UNLOCK_SECS);
-        let until = Instant::now() + window;
-        let timer = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(window).await;
-            let _ = this.update(cx, |this, cx| this.expire_unlock(cx));
-        });
-        self.lock.open(until, timer);
-        let at = self.at();
-        self.spawn(
-            ServerTask::UnlockWrites,
-            move || async move { Ok(unlock_writes(&at).await?) },
-            move |this, result, cx| {
-                if let Err(e) = result {
-                    this.lock.refuse();
-                    let message = i18n_status_bar(cx, "unlock_failed").replace("%{error}", &e.to_string());
-                    this.emit_warning_notification(message.into(), cx);
-                    cx.emit(ServerEvent::ServerInfoUpdated);
-                }
-            },
-            cx,
-        );
-        cx.emit(ServerEvent::ServerInfoUpdated);
-        cx.notify();
-    }
-
-    /// Close the window early. The bridge is told the same, so a script
-    /// cannot keep using a window the page has closed.
-    pub fn lock_writes(&mut self, cx: &mut Context<Self>) {
-        if !self.lock.is_open() {
-            return;
-        }
-        self.relock(cx);
-        let at = self.at();
-        self.spawn(
-            ServerTask::LockWrites,
-            move || async move { Ok(lock_writes(&at).await?) },
-            |_this, _result, _cx| {},
-            cx,
-        );
-    }
-
-    /// The timer's end: locked again, and said so — the person who unlocked
-    /// may be mid-thought, and the next write refusing without a word would
-    /// read as a bug.
-    fn expire_unlock(&mut self, cx: &mut Context<Self>) {
-        if !self.lock.is_open() {
-            return;
-        }
-        self.relock(cx);
-        let server_name = get_server(&self.server_id).map(|s| s.name).unwrap_or_default();
-        let message = i18n_status_bar(cx, "relocked_message").replace("%{server}", &server_name);
-        self.emit_info_notification(message.into(), cx);
-    }
-
-    fn relock(&mut self, cx: &mut Context<Self>) {
-        self.lock.close();
-        cx.emit(ServerEvent::ServerInfoUpdated);
-        cx.notify();
-    }
-
-    pub fn toggle_readonly(&mut self, cx: &mut Context<Self>) {
-        if !self.lock.toggle() {
-            self.add_error_message(
-                "toggle_readonly".to_string(),
-                i18n_common(cx, "strict_readonly_locked").to_string(),
-                String::new(),
-                cx,
-            );
-            return;
-        }
-        cx.emit(ServerEvent::ServerInfoUpdated);
-    }
-
     /// Set the query mode (All/Prefix/Exact)
     pub fn set_query_mode(&mut self, mode: QueryMode, _cx: &mut Context<Self>) {
         self.scan.set_query_mode(mode);
@@ -1131,17 +401,6 @@ impl ZedisServerState {
             return None;
         }
         self.link.problem()
-    }
-
-    /// Remember what the link failed with, for [`Self::link_problem`].
-    /// TLS-aware, like the status bar's reason: a link dropped on a
-    /// plaintext connection points at the TLS toggle.
-    pub(crate) fn note_link_failure(&mut self, error: &Error) {
-        let tls_enabled = get_server(&self.server_id)
-            .map(|server| server.tls.unwrap_or(false))
-            .unwrap_or(false);
-        let kind = error.connection_kind_tls_aware(tls_enabled);
-        self.link.note_failure(kind, error.to_string().into());
     }
 
     /// Current live-connection health (online / reconnecting / offline),
@@ -1480,6 +739,7 @@ impl ZedisServerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connection::WRITE_UNLOCK_SECS;
     use crate::test_support::{init_ui, record_events, take_events};
     use gpui::TestAppContext;
 
