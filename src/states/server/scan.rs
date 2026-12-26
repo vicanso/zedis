@@ -583,10 +583,7 @@ impl KeyScan {
             return None;
         }
         let Ok(page) = result else {
-            self.keys_superseded_by_next_batch = false;
-            self.refresh_folders.clear();
             self.scanning_folders.remove(&request.folder_id);
-            self.scanning = false;
             return Some(FolderPageOutcome {
                 tree_updated: true,
                 next_request: None,
@@ -642,7 +639,6 @@ impl KeyScan {
 
         if finished {
             self.scanning_folders.remove(&request.folder_id);
-            self.scanning = false;
         }
 
         Some(FolderPageOutcome {
@@ -662,7 +658,7 @@ impl KeyScan {
         max_depth: usize,
     ) -> Vec<SharedString> {
         let folders = std::mem::take(&mut self.refresh_folders);
-        if folders.is_empty() || self.scan_completed || self.query.effective_mode() == QueryMode::Prefix {
+        if folders.is_empty() || self.scan_completed {
             return Vec::new();
         }
         let mut to_reload: Vec<SharedString> = folders

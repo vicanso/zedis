@@ -408,3 +408,76 @@ fn unknown_keys_at_level_seeks_only_direct_children_in_canonical_folder() {
     let hits = scan.unknown_keys_at_level(Some(&SharedString::from("user")), ":");
     assert_eq!(hits, vec![SharedString::from("user:1"), SharedString::from("user:3")]);
 }
+
+#[test]
+fn folder_scan_completion_and_error_do_not_clobber_active_root_scan() {
+    let mut scan = KeyScan::default();
+    scan.extend(vec![("user:1".into(), "string".into(), -1)]);
+    scan.seed_loaded_folders_for_test(vec!["user".into()]);
+    // Start a root refresh (`keep_rows = true`, preserving `refresh_folders`).
+    scan.start_root_scan(SharedString::default(), true);
+    assert!(scan.scanning());
+    assert!(scan.supersede_pending_for_test());
+    assert_eq!(scan.refresh_folder_count_for_test(), 1);
+
+    let env = FolderScanEnv {
+        separator: ":",
+        key_scan_count: 100,
+        slowlog_threshold_us: Some(10_000),
+    };
+
+    // An error on a concurrent folder scan only drops that folder from `scanning_folders`.
+    let FolderScanAction::StartScan(err_req) = scan.begin_folder_scan("alpha".into(), env) else {
+        panic!("expected folder scan start");
+    };
+    let err_outcome = scan.apply_folder_page(&err_req, Err(()), env).expect("matching epoch");
+    assert!(err_outcome.finished);
+    assert!(scan.scanning(), "root scan stays active after folder error");
+    assert!(scan.supersede_pending_for_test(), "refresh rows stay pending");
+    assert_eq!(scan.refresh_folder_count_for_test(), 1);
+    assert!(!scan.folder_scan_snapshot(":").is_folder_scanning("alpha"));
+
+    // Completing another concurrent folder scan also leaves root `scanning` intact.
+    let FolderScanAction::StartScan(ok_req) = scan.begin_folder_scan("cart".into(), env) else {
+        panic!("expected folder scan start");
+    };
+    let ok_outcome = scan
+        .apply_folder_page(
+            &ok_req,
+            Ok(FolderPageResult {
+                cursors: vec![0],
+                keys: sample_keys(&[("cart:1", "hash")]),
+                elapsed: Duration::from_millis(2),
+            }),
+            env,
+        )
+        .expect("matching epoch");
+    assert!(ok_outcome.finished);
+    assert!(scan.scanning(), "root scan stays active after folder completion");
+    let snap = scan.folder_scan_snapshot(":");
+    assert!(!snap.is_folder_scanning("cart"));
+    assert!(snap.is_folder_fully_loaded("cart"));
+}
+
+#[test]
+fn take_expanded_refresh_folders_preserves_folders_in_prefix_mode() {
+    let mut scan = KeyScan::default();
+    scan.set_query_mode(QueryMode::Prefix);
+    scan.seed_loaded_folders_for_test(vec!["user:active".into(), "user:closed".into()]);
+    scan.start_root_scan("user:".into(), true);
+    let root_req = scan.plan_root_page(100, 1, Some(10_000), 0);
+    scan.apply_root_page(
+        &root_req,
+        Ok(RootPageResult {
+            cursors: vec![5],
+            keys: sample_keys(&[("user:active:1", "string")]),
+            elapsed: Duration::from_millis(1),
+            baseline_rtt: None,
+        }),
+    );
+    assert!(!scan.scan_completed());
+
+    let expanded: AHashSet<SharedString> = ["user".into(), "user:active".into()].into_iter().collect();
+    let reload = scan.take_expanded_refresh_folders(&expanded, ":", 5);
+    assert_eq!(reload, vec![SharedString::from("user:active")]);
+}

@@ -335,6 +335,9 @@ impl ZedisServerState {
     /// current mode — `query_spec().effective_mode()`, which a regex keyword
     /// overrides.
     pub fn handle_filter(&mut self, keyword: SharedString, refresh: bool, cx: &mut Context<Self>) {
+        if self.refuse_while_offline(cx) {
+            return;
+        }
         match self.scan.query().effective_mode() {
             QueryMode::Exact => {
                 self.reset_scan_inner(keyword.clone(), false, cx);
@@ -358,6 +361,9 @@ impl ZedisServerState {
     /// Set the key-type filter and re-run the current filter so the tree shows
     /// only keys of that type (`None` clears it).
     pub fn set_type_filter(&mut self, type_filter: Option<KeyType>, cx: &mut Context<Self>) {
+        if self.refuse_while_offline(cx) {
+            return;
+        }
         self.scan.set_type_filter(type_filter);
         let keyword = self.keyword();
         self.handle_filter(keyword, false, cx);
@@ -372,6 +378,9 @@ impl ZedisServerState {
     /// Initiates a new scan for keys matching the keyword, dropping whatever
     /// the tree holds first.
     pub fn scan(&mut self, keyword: SharedString, cx: &mut Context<Self>) {
+        if self.refuse_while_offline(cx) {
+            return;
+        }
         self.reset_scan(cx);
         self.start_scan(keyword, cx);
     }
@@ -400,6 +409,9 @@ impl ZedisServerState {
     /// Scans keys inside canonical `folder_id` (no trailing separator),
     /// short-circuiting to type resolution when already loaded.
     pub fn scan_folder(&mut self, folder_id: SharedString, cx: &mut Context<Self>) {
+        if self.refuse_while_offline(cx) {
+            return;
+        }
         let separator = self.prefs.key_separator().to_string();
         let key_scan_count = self.key_scan_count();
         let slowlog_threshold_us = self.readings.slowlog_slower_than_us();
@@ -426,7 +438,8 @@ impl ZedisServerState {
                 self.fill_key_types(Some(folder_id), cx);
             }
             FolderScanAction::StartScan(request) => {
-                cx.emit(ServerEvent::KeyScanStarted);
+                cx.emit(ServerEvent::KeyTreeUpdated);
+                cx.emit(ServerEvent::KeysListed);
                 self.scan_folder_page(self.server_id.clone(), request, cx);
             }
         }
@@ -479,7 +492,7 @@ impl ZedisServerState {
                     return;
                 }
                 if outcome.finished {
-                    cx.emit(ServerEvent::KeyScanFinished);
+                    cx.emit(ServerEvent::KeysListed);
                     cx.emit(ServerEvent::KeyTreeUpdated);
                     if let Some(single_key) = outcome.single_key {
                         this.select_key(single_key, cx);
@@ -492,6 +505,9 @@ impl ZedisServerState {
 
     /// Resumes an incomplete canonical folder scan from its saved cursors.
     pub fn load_more_folder(&mut self, folder_id: SharedString, cx: &mut Context<Self>) {
+        if self.refuse_while_offline(cx) {
+            return;
+        }
         let separator = self.prefs.key_separator().to_string();
         let key_scan_count = self.key_scan_count();
         let slowlog_threshold_us = self.readings.slowlog_slower_than_us();
@@ -505,13 +521,17 @@ impl ZedisServerState {
         }) else {
             return;
         };
-        cx.emit(ServerEvent::KeyScanStarted);
+        cx.emit(ServerEvent::KeyTreeUpdated);
+        cx.emit(ServerEvent::KeysListed);
         self.scan_folder_page(self.server_id.clone(), request, cx);
     }
 
     /// Force-refreshes keys under canonical `folder_id`, clearing cached keys
     /// under that folder and scanning Redis again.
     pub fn refresh_folder(&mut self, folder_id: SharedString, cx: &mut Context<Self>) {
+        if self.refuse_while_offline(cx) {
+            return;
+        }
         let separator = self.prefs.key_separator().to_string();
         let key_scan_count = self.key_scan_count();
         let slowlog_threshold_us = self.readings.slowlog_slower_than_us();

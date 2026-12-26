@@ -900,7 +900,7 @@ impl ZedisKeyTree {
         let scan_completed = server_state.scan_completed();
         let query_mode = query.effective_mode();
         let total_dbsize = server_state.dbsize();
-        let top_level_scanning = server_state.scanning() && !folder_scan.has_scanning();
+        let top_level_scanning = server_state.scanning();
         let loaded = keys_snapshot.len();
         let top_load_more_label: SharedString = if let Some(total) = total_dbsize
             && total as usize >= loaded

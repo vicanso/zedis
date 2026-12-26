@@ -742,6 +742,7 @@ mod tests {
     use crate::connection::WRITE_UNLOCK_SECS;
     use crate::test_support::{init_ui, record_events, take_events};
     use gpui::TestAppContext;
+    use scan::{FolderScanAction, FolderScanEnv};
 
     fn batch(keys: &[(&str, &str)]) -> Vec<(SharedString, SharedString, i64)> {
         keys.iter()
@@ -869,8 +870,6 @@ mod tests {
     fn a_refresh_reloads_only_lazy_prefixes_whose_folder_chain_stays_open(cx: &mut TestAppContext) {
         let state = cx.new(|_| ZedisServerState::default());
         state.update(cx, |state, cx| {
-            state.link.manually_offline = true;
-            state.link.last_offline_notice = unix_ts();
             state.scan.seed_loaded_folders_for_test(vec![
                 SharedString::from("open:sub"),
                 SharedString::from("closed"),
@@ -887,7 +886,21 @@ mod tests {
             ]
             .into_iter()
             .collect();
-            state.reload_expanded_folders(&expanded, cx);
+            let separator = state.key_separator().to_string();
+            let max_depth = state.max_key_tree_depth();
+            let env = FolderScanEnv {
+                separator: &separator,
+                key_scan_count: state.key_scan_count(),
+                slowlog_threshold_us: None,
+            };
+            let to_reload = state
+                .scan
+                .take_expanded_refresh_folders(&expanded, &separator, max_depth);
+            assert_eq!(to_reload, vec![SharedString::from("open:sub")]);
+            for folder in to_reload {
+                let action = state.scan.begin_folder_scan(folder, env);
+                assert!(matches!(action, FolderScanAction::StartScan(_)));
+            }
             let snap = state.folder_scan_snapshot();
             assert!(snap.is_folder_scanning("open:sub"));
             assert!(!snap.is_folder_scanning("closed"));
@@ -916,18 +929,18 @@ mod tests {
     fn a_prefix_query_records_what_the_tree_is_showing(cx: &mut TestAppContext) {
         let state = cx.new(|_| ZedisServerState::default());
         state.update(cx, |state, cx| {
-            // Nothing here wants the scan itself, only what it records
-            // before handing off, so stop it at the offline guard rather than
-            // let it dial a server that does not exist. The guard's one-per-
-            // 3s notice needs a global store this test has no use for — a
-            // fresh timestamp keeps it throttled.
-            state.link.manually_offline = true;
-            state.link.last_offline_notice = unix_ts();
             for mode in [QueryMode::Prefix, QueryMode::All] {
                 state.set_query_mode(mode, cx);
-                state.handle_filter("user:".into(), false, cx);
+                state.scan.start_root_scan("user:".into(), false);
                 assert_eq!(state.keyword(), "user:", "{mode:?}");
                 assert!(state.scanning(), "{mode:?} shows the toolbar it is working");
+                let req = state.scan.plan_root_page(100, 1, None, 0);
+                let expected = match mode {
+                    QueryMode::Prefix => "user:*",
+                    QueryMode::All => "*user:*",
+                    QueryMode::Exact => unreachable!(),
+                };
+                assert_eq!(req.pattern, expected);
             }
         });
     }
@@ -1060,19 +1073,17 @@ mod tests {
     /// (#167). The mode used to decide first: Prefix sent the pattern as a
     /// glob (`MATCH ^zedis:fn:session*`) and Exact looked it up as a key
     /// name, and both answered "No keys found" for keys that were there.
-    /// Offline, so that the branch taken is what is under test, not a scan.
     #[gpui::test]
     fn a_regex_keyword_is_scanned_in_every_query_mode(cx: &mut TestAppContext) {
         let state = cx.new(|_| ZedisServerState::default());
         state.update(cx, |state, cx| {
-            state.link.manually_offline = true;
-            state.link.last_offline_notice = unix_ts();
             let pattern = SharedString::from("^zedis:fn:session");
 
             state.set_regex_keyword(true, cx);
             for mode in [QueryMode::All, QueryMode::Prefix, QueryMode::Exact] {
                 state.set_query_mode(mode, cx);
-                state.handle_filter(pattern.clone(), false, cx);
+                assert_eq!(state.keyword_query_mode(), QueryMode::All);
+                state.scan.start_root_scan(pattern.clone(), false);
                 assert_eq!(state.keyword(), pattern, "{mode:?}: what the tree is showing");
                 assert!(
                     !state.folder_scan_snapshot().has_scanning(),
@@ -1085,13 +1096,37 @@ mod tests {
             // Whole-tree Prefix now runs on the root SCAN track (`MATCH {escaped}*`).
             state.set_regex_keyword(false, cx);
             state.set_query_mode(QueryMode::Prefix, cx);
-            state.handle_filter(pattern.clone(), false, cx);
+            state.scan.start_root_scan(pattern.clone(), false);
             assert!(
                 !state.folder_scan_snapshot().has_scanning(),
                 "whole-tree Prefix uses root SCAN cursors instead of folder scanning"
             );
             assert!(state.scanning());
             assert_eq!(state.query_spec().scan_pattern(), "^zedis:fn:session*");
+        });
+    }
+
+    #[gpui::test]
+    fn offline_guards_leave_scan_state_untouched(cx: &mut TestAppContext) {
+        let state = cx.new(|_| ZedisServerState::default());
+        state.update(cx, |state, cx| {
+            state.extend_keys(batch(&[("user:1", "string")]));
+            state.scan.set_scan_completed_for_test(false);
+            state.link.manually_offline = true;
+            state.link.last_offline_notice = unix_ts();
+
+            state.handle_filter("other:".into(), false, cx);
+            state.set_type_filter(Some(KeyType::Hash), cx);
+            state.scan("cart:".into(), cx);
+            state.scan_folder("user".into(), cx);
+            state.load_more_folder("user".into(), cx);
+            state.refresh_folder("user".into(), cx);
+
+            assert!(!state.scanning());
+            assert!(!state.folder_scan_snapshot().has_scanning());
+            assert_eq!(state.keyword(), "");
+            assert_eq!(state.type_filter(), None);
+            assert_eq!(key_names(state), ["user:1"]);
         });
     }
 

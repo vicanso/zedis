@@ -185,14 +185,15 @@ impl ZedisServerState {
                             this.link.server_status = RedisServerStatus::Idle;
                             cx.emit(ServerEvent::ServerInfoUpdated);
                             let is_exact_mode = this.scan.query().query_mode() == QueryMode::Exact;
-                            if is_exact_mode {
+                            let scan_blocked = this.command_block(ServerCommand::Scan).is_some();
+                            if is_exact_mode || scan_blocked {
                                 this.scan.abort_root_scan();
                             }
                             cx.notify();
                             // Auto-scan keys if not exact mode — and not on a
                             // server already known to lack SCAN (the key tree
                             // shows its open-by-name banner instead).
-                            if !is_exact_mode && this.command_block(ServerCommand::Scan).is_none() {
+                            if !is_exact_mode && !scan_blocked {
                                 this.scan_keys_page(server_id, 0, cx);
                             }
                         }

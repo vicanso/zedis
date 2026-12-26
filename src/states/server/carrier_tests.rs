@@ -592,3 +592,147 @@ fn list_load_more_marks_done_when_server_shrinks_below_initial_llen(cx: &mut Tes
         assert!(list.is_done(), "short follow-up LRANGE page must mark List done");
     });
 }
+
+#[gpui::test]
+fn folder_scan_isolated_from_root_scan_and_prefix_refresh_reloads_expanded_folders(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+
+    let carrier = ScriptedRespCarrier::standalone("7.2.4");
+    carrier.on_command(&["DBSIZE"], b":500\r\n".to_vec());
+    carrier.on_command(
+        &["SCAN"],
+        resp_array(&[&resp_bulk(b"0"), &resp_array(&[&resp_bulk(b"user:1")])]),
+    );
+    carrier.on_command(&["TYPE", "user:1"], b"+string\r\n".to_vec());
+    carrier.on_command(&["TYPE", "user:active:1"], b"+hash\r\n".to_vec());
+
+    let _guard = register_test_server(test_server_config(None), carrier.clone());
+    let server_id: SharedString = _guard.server_id().to_string().into();
+    let state = cx.new(|_| ZedisServerState::default());
+    state.update(cx, |state, cx| state.select(server_id, 0, cx));
+
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state.link.server_status == RedisServerStatus::Idle && !state.scanning() && state.features().probed
+        })
+    });
+
+    // Switch to Prefix mode and keep scan partial (15 pages with open cursor 15).
+    for cursor in 1..=15 {
+        let next = cursor.to_string();
+        let keys = if cursor == 1 {
+            resp_array(&[&resp_bulk(b"user:1")])
+        } else {
+            resp_array(&[])
+        };
+        carrier.enqueue_reply(&["SCAN"], resp_array(&[&resp_bulk(next.as_bytes()), &keys]));
+    }
+    state.update(cx, |state, cx| {
+        state.set_query_mode(QueryMode::Prefix, cx);
+        state.handle_filter("user:".into(), false, cx);
+    });
+    wait_until(cx, |cx| state.read_with(cx, |state, _| !state.scanning()));
+
+    // Expanding/scanning a folder must emit KeysListed + KeyTreeUpdated (not KeyScanStarted/Finished).
+    let log = record_events(cx, &state);
+    carrier.enqueue_reply(
+        &["SCAN"],
+        resp_array(&[&resp_bulk(b"0"), &resp_array(&[&resp_bulk(b"user:active:1")])]),
+    );
+    state.update(cx, |state, cx| state.scan_folder("user:active".into(), cx));
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| !state.folder_scan_snapshot().has_scanning())
+    });
+
+    let folder_events = take_events(&log);
+    assert!(
+        !folder_events
+            .iter()
+            .any(|e| e == "KeyScanStarted" || e == "KeyScanFinished"),
+        "folder scan must not emit root scan lifecycle events: {folder_events:?}"
+    );
+    assert!(folder_events.iter().any(|e| e == "KeysListed"), "{folder_events:?}");
+    assert!(folder_events.iter().any(|e| e == "KeyTreeUpdated"), "{folder_events:?}");
+    state.read_with(cx, |state, _| {
+        assert!(state.folder_scan_snapshot().is_folder_fully_loaded("user:active"));
+    });
+
+    // Prefix-mode refresh (`⌘R`) must retain and reload expanded lazy folders.
+    let expanded: AHashSet<SharedString> = ["user".into(), "user:active".into()].into_iter().collect();
+    for cursor in 1..=15 {
+        let next = cursor.to_string();
+        carrier.enqueue_reply(&["SCAN"], resp_array(&[&resp_bulk(next.as_bytes()), &resp_array(&[])]));
+    }
+    state.update(cx, |state, cx| {
+        state.handle_filter("user:".into(), true, cx);
+    });
+    wait_until(cx, |cx| state.read_with(cx, |state, _| !state.scanning()));
+
+    let scans_before_reload = count_commands(&carrier, "SCAN");
+    carrier.enqueue_reply(
+        &["SCAN"],
+        resp_array(&[&resp_bulk(b"0"), &resp_array(&[&resp_bulk(b"user:active:1")])]),
+    );
+    state.update(cx, |state, cx| state.reload_expanded_folders(&expanded, cx));
+    wait_until(cx, |cx| {
+        count_commands(&carrier, "SCAN") == scans_before_reload + 1
+            && state.read_with(cx, |state, _| !state.folder_scan_snapshot().has_scanning())
+    });
+    let reload_cmds: Vec<Vec<String>> = carrier
+        .recorded_commands()
+        .into_iter()
+        .filter(|args| args.first().map(String::as_str) == Some("SCAN"))
+        .skip(scans_before_reload)
+        .collect();
+    assert_eq!(reload_cmds.len(), 1);
+    assert!(
+        reload_cmds[0]
+            .windows(2)
+            .any(|pair| pair[0].eq_ignore_ascii_case("MATCH") && pair[1] == "user:active:*"),
+        "expected folder reload SCAN MATCH user:active:*: {reload_cmds:?}"
+    );
+}
+
+#[gpui::test]
+fn select_with_blocked_scan_clears_scanning_without_issuing_scan(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+
+    let carrier = ScriptedRespCarrier::standalone("7.2.4");
+    carrier.on_command(&["DBSIZE"], b":10\r\n".to_vec());
+    carrier.on_command(&["SCAN"], b"-ERR unknown command 'SCAN'\r\n".to_vec());
+
+    let guard = register_test_server(test_server_config(None), carrier.clone());
+    let server_id: SharedString = guard.server_id().to_string().into();
+
+    // Pre-mark SCAN as blocked for this server (simulating a cached probed server).
+    let state = cx.new(|_| ZedisServerState::new_for_test(server_id.as_str()));
+    let unknown_scan = Error::Connection {
+        source: ConnectionError::server_reply("ERR", "unknown command 'SCAN'"),
+    };
+    state.update(cx, |state, cx| {
+        assert!(state.note_command_error(&unknown_scan, cx));
+    });
+    assert_eq!(
+        get_server_features(server_id.as_str()).status(ServerCommand::Scan),
+        CommandStatus::Missing
+    );
+
+    let scans_before = count_commands(&carrier, "SCAN");
+    state.update(cx, |state, cx| state.select(server_id.clone(), 0, cx));
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| state.link.server_status == RedisServerStatus::Idle)
+    });
+
+    state.read_with(cx, |state, _| {
+        assert!(!state.scanning(), "blocked SCAN must abort root scan flag on select");
+        assert!(state.command_block(ServerCommand::Scan).is_some());
+    });
+    assert_eq!(
+        count_commands(&carrier, "SCAN"),
+        scans_before,
+        "select must not issue SCAN when SCAN is blocked"
+    );
+    invalidate_server_features(server_id.as_str());
+}
