@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::pattern_match::{RuleIndex, RuleSpec};
 use super::{PROTO_TABLE, get_database};
 use crate::error::Error;
 #[cfg(target_family = "wasm")]
@@ -22,7 +23,6 @@ use prost_reflect::{DescriptorPool, DynamicMessage};
 use protox::file::{ChainFileResolver, File, FileResolver, GoogleFileResolver};
 #[cfg(not(target_family = "wasm"))]
 use redb::{ReadableDatabase, ReadableTable};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 #[cfg(not(target_family = "wasm"))]
 use std::fs;
@@ -34,9 +34,11 @@ use tracing::{info, warn};
 #[cfg(not(target_family = "wasm"))]
 use zedis_core::fs::resolve_path;
 
+pub use super::pattern_match::MatchMode;
+
 type Result<T, E = Error> = std::result::Result<T, E>;
 
-static PROTO_META_CACHE: LazyLock<DashMap<String, ProtoConfig>> = LazyLock::new(DashMap::new);
+static PROTO_INDEX: LazyLock<RuleIndex<ProtoConfig, ()>> = LazyLock::new(RuleIndex::new);
 
 /// Compiled descriptor pools of viewers whose schema is inline text, with the
 /// message to decode, by viewer id — dropped when the viewer is saved or
@@ -44,63 +46,6 @@ static PROTO_META_CACHE: LazyLock<DashMap<String, ProtoConfig>> = LazyLock::new(
 /// directory and a full `protox` compile. A schema that names a `.proto` file
 /// on disk is still compiled on every use: the file can change under it.
 static PROTO_POOL_CACHE: LazyLock<DashMap<String, (DescriptorPool, String)>> = LazyLock::new(DashMap::new);
-
-/// Compiled `Regex` match patterns, by their text (`None`: it does not
-/// compile, so it matches nothing). Matching runs for every key opened,
-/// against every viewer on its server, and compiling each pattern each time
-/// was the cost of it.
-static REGEX_CACHE: LazyLock<DashMap<String, Option<Regex>>> = LazyLock::new(DashMap::new);
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub enum MatchMode {
-    #[default]
-    Prefix,
-    Suffix,
-    Regex,
-    Exact,
-}
-
-impl MatchMode {
-    /// Whether `key` matches `pattern` under this mode.
-    pub(crate) fn matches(&self, pattern: &str, key: &str) -> bool {
-        match self {
-            MatchMode::Exact => key == pattern,
-            MatchMode::Prefix => key.starts_with(pattern),
-            MatchMode::Suffix => key.ends_with(pattern),
-            MatchMode::Regex => {
-                if let Some(compiled) = REGEX_CACHE.get(pattern) {
-                    return compiled.as_ref().is_some_and(|re| re.is_match(key));
-                }
-                let compiled = Regex::new(pattern).ok();
-                let matched = compiled.as_ref().is_some_and(|re| re.is_match(key));
-                REGEX_CACHE.insert(pattern.to_string(), compiled);
-                matched
-            }
-        }
-    }
-}
-
-impl From<usize> for MatchMode {
-    fn from(value: usize) -> Self {
-        match value {
-            1 => MatchMode::Suffix,
-            2 => MatchMode::Regex,
-            3 => MatchMode::Exact,
-            _ => MatchMode::Prefix,
-        }
-    }
-}
-
-impl From<MatchMode> for usize {
-    fn from(value: MatchMode) -> Self {
-        match value {
-            MatchMode::Prefix => 0,
-            MatchMode::Suffix => 1,
-            MatchMode::Regex => 2,
-            MatchMode::Exact => 3,
-        }
-    }
-}
 /// One saved proto viewer.
 ///
 /// `#[serde(default)]` is the upgrade contract every value this crate stores in
@@ -241,11 +186,24 @@ fn with_message_names(pool: DescriptorPool) -> (DescriptorPool, Vec<String>) {
 pub struct ProtoManager;
 
 impl ProtoManager {
-    pub fn init() -> Result<()> {
+    fn to_spec(id: String, mut config: ProtoConfig) -> RuleSpec<ProtoConfig, ()> {
+        config.content = None;
+        RuleSpec {
+            id,
+            server_id: config.server_id.clone(),
+            mode: config.mode.clone(),
+            pattern: config.match_pattern.clone(),
+            raw: config,
+            payload: Some(()),
+        }
+    }
+
+    fn read_specs_from_db() -> Result<(Vec<RuleSpec<ProtoConfig, ()>>, usize)> {
         let db = get_database()?;
         let read_txn = db.begin_read()?;
         let table = read_txn.open_table(PROTO_TABLE)?;
 
+        let mut specs = Vec::new();
         let mut skipped = 0usize;
         for item in table.iter()? {
             let (key, value) = item?;
@@ -254,7 +212,7 @@ impl ProtoManager {
             // deleted — it holds a definition the user wrote, and a later build
             // may well read it again. Skipping per row also stops one bad entry
             // from hiding every entry after it, which propagating here did.
-            let mut config: ProtoConfig = match serde_json::from_slice(value.value()) {
+            let config: ProtoConfig = match serde_json::from_slice(value.value()) {
                 Ok(c) => c,
                 Err(e) => {
                     warn!(id, error = %e, "unreadable proto entry, skipped");
@@ -274,27 +232,36 @@ impl ProtoManager {
                 match_pattern = config.match_pattern,
                 "load proto"
             );
-            config.content = None;
-            PROTO_META_CACHE.insert(id.to_string(), config);
+            specs.push(Self::to_spec(id.to_string(), config));
         }
-        info!(count = PROTO_META_CACHE.len(), skipped, "load protos success");
+        Ok((specs, skipped))
+    }
 
+    pub fn init() -> Result<()> {
+        let (specs, skipped) = Self::read_specs_from_db()?;
+        PROTO_INDEX.upsert_batch(specs);
+        info!(count = PROTO_INDEX.len(), skipped, "load protos success");
         Ok(())
     }
     /// Read the viewers again from the table, forgetting every compiled
     /// schema: the rows were written under the caches (a page's data,
     /// refreshed from the bridge).
     pub fn reload() -> Result<()> {
-        PROTO_META_CACHE.clear();
         PROTO_POOL_CACHE.clear();
-        Self::init()
+        let mut skipped = 0usize;
+        if let Err(err) = PROTO_INDEX.replace_with_loader(|| {
+            let (specs, row_skipped) = Self::read_specs_from_db()?;
+            skipped = row_skipped;
+            Ok(specs)
+        }) {
+            PROTO_INDEX.clear();
+            return Err(err);
+        }
+        info!(count = PROTO_INDEX.len(), skipped, "load protos success");
+        Ok(())
     }
     pub fn list_protos_with_id() -> Vec<(String, ProtoConfig)> {
-        let cache = &PROTO_META_CACHE;
-        cache
-            .iter()
-            .map(|item| (item.key().clone(), item.value().clone()))
-            .collect::<Vec<_>>()
+        PROTO_INDEX.list_raw()
     }
     pub fn parse_protobuf(content: &str, includes: &str) -> Result<(DescriptorPool, Vec<String>)> {
         parse_protobuf(content, includes)
@@ -319,18 +286,14 @@ impl ProtoManager {
             table.remove(id)?;
         }
         write_txn.commit()?;
-        PROTO_META_CACHE.remove(id);
+        PROTO_INDEX.remove(id);
         PROTO_POOL_CACHE.remove(id);
         Ok(())
     }
     pub fn match_key_to_name(server_id: &str, key: &str) -> Option<String> {
-        let cache = &PROTO_META_CACHE;
-        let item = cache
-            .iter()
-            .find(|item| item.server_id == server_id && item.mode.matches(&item.match_pattern, key))?;
-        Some(item.key().to_string())
+        PROTO_INDEX.match_with(server_id, key, |rule| rule.id.clone())
     }
-    pub fn upsert_proto(id: &str, mut proto: ProtoConfig) -> Result<()> {
+    pub fn upsert_proto(id: &str, proto: ProtoConfig) -> Result<()> {
         if proto.name.is_empty() {
             return Err(Error::Invalid {
                 message: "proto name is empty".to_string(),
@@ -344,8 +307,7 @@ impl ProtoManager {
             table.insert(id, json_val.as_bytes())?;
         }
         write_txn.commit()?;
-        proto.content = None;
-        PROTO_META_CACHE.insert(id.to_string(), proto);
+        PROTO_INDEX.upsert(Self::to_spec(id.to_string(), proto));
         PROTO_POOL_CACHE.remove(id);
         Ok(())
     }
@@ -571,12 +533,95 @@ mod tests {
         write_raw("pr-init-1-broken", b"} not json {");
         ProtoManager::upsert_proto("pr-init-2-good", config("pr-init-srv", "after:", MatchMode::Prefix))
             .expect("upsert");
-        PROTO_META_CACHE.remove("pr-init-2-good");
+        PROTO_INDEX.remove("pr-init-2-good");
 
         ProtoManager::init().expect("init");
 
-        assert!(PROTO_META_CACHE.contains_key("pr-init-2-good"), "later rows still load");
-        assert!(!PROTO_META_CACHE.contains_key("pr-init-1-broken"));
+        assert!(PROTO_INDEX.contains_id("pr-init-2-good"), "later rows still load");
+        assert!(!PROTO_INDEX.contains_id("pr-init-1-broken"));
         assert!(raw_exists("pr-init-1-broken"), "an unreadable row is never deleted");
+    }
+
+    #[test]
+    fn deterministic_specificity_precedence_and_reload_stay_synced() {
+        setup();
+        let entries = [
+            ("pr-tie-re", "^user:.*", MatchMode::Regex),
+            ("pr-tie-short", "user:", MatchMode::Prefix),
+            ("pr-tie-long", "user:profile:", MatchMode::Prefix),
+            ("pr-tie-z", ":item", MatchMode::Suffix),
+            ("pr-tie-a", "item:", MatchMode::Prefix),
+            ("pr-tie-exact", "user:admin", MatchMode::Exact),
+        ];
+        // Insert in reverse order (Exact last, Regex first) and verify specificity wins.
+        for (id, pattern, mode) in &entries {
+            ProtoManager::upsert_proto(id, config("pr-spec-srv", pattern, mode.clone())).expect("upsert");
+        }
+        assert_eq!(
+            ProtoManager::match_key_to_name("pr-spec-srv", "user:admin").as_deref(),
+            Some("pr-tie-exact")
+        );
+        assert_eq!(
+            ProtoManager::match_key_to_name("pr-spec-srv", "user:profile:9").as_deref(),
+            Some("pr-tie-long")
+        );
+        assert_eq!(
+            ProtoManager::match_key_to_name("pr-spec-srv", "user:guest").as_deref(),
+            Some("pr-tie-short")
+        );
+        assert_eq!(
+            ProtoManager::match_key_to_name("pr-spec-srv", "item::item").as_deref(),
+            Some("pr-tie-a")
+        );
+        // Re-insert in reverse order and confirm identical results.
+        for (id, _, _) in &entries {
+            ProtoManager::delete_proto(id).expect("delete");
+        }
+        for (id, pattern, mode) in entries.iter().rev() {
+            ProtoManager::upsert_proto(id, config("pr-spec-srv", pattern, mode.clone())).expect("upsert rev");
+        }
+        assert_eq!(
+            ProtoManager::match_key_to_name("pr-spec-srv", "user:admin").as_deref(),
+            Some("pr-tie-exact")
+        );
+        assert_eq!(
+            ProtoManager::match_key_to_name("pr-spec-srv", "user:profile:9").as_deref(),
+            Some("pr-tie-long")
+        );
+        assert_eq!(
+            ProtoManager::match_key_to_name("pr-spec-srv", "user:guest").as_deref(),
+            Some("pr-tie-short")
+        );
+
+        // Upserting onto a new server_id removes the rule from the old server.
+        ProtoManager::upsert_proto("pr-tie-exact", config("pr-spec-other", "user:admin", MatchMode::Exact))
+            .expect("move server");
+        assert_eq!(
+            ProtoManager::match_key_to_name("pr-spec-other", "user:admin").as_deref(),
+            Some("pr-tie-exact")
+        );
+        assert_eq!(
+            ProtoManager::match_key_to_name("pr-spec-srv", "user:admin").as_deref(),
+            Some("pr-tie-short")
+        );
+
+        // Reload keeps index in sync with DB.
+        ProtoManager::reload().expect("reload");
+        assert_eq!(
+            ProtoManager::match_key_to_name("pr-spec-srv", "user:profile:9").as_deref(),
+            Some("pr-tie-long")
+        );
+
+        // Deleting higher-precedence prefix rules falls back to regex.
+        ProtoManager::delete_proto("pr-tie-short").expect("delete short");
+        assert_eq!(
+            ProtoManager::match_key_to_name("pr-spec-srv", "user:guest").as_deref(),
+            Some("pr-tie-re")
+        );
+
+        for (id, _, _) in &entries {
+            let _ = ProtoManager::delete_proto(id);
+        }
+        assert!(ProtoManager::match_key_to_name("pr-spec-srv", "user:profile:9").is_none());
     }
 }

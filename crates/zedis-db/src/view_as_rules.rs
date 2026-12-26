@@ -15,10 +15,10 @@
 //! Per-server persisted `"View as"` key-pattern decoder bindings stored in
 //! `view_as_rules`, reusing [`MatchMode`] from [`crate::protos`].
 
+use super::pattern_match::{RuleIndex, RuleSpec};
 use super::{MatchMode, Result, VIEW_AS_RULES_TABLE, error::Error, get_database};
 #[cfg(target_family = "wasm")]
 use crate::mem_store::{ReadableDatabase, ReadableTable};
-use dashmap::DashMap;
 #[cfg(not(target_family = "wasm"))]
 use redb::{ReadableDatabase, ReadableTable};
 use regex::Regex;
@@ -47,15 +47,26 @@ impl ViewAsRule {
     }
 }
 
-static VIEW_AS_RULES_CACHE: LazyLock<DashMap<String, ViewAsRule>> = LazyLock::new(DashMap::new);
+type CompiledViewAs = (ViewAsRule, DecodeFormat);
+type ViewAsSpec = RuleSpec<ViewAsRule, CompiledViewAs>;
+
+static VIEW_AS_INDEX: LazyLock<RuleIndex<ViewAsRule, CompiledViewAs>> = LazyLock::new(RuleIndex::new);
 static CACHE_LOADED: AtomicBool = AtomicBool::new(false);
 static NEXT_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn mode_rank(mode: &MatchMode) -> u8 {
-    match mode {
-        MatchMode::Exact => 3,
-        MatchMode::Prefix | MatchMode::Suffix => 2,
-        MatchMode::Regex => 1,
+fn to_spec(id: String, rule: ViewAsRule) -> ViewAsSpec {
+    let payload = if rule.server_id.is_empty() || rule.match_pattern.is_empty() {
+        None
+    } else {
+        rule.decode_format().map(|fmt| (rule.clone(), fmt))
+    };
+    RuleSpec {
+        id,
+        server_id: rule.server_id.clone(),
+        mode: rule.mode.clone(),
+        pattern: rule.match_pattern.clone(),
+        raw: rule,
+        payload,
     }
 }
 
@@ -108,7 +119,7 @@ fn allocate_rule_id(server_id: &str, mode: &MatchMode, match_pattern: &str) -> S
     let digest = fnv1a_64(&[server_id.as_bytes(), &mode_tag, match_pattern.as_bytes()]);
     let seq = NEXT_ID_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut candidate = format!("vr-{digest:016x}-{seq}");
-    while VIEW_AS_RULES_CACHE.contains_key(&candidate) {
+    while VIEW_AS_INDEX.contains_id(&candidate) {
         let next = NEXT_ID_SEQ.fetch_add(1, Ordering::Relaxed);
         candidate = format!("vr-{digest:016x}-{next}");
     }
@@ -124,11 +135,12 @@ impl ViewAsRuleManager {
         }
     }
 
-    pub fn init() -> Result<()> {
+    fn read_specs_from_db() -> Result<(Vec<ViewAsSpec>, usize)> {
         let db = get_database()?;
         let read_txn = db.begin_read()?;
         let table = read_txn.open_table(VIEW_AS_RULES_TABLE)?;
 
+        let mut specs = Vec::new();
         let mut skipped = 0usize;
         for item in table.iter()? {
             let (key, value) = item?;
@@ -148,39 +160,52 @@ impl ViewAsRuleManager {
                 skipped += 1;
                 continue;
             }
-            VIEW_AS_RULES_CACHE.insert(id.to_string(), rule);
+            specs.push(to_spec(id.to_string(), rule));
         }
+        Ok((specs, skipped))
+    }
+
+    pub fn init() -> Result<()> {
+        let (specs, skipped) = Self::read_specs_from_db()?;
+        VIEW_AS_INDEX.upsert_batch(specs);
         CACHE_LOADED.store(true, Ordering::Release);
-        info!(count = VIEW_AS_RULES_CACHE.len(), skipped, "load view-as rules success");
+        info!(count = VIEW_AS_INDEX.len(), skipped, "load view-as rules success");
         Ok(())
     }
 
     pub fn reload() -> Result<()> {
-        Self::forget_cached();
-        Self::init()
+        let mut skipped = 0usize;
+        if let Err(err) = VIEW_AS_INDEX.replace_with_loader(|| {
+            let (specs, row_skipped) = Self::read_specs_from_db()?;
+            skipped = row_skipped;
+            Ok(specs)
+        }) {
+            Self::forget_cached();
+            return Err(err);
+        }
+        CACHE_LOADED.store(true, Ordering::Release);
+        info!(count = VIEW_AS_INDEX.len(), skipped, "load view-as rules success");
+        Ok(())
     }
 
     pub fn forget_cached() {
         CACHE_LOADED.store(false, Ordering::Release);
-        VIEW_AS_RULES_CACHE.clear();
+        VIEW_AS_INDEX.clear();
     }
 
     pub fn list_with_id() -> Vec<(String, ViewAsRule)> {
         Self::ensure_loaded();
-        let mut items: Vec<(String, ViewAsRule)> = VIEW_AS_RULES_CACHE
-            .iter()
-            .map(|entry| (entry.key().clone(), entry.value().clone()))
-            .collect();
+        let mut items = VIEW_AS_INDEX.list_raw();
         items.sort_by(|(id_a, a), (id_b, b)| {
             (
                 a.server_id.as_str(),
-                Reverse(mode_rank(&a.mode)),
+                Reverse(a.mode.rank()),
                 a.match_pattern.as_str(),
                 id_a.as_str(),
             )
                 .cmp(&(
                     b.server_id.as_str(),
-                    Reverse(mode_rank(&b.mode)),
+                    Reverse(b.mode.rank()),
                     b.match_pattern.as_str(),
                     id_b.as_str(),
                 ))
@@ -208,33 +233,21 @@ impl ViewAsRuleManager {
             return None;
         }
         Self::ensure_loaded();
-        VIEW_AS_RULES_CACHE
-            .iter()
-            .filter_map(|entry| {
-                let rule = entry.value();
-                if rule.server_id != server_id || rule.match_pattern.is_empty() {
-                    return None;
-                }
-                let format = rule.decode_format()?;
-                rule.mode
-                    .matches(&rule.match_pattern, key)
-                    .then(|| (entry.key().clone(), rule.clone(), format))
-            })
-            .max_by(|(id_a, a, _), (id_b, b, _)| {
-                (mode_rank(&a.mode), a.match_pattern.len(), Reverse(id_a.as_str())).cmp(&(
-                    mode_rank(&b.mode),
-                    b.match_pattern.len(),
-                    Reverse(id_b.as_str()),
-                ))
-            })
+        VIEW_AS_INDEX.match_with(server_id, key, |rule| {
+            (rule.id.clone(), rule.payload.0.clone(), rule.payload.1)
+        })
     }
 
     pub fn match_format(server_id: &str, key: &str) -> Option<DecodeFormat> {
-        Self::match_rule(server_id, key).map(|(_, _, format)| format)
+        if server_id.is_empty() || key.is_empty() {
+            return None;
+        }
+        Self::ensure_loaded();
+        VIEW_AS_INDEX.match_with(server_id, key, |rule| rule.payload.1)
     }
 
     pub fn upsert(id: &str, rule: ViewAsRule) -> Result<()> {
-        validate_rule(id, &rule)?;
+        let format = validate_rule(id, &rule)?;
         Self::ensure_loaded();
         let db = get_database()?;
         let payload = serde_json::to_vec(&rule)?;
@@ -244,7 +257,14 @@ impl ViewAsRuleManager {
             table.insert(id, payload.as_slice())?;
         }
         write_txn.commit()?;
-        VIEW_AS_RULES_CACHE.insert(id.to_string(), rule);
+        VIEW_AS_INDEX.upsert(RuleSpec {
+            id: id.to_string(),
+            server_id: rule.server_id.clone(),
+            mode: rule.mode.clone(),
+            pattern: rule.match_pattern.clone(),
+            payload: Some((rule.clone(), format)),
+            raw: rule,
+        });
         Ok(())
     }
 
@@ -252,13 +272,10 @@ impl ViewAsRuleManager {
     /// `(server_id, mode, match_pattern)` and returns its store `id`.
     pub fn upsert_rule(server_id: &str, mode: MatchMode, match_pattern: &str, format: DecodeFormat) -> Result<String> {
         Self::ensure_loaded();
-        let existing_id = VIEW_AS_RULES_CACHE
-            .iter()
-            .filter(|entry| {
-                let r = entry.value();
-                r.server_id == server_id && r.mode == mode && r.match_pattern == match_pattern
-            })
-            .map(|entry| entry.key().clone())
+        let existing_id = VIEW_AS_INDEX
+            .filter_raw(|_, r| r.server_id == server_id && r.mode == mode && r.match_pattern == match_pattern)
+            .into_iter()
+            .map(|(id, _)| id)
             .min();
         let id = existing_id.unwrap_or_else(|| allocate_rule_id(server_id, &mode, match_pattern));
         let rule = ViewAsRule {
@@ -280,7 +297,7 @@ impl ViewAsRuleManager {
             table.remove(id)?;
         }
         write_txn.commit()?;
-        VIEW_AS_RULES_CACHE.remove(id);
+        VIEW_AS_INDEX.remove(id);
         Ok(())
     }
 
@@ -290,24 +307,15 @@ impl ViewAsRuleManager {
             return Ok(());
         }
         Self::ensure_loaded();
-        let mut source_rules: Vec<(String, ViewAsRule)> = VIEW_AS_RULES_CACHE
-            .iter()
-            .filter(|entry| {
-                let r = entry.value();
-                r.server_id == server_id && r.mode == MatchMode::Exact && r.match_pattern == old_key
-            })
-            .map(|entry| (entry.key().clone(), entry.value().clone()))
-            .collect();
+        let mut source_rules = VIEW_AS_INDEX
+            .filter_raw(|_, r| r.server_id == server_id && r.mode == MatchMode::Exact && r.match_pattern == old_key);
         if source_rules.is_empty() {
             return Ok(());
         }
-        let superseded_target_ids: Vec<String> = VIEW_AS_RULES_CACHE
-            .iter()
-            .filter(|entry| {
-                let r = entry.value();
-                r.server_id == server_id && r.mode == MatchMode::Exact && r.match_pattern == new_key
-            })
-            .map(|entry| entry.key().clone())
+        let superseded_target_ids: Vec<String> = VIEW_AS_INDEX
+            .filter_raw(|_, r| r.server_id == server_id && r.mode == MatchMode::Exact && r.match_pattern == new_key)
+            .into_iter()
+            .map(|(id, _)| id)
             .collect();
 
         let db = get_database()?;
@@ -325,12 +333,8 @@ impl ViewAsRuleManager {
         }
         write_txn.commit()?;
 
-        for id in &superseded_target_ids {
-            VIEW_AS_RULES_CACHE.remove(id);
-        }
-        for (id, rule) in source_rules {
-            VIEW_AS_RULES_CACHE.insert(id, rule);
-        }
+        let upserts = source_rules.into_iter().map(|(id, rule)| to_spec(id, rule)).collect();
+        VIEW_AS_INDEX.apply_mutations(&superseded_target_ids, upserts);
         Ok(())
     }
 }
@@ -453,5 +457,95 @@ mod tests {
         assert!(ViewAsRuleManager::upsert_rule("s", MatchMode::Prefix, "", DecodeFormat::Json).is_err());
         assert!(ViewAsRuleManager::upsert_rule("s", MatchMode::Prefix, "k:", DecodeFormat::Auto).is_err());
         assert!(ViewAsRuleManager::upsert_rule("s", MatchMode::Regex, "[", DecodeFormat::Json).is_err());
+    }
+
+    #[test]
+    fn deterministic_tie_breaking_by_id_and_reload_sync_across_insert_orders() {
+        setup();
+        let srv = "vr-tie-srv";
+        let rules = [
+            ("vr-tie-re", "^user:.*", MatchMode::Regex, DecodeFormat::Xml),
+            ("vr-tie-short", "user:", MatchMode::Prefix, DecodeFormat::Json),
+            (
+                "vr-tie-long",
+                "user:profile:",
+                MatchMode::Prefix,
+                DecodeFormat::Hessian2,
+            ),
+            ("vr-tie-b", ":item", MatchMode::Suffix, DecodeFormat::Cbor),
+            ("vr-tie-a", "item:", MatchMode::Prefix, DecodeFormat::MessagePack),
+            ("vr-tie-exact", "user:admin", MatchMode::Exact, DecodeFormat::Float32Le),
+        ];
+
+        for (id, pattern, mode, format) in &rules {
+            let rule = ViewAsRule {
+                server_id: srv.to_string(),
+                match_pattern: pattern.to_string(),
+                mode: mode.clone(),
+                format: format.id().to_string(),
+            };
+            ViewAsRuleManager::upsert(id, rule).expect("upsert");
+        }
+        assert_eq!(
+            ViewAsRuleManager::match_format(srv, "user:admin"),
+            Some(DecodeFormat::Float32Le)
+        );
+        assert_eq!(
+            ViewAsRuleManager::match_format(srv, "user:profile:42"),
+            Some(DecodeFormat::Hessian2)
+        );
+        assert_eq!(
+            ViewAsRuleManager::match_format(srv, "user:guest"),
+            Some(DecodeFormat::Json)
+        );
+        assert_eq!(
+            ViewAsRuleManager::match_rule(srv, "item::item").map(|(id, _, fmt)| (id, fmt)),
+            Some(("vr-tie-a".to_string(), DecodeFormat::MessagePack))
+        );
+
+        // Re-insert in reverse order and confirm identical resolution.
+        for (id, _, _, _) in &rules {
+            ViewAsRuleManager::delete(id).expect("delete");
+        }
+        for (id, pattern, mode, format) in rules.iter().rev() {
+            let rule = ViewAsRule {
+                server_id: srv.to_string(),
+                match_pattern: pattern.to_string(),
+                mode: mode.clone(),
+                format: format.id().to_string(),
+            };
+            ViewAsRuleManager::upsert(id, rule).expect("upsert rev");
+        }
+        assert_eq!(
+            ViewAsRuleManager::match_rule(srv, "item::item").map(|(id, _, fmt)| (id, fmt)),
+            Some(("vr-tie-a".to_string(), DecodeFormat::MessagePack))
+        );
+        assert_eq!(
+            ViewAsRuleManager::match_format(srv, "user:admin"),
+            Some(DecodeFormat::Float32Le)
+        );
+
+        // Reload and forget_cached keep index synchronized.
+        ViewAsRuleManager::reload().expect("reload");
+        assert_eq!(
+            ViewAsRuleManager::match_format(srv, "user:profile:42"),
+            Some(DecodeFormat::Hessian2)
+        );
+        ViewAsRuleManager::forget_cached();
+        assert_eq!(
+            ViewAsRuleManager::match_format(srv, "user:admin"),
+            Some(DecodeFormat::Float32Le)
+        );
+
+        // Deleting prefix falls back deterministically to regex.
+        ViewAsRuleManager::delete("vr-tie-short").expect("delete short");
+        assert_eq!(
+            ViewAsRuleManager::match_format(srv, "user:guest"),
+            Some(DecodeFormat::Xml)
+        );
+
+        for (id, _, _, _) in &rules {
+            let _ = ViewAsRuleManager::delete(id);
+        }
     }
 }

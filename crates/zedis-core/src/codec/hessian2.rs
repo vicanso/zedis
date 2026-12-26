@@ -56,7 +56,18 @@ pub fn try_auto_decode_hessian2(bytes: &[u8]) -> Option<Value> {
     if bytes.len() < AUTO_MIN_LEN {
         return None;
     }
-    let is_leading_class = bytes.first() == Some(&b'C');
+    // O(1) prefilter: auto-detected Hessian2 roots can only begin with a
+    // class definition ('C'), object instance ('O' or 0x60..=0x6f), map ('M'/'H'),
+    // or typed list (0x55..=0x58, 0x70..=0x77). Reject all other leading bytes
+    // before scanning the full payload with is_ascii() / from_utf8().
+    let first = bytes[0];
+    if !matches!(
+        first,
+        b'C' | b'O' | 0x60..=0x6f | b'M' | b'H' | 0x55..=0x58 | 0x70..=0x77
+    ) {
+        return None;
+    }
+    let is_leading_class = first == b'C';
     let non_utf8 = !bytes.is_ascii() && std::str::from_utf8(bytes).is_err();
     if !is_leading_class && !non_utf8 {
         return None;
@@ -713,6 +724,30 @@ mod tests {
             &[0x48, 0x02, 0x01, 0x02, 0x91, 0x5A, 0x80, 0x81, 0x82],
         ] {
             assert_eq!(try_auto_decode_hessian2(noise), None);
+        }
+    }
+
+    #[test]
+    fn o1_prefilter_rejects_non_container_leading_bytes_even_with_non_utf8() {
+        // JSON leading byte '{' (0x7b), '[' (0x5b), untyped compact list (0x78),
+        // raw scalar/binary leading bytes with invalid UTF-8 sequences must all
+        // be rejected immediately by the leading-byte prefilter.
+        let json_like = br#"{"id":1,"name":"zedis"}"#;
+        assert_eq!(try_auto_decode_hessian2(json_like), None);
+
+        for lead in [b'{', b'[', b'"', b'<', b'0', 0x00, 0x4E, 0x54, 0x59, 0x78, 0xFF] {
+            let mut payload = vec![lead, 0xFF, 0xFE, 0x80, 0x81, 0x02, b'i', b'd', 0x91, b'Z'];
+            assert_eq!(
+                try_auto_decode_hessian2(&payload),
+                None,
+                "expected immediate rejection for leading byte 0x{lead:02x}"
+            );
+            payload.extend([0xC3, 0x28].repeat(16));
+            assert_eq!(
+                try_auto_decode_hessian2(&payload),
+                None,
+                "expected immediate rejection for long payload with leading byte 0x{lead:02x}"
+            );
         }
     }
 }

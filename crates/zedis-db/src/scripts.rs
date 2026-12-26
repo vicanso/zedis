@@ -77,9 +77,9 @@
 //! 3. [`ScriptManager::export_all`] exports all configured script viewers in a
 //!    deterministic order for team JSON sharing.
 
+use super::pattern_match::{RuleIndex, RuleSpec};
 use super::{SCRIPT_VIEWER_TABLE, get_database};
 use crate::error::Error;
-use dashmap::DashMap;
 use redb::{ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -124,7 +124,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(2);
 const KEY_ENV: &str = "ZEDIS_KEY";
 const VALUE_ENV: &str = "ZEDIS_VALUE";
 
-static SCRIPT_CACHE: LazyLock<DashMap<String, ScriptConfig>> = LazyLock::new(DashMap::new);
+static SCRIPT_INDEX: LazyLock<RuleIndex<ScriptConfig, bool>> = LazyLock::new(RuleIndex::new);
 
 /// One saved script viewer.
 ///
@@ -164,11 +164,24 @@ impl ScriptConfig {
 pub struct ScriptManager;
 
 impl ScriptManager {
+    fn to_spec(id: String, config: ScriptConfig) -> RuleSpec<ScriptConfig, bool> {
+        let has_encoder = config.has_encoder();
+        RuleSpec {
+            id,
+            server_id: config.server_id.clone(),
+            mode: config.mode.clone(),
+            pattern: config.match_pattern.clone(),
+            raw: config,
+            payload: Some(has_encoder),
+        }
+    }
+
     pub fn init() -> Result<()> {
         let db = get_database()?;
         let read_txn = db.begin_read()?;
         let table = read_txn.open_table(SCRIPT_VIEWER_TABLE)?;
 
+        let mut specs = Vec::new();
         let mut skipped = 0usize;
         for item in table.iter()? {
             let (key, value) = item?;
@@ -194,25 +207,23 @@ impl ScriptManager {
                 continue;
             }
             info!(id, name = config.name, server_id = config.server_id, "load script");
-            SCRIPT_CACHE.insert(id.to_string(), config);
+            specs.push(Self::to_spec(id.to_string(), config));
         }
         drop(read_txn);
 
-        info!(count = SCRIPT_CACHE.len(), skipped, "load scripts success");
+        SCRIPT_INDEX.upsert_batch(specs);
+        info!(count = SCRIPT_INDEX.len(), skipped, "load scripts success");
         Ok(())
     }
 
     pub fn list_with_id() -> Vec<(String, ScriptConfig)> {
-        SCRIPT_CACHE
-            .iter()
-            .map(|item| (item.key().clone(), item.value().clone()))
-            .collect()
+        SCRIPT_INDEX.list_raw()
     }
 
     /// Exports all saved script viewer configurations sorted deterministically
     /// by `(name, server_id, match_pattern)` for JSON sharing.
     pub fn export_all() -> Vec<ScriptConfig> {
-        let mut items: Vec<ScriptConfig> = SCRIPT_CACHE.iter().map(|entry| entry.value().clone()).collect();
+        let mut items = SCRIPT_INDEX.snapshot_values();
         items.sort_by(|a, b| (&a.name, &a.server_id, &a.match_pattern).cmp(&(&b.name, &b.server_id, &b.match_pattern)));
         items
     }
@@ -248,7 +259,7 @@ impl ScriptManager {
             table.insert(id, json.as_bytes())?;
         }
         write_txn.commit()?;
-        SCRIPT_CACHE.insert(id.to_string(), config);
+        SCRIPT_INDEX.upsert(Self::to_spec(id.to_string(), config));
         Ok(())
     }
 
@@ -260,28 +271,20 @@ impl ScriptManager {
             table.remove(id)?;
         }
         write_txn.commit()?;
-        SCRIPT_CACHE.remove(id);
+        SCRIPT_INDEX.remove(id);
         Ok(())
     }
 
     /// Returns the script ID whose pattern matches `key` for `server_id`.
     pub fn match_key_to_id(server_id: &str, key: &str) -> Option<String> {
-        let item = SCRIPT_CACHE
-            .iter()
-            .find(|item| item.server_id == server_id && item.mode.matches(&item.match_pattern, key))?;
-        Some(item.key().clone())
+        SCRIPT_INDEX.match_with(server_id, key, |rule| rule.id.clone())
     }
 
     /// Returns `true` when the script viewer matching `(server_id, key)` has a
     /// non-empty `encode_command` configured.
     pub fn has_encoder_for_key(server_id: &str, key: &str) -> bool {
-        let Some(id) = Self::match_key_to_id(server_id, key) else {
-            return false;
-        };
-        SCRIPT_CACHE
-            .get(&id)
-            .map(|c| c.has_encoder())
-            .or_else(|| Self::get(&id).ok().map(|c| c.has_encoder()))
+        SCRIPT_INDEX
+            .match_with(server_id, key, |rule| rule.payload)
             .unwrap_or(false)
     }
 
@@ -290,12 +293,9 @@ impl ScriptManager {
     /// Substitutes template placeholders in `shell_command`, then runs it via
     /// `sh -c` (Unix) / `cmd /c` (Windows) and returns the captured stdout.
     pub fn execute(id: &str, key: &str, data: &[u8]) -> Result<String> {
-        let config = {
-            if let Some(c) = SCRIPT_CACHE.get(id) {
-                c.clone()
-            } else {
-                Self::get(id)?
-            }
+        let config = match SCRIPT_INDEX.get_raw(id) {
+            Some(c) => c,
+            None => Self::get(id)?,
         };
 
         run_script(&config.shell_command, key, data, SCRIPT_TIMEOUT, MAX_SCRIPT_OUTPUT)
@@ -306,10 +306,9 @@ impl ScriptManager {
     ///
     /// Fails if `encode_command` is empty, exits non-zero, or times out.
     pub fn execute_encode(id: &str, key: &str, edited_text: &str) -> Result<Vec<u8>> {
-        let config = if let Some(c) = SCRIPT_CACHE.get(id) {
-            c.clone()
-        } else {
-            Self::get(id)?
+        let config = match SCRIPT_INDEX.get_raw(id) {
+            Some(c) => c,
+            None => Self::get(id)?,
         };
         if !config.has_encoder() {
             return Err(Error::Invalid {
@@ -881,12 +880,12 @@ mod tests {
             setup();
             write_raw("sc-init-broken", b"not json at all");
             ScriptManager::upsert("sc-init-good", config("sc-init-srv", "keep:", MatchMode::Prefix)).expect("upsert");
-            SCRIPT_CACHE.remove("sc-init-good");
+            SCRIPT_INDEX.remove("sc-init-good");
 
             ScriptManager::init().expect("init");
 
-            assert!(SCRIPT_CACHE.contains_key("sc-init-good"));
-            assert!(!SCRIPT_CACHE.contains_key("sc-init-broken"));
+            assert!(SCRIPT_INDEX.contains_id("sc-init-good"));
+            assert!(!SCRIPT_INDEX.contains_id("sc-init-broken"));
             assert!(raw_exists("sc-init-broken"), "an unreadable row is never deleted");
         }
 
@@ -897,7 +896,7 @@ mod tests {
             // prefix pattern that `match_key_to_id` would answer for any key.
             write_raw("sc-init-empty", br#"{"server_id":"sc-empty-srv","name":"ghost"}"#);
             ScriptManager::init().expect("init");
-            assert!(!SCRIPT_CACHE.contains_key("sc-init-empty"));
+            assert!(!SCRIPT_INDEX.contains_id("sc-init-empty"));
             assert!(ScriptManager::match_key_to_id("sc-empty-srv", "any:key").is_none());
         }
 
@@ -969,6 +968,89 @@ mod tests {
 
             ScriptManager::delete("sc-exp-1").expect("cleanup 1");
             ScriptManager::delete("sc-exp-2").expect("cleanup 2");
+        }
+
+        #[test]
+        fn deterministic_specificity_precedence_independent_of_insertion_order() {
+            setup();
+            let rules = [
+                ("sc-tie-re", "^user:.*", MatchMode::Regex, false),
+                ("sc-tie-short", "user:", MatchMode::Prefix, false),
+                ("sc-tie-long", "user:profile:", MatchMode::Prefix, true),
+                ("sc-tie-b", ":item", MatchMode::Suffix, false),
+                ("sc-tie-a", "item:", MatchMode::Prefix, true),
+                ("sc-tie-exact", "user:admin", MatchMode::Exact, false),
+            ];
+            for (id, pattern, mode, has_enc) in &rules {
+                let mut cfg = config("sc-spec-srv", pattern, mode.clone());
+                if *has_enc {
+                    cfg.encode_command = "cat {RAW_FILE}".to_string();
+                }
+                ScriptManager::upsert(id, cfg).expect("upsert");
+            }
+            assert_eq!(
+                ScriptManager::match_key_to_id("sc-spec-srv", "user:admin").as_deref(),
+                Some("sc-tie-exact")
+            );
+            assert!(!ScriptManager::has_encoder_for_key("sc-spec-srv", "user:admin"));
+            assert_eq!(
+                ScriptManager::match_key_to_id("sc-spec-srv", "user:profile:1").as_deref(),
+                Some("sc-tie-long")
+            );
+            assert!(ScriptManager::has_encoder_for_key("sc-spec-srv", "user:profile:1"));
+            assert_eq!(
+                ScriptManager::match_key_to_id("sc-spec-srv", "user:other").as_deref(),
+                Some("sc-tie-short")
+            );
+            assert_eq!(
+                ScriptManager::match_key_to_id("sc-spec-srv", "item::item").as_deref(),
+                Some("sc-tie-a")
+            );
+            assert!(ScriptManager::has_encoder_for_key("sc-spec-srv", "item::item"));
+
+            // Reverse insertion order produces identical specificity winners.
+            for (id, _, _, _) in &rules {
+                ScriptManager::delete(id).expect("delete");
+            }
+            for (id, pattern, mode, has_enc) in rules.iter().rev() {
+                let mut cfg = config("sc-spec-srv", pattern, mode.clone());
+                if *has_enc {
+                    cfg.encode_command = "cat {RAW_FILE}".to_string();
+                }
+                ScriptManager::upsert(id, cfg).expect("upsert rev");
+            }
+            assert_eq!(
+                ScriptManager::match_key_to_id("sc-spec-srv", "user:admin").as_deref(),
+                Some("sc-tie-exact")
+            );
+            assert_eq!(
+                ScriptManager::match_key_to_id("sc-spec-srv", "user:profile:1").as_deref(),
+                Some("sc-tie-long")
+            );
+            assert_eq!(
+                ScriptManager::match_key_to_id("sc-spec-srv", "user:other").as_deref(),
+                Some("sc-tie-short")
+            );
+            assert_eq!(
+                ScriptManager::match_key_to_id("sc-spec-srv", "item::item").as_deref(),
+                Some("sc-tie-a")
+            );
+
+            // Deleting exact falls back to prefix, and deleting prefix falls back to regex.
+            ScriptManager::delete("sc-tie-exact").expect("delete exact");
+            assert_eq!(
+                ScriptManager::match_key_to_id("sc-spec-srv", "user:admin").as_deref(),
+                Some("sc-tie-short")
+            );
+            ScriptManager::delete("sc-tie-short").expect("delete short");
+            assert_eq!(
+                ScriptManager::match_key_to_id("sc-spec-srv", "user:admin").as_deref(),
+                Some("sc-tie-re")
+            );
+
+            for (id, _, _, _) in &rules {
+                let _ = ScriptManager::delete(id);
+            }
         }
     }
 }

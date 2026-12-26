@@ -56,6 +56,7 @@ mod metrics_history;
 #[cfg(any(target_family = "wasm", test))]
 mod page_data;
 mod panel_usage;
+mod pattern_match;
 mod protos;
 #[cfg(not(target_family = "wasm"))]
 mod scripts;

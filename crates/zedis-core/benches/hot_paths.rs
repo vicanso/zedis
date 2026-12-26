@@ -33,7 +33,11 @@
 //! pretty-printed (~120,000 lines) with scattered edits.
 
 use criterion::{Criterion, criterion_group, criterion_main};
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use std::hint::black_box;
+use std::io::Write;
+use zedis_core::codec::{DataFormat, DecodeFormat, NoopViewer, decode_value};
 use zedis_core::diff::{line_diff, whole_patch};
 use zedis_core::fuzzy::{fuzzy_score_prepared, prepare_fuzzy_query};
 use zedis_core::jsonpath::run_jsonpath;
@@ -252,6 +256,83 @@ fn bench_value_diff(c: &mut Criterion) {
     });
 }
 
+fn push_hessian_short_str(out: &mut Vec<u8>, s: &str) {
+    let units: usize = s.encode_utf16().count();
+    assert!(units <= 31, "fixture short string exceeds 31 UTF-16 code units");
+    out.push(units as u8);
+    out.extend_from_slice(s.as_bytes());
+}
+
+/// Unified decode pipeline hot paths: 4 KiB JSON, gzip-compressed JSON,
+/// Hessian2 Dubbo POJO, and 16 KiB non-UTF-8 binary fallback.
+fn bench_decode_pipeline(c: &mut Criterion) {
+    let mut json_4k = String::from(r#"{"items":["#);
+    for i in 0..75 {
+        if i > 0 {
+            json_4k.push(',');
+        }
+        json_4k.push_str(&format!(
+            r#"{{"id":{i},"name":"user-{i:04}","role":"member","active":true}}"#
+        ));
+    }
+    json_4k.push_str(r#"],"count":75}"#);
+    assert!(json_4k.len() >= 4096, "unexpected JSON fixture size: {}", json_4k.len());
+    let json_bytes = json_4k.as_bytes();
+    assert_eq!(
+        decode_value(json_bytes, DecodeFormat::Auto, 1000, true, &NoopViewer).format,
+        DataFormat::Json
+    );
+
+    let mut gz_encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    gz_encoder.write_all(json_bytes).expect("write gzip JSON");
+    let gzip_json = gz_encoder.finish().expect("finish gzip JSON");
+    let gz_decoded = decode_value(&gzip_json, DecodeFormat::Auto, 1000, true, &NoopViewer);
+    assert_eq!(gz_decoded.format, DataFormat::Preview);
+    assert_eq!(gz_decoded.mime.as_deref(), Some("gzip → json"));
+
+    let mut hessian_pojo = vec![b'C'];
+    push_hessian_short_str(&mut hessian_pojo, "com.example.Order");
+    hessian_pojo.push(0x94);
+    push_hessian_short_str(&mut hessian_pojo, "id");
+    push_hessian_short_str(&mut hessian_pojo, "user");
+    push_hessian_short_str(&mut hessian_pojo, "total");
+    push_hessian_short_str(&mut hessian_pojo, "paid");
+    hessian_pojo.push(0x60);
+    hessian_pojo.push(0x59);
+    hessian_pojo.extend_from_slice(&10_042_i32.to_be_bytes());
+    push_hessian_short_str(&mut hessian_pojo, "alice");
+    hessian_pojo.push(0x5F);
+    hessian_pojo.extend_from_slice(&12_345_i32.to_be_bytes());
+    hessian_pojo.push(b'T');
+    assert_eq!(
+        decode_value(&hessian_pojo, DecodeFormat::Auto, 1000, true, &NoopViewer).format,
+        DataFormat::Hessian2
+    );
+
+    let mut binary_16k = Vec::with_capacity(16 * 1024);
+    let seed: [u8; 8] = [0xFE, 0xED, 0xFA, 0xCE, 0x00, 0x99, 0xA5, 0x5A];
+    while binary_16k.len() < 16 * 1024 {
+        binary_16k.extend_from_slice(&seed);
+    }
+    assert_eq!(
+        decode_value(&binary_16k, DecodeFormat::Auto, 1000, true, &NoopViewer).format,
+        DataFormat::Bytes
+    );
+
+    c.bench_function("decode_pipeline_json_4kib", |b| {
+        b.iter(|| black_box(decode_value(black_box(json_bytes), DecodeFormat::Auto, 1000, true, &NoopViewer).format))
+    });
+    c.bench_function("decode_pipeline_gzip_json", |b| {
+        b.iter(|| black_box(decode_value(black_box(&gzip_json), DecodeFormat::Auto, 1000, true, &NoopViewer).format))
+    });
+    c.bench_function("decode_pipeline_hessian2_pojo", |b| {
+        b.iter(|| black_box(decode_value(black_box(&hessian_pojo), DecodeFormat::Auto, 1000, true, &NoopViewer).format))
+    });
+    c.bench_function("decode_pipeline_binary_16kib_fallback", |b| {
+        b.iter(|| black_box(decode_value(black_box(&binary_16k), DecodeFormat::Auto, 1000, true, &NoopViewer).format))
+    });
+}
+
 criterion_group!(
     benches,
     bench_fuzzy,
@@ -259,6 +340,7 @@ criterion_group!(
     bench_jsonpath,
     bench_key_segments,
     bench_single_child_expansion,
-    bench_value_diff
+    bench_value_diff,
+    bench_decode_pipeline
 );
 criterion_main!(benches);
