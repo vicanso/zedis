@@ -188,6 +188,7 @@ mod tests {
     use gpui_kit::test::{TestAppContextExt, TestWindowExt};
     use zedis_core::codec::DecodeFormat;
 
+    use super::view_as_options;
     use crate::states::{
         DataFormat, KeyType, RedisBytesValue, RedisValue, RedisValueData, ServerEvent, ZedisServerState,
     };
@@ -319,6 +320,29 @@ mod tests {
             assert_eq!(editor.view_as, DecodeFormat::Auto);
             assert!(editor.vector_stats.is_none());
             assert!(editor.is_hex_data());
+        });
+
+        // Manual View as -> Hessian2 decodes bare ASCII-only Hessian2 maps read-only (ADR 8).
+        server_state.update(cx, |state, cx| state.select_key("hessian:1".into(), cx));
+        cx.run_until_parked();
+        server_state.update(cx, |state, cx| {
+            state.show_value_for_test(raw_bytes_value(b"H\x03foo\x03barZ".to_vec()));
+            cx.emit(ServerEvent::ValueLoaded);
+        });
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .expect("render hessian key");
+        editor.update(cx, |editor, cx| editor.set_view_as(DecodeFormat::Hessian2, cx));
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, cx| {
+            assert_eq!(editor.view_as, DecodeFormat::Hessian2);
+            assert!(editor.view_as_error.is_none());
+            assert!(editor.readonly, "manual Hessian2 stays read-only");
+            assert!(
+                view_as_options(cx)
+                    .iter()
+                    .any(|opt| opt.format == DecodeFormat::Hessian2)
+            );
+            assert!(editor.data_text().as_deref().unwrap_or("").contains("\"foo\": \"bar\""));
         });
     }
 }

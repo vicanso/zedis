@@ -301,6 +301,7 @@ fn value_export_extension(format: DataFormat) -> &'static str {
         DataFormat::Cbor => "cbor",
         DataFormat::Pickle => "pkl",
         DataFormat::JavaSerialized => "ser",
+        DataFormat::Hessian2 => "hessian2",
         DataFormat::Xml => "xml",
         DataFormat::Yaml => "yaml",
         _ => "bin",

@@ -24,7 +24,7 @@ use super::dispatch::{
     DecodeFormat, DecodedKind, DecodedPayload, decode_as_capped, detect_image, parse_unix_timestamp,
 };
 use super::format::{CoreViewerFailure, CustomViewer, DataFormat, DecodedValue, detect_format};
-use super::{base64_text, bson, cbor, java, jwt, msgpack, php, pickle, protobuf_raw, url, xml, yaml};
+use super::{base64_text, bson, cbor, hessian2, java, jwt, msgpack, php, pickle, protobuf_raw, url, xml, yaml};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WrapperKind {
@@ -368,6 +368,7 @@ fn peel_one_wrapper(data: &[u8], max_decompressed: usize) -> Option<(WrapperKind
             | DataFormat::Bson
             | DataFormat::MessagePack
             | DataFormat::Cbor
+            | DataFormat::Hessian2
             | DataFormat::ProtobufRaw
             | DataFormat::Timestamp
             | DataFormat::Svg
@@ -481,9 +482,11 @@ fn decode_inner_payload(
             let val = msgpack::decode_result(data).ok()?;
             json_decoded(DataFormat::MessagePack, None, val, max_truncate_length)
         }
-        DataFormat::JavaSerialized | DataFormat::Pickle | DataFormat::Bson | DataFormat::Cbor => {
-            decode_signed_binary(fmt, data, None, max_truncate_length)
-        }
+        DataFormat::JavaSerialized
+        | DataFormat::Pickle
+        | DataFormat::Bson
+        | DataFormat::Cbor
+        | DataFormat::Hessian2 => decode_signed_binary(fmt, data, None, max_truncate_length),
         DataFormat::Timestamp if allow_timestamp => timestamp_decoded(data, None),
         fmt if fmt.is_image() => None,
         _ => {
@@ -529,7 +532,11 @@ fn decode_unwrapped_raw(
             };
             json_decoded(DataFormat::MessagePack, initial_mime, val, max_truncate_length).unwrap_or_else(fallback)
         }
-        DataFormat::JavaSerialized | DataFormat::Pickle | DataFormat::Bson | DataFormat::Cbor => {
+        DataFormat::JavaSerialized
+        | DataFormat::Pickle
+        | DataFormat::Bson
+        | DataFormat::Cbor
+        | DataFormat::Hessian2 => {
             decode_signed_binary(initial_format, data, initial_mime, max_truncate_length).unwrap_or_else(fallback)
         }
         DataFormat::Timestamp if allow_timestamp => timestamp_decoded(data, initial_mime)
@@ -636,6 +643,7 @@ fn decode_signed_binary(
         DataFormat::Pickle => pickle::decode(data)?,
         DataFormat::Bson => bson::decode(data)?,
         DataFormat::Cbor => cbor::decode(data)?,
+        DataFormat::Hessian2 => hessian2::try_auto_decode_hessian2(data)?,
         _ => return None,
     };
     json_decoded(format, mime, value, max_truncate_length)
@@ -874,6 +882,23 @@ mod tests {
         let res = decode_value(&pb_bytes, DecodeFormat::Auto, 1000, true, &NoopViewer);
         assert_eq!(res.format, DataFormat::ProtobufRaw);
         assert!(res.text.as_deref().unwrap_or("").contains("\"1\": 150"));
+
+        // GZIP wrapping Hessian2 Dubbo POJO (C + 0x60)
+        let mut h2 = vec![b'C', 0x0e];
+        h2.extend_from_slice(b"com.acme.Order");
+        h2.extend_from_slice(&[0x91, 0x02, b'i', b'd', 0x60, 0x97]);
+        let mut gz_h2 = GzEncoder::new(Vec::new(), Compression::fast());
+        gz_h2.write_all(&h2).expect("gz h2");
+        let res = decode_value(
+            &gz_h2.finish().expect("finish gz h2"),
+            DecodeFormat::Auto,
+            1000,
+            true,
+            &NoopViewer,
+        );
+        assert_eq!(res.format, DataFormat::Preview);
+        assert_eq!(res.mime.as_deref(), Some("gzip → hessian2"));
+        assert!(res.text.as_deref().unwrap_or("").contains("\"id\": 7"));
     }
 
     #[test]

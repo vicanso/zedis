@@ -32,6 +32,7 @@ pub mod cbor;
 pub mod compression;
 pub mod dispatch;
 pub mod format;
+pub mod hessian2;
 pub mod java;
 pub mod jwt;
 pub mod msgpack;

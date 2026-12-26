@@ -64,6 +64,7 @@ pub fn decode_summary_capped(raw: &[u8], text_cap: usize, hex_cap: usize) -> (Da
                 | DataFormat::Pickle
                 | DataFormat::Bson
                 | DataFormat::Cbor
+                | DataFormat::Hessian2
                 | DataFormat::ProtobufRaw
         )
         && let Some((format, decoded)) = classify_utf8_summary(text, sniffed, text_cap)
@@ -267,6 +268,14 @@ mod tests {
         let (fmt, text) = decode_summary(cbor_map);
         assert_eq!(fmt, DataFormat::Cbor);
         assert!(text.contains("\"kind\": \"cbor\""));
+
+        let mut h2 = vec![b'C', 0x0d];
+        h2.extend_from_slice(b"com.acme.Item");
+        h2.extend_from_slice(&[0x91, 0x02, b'i', b'd', 0x60, 0x99]);
+        let (fmt, text) = decode_summary(&h2);
+        assert_eq!(fmt, DataFormat::Hessian2);
+        assert!(!text.contains('\n'));
+        assert!(text.contains("\"id\": 9"));
     }
 
     #[test]

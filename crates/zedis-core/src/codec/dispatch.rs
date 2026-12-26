@@ -22,7 +22,8 @@ use super::compression::{self, CompressionKind, MAX_DECOMPRESSED_BYTES};
 use super::format::DataFormat;
 use super::vector::{DecodedVector, VectorElementKind};
 use super::{
-    base64_text, bson, cbor, java, jwt, msgpack, php, pickle, protobuf_raw, rfc3339_millis, url, vector, xml, yaml,
+    base64_text, bson, cbor, hessian2, java, jwt, msgpack, php, pickle, protobuf_raw, rfc3339_millis, url, vector, xml,
+    yaml,
 };
 
 /// Selectable decoder formats for the `"View as"` selector and `decode_as`.
@@ -37,6 +38,7 @@ pub enum DecodeFormat {
     Cbor,
     Bson,
     JavaSerialized,
+    Hessian2,
     Pickle,
     PhpSerialized,
     ProtobufRaw,
@@ -62,7 +64,7 @@ pub enum DecodeFormat {
 
 impl DecodeFormat {
     /// Ordered list of every selectable format for UI menus.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::Auto,
         Self::Json,
         Self::Xml,
@@ -71,6 +73,7 @@ impl DecodeFormat {
         Self::Cbor,
         Self::Bson,
         Self::JavaSerialized,
+        Self::Hessian2,
         Self::Pickle,
         Self::PhpSerialized,
         Self::ProtobufRaw,
@@ -105,6 +108,7 @@ impl DecodeFormat {
             Self::Cbor => "cbor",
             Self::Bson => "bson",
             Self::JavaSerialized => "java",
+            Self::Hessian2 => "hessian2",
             Self::Pickle => "pickle",
             Self::PhpSerialized => "php",
             Self::ProtobufRaw => "protobuf-raw",
@@ -145,6 +149,7 @@ impl DecodeFormat {
             Self::Cbor => "CBOR",
             Self::Bson => "BSON",
             Self::JavaSerialized => "Java serialized",
+            Self::Hessian2 => "Hessian2",
             Self::Pickle => "Pickle",
             Self::PhpSerialized => "PHP serialize",
             Self::ProtobufRaw => "Protobuf (raw)",
@@ -344,6 +349,10 @@ pub fn decode_as_capped(
             let value = java::decode_result(bytes).map_err(&err)?;
             json_payload("java", DataFormat::JavaSerialized, value).map_err(&err)
         }
+        DecodeFormat::Hessian2 => {
+            let value = hessian2::decode_result(bytes).map_err(&err)?;
+            json_payload("hessian2", DataFormat::Hessian2, value).map_err(&err)
+        }
         DecodeFormat::Pickle => {
             let value = pickle::decode_result(bytes).map_err(&err)?;
             json_payload("pickle", DataFormat::Pickle, value).map_err(&err)
@@ -510,6 +519,9 @@ fn try_auto_binary(bytes: &[u8]) -> Option<DecodedPayload> {
     }
     if let Some(value) = cbor::decode(bytes) {
         return json_payload("cbor", DataFormat::Cbor, value).ok();
+    }
+    if let Some(value) = hessian2::try_auto_decode_hessian2(bytes) {
+        return json_payload("hessian2", DataFormat::Hessian2, value).ok();
     }
     None
 }
@@ -823,6 +835,15 @@ mod tests {
         // Java serialized null handle
         assert!(decode_as(DecodeFormat::JavaSerialized, &[0xAC, 0xED, 0x00, 0x05, 0x70]).is_ok());
         assert!(decode_as(DecodeFormat::JavaSerialized, b"not java").is_err());
+
+        // Hessian2 scalar (manual works; invalid byte fails)
+        assert_eq!(
+            decode_as(DecodeFormat::Hessian2, b"\x05hello")
+                .expect("hessian2 manual")
+                .kind,
+            DecodedKind::Json(json!("hello"))
+        );
+        assert!(decode_as(DecodeFormat::Hessian2, &[0x40]).is_err());
 
         // Pickle protocol 0 & 1
         assert_eq!(

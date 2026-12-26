@@ -20,7 +20,7 @@ use serde_json::Value;
 use super::compression::{self, CompressionKind, MAX_DECOMPRESSED_BYTES};
 use super::dispatch::{DetectedImage, TimestampInfo, detect_image};
 use super::vector::VectorStats;
-use super::{bson, cbor, java, msgpack, pickle};
+use super::{bson, cbor, hessian2, java, msgpack, pickle};
 
 /// Recognised storage or decoded presentation format for a value or element.
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Copy, Default)]
@@ -64,6 +64,8 @@ pub enum DataFormat {
     Cbor,
     /// A Java Object Serialization stream.
     JavaSerialized,
+    /// An Apache Dubbo / Hessian 2.0 binary payload.
+    Hessian2,
     /// An XML document or fragment.
     Xml,
     /// A YAML document.
@@ -106,6 +108,7 @@ impl DataFormat {
             Self::Bson => "bson",
             Self::Cbor => "cbor",
             Self::JavaSerialized => "java",
+            Self::Hessian2 => "hessian2",
             Self::Xml => "xml",
             Self::Yaml => "yaml",
             Self::VectorF32 => "float32-le",
@@ -261,6 +264,9 @@ pub fn detect_format(bytes: &[u8]) -> (DataFormat, Option<&'static str>) {
     }
     if cbor::looks_like(bytes) && cbor::decode(bytes).is_some() {
         return (DataFormat::Cbor, Some("application/cbor"));
+    }
+    if hessian2::try_auto_decode_hessian2(bytes).is_some() {
+        return (DataFormat::Hessian2, None);
     }
     if compression::looks_like_zlib(bytes)
         && compression::decompress(CompressionKind::Zlib, bytes, MAX_DECOMPRESSED_BYTES).is_ok()
