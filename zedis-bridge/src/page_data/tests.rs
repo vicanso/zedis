@@ -373,21 +373,30 @@ async fn scripts_are_private_or_shared() {
     );
 }
 
+#[cfg(unix)]
+fn assert_owner_only_permissions(rows_dir: &StdPath, file: &StdPath) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(file).expect("file").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let mode = std::fs::metadata(rows_dir).expect("dir").permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
+#[cfg(not(unix))]
+fn assert_owner_only_permissions(_rows_dir: &StdPath, _file: &StdPath) {}
+
 /// The files are owner-only, an account's is named for it without letting
 /// its name reach the path, and forgetting the account takes its rows.
-#[cfg(unix)]
 #[tokio::test]
 async fn the_files_are_owner_only_and_forgotten_with_the_account() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = scratch();
-    let rows = LocalPageRows::new(dir.join("rows"));
+    let rows_dir = dir.join("rows");
+    let rows = LocalPageRows::new(rows_dir.clone());
     rows.put("../x", "favorites".to_string(), "k".to_string(), Some("v".to_string()))
         .expect("kept");
-    let file = dir.join("rows").join(format!("{}.json", hex(b"../x")));
-    let mode = std::fs::metadata(&file).expect("file").permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
-    let mode = std::fs::metadata(dir.join("rows")).expect("dir").permissions().mode();
-    assert_eq!(mode & 0o777, 0o700);
+    let file = rows_dir.join(format!("{}.json", hex(b"../x")));
+    assert!(file.exists());
+    assert_owner_only_permissions(&rows_dir, &file);
     rows.forget("../x").expect("forgotten");
     assert!(!file.exists());
     assert!(rows.read("../x").expect("rows").is_empty());
