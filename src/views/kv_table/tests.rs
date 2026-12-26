@@ -1356,3 +1356,133 @@ fn kv_table_offline_filter_and_load_more_clear_loading_state(cx: &mut TestAppCon
         "delegate processing must not stay wedged after offline refusal"
     );
 }
+
+#[gpui::test]
+fn row_update_validation_failure_keeps_entry_panel_open_with_draft(cx: &mut TestAppContext) {
+    use crate::states::RedisZsetValue;
+    use crate::test_support::{record_events, take_events};
+
+    // 1. Invalid ZSet score keeps the entry panel open with the edited member & score draft intact.
+    init_ui(cx);
+    let zset_server = cx.new(|_| ZedisServerState::default());
+    zset_server.update(cx, |state, cx| state.select_key("zset:edit".into(), cx));
+    cx.run_until_parked();
+    zset_server.update(cx, |state, _| {
+        state.show_value_for_test(RedisValue {
+            key_type: KeyType::Zset,
+            data: Some(RedisValueData::Zset(Arc::new(RedisZsetValue::from_loaded(
+                vec![(KvElement::from_text("alice"), 10.0)],
+                1,
+                true,
+            )))),
+            ..Default::default()
+        });
+    });
+
+    let zset_cols = vec![
+        KvTableColumn::new_flex("Value").field_type(ZedisFormFieldType::Editor),
+        KvTableColumn::new("Score", Some(196.)),
+    ];
+    let mut zset_table_slot = None;
+    let zset_handle: AnyWindowHandle = cx
+        .open_window(size(px(960.), px(600.)), |window, cx| {
+            let table = cx.new(|cx| ZedisKvTable::new(zset_cols, zset_server.clone(), window, cx));
+            zset_table_slot = Some(table.clone());
+            Root::new(table, window, cx)
+        })
+        .into();
+    let zset_table = zset_table_slot.expect("zset table opened");
+    let zset_log = record_events(cx, &zset_server);
+
+    zset_table.update(cx, |table, cx| table.handle_select_row(0, cx));
+    cx.update_window(zset_handle, |_, window, cx| {
+        window.render_frame(cx);
+        let form = zset_table.read(cx).editor_form.clone().expect("zset edit form created");
+        form.update(cx, |form, cx| {
+            form.set_field_value("Value", "alice-draft", window, cx);
+            form.set_field_value("Score", "not-a-number", window, cx);
+            form.submit(window, cx);
+        });
+    })
+    .expect("submit invalid zset score");
+    cx.run_until_parked();
+
+    let events = take_events(&zset_log);
+    assert!(
+        events.iter().any(|e| e.starts_with("notice Error:")),
+        "expected score validation error notice: {events:?}"
+    );
+    zset_table.read_with(cx, |table, cx| {
+        assert_eq!(table.edit_row, Some(0), "entry panel must stay open on invalid score");
+        let form = table.editor_form.as_ref().expect("editor_form preserved");
+        let form_read = form.read(cx);
+        assert_eq!(form_read.get_field_value("Value", cx).as_ref(), "alice-draft");
+        assert_eq!(form_read.get_field_value("Score", cx).as_ref(), "not-a-number");
+    });
+    zset_server.read_with(cx, |state, _| {
+        let zset = state.value().and_then(|v| v.zset_value()).expect("zset");
+        assert_eq!(zset.values()[0].0.text().as_ref(), "alice");
+        assert_eq!(zset.values()[0].1, 10.0);
+    });
+
+    // 2. Invalid Hash field TTL keeps the entry panel open with the edited field/value/TTL draft intact.
+    let (hash_handle, hash_server, hash_table) = open_hash_table(
+        cx,
+        "hash:edit",
+        vec![(KvElement::from_text("f1"), KvElement::from_text("v1"))],
+        vec![
+            KvTableColumn::new("Field", Some(160.)),
+            KvTableColumn::new_flex("Value").field_type(ZedisFormFieldType::Editor),
+            KvTableColumn::new("TTL", Some(90.)).optional().placeholder("TTL"),
+        ],
+        size(px(960.), px(600.)),
+    );
+    hash_server.update(cx, |state, cx| {
+        state.show_value_for_test(RedisValue {
+            key_type: KeyType::Hash,
+            data: Some(RedisValueData::Hash(Arc::new(
+                RedisHashValue::from_loaded(vec![(KvElement::from_text("f1"), KvElement::from_text("v1"))], 1, true)
+                    .with_field_ttls(HashMap::from([("f1".into(), 60)])),
+            ))),
+            ..Default::default()
+        });
+        cx.emit(ServerEvent::ValueLoaded);
+    });
+    cx.run_until_parked();
+    let hash_log = record_events(cx, &hash_server);
+
+    hash_table.update(cx, |table, cx| table.handle_select_row(0, cx));
+    cx.update_window(hash_handle, |_, window, cx| {
+        window.render_frame(cx);
+        let form = hash_table.read(cx).editor_form.clone().expect("hash edit form created");
+        form.update(cx, |form, cx| {
+            form.set_field_value("Value", "v1-edited", window, cx);
+            form.set_field_value("TTL", "0", window, cx);
+            form.submit(window, cx);
+        });
+    })
+    .expect("submit invalid hash ttl");
+    cx.run_until_parked();
+
+    let events = take_events(&hash_log);
+    assert!(
+        events.iter().any(|e| e.starts_with("notice Error:")),
+        "expected TTL validation error notice: {events:?}"
+    );
+    hash_table.read_with(cx, |table, cx| {
+        assert_eq!(
+            table.edit_row,
+            Some(0),
+            "entry panel must stay open on invalid hash TTL"
+        );
+        let form = table.editor_form.as_ref().expect("editor_form preserved");
+        let form_read = form.read(cx);
+        assert_eq!(form_read.get_field_value("Field", cx).as_ref(), "f1");
+        assert_eq!(form_read.get_field_value("Value", cx).as_ref(), "v1-edited");
+        assert_eq!(form_read.get_field_value("TTL", cx).as_ref(), "0");
+    });
+    hash_server.read_with(cx, |state, _| {
+        let hash = state.value().and_then(|v| v.hash_value()).expect("hash");
+        assert_eq!(hash.values()[0].1.text().as_ref(), "v1");
+    });
+}

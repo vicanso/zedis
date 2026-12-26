@@ -842,7 +842,9 @@ impl ZedisKvTable {
                 }
                 values.push(value);
             }
-            self.dispatch_update_value(row_ix, values, cx);
+            if !self.dispatch_update_value(row_ix, values, cx) {
+                return false;
+            }
         }
         self.editor_form = None;
         self.edit_row = None;
@@ -1076,6 +1078,7 @@ impl ZedisKvTable {
 
         let form = cx.new(|cx| ZedisForm::new("kv-table-edit-form", form_opts, window, cx));
         self.editor_form = Some(form.clone());
+        self.values_should_fill = false;
         form
     }
 }
