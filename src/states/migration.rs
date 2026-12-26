@@ -20,17 +20,18 @@
 //! using [`PacedNotifier`].
 
 use crate::connection::{
-    ConflictMode, ImportFormat, ServerDb, detect_import_format, get_server, parse_readable_entries, server_summary,
+    ConflictMode, DumpHeader, ImportFormat, ServerDb, detect_import_format, get_server, parse_readable_entries,
+    server_summary,
 };
 use crate::db::{JobManager, StoredJobRecord};
 use crate::error::Error;
 use crate::helpers::channel::{self, recv_coalesced};
 use crate::states::transfer::{
-    BinaryExportSpec, BinaryImportSpec, CopyTransferSpec, DesktopFileBinarySink, DesktopFileBinarySource,
-    DesktopFileReadableSink, ExportFormat, KeySource, LogLine, MigrationProgress, MigrationResumeCursor,
-    MigrationThrottle, ReadableExportSpec, ReadableImportSpec, SyncCheckpoint, TransferBatchUpdate, TransferControl,
-    TransferOutcome, run_binary_export_transfer, run_binary_import_transfer, run_copy_transfer,
-    run_readable_export_transfer, run_readable_import_transfer,
+    BinaryExportSpec, BinaryImportSpec, CheckpointSink, CopyTransferSpec, DesktopFileBinarySink,
+    DesktopFileBinarySource, DesktopFileReadableSink, ExportFormat, KeySource, LogLine, MigrationProgress,
+    MigrationResumeCursor, MigrationThrottle, ReadableExportSpec, ReadableImportSpec, SyncCheckpoint,
+    TransferBatchUpdate, TransferControl, TransferOutcome, run_binary_export_transfer, run_binary_import_transfer,
+    run_copy_transfer, run_readable_export_transfer, run_readable_import_transfer,
 };
 use crate::states::{ExecutorTimer, PaceDecision, PacedNotifier};
 use gpui::SharedString;
@@ -449,6 +450,9 @@ impl MigrationState {
     fn apply_updates(&mut self, updates: &[TransferBatchUpdate], cx: &mut Context<Self>) {
         let mut added_logs = false;
         for update in updates {
+            if update.reset_keys_done {
+                self.progress.keys_done = 0;
+            }
             self.progress.apply_batch(update);
             if !update.copied_keys.is_empty() {
                 self.record_copied_keys(&update.copied_keys);
@@ -578,6 +582,21 @@ fn update_checkpoint(cp: &mut MigrationCheckpoint, cursor: MigrationResumeCursor
     save_migration_checkpoint(cp);
 }
 
+async fn reset_unresumable_export_cursor(
+    initial_cursor: &mut MigrationResumeCursor,
+    cp_sink: &mut SyncCheckpoint<impl FnMut(MigrationResumeCursor) + Send>,
+    tx: &channel::Sender<TransferBatchUpdate>,
+) {
+    *initial_cursor = MigrationResumeCursor::default();
+    cp_sink.on_checkpoint(MigrationResumeCursor::default());
+    let _ = tx
+        .send(TransferBatchUpdate {
+            reset_keys_done: true,
+            ..Default::default()
+        })
+        .await;
+}
+
 async fn execute_job(
     job: MigrationJob,
     ctl: TransferControl,
@@ -595,10 +614,16 @@ async fn execute_job(
             resume,
             ..
         } => {
-            let initial_cursor = resume.map(|(_, c)| c).unwrap_or_default();
+            let mut initial_cursor = resume.map(|(_, c)| c).unwrap_or_default();
+            let had_resume_cursor = initial_cursor != MigrationResumeCursor::default();
             let at = ServerDb::new(server_id.as_str(), db);
             if let Some(readable_format) = format.readable() {
-                let sink = DesktopFileReadableSink::open(output_path, readable_format).await?;
+                let (sink, resumed) =
+                    DesktopFileReadableSink::open_with_resume(output_path, readable_format, Some(&initial_cursor))
+                        .await?;
+                if had_resume_cursor && !resumed {
+                    reset_unresumable_export_cursor(&mut initial_cursor, cp_sink, tx).await;
+                }
                 let (outcome, ()) = run_readable_export_transfer(
                     ReadableExportSpec {
                         source: at,
@@ -619,7 +644,7 @@ async fn execute_job(
                     .map(|s| s.name)
                     .unwrap_or_else(|_| server_id.to_string());
                 let redis_version = server_summary(&at).await?.version;
-                let header = crate::connection::DumpHeader {
+                let header = DumpHeader {
                     format_version: 1,
                     source_server_name: server_name,
                     source_redis_version: redis_version,
@@ -627,7 +652,11 @@ async fn execute_job(
                     key_count: source.known_total(),
                     created_at_ms: jiff::Timestamp::now().as_millisecond(),
                 };
-                let sink = DesktopFileBinarySink::open(output_path.clone(), header).await?;
+                let (sink, resumed) =
+                    DesktopFileBinarySink::open_with_resume(output_path.clone(), header, Some(&initial_cursor)).await?;
+                if had_resume_cursor && !resumed {
+                    reset_unresumable_export_cursor(&mut initial_cursor, cp_sink, tx).await;
+                }
                 let (outcome, ()) = run_binary_export_transfer(
                     BinaryExportSpec {
                         source: at,
@@ -719,5 +748,88 @@ async fn execute_job(
             info!(source = %source_id, source_db, target = %target_id, target_db, "copy finished");
             Ok(outcome)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::{RedisServer, ScriptedRespCarrier, register_test_server, resp_bulk};
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, TestAppContext};
+    use std::time::Duration;
+    use web_time::Instant;
+
+    #[gpui::test]
+    fn missing_output_file_resets_resume_cursor_and_progress_keys_done(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.executor().allow_parking();
+
+        let carrier = ScriptedRespCarrier::standalone("8.0.0");
+        let keys: Vec<String> = (0..70).map(|i| format!("mig:{i:02}")).collect();
+        for key in &keys {
+            carrier.on_command(&["TYPE", key], b"+string\r\n");
+            carrier.on_command(&["PTTL", key], b":-1\r\n");
+            carrier.on_command(&["GET", key], resp_bulk(format!("val-{key}").as_bytes()));
+        }
+        let guard = register_test_server(RedisServer::default(), carrier);
+        let server_id: SharedString = guard.server_id().to_string().into();
+
+        let stamp = jiff::Timestamp::now().as_nanosecond();
+        let out_path = std::env::temp_dir().join(format!("zedis-mig-missing-{}-{stamp}.json", std::process::id()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(out_path.clone());
+
+        let state = cx.new(|_| MigrationState::new());
+        let cp_id = format!("mig-missing-test-{stamp}");
+        state.update(cx, |state, cx| {
+            state.start(
+                MigrationJob::Export {
+                    server_id,
+                    db: 0,
+                    source: KeySource::keys(keys.clone()),
+                    output_path: out_path.clone(),
+                    format: ExportFormat::Json,
+                    throttle: MigrationThrottle::Unlimited,
+                    resume: Some((
+                        cp_id.clone(),
+                        MigrationResumeCursor {
+                            completed_offset: 64,
+                            processed_count: 64,
+                            file_offset: Some(1024),
+                            json_has_entries: true,
+                            ..Default::default()
+                        },
+                    )),
+                },
+                cx,
+            );
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let done = state.read_with(cx, |s, _| matches!(s.phase(), MigrationPhase::Finished));
+            if done || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        delete_migration_checkpoint(&cp_id);
+
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.phase(), &MigrationPhase::Finished);
+            assert_eq!(s.progress().keys_done, 70, "progress resets cleanly instead of 64+70");
+        });
+        let text = std::fs::read_to_string(&out_path).expect("recreated json file exists");
+        let entries = parse_readable_entries(&text, ImportFormat::Json).expect("valid exported json");
+        assert_eq!(entries.len(), 70);
+        assert_eq!(entries[0].key, "mig:00");
+        assert_eq!(entries[69].key, "mig:69");
     }
 }

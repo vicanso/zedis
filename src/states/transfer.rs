@@ -238,6 +238,21 @@ pub struct MigrationResumeCursor {
     pub node_cursors: Vec<u64>,
     /// Total keys processed across completed batches.
     pub processed_count: usize,
+    /// Exact flushed byte offset of a desktop export file (`None` when
+    /// starting fresh or for server-to-server copy).
+    pub file_offset: Option<u64>,
+    /// Running IEEE CRC32 of the flushed `.zedis-dump` prefix before `file_offset`.
+    pub file_crc32: Option<u32>,
+    /// Whether at least one JSON array item was written before `file_offset`.
+    pub json_has_entries: bool,
+}
+
+/// Flushed file-position state exposed by export sinks for checkpoints.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SinkResumeState {
+    pub file_offset: Option<u64>,
+    pub file_crc32: Option<u32>,
+    pub json_has_entries: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,6 +295,7 @@ impl MigrationProgress {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TransferBatchUpdate {
     pub keys_total: Option<u64>,
+    pub reset_keys_done: bool,
     pub chunks_processed: usize,
     pub keys_done: u64,
     pub keys_skipped: u64,
@@ -329,6 +345,10 @@ pub trait ReadableExportSink: Send {
 
     fn write_batch<'a>(&'a mut self, entries: &'a [ReadableEntry]) -> BoxFuture<'a, Result<ReadableBatchWrite>>;
 
+    fn resume_state(&self) -> SinkResumeState {
+        SinkResumeState::default()
+    }
+
     fn finish(self) -> BoxFuture<'static, Result<Self::Output>>;
 }
 
@@ -338,6 +358,10 @@ pub trait BinaryDumpSink: Send {
     type Output: Send + 'static;
 
     fn write_batch<'a>(&'a mut self, entries: &'a [DumpEntry]) -> BoxFuture<'a, Result<()>>;
+
+    fn resume_state(&self) -> SinkResumeState {
+        SinkResumeState::default()
+    }
 
     fn finish(self) -> BoxFuture<'static, Result<Self::Output>>;
 }

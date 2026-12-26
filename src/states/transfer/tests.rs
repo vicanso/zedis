@@ -535,3 +535,412 @@ fn follow_event_routes_deletes_and_mutations() {
             && args.get(1).map(String::as_str) == Some("k2")
     }));
 }
+
+struct TempFileGuard(std::path::PathBuf);
+
+impl TempFileGuard {
+    fn new(prefix: &str, ext: &str) -> Self {
+        let stamp = jiff::Timestamp::now().as_nanosecond();
+        let path = std::env::temp_dir().join(format!("zedis-{prefix}-{}-{stamp}.{ext}", std::process::id()));
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[derive(Default)]
+struct CancelAfterBatchCheckpoint {
+    recorded: Vec<MigrationResumeCursor>,
+    cancel_after_count: usize,
+    cancel: Arc<AtomicBool>,
+}
+
+impl CheckpointSink for CancelAfterBatchCheckpoint {
+    fn on_checkpoint(&mut self, cursor: MigrationResumeCursor) {
+        self.recorded.push(cursor);
+        if self.recorded.len() >= self.cancel_after_count {
+            self.cancel.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[test]
+fn desktop_binary_file_export_pause_and_resume_round_trip() {
+    let (src_carrier, src_guard, _, _) = new_carrier_pair();
+    let keys: Vec<String> = (0..70).map(|i| format!("bin:{i:02}")).collect();
+    for key in &keys {
+        src_carrier.on_command(&["PTTL", key], b":-1\r\n");
+        src_carrier.on_command(&["TYPE", key], b"+string\r\n");
+        src_carrier.on_command(&["DUMP", key], resp_bulk(format!("payload-{key}").as_bytes()));
+    }
+
+    let file = TempFileGuard::new("bin-resume", "zedis-dump");
+    let header = DumpHeader {
+        format_version: 1,
+        source_server_name: "src".to_string(),
+        source_redis_version: "8.0.0".to_string(),
+        source_db: 0,
+        key_count: keys.len() as u64,
+        created_at_ms: 1_700_000_000_000,
+    };
+    let timer = InstantRecordingTimer::new();
+
+    let ctl = TransferControl::default();
+    let mut cp = CancelAfterBatchCheckpoint {
+        recorded: Vec::new(),
+        cancel_after_count: 1,
+        cancel: ctl.cancel.clone(),
+    };
+    let (sink, resumed) = block_on(DesktopFileBinarySink::open_with_resume(
+        file.path().to_path_buf(),
+        header.clone(),
+        None,
+    ))
+    .expect("open fresh binary sink");
+    assert!(!resumed);
+
+    let (outcome1, ()) = block_on(run_binary_export_transfer(
+        BinaryExportSpec {
+            source: ServerDb::new(src_guard.server_id(), 0),
+            key_source: KeySource::keys(keys.clone()),
+            initial_cursor: MigrationResumeCursor::default(),
+            sink,
+        },
+        ctl,
+        &timer,
+        &mut cp,
+        None,
+    ))
+    .expect("first binary export batch succeeds");
+    assert!(outcome1.cancelled);
+    assert_eq!(outcome1.progress.keys_done, 64);
+    let resume_cursor = cp.recorded.last().expect("checkpoint saved").clone();
+    assert_eq!(resume_cursor.completed_offset, 64);
+    assert!(resume_cursor.file_offset.is_some_and(|n| n > 0));
+    assert!(resume_cursor.file_crc32.is_some());
+
+    let (resumed_sink, resumed_flag) = block_on(DesktopFileBinarySink::open_with_resume(
+        file.path().to_path_buf(),
+        header,
+        Some(&resume_cursor),
+    ))
+    .expect("reopen binary sink for resume");
+    assert!(resumed_flag);
+
+    let mut cp2 = MemoryCheckpointSink::default();
+    let (outcome2, ()) = block_on(run_binary_export_transfer(
+        BinaryExportSpec {
+            source: ServerDb::new(src_guard.server_id(), 0),
+            key_source: KeySource::keys(keys.clone()),
+            initial_cursor: resume_cursor,
+            sink: resumed_sink,
+        },
+        TransferControl::default(),
+        &timer,
+        &mut cp2,
+        None,
+    ))
+    .expect("resumed binary export succeeds");
+    assert!(!outcome2.cancelled);
+    assert_eq!(outcome2.progress.keys_done, 70);
+
+    let mut source = block_on(DesktopFileBinarySource::open(file.path().to_path_buf())).expect("open dump for verify");
+    let mut loaded = Vec::new();
+    loop {
+        let (batch, eof) = block_on(source.read_batch(100)).expect("read verified dump batch");
+        loaded.extend(batch);
+        if eof {
+            break;
+        }
+    }
+    assert_eq!(loaded.len(), 70);
+    for (idx, entry) in loaded.iter().enumerate() {
+        let expected_key = format!("bin:{idx:02}");
+        assert_eq!(entry.key, expected_key.as_bytes());
+        assert_eq!(entry.payload, format!("payload-{expected_key}").as_bytes());
+    }
+}
+
+#[test]
+fn desktop_json_file_export_pause_and_resume_round_trip() {
+    let (src_carrier, src_guard, _, _) = new_carrier_pair();
+    let keys: Vec<String> = (0..70).map(|i| format!("json:{i:02}")).collect();
+    for key in &keys {
+        src_carrier.on_command(&["TYPE", key], b"+string\r\n");
+        src_carrier.on_command(&["PTTL", key], b":-1\r\n");
+        src_carrier.on_command(&["GET", key], resp_bulk(format!("val-{key}").as_bytes()));
+    }
+
+    let file = TempFileGuard::new("json-resume", "json");
+    let timer = InstantRecordingTimer::new();
+
+    let ctl = TransferControl::default();
+    let mut cp = CancelAfterBatchCheckpoint {
+        recorded: Vec::new(),
+        cancel_after_count: 1,
+        cancel: ctl.cancel.clone(),
+    };
+    let (sink, resumed) = block_on(DesktopFileReadableSink::open_with_resume(
+        file.path().to_path_buf(),
+        ReadableExportFormat::Json,
+        None,
+    ))
+    .expect("open fresh json sink");
+    assert!(!resumed);
+
+    let (outcome1, ()) = block_on(run_readable_export_transfer(
+        ReadableExportSpec {
+            source: ServerDb::new(src_guard.server_id(), 0),
+            key_source: KeySource::keys(keys.clone()),
+            initial_cursor: MigrationResumeCursor::default(),
+            sink,
+        },
+        ctl,
+        &timer,
+        &mut cp,
+        None,
+    ))
+    .expect("first json export batch succeeds");
+    assert!(outcome1.cancelled);
+    assert_eq!(outcome1.progress.keys_done, 64);
+    let resume_cursor = cp.recorded.last().expect("checkpoint saved").clone();
+    assert_eq!(resume_cursor.completed_offset, 64);
+    assert!(resume_cursor.file_offset.is_some_and(|n| n > 1));
+    assert!(resume_cursor.json_has_entries);
+
+    let (resumed_sink, resumed_flag) = block_on(DesktopFileReadableSink::open_with_resume(
+        file.path().to_path_buf(),
+        ReadableExportFormat::Json,
+        Some(&resume_cursor),
+    ))
+    .expect("reopen json sink for resume");
+    assert!(resumed_flag);
+
+    let mut cp2 = MemoryCheckpointSink::default();
+    let (outcome2, ()) = block_on(run_readable_export_transfer(
+        ReadableExportSpec {
+            source: ServerDb::new(src_guard.server_id(), 0),
+            key_source: KeySource::keys(keys.clone()),
+            initial_cursor: resume_cursor,
+            sink: resumed_sink,
+        },
+        TransferControl::default(),
+        &timer,
+        &mut cp2,
+        None,
+    ))
+    .expect("resumed json export succeeds");
+    assert!(!outcome2.cancelled);
+    assert_eq!(outcome2.progress.keys_done, 70);
+
+    let text = std::fs::read_to_string(file.path()).expect("read exported json");
+    let json: serde_json::Value = serde_json::from_str(&text).expect("valid json array");
+    assert_eq!(json.as_array().map(Vec::len), Some(70));
+    let entries = parse_readable_entries(&text, ImportFormat::Json).expect("parse readable entries");
+    assert_eq!(entries.len(), 70);
+    for (idx, entry) in entries.iter().enumerate() {
+        assert_eq!(entry.key, format!("json:{idx:02}"));
+    }
+}
+
+#[test]
+fn missing_truncated_or_legacy_export_file_resumes_from_scratch() {
+    let header = DumpHeader {
+        format_version: 1,
+        source_server_name: "src".to_string(),
+        source_redis_version: "8.0.0".to_string(),
+        source_db: 0,
+        key_count: 10,
+        created_at_ms: 1_700_000_000_000,
+    };
+
+    // Missing output file on disk -> recreated from scratch with resumed = false.
+    let missing_bin = TempFileGuard::new("missing-bin", "zedis-dump");
+    let missing_cursor = MigrationResumeCursor {
+        completed_offset: 64,
+        processed_count: 64,
+        file_offset: Some(512),
+        file_crc32: Some(0x1234_5678),
+        ..Default::default()
+    };
+    let (_sink, resumed) = block_on(DesktopFileBinarySink::open_with_resume(
+        missing_bin.path().to_path_buf(),
+        header.clone(),
+        Some(&missing_cursor),
+    ))
+    .expect("missing binary file falls back");
+    assert!(!resumed);
+    assert!(missing_bin.path().exists());
+
+    // Legacy checkpoint (file_offset = None) against existing file -> recreated, resumed = false.
+    let legacy_json = TempFileGuard::new("legacy-json", "json");
+    std::fs::write(legacy_json.path(), b"[{\"stale\":1}\n]\n").expect("write stale json");
+    let legacy_cursor = MigrationResumeCursor {
+        completed_offset: 64,
+        processed_count: 64,
+        file_offset: None,
+        ..Default::default()
+    };
+    let (sink, resumed_legacy) = block_on(DesktopFileReadableSink::open_with_resume(
+        legacy_json.path().to_path_buf(),
+        ReadableExportFormat::Json,
+        Some(&legacy_cursor),
+    ))
+    .expect("legacy json cursor falls back");
+    assert!(!resumed_legacy);
+    block_on(sink.finish()).expect("finish empty recreated json");
+    assert_eq!(std::fs::read_to_string(legacy_json.path()).expect("read"), "[\n]\n");
+
+    // Truncated file (meta.len() < file_offset) -> recreated from scratch, resumed = false.
+    let trunc_bin = TempFileGuard::new("trunc-bin", "zedis-dump");
+    std::fs::write(trunc_bin.path(), b"ZDIS").expect("write short file");
+    let (_sink, resumed_trunc) = block_on(DesktopFileBinarySink::open_with_resume(
+        trunc_bin.path().to_path_buf(),
+        header,
+        Some(&missing_cursor),
+    ))
+    .expect("truncated binary file falls back");
+    assert!(!resumed_trunc);
+}
+
+#[test]
+fn finished_pattern_checkpoint_advances_type_and_pattern_indices() {
+    let (src_carrier, src_guard, dst_carrier, dst_guard) = new_carrier_pair();
+
+    // Two patterns x two types = 4 single-page finished rounds.
+    src_carrier.enqueue_reply(
+        &["SCAN", "0", "MATCH", "a:*", "COUNT", "64", "TYPE", "string"],
+        resp_array(&[
+            resp_bulk(b"0").as_slice(),
+            resp_array(&[resp_bulk(b"a:s1").as_slice()]).as_slice(),
+        ]),
+    );
+    src_carrier.enqueue_reply(
+        &["SCAN", "0", "MATCH", "a:*", "COUNT", "64", "TYPE", "hash"],
+        resp_array(&[
+            resp_bulk(b"0").as_slice(),
+            resp_array(&[resp_bulk(b"a:h1").as_slice()]).as_slice(),
+        ]),
+    );
+    src_carrier.enqueue_reply(
+        &["SCAN", "0", "MATCH", "b:*", "COUNT", "64", "TYPE", "string"],
+        resp_array(&[
+            resp_bulk(b"0").as_slice(),
+            resp_array(&[resp_bulk(b"b:s1").as_slice()]).as_slice(),
+        ]),
+    );
+    src_carrier.enqueue_reply(
+        &["SCAN", "0", "MATCH", "b:*", "COUNT", "64", "TYPE", "hash"],
+        resp_array(&[
+            resp_bulk(b"0").as_slice(),
+            resp_array(&[resp_bulk(b"b:h1").as_slice()]).as_slice(),
+        ]),
+    );
+    for key in ["a:s1", "a:h1", "b:s1", "b:h1"] {
+        src_carrier.on_command(&["PTTL", key], b":-1\r\n");
+        src_carrier.on_command(&["TYPE", key], b"+string\r\n");
+        src_carrier.on_command(&["DUMP", key], resp_bulk(b"payload"));
+        dst_carrier.on_command(&["RESTORE", key], b"+OK\r\n");
+    }
+
+    let source_spec = KeySource::patterns(vec!["a:*".into(), "b:*".into()], vec!["string".into(), "hash".into()]);
+    let timer = InstantRecordingTimer::new();
+
+    // Cancel right after (pat=0, ty=0) finishes -> checkpoint must already point at (pat=0, ty=1).
+    let ctl1 = TransferControl::default();
+    let mut cp1 = CancelAfterBatchCheckpoint {
+        recorded: Vec::new(),
+        cancel_after_count: 1,
+        cancel: ctl1.cancel.clone(),
+    };
+    let out1 = block_on(run_copy_transfer(
+        CopyTransferSpec {
+            source: ServerDb::new(src_guard.server_id(), 0),
+            target: ServerDb::new(dst_guard.server_id(), 0),
+            key_source: source_spec.clone(),
+            initial_cursor: MigrationResumeCursor::default(),
+            conflict: ConflictMode::Skip,
+        },
+        ctl1,
+        &timer,
+        &mut cp1,
+        None,
+    ))
+    .expect("run 1");
+    assert!(out1.cancelled);
+    let cur1 = cp1.recorded.last().expect("cp1").clone();
+    assert_eq!(cur1.pattern_index, 0);
+    assert_eq!(cur1.type_index, 1);
+    assert!(cur1.node_cursors.is_empty());
+
+    // Resume and cancel right after (pat=0, ty=1) finishes -> checkpoint must point at (pat=1, ty=0).
+    let ctl2 = TransferControl::default();
+    let mut cp2 = CancelAfterBatchCheckpoint {
+        recorded: Vec::new(),
+        cancel_after_count: 1,
+        cancel: ctl2.cancel.clone(),
+    };
+    let out2 = block_on(run_copy_transfer(
+        CopyTransferSpec {
+            source: ServerDb::new(src_guard.server_id(), 0),
+            target: ServerDb::new(dst_guard.server_id(), 0),
+            key_source: source_spec.clone(),
+            initial_cursor: cur1,
+            conflict: ConflictMode::Skip,
+        },
+        ctl2,
+        &timer,
+        &mut cp2,
+        None,
+    ))
+    .expect("run 2");
+    assert!(out2.cancelled);
+    let cur2 = cp2.recorded.last().expect("cp2").clone();
+    assert_eq!(cur2.pattern_index, 1);
+    assert_eq!(cur2.type_index, 0);
+    assert!(cur2.node_cursors.is_empty());
+
+    // Finish remaining pattern b:* -> only 4 total SCANs and 4 RESTORE commands ever ran (zero duplicates).
+    let mut cp3 = MemoryCheckpointSink::default();
+    let out3 = block_on(run_copy_transfer(
+        CopyTransferSpec {
+            source: ServerDb::new(src_guard.server_id(), 0),
+            target: ServerDb::new(dst_guard.server_id(), 0),
+            key_source: source_spec,
+            initial_cursor: cur2,
+            conflict: ConflictMode::Skip,
+        },
+        TransferControl::default(),
+        &timer,
+        &mut cp3,
+        None,
+    ))
+    .expect("run 3");
+    assert!(!out3.cancelled);
+    assert_eq!(out3.progress.keys_done, 4);
+    let final_cur = cp3.cursors.last().expect("final cp");
+    assert_eq!(final_cur.pattern_index, 2);
+    assert_eq!(final_cur.type_index, 0);
+
+    let scans: usize = src_carrier
+        .recorded_commands()
+        .iter()
+        .filter(|args| args.first().map(String::as_str) == Some("SCAN"))
+        .count();
+    assert_eq!(scans, 4, "no finished (pattern, type) pair may be re-scanned");
+    let restores: Vec<String> = dst_carrier
+        .recorded_commands()
+        .into_iter()
+        .filter(|args| args.first().map(String::as_str) == Some("RESTORE"))
+        .filter_map(|args| args.get(1).cloned())
+        .collect();
+    assert_eq!(restores, vec!["a:s1", "a:h1", "b:s1", "b:h1"]);
+}

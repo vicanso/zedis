@@ -129,6 +129,10 @@ pub(crate) async fn pace_and_wait_if_paused(
     }
 }
 
+trait TransferLoopState {
+    fn sink_resume_state(&self) -> SinkResumeState;
+}
+
 /// Streams key batches from `source` starting at `initial_cursor` into
 /// `process_batch`, persisting updated resume cursors via `checkpoint`.
 async fn for_each_source_batch<State, F>(
@@ -141,6 +145,7 @@ async fn for_each_source_batch<State, F>(
     mut process_batch: F,
 ) -> Result<()>
 where
+    State: TransferLoopState,
     F: for<'a> FnMut(&'a mut State, Vec<String>) -> BoxFuture<'a, Result<BatchStep>>,
 {
     match source {
@@ -159,9 +164,13 @@ where
                 }
                 offset += batch_len;
                 processed += batch_len;
+                let sink_state = state.sink_resume_state();
                 checkpoint.on_checkpoint(MigrationResumeCursor {
                     completed_offset: offset,
                     processed_count: processed,
+                    file_offset: sink_state.file_offset,
+                    file_crc32: sink_state.file_crc32,
+                    json_has_entries: sink_state.json_has_entries,
                     ..Default::default()
                 });
             }
@@ -217,12 +226,25 @@ where
                         if stop_early {
                             return Ok(());
                         }
+                        let (cp_pat_ix, cp_ty_ix, cp_cursors) = if done {
+                            if ty_ix + 1 < type_list.len() {
+                                (pat_ix, ty_ix + 1, Vec::new())
+                            } else {
+                                (pat_ix + 1, 0, Vec::new())
+                            }
+                        } else {
+                            (pat_ix, ty_ix, next_cursors.clone())
+                        };
+                        let sink_state = state.sink_resume_state();
                         checkpoint.on_checkpoint(MigrationResumeCursor {
                             completed_offset: 0,
-                            pattern_index: pat_ix,
-                            type_index: ty_ix,
-                            node_cursors: if done { Vec::new() } else { next_cursors.clone() },
+                            pattern_index: cp_pat_ix,
+                            type_index: cp_ty_ix,
+                            node_cursors: cp_cursors,
                             processed_count: processed,
+                            file_offset: sink_state.file_offset,
+                            file_crc32: sink_state.file_crc32,
+                            json_has_entries: sink_state.json_has_entries,
                         });
                         if done {
                             break;
@@ -335,6 +357,12 @@ pub async fn run_copy_transfer(
         progress_tx: Option<&'a Sender<TransferBatchUpdate>>,
     }
 
+    impl TransferLoopState for CopyLoop<'_> {
+        fn sink_resume_state(&self) -> SinkResumeState {
+            SinkResumeState::default()
+        }
+    }
+
     let mut loop_state = CopyLoop {
         src: &spec.source,
         dst: &spec.target,
@@ -413,6 +441,14 @@ pub async fn run_readable_export_transfer<S: ReadableExportSink>(
         timer: &'a dyn TransferTimer,
         progress: &'a mut MigrationProgress,
         progress_tx: Option<&'a Sender<TransferBatchUpdate>>,
+    }
+
+    impl<S: ReadableExportSink> TransferLoopState for ReadableLoop<'_, S> {
+        fn sink_resume_state(&self) -> SinkResumeState {
+            self.sink
+                .as_ref()
+                .map_or_else(SinkResumeState::default, S::resume_state)
+        }
     }
 
     let mut loop_state = ReadableLoop {
@@ -608,6 +644,14 @@ pub async fn run_binary_export_transfer<S: BinaryDumpSink>(
         timer: &'a dyn TransferTimer,
         progress: &'a mut MigrationProgress,
         progress_tx: Option<&'a Sender<TransferBatchUpdate>>,
+    }
+
+    impl<S: BinaryDumpSink> TransferLoopState for BinaryLoop<'_, S> {
+        fn sink_resume_state(&self) -> SinkResumeState {
+            self.sink
+                .as_ref()
+                .map_or_else(SinkResumeState::default, S::resume_state)
+        }
     }
 
     let mut loop_state = BinaryLoop {

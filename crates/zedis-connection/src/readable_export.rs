@@ -702,6 +702,11 @@ impl ReadableDocument {
         true
     }
 
+    /// Current serialized byte length of the document buffer so far.
+    pub fn byte_len(&self) -> usize {
+        self.text.len()
+    }
+
     /// How many entries it holds.
     pub fn entries(&self) -> usize {
         self.entries

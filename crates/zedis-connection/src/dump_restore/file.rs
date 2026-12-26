@@ -70,6 +70,16 @@ impl Crc32 {
         Self { state: 0xFFFFFFFF }
     }
 
+    fn from_state(initial_crc: u32) -> Self {
+        Self {
+            state: initial_crc ^ 0xFFFFFFFF,
+        }
+    }
+
+    fn current(&self) -> u32 {
+        self.state ^ 0xFFFFFFFF
+    }
+
     fn update(&mut self, buf: &[u8]) {
         let table = &*CRC32_TABLE;
         let mut s = self.state;
@@ -110,6 +120,28 @@ impl<W: Write> DumpWriter<W> {
         writer.write_all_crc(&header_len.to_le_bytes())?;
         writer.write_all_crc(&header_json)?;
         Ok(writer)
+    }
+
+    /// Resumes writing entries onto an already-open `.zedis-dump` stream
+    /// seeded with the IEEE CRC32 of the flushed prefix.
+    pub fn resume(inner: W, initial_crc: u32) -> Self {
+        Self {
+            inner,
+            crc: Crc32::from_state(initial_crc),
+        }
+    }
+
+    pub fn current_crc(&self) -> u32 {
+        self.crc.current()
+    }
+
+    pub fn flush(&mut self) -> Result<()> {
+        self.inner.flush()?;
+        Ok(())
+    }
+
+    pub fn inner_mut(&mut self) -> &mut W {
+        &mut self.inner
     }
 
     pub fn write_entry(&mut self, entry: &DumpEntry) -> Result<()> {
@@ -492,5 +524,40 @@ mod tests {
         let mut c = Crc32::new();
         c.update(b"123456789");
         assert_eq!(c.finalize(), 0xCBF43926);
+
+        let mut first = Crc32::new();
+        first.update(b"1234");
+        let saved = first.current();
+        let mut resumed = Crc32::from_state(saved);
+        resumed.update(b"56789");
+        assert_eq!(resumed.finalize(), 0xCBF43926);
+    }
+
+    #[test]
+    fn roundtrip_resume_preserves_entries_and_crc() {
+        let header = sample_header();
+        let entries = sample_entries();
+
+        let mut buf = Vec::new();
+        let mut w = DumpWriter::new(&mut buf, &header).expect("writer init");
+        w.write_entry(&entries[0]).expect("write first entry");
+        w.flush().expect("flush first entry");
+        let crc = w.current_crc();
+        let offset = w.inner_mut().len();
+
+        // Simulate a cancelled file with a footer written, then truncated back to `offset`.
+        let _ = w.finish().expect("finish cancelled");
+        buf.truncate(offset);
+
+        let mut resumed = DumpWriter::resume(&mut buf, crc);
+        resumed.write_entry(&entries[1]).expect("write second entry");
+        let _ = resumed.finish().expect("finish resumed");
+
+        let (got_header, got_entries) = read_from_buf(&buf);
+        assert_eq!(got_header.source_server_name, header.source_server_name);
+        assert_eq!(got_entries.len(), 2);
+        assert_eq!(got_entries[0].key, entries[0].key);
+        assert_eq!(got_entries[1].key, entries[1].key);
+        assert_eq!(got_entries[1].payload, entries[1].payload);
     }
 }

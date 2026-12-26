@@ -19,12 +19,11 @@ use super::*;
 #[cfg(any(test, target_family = "wasm"))]
 use crate::connection::ReadableDocument;
 #[cfg(not(target_family = "wasm"))]
-use crate::connection::{DumpReader, DumpWriter, csv_header};
-use crate::connection::{entry_to_csv, entry_to_json, entry_to_redis_commands};
+use crate::connection::{DumpReader, DumpWriter, csv_header, entry_to_csv, entry_to_json, entry_to_redis_commands};
 #[cfg(not(target_family = "wasm"))]
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 #[cfg(not(target_family = "wasm"))]
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
 #[cfg(not(target_family = "wasm"))]
 use std::path::PathBuf;
 
@@ -66,7 +65,6 @@ pub struct MemoryReadableOutput {
 #[cfg(any(test, target_family = "wasm"))]
 pub struct MemoryReadableSink {
     document: ReadableDocument,
-    format: ReadableExportFormat,
     max_bytes: usize,
     stopped_early: bool,
 }
@@ -81,7 +79,6 @@ impl MemoryReadableSink {
         };
         Self {
             document,
-            format,
             max_bytes,
             stopped_early: false,
         }
@@ -103,14 +100,14 @@ impl ReadableExportSink for MemoryReadableSink {
                 return Ok(write);
             }
             for entry in entries {
-                let first = self.document.entries() == 0;
+                let before = self.document.byte_len();
                 if !self.document.push(entry, self.max_bytes) {
                     self.stopped_early = true;
                     write.stopped_early = true;
                     break;
                 }
                 write.accepted_entries += 1;
-                write.entry_bytes.push(formatted_entry_len(self.format, entry, first));
+                write.entry_bytes.push((self.document.byte_len() - before) as u64);
             }
             Ok(write)
         })
@@ -127,45 +124,84 @@ impl ReadableExportSink for MemoryReadableSink {
     }
 }
 
-#[cfg(any(test, target_family = "wasm"))]
-fn formatted_entry_len(format: ReadableExportFormat, entry: &ReadableEntry, first: bool) -> u64 {
-    match format {
-        ReadableExportFormat::Json => {
-            let sep = if first { 1 } else { 2 };
-            (sep + entry_to_json(entry).to_string().len()) as u64
-        }
-        ReadableExportFormat::Csv => entry_to_csv(entry).len() as u64,
-        ReadableExportFormat::CommandScript => entry_to_redis_commands(entry).len() as u64,
-    }
-}
-
 /// Streaming desktop file sink for readable JSON / CSV / Redis-script exports.
 #[cfg(not(target_family = "wasm"))]
 pub struct DesktopFileReadableSink {
     writer: Option<BufWriter<File>>,
     format: ReadableExportFormat,
     first_entry: bool,
+    bytes_written: u64,
 }
 
 #[cfg(not(target_family = "wasm"))]
 impl DesktopFileReadableSink {
     pub fn open(path: PathBuf, format: ReadableExportFormat) -> BoxFuture<'static, Result<Self>> {
         Box::pin(async move {
-            let writer = smol::unblock(move || -> Result<BufWriter<File>> {
-                let mut writer = BufWriter::new(File::create(&path)?);
-                match format {
-                    ReadableExportFormat::Json => writer.write_all(b"[")?,
-                    ReadableExportFormat::Csv => writer.write_all(csv_header().as_bytes())?,
-                    ReadableExportFormat::CommandScript => {}
+            let (sink, _) = Self::open_with_resume(path, format, None).await?;
+            Ok(sink)
+        })
+    }
+
+    /// Opens `path` for readable export, truncating back to and appending at
+    /// `resume.file_offset` when present on disk, or recreating from scratch.
+    /// Returns `(sink, resumed)`.
+    pub fn open_with_resume(
+        path: PathBuf,
+        format: ReadableExportFormat,
+        resume: Option<&MigrationResumeCursor>,
+    ) -> BoxFuture<'static, Result<(Self, bool)>> {
+        let resume = resume.cloned();
+        Box::pin(async move {
+            smol::unblock(move || -> Result<(Self, bool)> {
+                if let Some(cursor) = resume.as_ref()
+                    && let Some(offset) = cursor.file_offset.filter(|&n| n > 0)
+                    && (format != ReadableExportFormat::Json || offset == 1 || cursor.json_has_entries)
+                    && let Ok(meta) = std::fs::metadata(&path)
+                    && meta.len() >= offset
+                {
+                    let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
+                    file.set_len(offset)?;
+                    file.seek(SeekFrom::Start(offset))?;
+                    let first_entry = match format {
+                        ReadableExportFormat::Json => !cursor.json_has_entries,
+                        ReadableExportFormat::Csv | ReadableExportFormat::CommandScript => false,
+                    };
+                    return Ok((
+                        Self {
+                            writer: Some(BufWriter::new(file)),
+                            format,
+                            first_entry,
+                            bytes_written: offset,
+                        },
+                        true,
+                    ));
                 }
-                Ok(writer)
+
+                let mut writer = BufWriter::new(File::create(&path)?);
+                let header_bytes = match format {
+                    ReadableExportFormat::Json => {
+                        writer.write_all(b"[")?;
+                        1
+                    }
+                    ReadableExportFormat::Csv => {
+                        let header = csv_header();
+                        writer.write_all(header.as_bytes())?;
+                        header.len() as u64
+                    }
+                    ReadableExportFormat::CommandScript => 0,
+                };
+                writer.flush()?;
+                Ok((
+                    Self {
+                        writer: Some(writer),
+                        format,
+                        first_entry: true,
+                        bytes_written: header_bytes,
+                    },
+                    false,
+                ))
             })
-            .await?;
-            Ok(Self {
-                writer: Some(writer),
-                format,
-                first_entry: true,
-            })
+            .await
         })
     }
 }
@@ -178,12 +214,13 @@ impl ReadableExportSink for DesktopFileReadableSink {
         Box::pin(async move {
             let mut payload = String::new();
             let mut entry_bytes = Vec::with_capacity(entries.len());
+            let mut first_entry = self.first_entry;
             for entry in entries {
                 let before = payload.len();
                 match self.format {
                     ReadableExportFormat::Json => {
-                        let sep = if self.first_entry { "\n" } else { ",\n" };
-                        self.first_entry = false;
+                        let sep = if first_entry { "\n" } else { ",\n" };
+                        first_entry = false;
                         payload.push_str(sep);
                         payload.push_str(&entry_to_json(entry).to_string());
                     }
@@ -195,18 +232,30 @@ impl ReadableExportSink for DesktopFileReadableSink {
             let mut writer = self.writer.take().ok_or_else(|| Error::Invalid {
                 message: "readable export writer missing".to_string(),
             })?;
-            writer = smol::unblock(move || -> Result<BufWriter<File>> {
+            let (writer, offset) = smol::unblock(move || -> Result<(BufWriter<File>, u64)> {
                 writer.write_all(payload.as_bytes())?;
-                Ok(writer)
+                writer.flush()?;
+                let offset = writer.stream_position()?;
+                Ok((writer, offset))
             })
             .await?;
             self.writer = Some(writer);
+            self.first_entry = first_entry;
+            self.bytes_written = offset;
             Ok(ReadableBatchWrite {
                 entry_bytes,
                 accepted_entries: entries.len(),
                 stopped_early: false,
             })
         })
+    }
+
+    fn resume_state(&self) -> SinkResumeState {
+        SinkResumeState {
+            file_offset: Some(self.bytes_written),
+            file_crc32: None,
+            json_has_entries: self.format == ReadableExportFormat::Json && !self.first_entry,
+        }
     }
 
     fn finish(mut self) -> BoxFuture<'static, Result<Self::Output>> {
@@ -231,18 +280,65 @@ impl ReadableExportSink for DesktopFileReadableSink {
 #[cfg(not(target_family = "wasm"))]
 pub struct DesktopFileBinarySink {
     writer: Option<DumpWriter<BufWriter<File>>>,
+    file_offset: u64,
+    file_crc32: u32,
 }
 
 #[cfg(not(target_family = "wasm"))]
 impl DesktopFileBinarySink {
     pub fn open(path: PathBuf, header: DumpHeader) -> BoxFuture<'static, Result<Self>> {
         Box::pin(async move {
-            let writer = smol::unblock(move || -> Result<DumpWriter<BufWriter<File>>> {
+            let (sink, _) = Self::open_with_resume(path, header, None).await?;
+            Ok(sink)
+        })
+    }
+
+    /// Opens `path` for `.zedis-dump` export, truncating back to and resuming
+    /// from `(file_offset, file_crc32)` when valid on disk, or recreating from
+    /// scratch. Returns `(sink, resumed)`.
+    pub fn open_with_resume(
+        path: PathBuf,
+        header: DumpHeader,
+        resume: Option<&MigrationResumeCursor>,
+    ) -> BoxFuture<'static, Result<(Self, bool)>> {
+        let resume = resume.cloned();
+        Box::pin(async move {
+            smol::unblock(move || -> Result<(Self, bool)> {
+                if let Some(cursor) = resume.as_ref()
+                    && let Some(offset) = cursor.file_offset.filter(|&n| n > 0)
+                    && let Some(crc) = cursor.file_crc32
+                    && let Ok(meta) = std::fs::metadata(&path)
+                    && meta.len() >= offset
+                {
+                    let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
+                    file.set_len(offset)?;
+                    file.seek(SeekFrom::Start(offset))?;
+                    let writer = DumpWriter::resume(BufWriter::new(file), crc);
+                    return Ok((
+                        Self {
+                            writer: Some(writer),
+                            file_offset: offset,
+                            file_crc32: crc,
+                        },
+                        true,
+                    ));
+                }
+
                 let file = File::create(&path)?;
-                Ok(DumpWriter::new(BufWriter::new(file), &header)?)
+                let mut writer = DumpWriter::new(BufWriter::new(file), &header)?;
+                writer.flush()?;
+                let offset = writer.inner_mut().stream_position()?;
+                let crc = writer.current_crc();
+                Ok((
+                    Self {
+                        writer: Some(writer),
+                        file_offset: offset,
+                        file_crc32: crc,
+                    },
+                    false,
+                ))
             })
-            .await?;
-            Ok(Self { writer: Some(writer) })
+            .await
         })
     }
 }
@@ -257,16 +353,29 @@ impl BinaryDumpSink for DesktopFileBinarySink {
                 message: "export writer missing".to_string(),
             })?;
             let entries = entries.to_vec();
-            writer = smol::unblock(move || -> Result<DumpWriter<BufWriter<File>>> {
+            let (writer, offset, crc) = smol::unblock(move || -> Result<(DumpWriter<BufWriter<File>>, u64, u32)> {
                 for entry in &entries {
                     writer.write_entry(entry)?;
                 }
-                Ok(writer)
+                writer.flush()?;
+                let offset = writer.inner_mut().stream_position()?;
+                let crc = writer.current_crc();
+                Ok((writer, offset, crc))
             })
             .await?;
             self.writer = Some(writer);
+            self.file_offset = offset;
+            self.file_crc32 = crc;
             Ok(())
         })
+    }
+
+    fn resume_state(&self) -> SinkResumeState {
+        SinkResumeState {
+            file_offset: Some(self.file_offset),
+            file_crc32: Some(self.file_crc32),
+            json_has_entries: false,
+        }
     }
 
     fn finish(mut self) -> BoxFuture<'static, Result<Self::Output>> {
