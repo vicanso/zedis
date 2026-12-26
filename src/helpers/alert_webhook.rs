@@ -181,6 +181,7 @@ mod tests {
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .expect("write response");
+            let _ = stream.flush();
             req
         });
 
@@ -208,9 +209,11 @@ mod tests {
         let err_addr = err_listener.local_addr().expect("err addr");
         let err_handle = std::thread::spawn(move || {
             let (mut stream, _) = err_listener.accept().expect("accept");
-            let mut buf = [0u8; 1024];
-            let _ = stream.read(&mut buf);
-            let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndown");
+            let _ = read_http_request(&mut stream);
+            stream
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndown")
+                .expect("write 502 response");
+            let _ = stream.flush();
         });
         let err = send_alert_webhook_with_agent(&agent, &format!("http://{err_addr}/alerts"), &sample_payload())
             .expect_err("non-2xx returns Err");
@@ -247,12 +250,12 @@ mod tests {
         let redirect_addr = redirect_listener.local_addr().expect("redirect addr");
         let redirect_handle = std::thread::spawn(move || {
             let (mut stream, _) = redirect_listener.accept().expect("accept");
-            let mut buf = [0u8; 1024];
-            let _ = stream.read(&mut buf);
+            let _ = read_http_request(&mut stream);
             let resp = format!(
                 "HTTP/1.1 302 Found\r\nLocation: http://{redirect_target_addr}/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
-            let _ = stream.write_all(resp.as_bytes());
+            stream.write_all(resp.as_bytes()).expect("write 302 response");
+            let _ = stream.flush();
         });
         let redirect_err = send_alert_webhook_with_agent(
             &agent,
@@ -288,15 +291,15 @@ mod tests {
         let echoed_url = url.clone();
         let handle = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
-            let mut buf = [0u8; 2048];
-            let _ = stream.read(&mut buf);
+            let _ = read_http_request(&mut stream);
             let padding = "x".repeat(140);
             let body = format!("{padding} failed calling {echoed_url} and {secret_path}?{secret_query}");
             let resp = format!(
                 "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            let _ = stream.write_all(resp.as_bytes());
+            stream.write_all(resp.as_bytes()).expect("write 404 response");
+            let _ = stream.flush();
         });
 
         let agent = build_webhook_agent();
