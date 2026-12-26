@@ -215,8 +215,18 @@ async fn sample_typed_payload(
         }
         "stream" => {
             let total = stream_len(at, key).await.ok();
-            let (cursor, entries) = stream_page(at, key, None, limits.max_stream_items.max(1), false).await?;
-            let partial = !cursor.is_empty() || total.is_some_and(|t| t > entries.len());
+            let (entries, overflow) = if limits.max_stream_items == 0 {
+                (Vec::new(), false)
+            } else {
+                let (_, mut entries) =
+                    stream_page(at, key, None, limits.max_stream_items.saturating_add(1), false).await?;
+                let overflow = entries.len() > limits.max_stream_items;
+                if overflow {
+                    entries.truncate(limits.max_stream_items);
+                }
+                (entries, overflow)
+            };
+            let partial = overflow || total.is_some_and(|t| t > entries.len());
             let length = total.and_then(|t| i64::try_from(t).ok());
             Ok((length, partial, SampledPayload::Stream(entries)))
         }
@@ -442,5 +452,82 @@ mod tests {
         assert!(cmds.iter().any(|c| c.starts_with("GETRANGE s:big")), "{cmds:?}");
         assert!(cmds.iter().any(|c| c.starts_with("HSCAN h:big")), "{cmds:?}");
         assert!(cmds.iter().any(|c| c.starts_with("ARSCAN arr:1")), "{cmds:?}");
+    }
+
+    #[test]
+    fn stream_sampling_distinguishes_exact_boundary_from_overflow() {
+        let carrier = ScriptedRespCarrier::standalone("8.8.0");
+        let guard = register_test_server(RedisServer::default(), carrier.clone());
+        let at = ServerDb::new(guard.server_id(), 0);
+
+        let stream_entries = |count: usize| {
+            let entries: Vec<Vec<u8>> = (1..=count)
+                .map(|i| {
+                    let id = format!("{i}-0");
+                    resp_array(&[
+                        resp_bulk(id.as_bytes()).as_slice(),
+                        resp_array(&[resp_bulk(b"f").as_slice(), resp_bulk(b"v").as_slice()]).as_slice(),
+                    ])
+                })
+                .collect();
+            let refs: Vec<&[u8]> = entries.iter().map(Vec::as_slice).collect();
+            resp_array(&refs)
+        };
+
+        // Exact boundary: XLEN == max_stream_items (2) -> XRANGE COUNT 3 returns 2 entries -> partial = false.
+        carrier.enqueue_reply(&["TYPE", "st:exact"], resp_bulk(b"stream"));
+        carrier.enqueue_reply(&["TTL", "st:exact"], b":-1\r\n");
+        carrier.enqueue_reply(&["XLEN", "st:exact"], b":2\r\n");
+        carrier.enqueue_reply(&["XRANGE", "st:exact"], stream_entries(2));
+
+        let exact = block_on(sample_key_value(
+            &at,
+            "st:exact",
+            KeySampleLimits {
+                max_string_bytes: 1024,
+                max_items: 10,
+                max_stream_items: 2,
+                include_metadata: false,
+            },
+        ))
+        .expect("exact stream sample");
+        assert!(!exact.partial, "XLEN == max_stream_items must not mark partial");
+        assert_eq!(exact.length, Some(2));
+        match &exact.payload {
+            SampledPayload::Stream(entries) => assert_eq!(entries.len(), 2),
+            other => panic!("expected stream payload, got {other:?}"),
+        }
+
+        // Overflow: XLEN == 3, max_stream_items == 2 -> XRANGE COUNT 3 returns 3 entries -> truncated to 2, partial = true.
+        carrier.enqueue_reply(&["TYPE", "st:over"], resp_bulk(b"stream"));
+        carrier.enqueue_reply(&["TTL", "st:over"], b":-1\r\n");
+        carrier.enqueue_reply(&["XLEN", "st:over"], b":3\r\n");
+        carrier.enqueue_reply(&["XRANGE", "st:over"], stream_entries(3));
+
+        let over = block_on(sample_key_value(
+            &at,
+            "st:over",
+            KeySampleLimits {
+                max_string_bytes: 1024,
+                max_items: 10,
+                max_stream_items: 2,
+                include_metadata: false,
+            },
+        ))
+        .expect("overflow stream sample");
+        assert!(over.partial, "XLEN > max_stream_items must mark partial");
+        assert_eq!(over.length, Some(3));
+        match &over.payload {
+            SampledPayload::Stream(entries) => assert_eq!(entries.len(), 2),
+            other => panic!("expected stream payload, got {other:?}"),
+        }
+
+        let xrange_cmds: Vec<Vec<String>> = carrier
+            .recorded_commands()
+            .into_iter()
+            .filter(|args| args.first().map(String::as_str) == Some("XRANGE"))
+            .collect();
+        assert_eq!(xrange_cmds[0].last().map(String::as_str), Some("3"));
+        assert_eq!(xrange_cmds[1].last().map(String::as_str), Some("3"));
     }
 }

@@ -1073,6 +1073,47 @@ mod tests {
         };
         let str_out = format_inspected_key(&str_sample);
         assert_eq!(str_out["decoded_format"], "messagepack");
+        assert_eq!(str_out["preview_is_partial"], false);
         assert!(str_out["preview"].as_str().unwrap_or("").contains("\"score\": 9"));
+    }
+
+    #[test]
+    fn format_inspected_key_marks_preview_is_partial_when_preview_truncated_or_elided() {
+        use zedis_connection::{KeySample, SampledPayload};
+
+        let sample = |key_type: &str, payload: SampledPayload| KeySample {
+            key: "k".to_string(),
+            exists: true,
+            key_type: key_type.to_string(),
+            ttl_seconds: None,
+            memory_bytes: None,
+            encoding: None,
+            length: Some(1),
+            partial: false,
+            payload,
+        };
+
+        // 1. Plain string > MAX_STRING_CHARS cut via cut_text.
+        let long_text = "a".repeat(MAX_STRING_CHARS + 10);
+        let text_out = format_inspected_key(&sample("string", SampledPayload::String(long_text.into_bytes())));
+        assert_eq!(text_out["preview_is_partial"], true);
+
+        // 2. JSON string leaf clipped at MAX_STRING_CHARS even though sample.partial == false.
+        let long_json = format!(r#"{{"big":"{}"}}"#, "b".repeat(MAX_STRING_CHARS + 50));
+        let json_out = format_inspected_key(&sample("string", SampledPayload::String(long_json.into_bytes())));
+        assert_eq!(json_out["preview_is_partial"], true);
+
+        // 3. Binary string > 1024 bytes elided by hex preview cap.
+        let big_bin = vec![0xfeu8; 1025];
+        let bin_out = format_inspected_key(&sample("string", SampledPayload::String(big_bin.clone())));
+        assert_eq!(bin_out["preview_is_partial"], true);
+
+        // 4. Collection element binary > 1024 bytes elided inside Hash.
+        let hash_bin = format_inspected_key(&sample("hash", SampledPayload::Hash(vec![(b"bin".to_vec(), big_bin)])));
+        assert_eq!(hash_bin["preview_is_partial"], true);
+
+        // 5. Short unclipped value keeps preview_is_partial = false.
+        let short_out = format_inspected_key(&sample("string", SampledPayload::String(b"ok".to_vec())));
+        assert_eq!(short_out["preview_is_partial"], false);
     }
 }

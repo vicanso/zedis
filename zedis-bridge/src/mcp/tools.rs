@@ -213,9 +213,19 @@ pub(super) async fn inspect_key(server: &RedisServer, args: KeyArgs) -> Result<J
     Ok(format_inspected_key(&sample))
 }
 
-fn format_sampled_element(raw: &[u8]) -> Json {
-    let (_, summary) = decode_summary_capped(raw, MAX_STRING_CHARS, 1024);
-    Json::String(cut_text(&summary))
+fn format_sampled_element(raw: &[u8]) -> (Json, bool) {
+    let (fmt, summary) = decode_summary_capped(raw, MAX_STRING_CHARS, 1024);
+    let summary_elided = if fmt == DataFormat::Bytes || fmt.is_image() {
+        if fmt.is_image() {
+            summary.ends_with(" …")
+        } else {
+            raw.len() > 1024
+        }
+    } else {
+        summary.len() > MAX_STRING_CHARS && (summary.ends_with('…') || summary.contains(", content hidden)"))
+    };
+    let (text, cut) = cut_text_flagged(&summary);
+    (Json::String(text), summary_elided || cut)
 }
 
 pub(super) fn format_inspected_key(sample: &KeySample) -> Json {
@@ -223,22 +233,42 @@ pub(super) fn format_inspected_key(sample: &KeySample) -> Json {
         return json!({ "key": sample.key, "exists": false });
     }
     let mut decoded_format: Option<String> = None;
+    let mut preview_truncated = false;
     let preview: Json = match &sample.payload {
         SampledPayload::String(bytes) => {
             if !sample.partial {
                 let decoded = decode_value(bytes, DecodeFormat::Auto, MAX_STRING_CHARS, false, &NoopViewer);
                 if decoded.format == DataFormat::Text {
-                    Json::String(cut_text(decoded.text.as_deref().unwrap_or_default()))
+                    let (text, cut) = cut_text_flagged(decoded.text.as_deref().unwrap_or_default());
+                    preview_truncated |= cut;
+                    Json::String(text)
                 } else if decoded.format.is_image() || decoded.format == DataFormat::Bytes {
                     let (summary_fmt, summary_text) = decode_summary_capped(bytes, MAX_STRING_CHARS, 1024);
                     decoded_format = decoded.mime.or_else(|| Some(summary_fmt.as_str().to_string()));
-                    Json::String(cut_text(&summary_text))
+                    if (decoded.format.is_image() && summary_text.ends_with(" …"))
+                        || (decoded.format == DataFormat::Bytes && bytes.len() > 1024)
+                    {
+                        preview_truncated = true;
+                    }
+                    let (text, cut) = cut_text_flagged(&summary_text);
+                    preview_truncated |= cut;
+                    Json::String(text)
                 } else {
                     decoded_format = decoded.mime.or_else(|| Some(decoded.format.as_str().to_string()));
-                    let text = decoded
-                        .text
-                        .unwrap_or_else(|| decode_summary_capped(bytes, MAX_STRING_CHARS, 1024).1);
-                    Json::String(cut_text(&text))
+                    if decoded.is_json && decoded.json_doc.is_none() {
+                        preview_truncated = true;
+                    }
+                    let (text, fallback_elided) = match decoded.text {
+                        Some(text) => (text, false),
+                        None => {
+                            let (_, summary_text) = decode_summary_capped(bytes, MAX_STRING_CHARS, 1024);
+                            let elided = decoded.decoded_bytes.as_deref().unwrap_or(bytes).len() > 1024;
+                            (summary_text, elided)
+                        }
+                    };
+                    let (text, cut) = cut_text_flagged(&text);
+                    preview_truncated |= fallback_elided || cut;
+                    Json::String(text)
                 }
             } else {
                 let text = match std::str::from_utf8(bytes) {
@@ -256,17 +286,28 @@ pub(super) fn format_inspected_key(sample: &KeySample) -> Json {
             let mut map = Map::new();
             for (field, val) in items {
                 let field_str = String::from_utf8_lossy(field).into_owned();
-                map.insert(field_str, format_sampled_element(val));
+                let (val_json, elided) = format_sampled_element(val);
+                preview_truncated |= elided;
+                map.insert(field_str, val_json);
             }
             Json::Object(map)
         }
-        SampledPayload::List(items) | SampledPayload::Set(items) => {
-            Json::Array(items.iter().map(|item| format_sampled_element(item)).collect())
-        }
+        SampledPayload::List(items) | SampledPayload::Set(items) => Json::Array(
+            items
+                .iter()
+                .map(|item| {
+                    let (val_json, elided) = format_sampled_element(item);
+                    preview_truncated |= elided;
+                    val_json
+                })
+                .collect(),
+        ),
         SampledPayload::Zset(items) => {
             let mut flat = Vec::with_capacity(items.len() * 2);
             for (member, score) in items {
-                flat.push(format_sampled_element(member));
+                let (member_json, elided) = format_sampled_element(member);
+                preview_truncated |= elided;
+                flat.push(member_json);
                 flat.push(Json::String(score.to_string()));
             }
             Json::Array(flat)
@@ -277,8 +318,11 @@ pub(super) fn format_inspected_key(sample: &KeySample) -> Json {
                 .map(|(id, fields)| {
                     let mut flat = Vec::with_capacity(fields.len() * 2);
                     for (field, val) in fields {
-                        flat.push(Json::String(cut_text(field)));
-                        flat.push(format_sampled_element(val));
+                        let (field_text, field_cut) = cut_text_flagged(field);
+                        let (val_json, val_elided) = format_sampled_element(val);
+                        preview_truncated |= field_cut || val_elided;
+                        flat.push(Json::String(field_text));
+                        flat.push(val_json);
                     }
                     json!([id, flat])
                 })
@@ -290,13 +334,19 @@ pub(super) fn format_inspected_key(sample: &KeySample) -> Json {
             {
                 val
             } else {
-                Json::String(cut_text(&String::from_utf8_lossy(bytes)))
+                let (text, cut) = cut_text_flagged(&String::from_utf8_lossy(bytes));
+                preview_truncated |= cut;
+                Json::String(text)
             }
         }
         SampledPayload::Array(entries) => Json::Array(
             entries
                 .iter()
-                .map(|entry| json!([entry.index, format_sampled_element(&entry.value)]))
+                .map(|entry| {
+                    let (val_json, elided) = format_sampled_element(&entry.value);
+                    preview_truncated |= elided;
+                    json!([entry.index, val_json])
+                })
                 .collect(),
         ),
         SampledPayload::InfoPairs(pairs) => Json::Object(pairs.iter().cloned().collect()),
@@ -313,7 +363,7 @@ pub(super) fn format_inspected_key(sample: &KeySample) -> Json {
     out.insert("encoding".into(), json!(sample.encoding));
     out.insert("length".into(), json!(sample.length));
     out.insert("preview".into(), preview);
-    out.insert("preview_is_partial".into(), json!(sample.partial));
+    out.insert("preview_is_partial".into(), json!(sample.partial || preview_truncated));
     if let Some(fmt) = decoded_format {
         out.insert("decoded_format".into(), json!(fmt));
     }
@@ -943,14 +993,19 @@ fn int(value: &Value) -> Option<i64> {
     }
 }
 
-/// `s` cut at [`MAX_STRING_CHARS`], with the rest counted.
-fn cut_text(s: &str) -> String {
+/// `s` cut at [`MAX_STRING_CHARS`], with the rest counted and whether it was cut.
+fn cut_text_flagged(s: &str) -> (String, bool) {
     let chars = s.chars().count();
     if chars <= MAX_STRING_CHARS {
-        return s.to_string();
+        return (s.to_string(), false);
     }
     let head: String = s.chars().take(MAX_STRING_CHARS).collect();
-    format!("{head}…(+{} chars)", chars - MAX_STRING_CHARS)
+    (format!("{head}…(+{} chars)", chars - MAX_STRING_CHARS), true)
+}
+
+/// `s` cut at [`MAX_STRING_CHARS`], with the rest counted.
+fn cut_text(s: &str) -> String {
+    cut_text_flagged(s).0
 }
 
 /// A whole result cut at [`MAX_TEXT_BYTES`], on a character boundary.
