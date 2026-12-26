@@ -205,6 +205,7 @@ pub struct DecodedValue {
     pub vector_stats: Option<VectorStats>,
     pub view_as_error: Option<String>,
     pub viewer_failure: Option<CoreViewerFailure>,
+    pub viewer_hit: Option<ViewerKind>,
 }
 
 /// Heuristic: a bare ASCII-digit string of exactly 10 (seconds) or 13

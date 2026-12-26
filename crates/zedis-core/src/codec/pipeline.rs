@@ -23,7 +23,7 @@ use super::compression::{MAX_DECOMPRESSED_BYTES, peel_auto_compression, try_peel
 use super::dispatch::{
     DecodeFormat, DecodedKind, DecodedPayload, decode_as_capped, detect_image, parse_unix_timestamp,
 };
-use super::format::{CoreViewerFailure, CustomViewer, DataFormat, DecodedValue, detect_format};
+use super::format::{CoreViewerFailure, CustomViewer, DataFormat, DecodedValue, ViewerKind, detect_format};
 use super::{base64_text, bson, cbor, hessian2, java, jwt, msgpack, php, pickle, protobuf_raw, url, xml, yaml};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,10 +205,13 @@ fn map_decoded_payload(payload: DecodedPayload, max_truncate_length: usize) -> D
     let mut out = DecodedValue::default();
     match payload.kind {
         DecodedKind::Json(val) => {
+            let is_structured = is_structured_json(&val);
             if let Some((pretty, doc, _)) = pretty_json_value(val, max_truncate_length) {
                 out.text = Some(pretty);
-                out.json_doc = doc;
-                out.is_json = true;
+                if is_structured {
+                    out.json_doc = doc;
+                    out.is_json = true;
+                }
             }
             out.format = wrap_fmt(leaf_format);
         }
@@ -222,7 +225,7 @@ fn map_decoded_payload(payload: DecodedPayload, max_truncate_length: usize) -> D
         }
         DecodedKind::Text(s) => {
             out.text = Some(s);
-            out.format = wrap_fmt(DataFormat::Text);
+            out.format = wrap_fmt(leaf_format);
         }
         DecodedKind::Image { bytes, .. } => {
             out.format = leaf_format;
@@ -270,6 +273,7 @@ fn try_custom_viewer(
                     text: Some(text),
                     json_doc,
                     is_json,
+                    viewer_hit: Some(ViewerKind::Script),
                     ..Default::default()
                 }),
                 None,
@@ -297,6 +301,7 @@ fn run_proto_viewer(
                         text: Some(text),
                         json_doc,
                         is_json,
+                        viewer_hit: Some(ViewerKind::Proto),
                         ..Default::default()
                     }),
                     None,
@@ -322,6 +327,7 @@ fn run_proto_viewer(
                         text: Some(text),
                         json_doc,
                         is_json,
+                        viewer_hit: Some(ViewerKind::Proto),
                         ..Default::default()
                     }),
                     None,
@@ -649,19 +655,24 @@ fn decode_signed_binary(
     json_decoded(format, mime, value, max_truncate_length)
 }
 
+fn is_structured_json(value: &Value) -> bool {
+    matches!(value, Value::Object(_) | Value::Array(_))
+}
+
 fn json_decoded(
     format: DataFormat,
     mime: Option<&'static str>,
     value: Value,
     max_truncate_length: usize,
 ) -> Option<DecodedValue> {
+    let is_json = is_structured_json(&value);
     let (pretty, doc, _) = pretty_json_value(value, max_truncate_length)?;
     Some(DecodedValue {
         format,
         mime: mime.map(str::to_string),
         text: Some(pretty),
-        json_doc: doc,
-        is_json: true,
+        json_doc: doc.filter(|_| is_json),
+        is_json,
         ..Default::default()
     })
 }
@@ -707,6 +718,7 @@ mod tests {
 
     struct StubCustomViewer {
         has_proto: bool,
+        expected_proto_bytes: Option<Vec<u8>>,
         proto_reply: Option<Result<Option<String>, CoreViewerFailure>>,
         script_reply: Option<Result<Option<String>, CoreViewerFailure>>,
     }
@@ -716,7 +728,12 @@ mod tests {
             self.has_proto
         }
 
-        fn decode_proto(&self, _bytes: &[u8]) -> Result<Option<String>, CoreViewerFailure> {
+        fn decode_proto(&self, bytes: &[u8]) -> Result<Option<String>, CoreViewerFailure> {
+            if let Some(expected) = &self.expected_proto_bytes
+                && bytes != expected.as_slice()
+            {
+                return Ok(None);
+            }
             match &self.proto_reply {
                 Some(Ok(val)) => Ok(val.clone()),
                 Some(Err(err)) => Err(err.clone()),
@@ -939,18 +956,40 @@ mod tests {
 
         let ok_viewer = StubCustomViewer {
             has_proto: true,
+            expected_proto_bytes: Some(pb_bytes.clone()),
             proto_reply: Some(Ok(Some(r#"{"id":7}"#.to_string()))),
             script_reply: None,
         };
         let res = decode_value(&gz_pb, DecodeFormat::Auto, 1000, true, &ok_viewer);
         assert_eq!(res.format, DataFormat::Preview);
         assert_eq!(res.mime.as_deref(), Some("gzip → protobuf"));
+        assert_eq!(res.viewer_hit, Some(ViewerKind::Proto));
         assert!(res.is_json);
         assert_eq!(res.json_doc, Some(json!({"id": 7})));
+
+        let b64_pb = BASE64.encode(&pb_bytes);
+        let res = decode_value(b64_pb.as_bytes(), DecodeFormat::Auto, 1000, true, &ok_viewer);
+        assert_eq!(res.format, DataFormat::Base64);
+        assert_eq!(res.mime.as_deref(), Some("base64 → protobuf"));
+        assert_eq!(res.viewer_hit, Some(ViewerKind::Proto));
+        assert!(res.is_json);
+        assert_eq!(res.json_doc, Some(json!({"id": 7})));
+
+        let script_viewer = StubCustomViewer {
+            has_proto: false,
+            expected_proto_bytes: None,
+            proto_reply: None,
+            script_reply: Some(Ok(Some(r#"{"script":true}"#.to_string()))),
+        };
+        let res = decode_value(b"abc", DecodeFormat::Auto, 1000, true, &script_viewer);
+        assert_eq!(res.format, DataFormat::Script);
+        assert_eq!(res.viewer_hit, Some(ViewerKind::Script));
+        assert!(res.is_json);
 
         // When a bound proto rule fails, raw-protobuf fallback is suppressed and viewer_failure surfaces.
         let fail_viewer = StubCustomViewer {
             has_proto: true,
+            expected_proto_bytes: None,
             proto_reply: Some(Err(CoreViewerFailure::new(
                 ViewerKind::Proto,
                 "user-proto",
@@ -960,9 +999,75 @@ mod tests {
         };
         let res = decode_value(&pb_bytes, DecodeFormat::Auto, 1000, true, &fail_viewer);
         assert_eq!(res.format, DataFormat::Bytes);
+        assert_eq!(res.viewer_hit, None);
         let failure = res.viewer_failure.expect("failure preserved");
         assert_eq!(failure.kind, ViewerKind::Proto);
         assert_eq!(failure.error, "bad wire");
+    }
+
+    #[test]
+    fn scalar_decodings_do_not_set_is_json_and_manual_url_scalar_stays_unquoted() {
+        // Scalar PHP / CBOR / MsgPack must not claim is_json or json_doc.
+        let php_scalar = decode_value(b"i:42;", DecodeFormat::PhpSerialized, 1000, true, &NoopViewer);
+        assert_eq!(php_scalar.format, DataFormat::PhpSerialized);
+        assert_eq!(php_scalar.text.as_deref(), Some("42"));
+        assert!(!php_scalar.is_json);
+        assert!(php_scalar.json_doc.is_none());
+
+        // Auto-decoded CBOR scalar integer (via self-described CBOR tag)
+        let cbor_auto = decode_value(
+            &[0xd9, 0xd9, 0xf7, 0x18, 0x2a],
+            DecodeFormat::Auto,
+            1000,
+            true,
+            &NoopViewer,
+        );
+        assert_eq!(cbor_auto.format, DataFormat::Cbor);
+        assert_eq!(cbor_auto.text.as_deref(), Some("42"));
+        assert!(!cbor_auto.is_json);
+        assert!(cbor_auto.json_doc.is_none());
+
+        let mp_scalar = rmp_serde::to_vec(&json!(123)).expect("msgpack scalar");
+        let mp_manual = decode_value(&mp_scalar, DecodeFormat::MessagePack, 1000, true, &NoopViewer);
+        assert_eq!(mp_manual.format, DataFormat::MessagePack);
+        assert!(!mp_manual.is_json);
+        assert!(mp_manual.json_doc.is_none());
+
+        // Structured objects/arrays keep is_json and json_doc.
+        let mp_obj = rmp_serde::to_vec(&json!({"a": 1})).expect("msgpack obj");
+        let mp_obj_res = decode_value(&mp_obj, DecodeFormat::MessagePack, 1000, true, &NoopViewer);
+        assert!(mp_obj_res.is_json);
+        assert_eq!(mp_obj_res.json_doc, Some(json!({"a": 1})));
+
+        // Manual URL-encoded scalar string must not be JSON-quoted.
+        let url_scalar = decode_value(b"hello%20world", DecodeFormat::UrlEncoded, 1000, true, &NoopViewer);
+        assert_eq!(url_scalar.format, DataFormat::UrlEncoded);
+        assert_eq!(url_scalar.text.as_deref(), Some("hello world"));
+        assert!(!url_scalar.is_json);
+        assert!(url_scalar.json_doc.is_none());
+
+        // Structured URL-encoded query still yields JSON object.
+        let url_obj = decode_value(b"a=1&b=2", DecodeFormat::UrlEncoded, 1000, true, &NoopViewer);
+        assert_eq!(url_obj.format, DataFormat::UrlEncoded);
+        assert!(url_obj.is_json);
+        assert_eq!(url_obj.json_doc, Some(json!({"a": "1", "b": "2"})));
+    }
+
+    #[test]
+    fn auto_decode_reads_all_members_of_multi_member_gzip() {
+        let mut gz1 = GzEncoder::new(Vec::new(), Compression::fast());
+        gz1.write_all(br#"{"part":1,"#).expect("gz1");
+        let mut combined = gz1.finish().expect("finish gz1");
+
+        let mut gz2 = GzEncoder::new(Vec::new(), Compression::fast());
+        gz2.write_all(br#""ok":true}"#).expect("gz2");
+        combined.extend_from_slice(&gz2.finish().expect("finish gz2"));
+
+        let res = decode_value(&combined, DecodeFormat::Auto, 1000, true, &NoopViewer);
+        assert_eq!(res.format, DataFormat::Preview);
+        assert_eq!(res.mime.as_deref(), Some("gzip → json"));
+        assert!(res.is_json);
+        assert_eq!(res.json_doc, Some(json!({"part": 1, "ok": true})));
     }
 
     #[test]

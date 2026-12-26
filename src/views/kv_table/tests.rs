@@ -1486,3 +1486,104 @@ fn row_update_validation_failure_keeps_entry_panel_open_with_draft(cx: &mut Test
         assert_eq!(hash.values()[0].1.text().as_ref(), "v1");
     });
 }
+
+#[gpui::test]
+fn wrapped_protobuf_elements_render_preview_and_schema_json_tree(cx: &mut TestAppContext) {
+    use crate::db::{MatchMode, ProtoConfig, ProtoManager};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    init_ui(cx);
+    let srv = "srv-kv-wrapped-proto";
+    let proto_id = "test-kv-wrapped-proto";
+    ProtoManager::upsert_proto(
+        proto_id,
+        ProtoConfig {
+            server_id: srv.to_string(),
+            name: "wrapped-ping".to_string(),
+            match_pattern: "hash:proto:".to_string(),
+            mode: MatchMode::Prefix,
+            includes: None,
+            content: Some("syntax = \"proto3\"; message WrappedPing { string msg = 1; }".to_string()),
+            target_message: Some("WrappedPing".to_string()),
+        },
+    )
+    .expect("upsert proto");
+
+    // 1) Base64-wrapped protobuf (>= 16 Base64 chars; `KvElement` format stays Text).
+    let mut b64_wire = vec![0x0a, 16];
+    b64_wire.extend_from_slice(b"pong-payload-123");
+    let b64_pb = BASE64.encode(&b64_wire);
+    let b64_el = KvElement::from_raw(b64_pb);
+    assert_eq!(b64_el.format(), DataFormat::Text);
+
+    // 2) Gzip-wrapped protobuf.
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(&[0x0a, 0x04, b'b', b'o', b'o', b'm']).expect("gz proto");
+    let gz_el = KvElement::from_raw(gz.finish().expect("finish gz proto"));
+    assert_eq!(gz_el.format(), DataFormat::Gzip);
+
+    let server_state = cx.new(|_| ZedisServerState::new_for_test(srv));
+    server_state.update(cx, |state, cx| state.select_key("hash:proto:1".into(), cx));
+    cx.run_until_parked();
+    server_state.update(cx, |state, _| {
+        state.show_value_for_test(hash_value(vec![
+            (KvElement::from_text("b64"), b64_el),
+            (KvElement::from_text("gz"), gz_el),
+        ]));
+    });
+
+    let mut table_slot = None;
+    let handle: AnyWindowHandle = cx
+        .open_window(size(px(1100.), px(700.)), |window, cx| {
+            let cols = vec![
+                KvTableColumn::new("Field", Some(160.)),
+                KvTableColumn::new_flex("Value"),
+            ];
+            let table = cx.new(|cx| ZedisKvTable::new(cols, server_state.clone(), window, cx));
+            table_slot = Some(table.clone());
+            Root::new(table, window, cx)
+        })
+        .into();
+    let table = table_slot.expect("open table");
+
+    for (row_ix, expected_word) in [(0usize, "pong"), (1usize, "boom")] {
+        table.update(cx, |table, cx| table.handle_select_row(row_ix, cx));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("kv-preview-decoded").visible());
+            assert!(window.find("kv-preview-tree").visible());
+            assert!(window.find("kv-preview-hex").visible());
+        })
+        .expect("render wrapped proto decoded preview");
+
+        table.read_with(cx, |table, _| {
+            assert!(table.previewed_element().is_some(), "row {row_ix} preview must show");
+            assert_eq!(table.preview, PreviewMode::Decoded);
+            let editor = table.preview_editor.as_ref().expect("preview editor");
+            assert!(editor.text().contains(expected_word), "got {}", editor.text());
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.click("kv-preview-tree", cx);
+        })
+        .expect("click tree tab");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .expect("render tree tab");
+
+        table.read_with(cx, |table, cx| {
+            assert_eq!(table.preview, PreviewMode::Tree);
+            let (has_doc, row_count) = table.json_tree.read(cx).retention_counts();
+            assert!(has_doc, "row {row_ix} schema-decoded JSON tree must have doc");
+            assert!(row_count > 0, "row {row_ix} JSON tree must populate rows");
+        });
+    }
+
+    ProtoManager::delete_proto(proto_id).expect("delete proto");
+}

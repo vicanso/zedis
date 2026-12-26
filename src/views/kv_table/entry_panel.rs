@@ -126,6 +126,15 @@ pub(super) fn row_holds(
         })
 }
 
+fn is_detail_decodable(element: &KvElement, detail: &DecodedView, has_override: bool) -> bool {
+    detail.view_as_error.is_none()
+        && (element.is_decoded()
+            || element.format() == DataFormat::Json
+            || detail.is_custom_viewer()
+            || detail.is_image()
+            || (has_override && (detail.text.is_some() || detail.is_image() || detail.decoded_bytes.is_some())))
+}
+
 impl ZedisKvTable {
     pub(super) fn is_adding_row(&self) -> bool {
         self.edit_row == Some(usize::MAX)
@@ -318,13 +327,7 @@ impl ZedisKvTable {
         json_view: JsonView,
     ) {
         let has_override = self.edit_element_view_as != DecodeFormat::Auto;
-        let decodable = detail.view_as_error.is_none()
-            && (element.is_decoded()
-                || element.format() == DataFormat::Json
-                || detail.format == DataFormat::Script
-                || detail.format == DataFormat::Protobuf
-                || detail.is_image()
-                || (has_override && (detail.text.is_some() || detail.is_image() || detail.decoded_bytes.is_some())));
+        let decodable = is_detail_decodable(element, &detail, has_override);
         self.edit_element_json = detail.is_json;
         self.preview = if detail.view_as_error.is_some() {
             PreviewMode::Hex
@@ -388,13 +391,14 @@ impl ZedisKvTable {
     /// The element whose decoding warrants the 220px preview box. Plain text
     /// without a script match or `"View as"` override shows only a compact
     /// `"View as"` strip above the edit form.
-    fn previewed_element(&self) -> Option<&KvElement> {
+    pub(super) fn previewed_element(&self) -> Option<&KvElement> {
         self.inspected_element().filter(|element| {
             element.format() != DataFormat::Text
                 || self.edit_element_view_as != DecodeFormat::Auto
-                || self.edit_element_detail.as_ref().is_some_and(|d| {
-                    matches!(d.format, DataFormat::Script | DataFormat::Protobuf) || d.viewer_failure.is_some()
-                })
+                || self
+                    .edit_element_detail
+                    .as_ref()
+                    .is_some_and(|d| d.is_custom_viewer() || d.viewer_failure.is_some())
         })
     }
 
@@ -420,32 +424,41 @@ impl ZedisKvTable {
         let Some(element) = self.edit_element.clone() else {
             return;
         };
-        let max_truncate_length = cx.global::<ZedisGlobalStore>().read(cx).max_truncate_length();
         let detail_override = self.edit_element_view_as != DecodeFormat::Auto
             || self
                 .edit_element_detail
                 .as_ref()
-                .is_some_and(|d| matches!(d.format, DataFormat::Script | DataFormat::Protobuf));
-        if detail_override {
-            let doc = self.edit_element_detail.as_ref().and_then(|d| d.json_doc.clone());
+                .is_some_and(DecodedView::is_custom_viewer);
+        if detail_override || element.format() != DataFormat::Json {
+            let doc = self
+                .edit_element_detail
+                .as_ref()
+                .map(|d| d.json_doc.clone())
+                .unwrap_or_else(|| {
+                    let max_truncate_length = cx.global::<ZedisGlobalStore>().read(cx).max_truncate_length();
+                    element_json_document(&element, max_truncate_length)
+                });
             self.json_tree
                 .update(cx, |tree, cx| tree.set_document(doc, JsonTreeTarget::Local, false, cx));
             return;
         }
         // A number a double cannot hold would be rewritten by any edit to
         // the document, which the tree re-serializes whole: read-only then.
-        let (doc, exact) = match (element.format(), &self.editor_form, &self.edit_element_column) {
-            (DataFormat::Json, Some(form), Some(column)) => {
+        let (doc, exact) = match (&self.editor_form, &self.edit_element_column) {
+            (Some(form), Some(column)) => {
                 let text = form.read(cx).get_field_value(column, cx);
                 (
                     serde_json::from_str::<Value>(text.as_ref()).ok(),
                     numbers_survive_round_trip(text.as_ref()),
                 )
             }
-            _ => (
-                element_json_document(&element, max_truncate_length),
-                numbers_survive_round_trip(element.edit_text().as_ref()),
-            ),
+            _ => {
+                let text = element.edit_text();
+                (
+                    serde_json::from_str::<Value>(text.as_ref()).ok(),
+                    numbers_survive_round_trip(text.as_ref()),
+                )
+            }
         };
         let editable = exact
             && tree_editable(
@@ -528,13 +541,7 @@ impl ZedisKvTable {
             ..Default::default()
         });
         let has_override = self.edit_element_view_as != DecodeFormat::Auto;
-        let decodable = detail.view_as_error.is_none()
-            && (element.is_decoded()
-                || element.format() == DataFormat::Json
-                || detail.format == DataFormat::Script
-                || detail.format == DataFormat::Protobuf
-                || detail.is_image()
-                || (has_override && (detail.text.is_some() || detail.is_image() || detail.decoded_bytes.is_some())));
+        let decodable = is_detail_decodable(element, &detail, has_override);
         let modes = if detail.view_as_error.is_some() {
             vec![PreviewMode::Hex]
         } else {
@@ -545,9 +552,7 @@ impl ZedisKvTable {
         } else {
             modes[0]
         };
-        let stored_json = !has_override
-            && !matches!(detail.format, DataFormat::Script | DataFormat::Protobuf)
-            && element.format() == DataFormat::Json;
+        let stored_json = !has_override && !detail.is_custom_viewer() && element.format() == DataFormat::Json;
         let skip_duplicate_text_preview = stored_json
             && mode == PreviewMode::Decoded
             && detail.view_as_error.is_none()

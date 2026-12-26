@@ -114,11 +114,16 @@ pub struct DecodedView {
     pub vector_stats: Option<VectorStats>,
     pub view_as_error: Option<SharedString>,
     pub viewer_failure: Option<ViewerFailure>,
+    pub viewer_hit: Option<ViewerKind>,
 }
 
 impl DecodedView {
     pub fn is_image(&self) -> bool {
         self.format.is_image()
+    }
+
+    pub fn is_custom_viewer(&self) -> bool {
+        self.viewer_hit.is_some() || matches!(self.format, DataFormat::Script | DataFormat::Protobuf)
     }
 }
 

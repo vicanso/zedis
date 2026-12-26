@@ -136,6 +136,7 @@ pub(crate) fn into_decoded_view(decoded: DecodedValue) -> DecodedView {
         vector_stats: decoded.vector_stats,
         view_as_error: decoded.view_as_error.map(SharedString::from),
         viewer_failure: decoded.viewer_failure.map(ViewerFailure::from),
+        viewer_hit: decoded.viewer_hit,
     }
 }
 

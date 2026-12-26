@@ -732,17 +732,15 @@ fn json_payload(format_label: &str, leaf_format: DataFormat, value: Value) -> Re
 }
 
 fn url_payload(value: Value) -> Result<DecodedPayload, String> {
-    let text = match &value {
-        Value::String(s) => s.clone(),
-        other => serde_json::to_string_pretty(other).map_err(|e| e.to_string())?,
-    };
-    Ok(DecodedPayload {
-        format_label: "url".to_string(),
-        leaf_format: DataFormat::UrlEncoded,
-        wrapper_chain: Vec::new(),
-        text: Some(text),
-        kind: DecodedKind::Json(value),
-    })
+    match value {
+        Value::String(s) => Ok(text_payload(
+            "url",
+            DataFormat::UrlEncoded,
+            DecodedKind::Text(s.clone()),
+            s,
+        )),
+        other => json_payload("url", DataFormat::UrlEncoded, other),
+    }
 }
 
 fn text_payload(format_label: &str, leaf_format: DataFormat, kind: DecodedKind, text: String) -> DecodedPayload {
@@ -868,6 +866,15 @@ mod tests {
             DecodedKind::Json(json!(42))
         );
         assert!(decode_as(DecodeFormat::PhpSerialized, b"i:42").is_err());
+
+        // URL-encoded scalar string vs structured query
+        let url_scalar = decode_as(DecodeFormat::UrlEncoded, b"hello%20world").expect("url scalar");
+        assert_eq!(url_scalar.leaf_format, DataFormat::UrlEncoded);
+        assert_eq!(url_scalar.kind, DecodedKind::Text("hello world".to_string()));
+        assert_eq!(
+            decode_as(DecodeFormat::UrlEncoded, b"a=1&b=2").expect("url map").kind,
+            DecodedKind::Json(json!({"a": "1", "b": "2"}))
+        );
 
         // Protobuf raw
         let proto_bytes = SampleProto {

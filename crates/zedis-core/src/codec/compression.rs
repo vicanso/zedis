@@ -21,7 +21,7 @@ use std::io::{self, Read};
 
 use super::format::DataFormat;
 use brotli_decompressor::Decompressor as BrotliDecompressor;
-use flate2::read::{DeflateDecoder, GzDecoder, MultiGzDecoder, ZlibDecoder};
+use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use lz4_flex::block::decompress_size_prepended;
 use lz4_flex::frame::FrameDecoder as Lz4FrameDecoder;
 use ruzstd::decoding::StreamingDecoder;
@@ -215,7 +215,7 @@ pub fn try_peel_lz4_block_auto(data: &[u8], max_bytes: usize) -> Option<Vec<u8>>
 /// at `max_bytes`.
 pub fn peel_auto_compression(fmt: DataFormat, data: &[u8], max_bytes: usize) -> Option<(&'static str, Vec<u8>)> {
     match fmt {
-        DataFormat::Gzip => inflate_head_capped(GzDecoder::new(data), max_bytes).map(|b| ("gzip", b)),
+        DataFormat::Gzip => inflate_head_capped(MultiGzDecoder::new(data), max_bytes).map(|b| ("gzip", b)),
         DataFormat::Zlib => decompress(CompressionKind::Zlib, data, max_bytes)
             .ok()
             .map(|b| ("zlib", b)),
@@ -538,5 +538,17 @@ mod tests {
         let big_gz = big.finish().expect("finish split");
         let head = inflate_head_capped(MultiGzDecoder::new(big_gz.as_slice()), 64).expect("head");
         assert_eq!(head.len(), 63);
+
+        // Multi-member gzip concatenation decompresses every member in Auto mode.
+        let mut m1 = GzEncoder::new(Vec::new(), Compression::fast());
+        m1.write_all(b"first-").expect("m1");
+        let mut multi_gz = m1.finish().expect("finish m1");
+        let mut m2 = GzEncoder::new(Vec::new(), Compression::fast());
+        m2.write_all(b"second").expect("m2");
+        multi_gz.extend_from_slice(&m2.finish().expect("finish m2"));
+        let (label, inflated) =
+            peel_auto_compression(DataFormat::Gzip, &multi_gz, MAX_DECOMPRESSED_BYTES).expect("peel multi-member gzip");
+        assert_eq!(label, "gzip");
+        assert_eq!(inflated, b"first-second");
     }
 }
