@@ -132,6 +132,18 @@ pub const fn has_ai_assistant() -> bool {
     false
 }
 
+/// Dispatching outbound threshold-alert webhooks from the client. The browser
+/// build carries no outbound HTTP client of its own (ADR 9), so webhook
+/// configuration is hidden there while preserving desktop-saved webhook URLs.
+#[cfg(not(target_family = "wasm"))]
+pub const fn has_alert_webhooks() -> bool {
+    true
+}
+#[cfg(target_family = "wasm")]
+pub const fn has_alert_webhooks() -> bool {
+    false
+}
+
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
@@ -148,5 +160,6 @@ mod tests {
         assert_eq!(value_write_limit(), None, "the desktop writes a value of any size");
         assert!(kills_runaway_scripts());
         assert!(has_ai_assistant());
+        assert!(has_alert_webhooks());
     }
 }

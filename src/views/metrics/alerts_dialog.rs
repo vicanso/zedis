@@ -20,7 +20,7 @@
 //! inspect/clear recent triggered alerts.
 
 use crate::connection::get_server;
-use crate::helpers::{format_unix_millis_with, get_mono_font_family};
+use crate::helpers::{format_unix_millis_with, get_mono_font_family, has_alert_webhooks};
 use crate::states::{
     ZedisGlobalStore, ZedisServerState, alert_metric_label, dialog_button_props, i18n_common, i18n_metrics,
 };
@@ -152,21 +152,40 @@ impl ZedisServerAlertsDialog {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        let webhook_url = match view.update(cx, |dialog, cx| dialog.validate_webhook_url(cx)) {
-            Ok(url) => url,
-            Err(err_msg) => {
-                let input = view.read(cx).webhook_url.clone();
-                input.update(cx, |state, cx| state.focus(window, cx));
-                window.push_notification(Notification::error(err_msg), cx);
-                return false;
+        Self::submit_with_webhook_support(view, server_state, has_alert_webhooks(), window, cx)
+    }
+
+    fn submit_with_webhook_support(
+        view: &Entity<Self>,
+        server_state: &Entity<ZedisServerState>,
+        allow_webhooks: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let webhook_url = if allow_webhooks {
+            match view.update(cx, |dialog, cx| dialog.validate_webhook_url(cx)) {
+                Ok(url) => Some(url),
+                Err(err_msg) => {
+                    let input = view.read(cx).webhook_url.clone();
+                    input.update(cx, |state, cx| state.focus(window, cx));
+                    window.push_notification(Notification::error(err_msg), cx);
+                    return false;
+                }
             }
+        } else {
+            None
         };
         let (enabled, rules, server_id) = {
             let dialog = view.read(cx);
             let (enabled, rules) = dialog.collect_config(cx);
             (enabled, rules, dialog.server_id.clone())
         };
-        if let Err(err) = get_alert_rules_manager().save_rules(&server_id, enabled, rules, webhook_url) {
+        let manager = get_alert_rules_manager();
+        let save_result = match webhook_url {
+            Some(url) => manager.save_rules(&server_id, enabled, rules, url),
+            None => manager.save_config(&server_id, enabled, rules),
+        };
+        if let Err(err) = save_result {
             error!(error = %err, server_id = server_id.as_str(), "failed to save alert rules");
             window.push_notification(Notification::error(format_alerts_save_error(&err, cx)), cx);
             return false;
@@ -598,7 +617,7 @@ impl Render for ZedisServerAlertsDialog {
                             .child(v_flex().size_full().overflow_y_scrollbar().children(rows_view)),
                     ),
             )
-            .child(self.render_webhook_section(cx))
+            .when(has_alert_webhooks(), |this| this.child(self.render_webhook_section(cx)))
             .child(self.render_recent_alerts(&recent, cx))
     }
 }
@@ -744,6 +763,58 @@ mod tests {
         .expect("window is open");
 
         let _ = get_alert_rules_manager().save_rules(server_id, false, vec![], None);
+        get_active_alerts_snapshot().clear();
+    }
+
+    #[gpui::test]
+    fn submit_without_webhook_support_skips_validation_and_preserves_existing_webhook(cx: &mut TestAppContext) {
+        let _alert_guard = hold_the_alert_snapshot();
+        init_ui(cx);
+        get_active_alerts_snapshot().clear();
+
+        let server_id = "alerts-dialog-web-preserve-webhook-srv";
+        let preserved_url = "https://hooks.example.com/desktop-alert";
+        get_alert_rules_manager()
+            .save_rules(server_id, false, default_alert_rules(), Some(preserved_url.to_string()))
+            .expect("seed desktop alert webhook");
+
+        let server_state = cx.new(|_| ZedisServerState::new_for_test(server_id));
+        struct Host;
+        impl Render for Host {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+        let mut dialog_entity: Option<Entity<ZedisServerAlertsDialog>> = None;
+        let handle = cx.open_window(size(px(1100.), px(860.)), |window, cx| {
+            dialog_entity = Some(cx.new(|cx| ZedisServerAlertsDialog::new(server_state.clone(), window, cx)));
+            let host = cx.new(|_| Host);
+            Root::new(host, window, cx)
+        });
+        cx.run_until_parked();
+        let dialog = dialog_entity.expect("dialog built");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            dialog.update(cx, |state, cx| {
+                state.enabled = true;
+                // Simulate invalid or cleared input that must not block or overwrite in browser mode.
+                state
+                    .webhook_url
+                    .update(cx, |input, cx| input.set_value("not-a-valid-url", window, cx));
+            });
+            assert!(
+                ZedisServerAlertsDialog::submit_with_webhook_support(&dialog, &server_state, false, window, cx),
+                "web submit skips webhook validation and saves rules"
+            );
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        let manager = get_alert_rules_manager();
+        assert!(manager.is_enabled(server_id, None));
+        assert_eq!(manager.webhook_url_for(server_id).as_deref(), Some(preserved_url));
+
+        let _ = manager.save_rules(server_id, false, vec![], None);
         get_active_alerts_snapshot().clear();
     }
 }
