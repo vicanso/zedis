@@ -161,8 +161,7 @@ fn on_query_mode(this: &mut ZedisKeyTree, e: &QueryMode, _window: &mut Window, c
         state.set_query_mode(new_mode, cx);
     });
 
-    // Step 2: Update local UI state and re-run if a query is already entered.
-    this.state.query_mode = new_mode;
+    // Step 2: Re-run if a query is already entered.
     if !this.keyword_state.read(cx).value().trim().is_empty() {
         this.handle_filter(true, cx);
     }
@@ -294,7 +293,7 @@ fn on_tree_action(this: &mut ZedisKeyTree, e: &KeyTreeAction, window: &mut Windo
             this.update_key_tree(true, cx);
         }
         KeyTreeAction::ToggleRegexMode => {
-            let on = !this.state.regex_mode;
+            let on = !this.server_state.read(cx).regex_keyword();
             this.set_regex_mode(on, cx);
         }
         KeyTreeAction::SelectFavoriteKey(key) => {
@@ -362,8 +361,7 @@ fn on_tree_action(this: &mut ZedisKeyTree, e: &KeyTreeAction, window: &mut Windo
         KeyTreeAction::RefreshFolder(id) => {
             let id = id.clone();
             this.server_state.update(cx, |state, cx| {
-                let prefix = state.folder_prefix(&id);
-                state.refresh_prefix(prefix.into(), cx);
+                state.refresh_folder(id, cx);
             });
         }
         KeyTreeAction::DeleteFolder(id) => {
@@ -399,7 +397,7 @@ fn delete_selected_tree_target(this: &mut ZedisKeyTree, window: &mut Window, cx:
         let selected_leaf = state
             .selected_index()
             .and_then(|ix| delegate.items.get(ix.row))
-            .filter(|item| !item.is_folder && item.load_more_prefix.is_none())
+            .filter(|item| !item.is_folder && item.load_more.is_none())
             .map(|item| item.id.clone());
         (
             !delegate.selected_items.is_empty(),
@@ -535,7 +533,7 @@ fn on_tree_nav_action(
                 let Some(item) = delegate.items.get(ix.row) else {
                     return false;
                 };
-                if item.is_folder || item.load_more_prefix.is_some() {
+                if item.is_folder || item.load_more.is_some() {
                     return false;
                 }
                 let id = item.id.clone();
@@ -709,7 +707,7 @@ fn on_tree_key_down(
             let Some(item) = delegate.items.get(ix.row) else {
                 return false;
             };
-            if item.is_folder || item.load_more_prefix.is_some() {
+            if item.is_folder || item.load_more.is_some() {
                 return false;
             }
             let id = item.id.clone();
@@ -888,7 +886,6 @@ mod tests {
 
         send(cx, handle, &tree, QueryMode::Prefix);
         assert_eq!(server_state.read_with(cx, |s, _| s.query_mode()), QueryMode::Prefix);
-        assert_eq!(tree_state(cx, &tree, |s| s.query_mode), QueryMode::Prefix);
 
         send(cx, handle, &tree, KeyTypeFilter::Hash);
         assert_eq!(server_state.read_with(cx, |s, _| s.type_filter()), Some(KeyType::Hash));
@@ -926,7 +923,7 @@ mod tests {
         send(cx, handle, &tree, A::ToggleFlatView);
         assert!(tree_state(cx, &tree, |s| s.flat_view));
         send(cx, handle, &tree, A::ToggleRegexMode);
-        assert!(tree_state(cx, &tree, |s| s.regex_mode) && server_state.read_with(cx, |s, _| s.regex_keyword()));
+        assert!(server_state.read_with(cx, |s, _| s.regex_keyword()));
 
         send(cx, handle, &tree, A::Search("user:".into()));
         assert_eq!(
@@ -1054,7 +1051,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(
             tree_state(cx, &tree, |s| s.last_scan.clone()),
-            Some((SharedString::default(), QueryMode::All))
+            Some(KeyQuerySpec::default())
         );
 
         tree.update(cx, |tree, _| {
@@ -1687,7 +1684,6 @@ mod tests {
             tree.update(cx, |tree, cx| {
                 tree.keyword_state
                     .update(cx, |input, cx| input.set_value("", window, cx));
-                tree.state.keyword = SharedString::default();
                 tree.update_key_tree(false, cx);
             });
             window.render_frame(cx);

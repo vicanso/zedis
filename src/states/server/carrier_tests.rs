@@ -305,3 +305,134 @@ fn failed_collection_write_rolls_back_optimistic_mutation_by_reloading_server_va
     assert!(events.iter().any(|e| e.starts_with("notice Error:")), "{events:?}");
     assert!(events.iter().any(|e| e.starts_with("ErrorOccurred(")), "{events:?}");
 }
+
+#[gpui::test]
+fn prefix_query_paginates_and_load_more_resumes_prefix_match_over_resp_carrier(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+
+    let carrier = ScriptedRespCarrier::standalone("7.2.4");
+    carrier.on_command(&["DBSIZE"], b":500\r\n".to_vec());
+    carrier.on_command(
+        &["SCAN"],
+        resp_array(&[&resp_bulk(b"0"), &resp_array(&[&resp_bulk(b"other:1")])]),
+    );
+    carrier.on_command(&["TYPE", "other:1"], b"+string\r\n".to_vec());
+    carrier.on_command(&["TYPE", "user:1"], b"+string\r\n".to_vec());
+    carrier.on_command(&["TYPE", "user:2"], b"+hash\r\n".to_vec());
+
+    let _guard = register_test_server(test_server_config(None), carrier.clone());
+    let server_id: SharedString = _guard.server_id().to_string().into();
+    let state = cx.new(|_| ZedisServerState::default());
+    state.update(cx, |state, cx| state.select(server_id, 0, cx));
+
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state.link.server_status == RedisServerStatus::Idle && !state.scanning() && state.features().probed
+        })
+    });
+
+    let scans_before = count_commands(&carrier, "SCAN");
+    carrier.enqueue_reply(
+        &["SCAN"],
+        resp_array(&[&resp_bulk(b"1"), &resp_array(&[&resp_bulk(b"user:1")])]),
+    );
+    for cursor in 2..=15 {
+        let next = cursor.to_string();
+        carrier.enqueue_reply(&["SCAN"], resp_array(&[&resp_bulk(next.as_bytes()), &resp_array(&[])]));
+    }
+
+    state.update(cx, |state, cx| {
+        state.set_query_mode(QueryMode::Prefix, cx);
+        state.handle_filter("user:".into(), false, cx);
+    });
+
+    wait_until(cx, |cx| {
+        count_commands(&carrier, "SCAN") == scans_before + 15 && state.read_with(cx, |state, _| !state.scanning())
+    });
+
+    state.read_with(cx, |state, _| {
+        assert!(!state.scan_completed(), "cap reached with open cursor 15");
+        assert!(!state.keys().contains_key("other:1"));
+        assert_eq!(state.keys().get("user:1"), Some(&KeyType::String));
+        assert!(!state.folder_scan_snapshot().has_scanning());
+    });
+
+    // Resume via top-level "Load more": must send SCAN 15 MATCH user:* ...
+    carrier.enqueue_reply(
+        &["SCAN"],
+        resp_array(&[&resp_bulk(b"0"), &resp_array(&[&resp_bulk(b"user:2")])]),
+    );
+    state.update(cx, |state, cx| state.scan_next(cx));
+
+    wait_until(cx, |cx| {
+        count_commands(&carrier, "SCAN") == scans_before + 16
+            && state.read_with(cx, |state, _| !state.scanning() && state.scan_completed())
+    });
+
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.keys().get("user:1"), Some(&KeyType::String));
+        assert_eq!(state.keys().get("user:2"), Some(&KeyType::Hash));
+    });
+
+    let scan_cmds: Vec<Vec<String>> = carrier
+        .recorded_commands()
+        .into_iter()
+        .filter(|args| args.first().map(String::as_str) == Some("SCAN"))
+        .skip(scans_before)
+        .collect();
+    assert_eq!(scan_cmds.len(), 16, "15 initial capped pages + 1 Load more page");
+    for (idx, cmd) in scan_cmds.iter().enumerate() {
+        let match_pos = cmd
+            .windows(2)
+            .position(|pair| pair[0].eq_ignore_ascii_case("MATCH") && pair[1] == "user:*");
+        assert!(match_pos.is_some(), "page {idx} must send MATCH user:*: {cmd:?}");
+    }
+    assert_eq!(scan_cmds[15].get(1).map(String::as_str), Some("15"));
+}
+
+#[gpui::test]
+fn opening_an_expired_key_keeps_its_row_and_known_type_in_key_tree(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+
+    let carrier = ScriptedRespCarrier::standalone("7.2.4");
+    carrier.on_command(&["DBSIZE"], b":1\r\n".to_vec());
+    carrier.on_command(
+        &["SCAN"],
+        resp_array(&[&resp_bulk(b"0"), &resp_array(&[&resp_bulk(b"ephemeral:1")])]),
+    );
+    carrier.on_command(&["TYPE", "ephemeral:1"], b"+hash\r\n".to_vec());
+
+    let _guard = register_test_server(test_server_config(None), carrier.clone());
+    let server_id: SharedString = _guard.server_id().to_string().into();
+    let state = cx.new(|_| ZedisServerState::default());
+    state.update(cx, |state, cx| state.select(server_id, 0, cx));
+
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state.link.server_status == RedisServerStatus::Idle && !state.scanning() && state.features().probed
+        })
+    });
+
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.keys().get("ephemeral:1"), Some(&KeyType::Hash));
+    });
+
+    carrier.enqueue_reply(&["TYPE", "ephemeral:1"], b"+none\r\n".to_vec());
+    carrier.enqueue_reply(&["TTL", "ephemeral:1"], b":-2\r\n".to_vec());
+
+    state.update(cx, |state, cx| state.select_key("ephemeral:1".into(), cx));
+
+    wait_until(cx, |cx| {
+        state.read_with(cx, |state, _| state.value().is_some_and(|v| v.is_expired()))
+    });
+
+    state.read_with(cx, |state, _| {
+        assert_eq!(
+            state.keys().get("ephemeral:1"),
+            Some(&KeyType::Hash),
+            "expired key retains both its tree row and known Hash type"
+        );
+    });
+}

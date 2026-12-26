@@ -440,10 +440,7 @@ impl ZedisServerState {
                         .to_string()
                         .into();
                         this.emit_info_notification(msg, cx);
-                        if !this.scan.keys.contains_key(&destination) {
-                            this.scan.keys.insert(destination.clone(), KeyType::List);
-                            this.scan.key_ttls.insert(destination, -1);
-                            this.scan.renew_tree_id();
+                        if this.scan.insert_key_if_absent(destination, KeyType::List, -1) {
                             cx.emit(ServerEvent::KeyTreeUpdated);
                             this.refresh_dbsize_now(cx);
                         }

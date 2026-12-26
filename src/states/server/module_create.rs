@@ -88,9 +88,7 @@ impl ZedisServerState {
             },
             move |this, result, cx| {
                 if result.is_ok() {
-                    this.scan.keys.insert(key_clone.clone(), key_type);
-                    this.scan.key_ttls.insert(key_clone.clone(), cached_ttl);
-                    this.scan.renew_tree_id();
+                    this.scan.insert_key(key_clone.clone(), key_type, cached_ttl);
                     this.select_key(key_clone, cx);
                     cx.emit(ServerEvent::KeyTreeUpdated);
                     this.refresh_dbsize_now(cx);

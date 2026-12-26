@@ -47,7 +47,7 @@ fn keys_between(items: &[KeyTreeItem], a: usize, b: usize) -> Vec<SharedString> 
     let (from, to) = if a <= b { (a, b) } else { (b, a) };
     items[from.min(last)..=to.min(last)]
         .iter()
-        .filter(|item| !item.is_folder && item.load_more_prefix.is_none())
+        .filter(|item| !item.is_folder && item.load_more.is_none())
         .map(|item| item.id.clone())
         .collect()
 }
@@ -75,7 +75,7 @@ fn retain_picks_with_rows(picks: &mut AHashSet<SharedString>, items: &[KeyTreeIt
     }
     let rows: AHashSet<&SharedString> = items
         .iter()
-        .filter(|item| !item.is_folder && item.load_more_prefix.is_none())
+        .filter(|item| !item.is_folder && item.load_more.is_none())
         .map(|item| &item.id)
         .collect();
     picks.retain(|id| rows.contains(id));
@@ -128,7 +128,7 @@ impl KeyTreeDelegate {
     pub(super) fn select_all_visible(&mut self) {
         let before = self.selected_items.len();
         for item in &self.items {
-            if !item.is_folder && item.load_more_prefix.is_none() {
+            if !item.is_folder && item.load_more.is_none() {
                 self.selected_items.insert(item.id.clone());
             }
         }
@@ -195,7 +195,7 @@ impl ListDelegate for KeyTreeDelegate {
     ) -> Option<Self::Item> {
         let entry = self.items.get(ix.row)?;
         let compact = current_row_density(cx) == RowDensity::Compact;
-        if entry.load_more_prefix.is_some() {
+        if entry.load_more.is_some() {
             return Some(load_more_row(ix, entry, compact, cx));
         }
         let is_folder = entry.is_folder;
@@ -423,7 +423,7 @@ impl ListDelegate for KeyTreeDelegate {
             return;
         };
         // Neither gesture means anything on a folder or a "Load more" row.
-        let selectable = !item.is_folder && item.load_more_prefix.is_none();
+        let selectable = !item.is_folder && item.load_more.is_none();
         let modifiers = window.modifiers();
 
         if modifiers.shift
@@ -456,10 +456,9 @@ impl ListDelegate for KeyTreeDelegate {
     }
 }
 
-/// Synthetic "Load more" row for an incomplete folder scan — a simple
-/// clickable line indented to the folder's child level. The list's
-/// Select event routes the click to `load_more_prefix` (see
-/// `select_item_by_index`).
+/// Synthetic "Load more" row for an incomplete folder or root scan — a simple
+/// clickable line indented to the target level. The list's Select event routes
+/// the click to `load_more` (see `select_item_by_index`).
 fn load_more_row(ix: IndexPath, entry: &KeyTreeItem, compact: bool, cx: &App) -> ListItem {
     let muted = cx.theme().muted_foreground;
     let loaded_count = entry.children_count;
@@ -928,7 +927,7 @@ mod tests {
     fn load_more() -> KeyTreeItem {
         KeyTreeItem {
             id: "more".into(),
-            load_more_prefix: Some("user:".into()),
+            load_more: Some(LoadMoreTarget::Folder("user".into())),
             ..Default::default()
         }
     }
@@ -1819,7 +1818,7 @@ mod tests {
                 label: "Load more…".into(),
                 depth: 1,
                 children_count: 12,
-                load_more_prefix: Some("ns:".into()),
+                load_more: Some(LoadMoreTarget::Folder("ns".into())),
                 ..Default::default()
             },
         ];

@@ -61,6 +61,9 @@ Architecture and conventions live in `CLAUDE.md`; decisions in `docs/adr/`.
 
 - **Key tree** — the namespace tree built from `SCAN` pages, split on the
   entry's separator, with TTL chips and local tags / notes.
+- **Key scan** — the connection's scan session holding discovered keys, cached
+  types and TTLs, active query criteria (keyword, query mode, regex flag, and
+  type filter), root and per-folder `SCAN` cursors, and incremental refresh state.
 - **Value** (`RedisValue`) — the loaded key: its type, a paged container
   (hash / list / set / zset / stream) or decoded bytes, and its TTL.
 - **Decode pipeline** — the fixed order a string value is interpreted in:

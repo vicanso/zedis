@@ -33,7 +33,7 @@ use crate::states::{
     QueryMode, ServerView, ZedisGlobalStore, ask_for_fresh_page_data, command_unavailable_message, get_session_option,
     i18n_clients_manager, i18n_common, i18n_status_bar, save_session_option,
 };
-use ahash::AHashMap;
+#[cfg(test)]
 use ahash::AHashSet;
 use bytes::Bytes;
 use facts::ServerFacts;
@@ -46,16 +46,15 @@ use parking_lot::RwLock;
 use prefs::ConnectionPrefs;
 use readings::Readings;
 use scan::KeyScan;
+pub use scan::{FolderScanSnapshot, KeyQuerySpec, KeywordMatch, LoadMoreTarget};
 use std::collections::VecDeque;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info};
-use uuid::Uuid;
 use value::{KeyType, RedisValue, RedisValueData};
 use web_time::Instant;
 use write_lock::WriteLock;
-use zedis_core::AdaptiveScanCount;
 use zedis_core::alerts::{AlertEvaluator, AlertRule, AlertSample, TriggeredAlert};
 use zedis_core::change_log::ChangeEntry;
 use zedis_core::report::Section;
@@ -396,30 +395,16 @@ impl ZedisServerState {
     ///
     /// Called when switching servers or starting a new scan.
     pub fn reset_scan(&mut self, cx: &mut Context<Self>) {
-        self.reset_scan_inner(false, cx);
+        self.reset_scan_inner(SharedString::default(), false, cx);
     }
 
-    /// Reset for a scan that *replaces* the tree rather than emptying it first.
-    ///
-    /// A refresh asks the tree the same question it is already answering, so
-    /// its rows are still the best answer anyone has until the new ones land:
-    /// clearing up front blanks the panel for a round trip and throws away
-    /// the reader's place in it. Everything else a new scan needs is reset
-    /// exactly as [`Self::reset_scan`] does — the cursors, the epoch that
-    /// makes an in-flight page stale, the per-prefix bookkeeping — only the
-    /// rows stay, and the first batch of the new scan takes them out (see
-    /// `extend_keys`).
-    ///
-    /// Not for a *new* query: those rows answer the old question and have to
-    /// go at once, or the tree shows results for a keyword nobody typed. And
-    /// not for a scan that may never reach `extend_keys` (an exact lookup),
-    /// which would leave the old rows standing for good.
     pub fn begin_refresh_scan(&mut self, cx: &mut Context<Self>) {
-        self.reset_scan_inner(true, cx);
+        let keyword = self.scan.query().keyword();
+        self.reset_scan_inner(keyword, true, cx);
     }
 
-    fn reset_scan_inner(&mut self, keep_rows: bool, cx: &mut Context<Self>) {
-        self.scan.reset(keep_rows);
+    pub(super) fn reset_scan_inner(&mut self, keyword: SharedString, keep_rows: bool, cx: &mut Context<Self>) {
+        self.scan.reset_for_query(keyword, keep_rows);
         if !keep_rows {
             // Both events describe rows that just went away: the tree
             // collapses and scrolls back to the top, then rebuilds empty. A
@@ -601,7 +586,7 @@ impl ZedisServerState {
             // no in-flight task to clear it.
             if matches!(self.link.server_status, RedisServerStatus::Loading) {
                 self.link.server_status = RedisServerStatus::Failed;
-                self.scan.scanning = false;
+                self.scan.abort_root_scan();
                 cx.emit(ServerEvent::ServerInfoUpdated);
                 cx.notify();
             }
@@ -694,16 +679,16 @@ impl ZedisServerState {
 
     /// Get the current key tree ID (changes when keys are reloaded)
     pub fn key_tree_id(&self) -> &str {
-        &self.scan.key_tree_id
+        self.scan.key_tree_id()
     }
 
     /// Get the search history
     pub fn search_history(&self) -> Vec<SharedString> {
-        self.scan.search_history.clone()
+        self.scan.search_history()
     }
 
     pub fn clear_search_history(&mut self, _cx: &mut Context<Self>) {
-        self.scan.search_history.clear();
+        self.scan.clear_search_history();
     }
 
     /// Get whether the server supports ReJSON module
@@ -1026,18 +1011,18 @@ impl ZedisServerState {
 
     /// Set the query mode (All/Prefix/Exact)
     pub fn set_query_mode(&mut self, mode: QueryMode, _cx: &mut Context<Self>) {
-        self.scan.query_mode = mode;
+        self.scan.set_query_mode(mode);
     }
     /// Whether the keyword is a regex, which the scan cannot narrow by.
     pub fn regex_keyword(&self) -> bool {
-        self.scan.regex_keyword
+        self.scan.query().regex_mode()
     }
     pub fn set_regex_keyword(&mut self, on: bool, _cx: &mut Context<Self>) {
-        self.scan.regex_keyword = on;
+        self.scan.set_regex_mode(on);
     }
     /// The active key-type filter, if any.
     pub fn type_filter(&self) -> Option<KeyType> {
-        self.scan.type_filter
+        self.scan.query().type_filter()
     }
     /// Set whether to soft wrap the editor
     pub fn set_soft_wrap(&mut self, soft_wrap: bool, cx: &mut Context<Self>) {
@@ -1046,42 +1031,37 @@ impl ZedisServerState {
     }
     /// Get the current query mode (All/Prefix/Exact)
     pub fn query_mode(&self) -> QueryMode {
-        self.scan.query_mode
+        self.scan.query().query_mode()
+    }
+
+    /// The effective query mode (regex always overrides `Prefix`/`Exact` to `All`).
+    pub fn keyword_query_mode(&self) -> QueryMode {
+        self.scan.query().effective_mode()
+    }
+
+    /// Active query specification shared with key-tree rendering and filters.
+    pub fn query_spec(&self) -> &KeyQuerySpec {
+        self.scan.query()
+    }
+
+    /// Snapshot of canonical folder-scan progress for key-tree builders.
+    pub fn folder_scan_snapshot(&self) -> FolderScanSnapshot {
+        self.scan.folder_scan_snapshot(self.key_separator())
     }
 
     /// The keyword the current key scan was started with (empty = full scan).
     pub fn keyword(&self) -> SharedString {
-        self.scan.keyword.clone()
+        self.scan.query().keyword()
     }
 
     /// Check if the current scan has completed
     pub fn scan_completed(&self) -> bool {
-        self.scan.scan_completed
+        self.scan.scan_completed()
     }
 
     /// Check if a scan is currently in progress
     pub fn scanning(&self) -> bool {
-        self.scan.scanning
-    }
-
-    /// Prefixes whose lazy folder-scan is currently in flight (form
-    /// `"{folder_id}:"`). The key tree reads this to show an inline
-    /// spinner on the matching folder row.
-    pub fn scanning_prefixes(&self) -> &AHashSet<SharedString> {
-        &self.scan.scanning_prefixes
-    }
-
-    /// Prefixes already scanned in full (form `"{folder_id}:"`), used alongside
-    /// `scan_completed` to indicate when a folder count is still partial.
-    pub fn loaded_prefixes(&self) -> &AHashSet<SharedString> {
-        &self.scan.loaded_prefixes
-    }
-
-    /// Prefixes whose folder scan stopped at the page cap with more keys
-    /// still on the server (form `"{folder_id}:"`). The key tree shows an
-    /// inline "Load more" row for each so the user can resume the scan.
-    pub fn incomplete_prefix_set(&self) -> AHashSet<SharedString> {
-        self.scan.incomplete_prefixes.keys().cloned().collect()
+        self.scan.scanning()
     }
 
     /// Get the total database size (number of keys)
@@ -1102,8 +1082,7 @@ impl ZedisServerState {
     /// when it started. `None` when it lists them all, so that the count
     /// follows a scan page by page instead of a build behind it.
     pub fn set_listed_keys(&mut self, listed: Option<usize>, cx: &mut Context<Self>) {
-        if self.scan.listed_keys != listed {
-            self.scan.listed_keys = listed;
+        if self.scan.set_listed_keys(listed) {
             cx.emit(ServerEvent::KeysListed);
         }
     }
@@ -1369,12 +1348,12 @@ impl ZedisServerState {
     /// Cheap `O(1)` persistent snapshot of the per-key TTL map for background
     /// key-tree builds.
     pub fn key_ttls(&self) -> &LoadedKeyTtls {
-        &self.scan.key_ttls
+        self.scan.key_ttls()
     }
     /// The loaded keys. A clone is a pointer copy (see [`LoadedKeys`]),
     /// which is how a background build should take them.
     pub fn keys(&self) -> &LoadedKeys {
-        &self.scan.keys
+        self.scan.keys()
     }
 
     /// Get the value data for the currently selected key
@@ -1408,7 +1387,7 @@ impl ZedisServerState {
         if let Some(size) = dbsize {
             self.readings.set_dbsize(size);
         }
-        self.scan.scan_completed = scan_completed;
+        self.scan.set_scan_completed_for_test(scan_completed);
         cx.notify();
     }
 
@@ -1454,7 +1433,7 @@ impl ZedisServerState {
     }
 
     pub fn set_search_history(&mut self, history: Vec<SharedString>) {
-        self.scan.search_history = history.into_iter().collect();
+        self.scan.set_search_history(history);
     }
 }
 
@@ -1471,7 +1450,7 @@ mod tests {
     }
 
     fn key_names(state: &ZedisServerState) -> Vec<String> {
-        let mut names: Vec<String> = state.scan.keys.keys().map(|k| k.to_string()).collect();
+        let mut names: Vec<String> = state.keys().keys().map(|k| k.to_string()).collect();
         names.sort();
         names
     }
@@ -1524,13 +1503,13 @@ mod tests {
         state.update(cx, |state, cx| {
             state.begin_refresh_scan(cx);
             assert_eq!(key_names(state), ["a", "b"], "rows stay up while the scan runs");
-            assert!(state.scan.keys_superseded_by_next_batch);
+            assert!(state.scan.supersede_pending_for_test());
 
             // "b" was deleted on the server since the last scan.
             state.extend_keys(batch(&[("a", "string"), ("c", "list")]));
             assert_eq!(key_names(state), ["a", "c"]);
             assert!(
-                !state.scan.keys_superseded_by_next_batch,
+                !state.scan.supersede_pending_for_test(),
                 "spent once; the scan's later pages append"
             );
 
@@ -1546,11 +1525,11 @@ mod tests {
         let state = cx.new(|_| ZedisServerState::default());
         state.update(cx, |state, cx| {
             state.extend_keys(batch(&[("a", "string")]));
-            let before = state.scan.key_tree_id.clone();
+            let before = state.key_tree_id().to_string();
             state.begin_refresh_scan(cx);
             state.extend_keys(Vec::new());
             assert!(key_names(state).is_empty());
-            assert_ne!(state.scan.key_tree_id, before, "the tree has to rebuild for that");
+            assert_ne!(state.key_tree_id(), before, "the tree has to rebuild for that");
         });
     }
 
@@ -1562,25 +1541,25 @@ mod tests {
         let state = cx.new(|_| ZedisServerState::default());
         state.update(cx, |state, cx| {
             state.extend_keys(batch(&[("a", "string"), ("b", "hash")]));
-            let before = state.scan.key_tree_id.clone();
+            let before = state.key_tree_id().to_string();
             state.begin_refresh_scan(cx);
-            assert_eq!(state.scan.scanned_len(), 0);
+            assert_eq!(state.scan.scanned_len_for_test(), 0);
 
             // Page 1 matched 0 keys, but the cursor is not back at 0 yet.
-            state.scan.cursors = Some(vec![42]);
+            state.scan.set_cursors_for_test(Some(vec![42]));
             state.extend_keys(Vec::new());
             assert_eq!(key_names(state), ["a", "b"], "rows stay up while paging continues");
-            assert!(state.scan.keys_superseded_by_next_batch);
-            assert_eq!(state.scan.scanned_len(), 0);
-            assert_eq!(state.scan.key_tree_id, before);
+            assert!(state.scan.supersede_pending_for_test());
+            assert_eq!(state.scan.scanned_len_for_test(), 0);
+            assert_eq!(state.key_tree_id(), before);
 
             // Page 2 brings the first matches and supersedes the old rows.
-            state.scan.cursors = None;
+            state.scan.set_cursors_for_test(None);
             state.extend_keys(batch(&[("c", "list")]));
             assert_eq!(key_names(state), ["c"]);
-            assert!(!state.scan.keys_superseded_by_next_batch);
-            assert_eq!(state.scan.scanned_len(), 1);
-            assert_ne!(state.scan.key_tree_id, before);
+            assert!(!state.scan.supersede_pending_for_test());
+            assert_eq!(state.scan.scanned_len_for_test(), 1);
+            assert_ne!(state.key_tree_id(), before);
         });
     }
 
@@ -1592,14 +1571,14 @@ mod tests {
         state.update(cx, |state, cx| {
             state.link.manually_offline = true;
             state.link.last_offline_notice = unix_ts();
-            state.scan.loaded_prefixes.extend([
-                SharedString::from("open:sub:"),
-                SharedString::from("closed:"),
-                SharedString::from("collapsed_parent:child:"),
+            state.scan.seed_loaded_folders_for_test(vec![
+                SharedString::from("open:sub"),
+                SharedString::from("closed"),
+                SharedString::from("collapsed_parent:child"),
             ]);
             state.begin_refresh_scan(cx);
-            assert!(state.scan.loaded_prefixes.is_empty());
-            assert_eq!(state.scan.refresh_prefixes.len(), 3);
+            assert_eq!(state.scan.loaded_folder_count_for_test(), 0);
+            assert_eq!(state.scan.refresh_folder_count_for_test(), 3);
 
             let expanded: AHashSet<SharedString> = [
                 SharedString::from("open"),
@@ -1608,11 +1587,11 @@ mod tests {
             ]
             .into_iter()
             .collect();
-            state.reload_expanded_prefixes(&expanded, cx);
-            assert_eq!(
-                state.scan.scanning_prefixes,
-                [SharedString::from("open:sub:")].into_iter().collect()
-            );
+            state.reload_expanded_folders(&expanded, cx);
+            let snap = state.folder_scan_snapshot();
+            assert!(snap.is_folder_scanning("open:sub"));
+            assert!(!snap.is_folder_scanning("closed"));
+            assert!(!snap.is_folder_scanning("collapsed_parent:child"));
         });
     }
 
@@ -1625,7 +1604,7 @@ mod tests {
             state.extend_keys(batch(&[("a", "string")]));
             state.reset_scan(cx);
             assert!(key_names(state).is_empty());
-            assert!(!state.scan.keys_superseded_by_next_batch);
+            assert!(!state.scan.supersede_pending_for_test());
         });
     }
 
@@ -1764,12 +1743,16 @@ mod tests {
             state.link.last_offline_notice = unix_ts();
             state.scan_next(cx);
             assert!(!state.scanning(), "an offline press starts nothing");
-            assert_eq!(state.scan.scan_times, 0);
+            assert_eq!(state.scan.scan_times_for_test(), 0);
 
             state.link.manually_offline = false;
-            state.scan.scanning = true;
+            state.scan.set_scanning_for_test(true);
             state.scan_next(cx);
-            assert_eq!(state.scan.scan_times, 0, "a press during a round adds no batch");
+            assert_eq!(
+                state.scan.scan_times_for_test(),
+                0,
+                "a press during a round adds no batch"
+            );
         });
     }
 
@@ -1786,23 +1769,29 @@ mod tests {
             state.link.last_offline_notice = unix_ts();
             let pattern = SharedString::from("^zedis:fn:session");
 
-            state.scan.regex_keyword = true;
+            state.set_regex_keyword(true, cx);
             for mode in [QueryMode::All, QueryMode::Prefix, QueryMode::Exact] {
-                state.scan.query_mode = mode;
+                state.set_query_mode(mode, cx);
                 state.handle_filter(pattern.clone(), false, cx);
                 assert_eq!(state.keyword(), pattern, "{mode:?}: what the tree is showing");
                 assert!(
-                    state.scan.scanning_prefixes.is_empty(),
-                    "{mode:?}: not sent as a prefix"
+                    !state.folder_scan_snapshot().has_scanning(),
+                    "{mode:?}: not sent as a folder scan"
                 );
+                assert_eq!(state.query_spec().scan_pattern(), "*");
                 assert!(state.open.key.is_none(), "{mode:?}: not looked up as a key name");
             }
 
-            // Without the toggle the mode decides, as it always did.
-            state.scan.regex_keyword = false;
-            state.scan.query_mode = QueryMode::Prefix;
+            // Whole-tree Prefix now runs on the root SCAN track (`MATCH {escaped}*`).
+            state.set_regex_keyword(false, cx);
+            state.set_query_mode(QueryMode::Prefix, cx);
             state.handle_filter(pattern.clone(), false, cx);
-            assert!(state.scan.scanning_prefixes.contains(&pattern));
+            assert!(
+                !state.folder_scan_snapshot().has_scanning(),
+                "whole-tree Prefix uses root SCAN cursors instead of folder scanning"
+            );
+            assert!(state.scanning());
+            assert_eq!(state.query_spec().scan_pattern(), "^zedis:fn:session*");
         });
     }
 
@@ -1814,7 +1803,7 @@ mod tests {
     fn a_server_switch_turns_the_regex_keyword_off(cx: &mut TestAppContext) {
         let state = cx.new(|_| ZedisServerState::default());
         state.update(cx, |state, cx| {
-            state.scan.regex_keyword = true;
+            state.set_regex_keyword(true, cx);
             state.reset(cx);
             assert!(!state.regex_keyword());
         });
@@ -1864,14 +1853,14 @@ mod tests {
             state.link.manually_offline = true;
             state.link.last_offline_notice = unix_ts();
             state.link.server_status = RedisServerStatus::Loading;
-            state.scan.scanning = true;
+            state.scan.set_scanning_for_test(true);
             assert!(
                 state
                     .begin_task(ServerTask::SelectServer, SharedString::default(), cx)
                     .is_none()
             );
             assert_eq!(state.link.server_status, RedisServerStatus::Failed);
-            assert!(!state.scan.scanning);
+            assert!(!state.scanning());
         });
     }
 

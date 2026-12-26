@@ -30,10 +30,11 @@ use crate::{
         validate_long_string, with_hot_key,
     },
     states::{
-        GlobalEvent, KeyType, KeyTypeFilter, LoadedKeyTtls, LoadedKeys, ProbKind, QueryMode, RowDensity, ServerEvent,
-        ServerView, ZedisGlobalStore, ZedisServerState, dialog_button_props, escalate_dangerous_body,
-        get_session_option, i18n_common, i18n_editor, i18n_features, i18n_key_tag, i18n_key_tree, i18n_kv_table,
-        i18n_shortcuts, i18n_timeseries, i18n_vector_set, key_tree_no_scan_body, save_session_option,
+        GlobalEvent, KeyQuerySpec, KeyType, KeyTypeFilter, LoadMoreTarget, LoadedKeyTtls, LoadedKeys, ProbKind,
+        QueryMode, RowDensity, ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, dialog_button_props,
+        escalate_dangerous_body, get_session_option, i18n_common, i18n_editor, i18n_features, i18n_key_tag,
+        i18n_key_tree, i18n_kv_table, i18n_shortcuts, i18n_timeseries, i18n_vector_set, key_tree_no_scan_body,
+        save_session_option,
     },
     views::{
         OnTagDialogDone, confirm_delete_key, focus_button, open_batch_key_tag_dialog, open_batch_ttl_dialog,
@@ -65,7 +66,6 @@ use gpui_kit::component::{
     tooltip::Tooltip,
 };
 use indexmap::IndexMap;
-use regex::Regex;
 use rust_i18n::t;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -115,13 +115,9 @@ const TYPE_BADGE_COL_REMS: f32 = 2.5;
 
 #[derive(Default)]
 struct KeyTreeState {
-    /// current keyword
-    keyword: SharedString,
     server_id: SharedString,
     /// Unique ID for the current key tree (changes when keys are reloaded)
     key_tree_id: SharedString,
-    /// Current query mode (All/Prefix/Exact)
-    query_mode: QueryMode,
     /// Set of expanded folder paths (persisted during tree rebuilds)
     expanded_items: AHashSet<SharedString>,
     /// Folders the user explicitly collapsed. The single-child
@@ -147,9 +143,9 @@ struct KeyTreeState {
     pending_selected_index: Option<Option<IndexPath>>,
     /// Refresh interval in seconds
     refresh_interval_sec: u32,
-    /// (keyword, query_mode) the displayed tree was last scanned for.
+    /// Query specification the displayed tree was last scanned for.
     /// Used to tell a refresh (same target) apart from a new query.
-    last_scan: Option<(SharedString, QueryMode)>,
+    last_scan: Option<KeyQuerySpec>,
     /// Set by `handle_filter` for the duration of a same-target
     /// refresh. Read (not consumed) by both collapse paths — the
     /// `KeyScanReset` guard and the empty-result branch in
@@ -169,15 +165,6 @@ struct KeyTreeState {
     sort: KeySort,
     /// Flat mode: one row per key, no folders.
     flat_view: bool,
-    /// Read the keyword box as a regex instead of a substring. The server
-    /// state owns the switch (`regex_keyword`) and this mirrors it: it scans
-    /// without `MATCH` — `SCAN` has no regex — narrows each page of names by
-    /// the pattern, and searches that way whatever the query mode says.
-    regex_mode: bool,
-    /// Why the regex was ignored, when it would not compile. Shown under
-    /// the keyword bar; the tree keeps showing everything rather than
-    /// going blank on a half-typed pattern.
-    regex_error: Option<SharedString>,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -216,16 +203,15 @@ struct KeyTreeItem {
     /// hover tooltip on the row label so it doesn't steal layout
     /// space from the type badge / TTL chip. Folders never carry notes.
     note: SharedString,
-    /// True while this folder's lazy `scan_prefix` is still running, so
+    /// True while this folder's lazy scan is still running, so
     /// `render_item` can show an inline spinner. Always false for leaves.
     is_scanning: bool,
     /// True when this folder's child count may be incomplete (root scan paused
     /// or folder lazy scan stopped at the page cap).
     is_incomplete_folder: bool,
-    /// When set, this row is a synthetic "Load more" affordance for the
-    /// given (incomplete) folder prefix (or empty for top-level root pagination)
-    /// — clicking it resumes the scan. `None` for real key / folder rows.
-    load_more_prefix: Option<SharedString>,
+    /// When set, this row is a synthetic "Load more" affordance targeting the
+    /// root scan or a canonical incomplete folder ID. `None` for real rows.
+    load_more: Option<LoadMoreTarget>,
     /// Folder only: when an expanded folder has at least two visible direct
     /// leaf children all sharing one known [`KeyType`], that type is hoisted
     /// onto the folder row and omitted on those direct leaf rows.
@@ -265,8 +251,6 @@ pub struct ZedisKeyTree {
     last_tree_update_at: Option<Instant>,
 
     state: KeyTreeState,
-
-    current_keyword: Entity<SharedString>,
 
     /// Reference to server state for Redis operations
     server_state: Entity<ZedisServerState>,
@@ -319,17 +303,21 @@ impl ZedisKeyTree {
 
     /// Toggle or explicitly set regex mode for keyword filtering.
     pub(super) fn set_regex_mode(&mut self, regex_mode: bool, cx: &mut Context<Self>) {
-        if self.state.regex_mode == regex_mode {
+        let (current, is_empty) = {
+            let s = self.server_state.read(cx);
+            (s.regex_keyword(), s.keyword().is_empty())
+        };
+        if current == regex_mode {
             return;
         }
-        self.state.regex_mode = regex_mode;
         self.server_state
             .update(cx, |state, cx| state.set_regex_keyword(regex_mode, cx));
-        if self.state.keyword.is_empty() {
+        if is_empty {
             self.update_key_tree(true, cx);
         } else {
             self.handle_filter(true, cx);
         }
+        cx.notify();
     }
 
     /// Clear all local and server-side filters (type, TTL, tag, regex, and sort).
@@ -337,12 +325,12 @@ impl ZedisKeyTree {
         self.state.selected_tag_filter = None;
         self.state.selected_ttl_filter = TtlFilter::All;
         self.state.sort = KeySort::NameAsc;
-        let had_type = self.server_state.read(cx).type_filter().is_some();
-        let had_regex = self.state.regex_mode;
-        self.state.regex_mode = false;
+        let (had_type, had_regex, keyword) = {
+            let spec = self.server_state.read(cx).query_spec();
+            (spec.type_filter().is_some(), spec.regex_mode(), spec.keyword())
+        };
         if had_regex || had_type {
             self.state.preserve_expand_on_scan = false;
-            let keyword = self.state.keyword.clone();
             self.server_state.update(cx, |state, cx| {
                 if had_regex {
                     state.set_regex_keyword(false, cx);
@@ -350,10 +338,10 @@ impl ZedisKeyTree {
                 if had_type {
                     state.set_type_filter(None, cx);
                 } else if !keyword.is_empty() {
-                    state.handle_filter(keyword, false, cx);
+                    state.handle_filter(keyword.clone(), false, cx);
                 }
             });
-            if had_regex && !had_type && self.state.keyword.is_empty() {
+            if had_regex && !had_type && keyword.is_empty() {
                 self.update_key_tree(true, cx);
             }
         } else {
@@ -459,9 +447,7 @@ impl ZedisKeyTree {
                 this.keyword_state.update(cx, |input, cx| {
                     input.set_value(keyword.clone(), window, cx);
                 });
-                this.state.keyword = keyword.clone();
                 this.state.preserve_expand_on_scan = false;
-                this.current_keyword.update(cx, |state, _cx| *state = keyword);
             },
         ));
         subscriptions.push(
@@ -539,32 +525,41 @@ impl ZedisKeyTree {
             state.focus(window, cx);
         });
 
-        let server_state_value = server_state.read(cx);
-        let server_id = server_state_value.server_id().to_string();
-        let mut query_mode = QueryMode::All;
+        let (server_id, session_query_mode, readonly) = {
+            let server_state_value = server_state.read(cx);
+            (
+                server_state_value.server_id().to_string(),
+                server_state_value.query_mode(),
+                server_state_value.readonly(),
+            )
+        };
+        let mut option_query_mode = None;
         let mut refresh_interval_sec = 0;
         if let Ok(option) = get_session_option(&server_id) {
-            query_mode = option
-                .query_mode
-                .as_deref()
-                .and_then(|s| QueryMode::from_str(s).ok())
-                .unwrap_or(QueryMode::All);
+            option_query_mode = option.query_mode.as_deref().and_then(|s| QueryMode::from_str(s).ok());
             refresh_interval_sec = option.refresh_interval_sec.unwrap_or_default();
         }
-        let readonly = server_state_value.readonly();
-        let regex_mode = server_state_value.regex_keyword();
+        if !server_id.is_empty()
+            && let Some(query_mode) = option_query_mode
+            && query_mode != session_query_mode
+        {
+            server_state.update(cx, |state, cx| state.set_query_mode(query_mode, cx));
+        }
 
         // Enter always searches. × / Escape / delete-to-empty after a MATCH
         // scan starts an unfiltered SCAN — the loaded set is those hits, so
         // a local rebuild cannot restore the tree. Typing then backspacing a
-        // draft never submitted leaves `state.keyword` empty and does not.
+        // draft never submitted leaves `server_state.keyword()` empty and does not.
         subscriptions.push(
             cx.subscribe_in(&keyword_state, window, |view, input, event, _, cx| match event {
                 InputEvent::PressEnter { .. } => {
                     view.handle_filter(true, cx);
                 }
                 InputEvent::Change
-                    if clearing_an_applied_filter(input.read(cx).value().as_ref(), view.state.keyword.as_ref()) =>
+                    if clearing_an_applied_filter(
+                        input.read(cx).value().as_ref(),
+                        view.server_state.read(cx).keyword().as_ref(),
+                    ) =>
                 {
                     view.handle_filter(true, cx);
                 }
@@ -630,15 +625,12 @@ impl ZedisKeyTree {
         let mut this = Self {
             focus_handle,
             state: KeyTreeState {
-                query_mode,
-                regex_mode,
                 flat_view,
                 server_id: server_id.into(),
                 refresh_interval_sec,
                 expanded_items: AHashSet::with_capacity(EXPANDED_ITEMS_INITIAL_CAPACITY),
                 ..Default::default()
             },
-            current_keyword: cx.new(|_cx| SharedString::default()),
             key_tree_list_state,
             keyword_state,
             placeholders,
@@ -684,16 +676,14 @@ impl ZedisKeyTree {
             return;
         }
         let server_state = self.server_state.clone();
-        let current_keyword = self.current_keyword.clone();
         self.auto_refresh_task = Some(cx.spawn(async move |_, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_secs(auto_refresh_interval_sec as u64))
                     .await;
-                let keyword = current_keyword.update(cx, |state, _cx| state.clone());
-                info!(keyword = keyword.as_str(), "auto refresh");
                 server_state.update(cx, move |handle, cx| {
-                    handle.handle_auto_refresh(keyword, cx);
+                    info!(keyword = handle.keyword().as_ref(), "auto refresh");
+                    handle.handle_auto_refresh(cx);
                 });
             }
         }));
@@ -770,23 +760,17 @@ impl ZedisKeyTree {
     /// what made it look random. The state knows both facts without the
     /// event, so ask it.
     fn catch_up_with_finished_scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (settled, keyword, query_mode) = {
+        let (settled, keyword, query_spec) = {
             let server_state = self.server_state.read(cx);
             let settled =
                 !server_state.scanning() && (server_state.scan_completed() || !server_state.keys().is_empty());
-            (settled, server_state.keyword(), server_state.query_mode())
+            (settled, server_state.keyword(), server_state.query_spec().clone())
         };
         if !settled {
             // Still paging, or never scanned: the round's end event is still
             // to come and this view will be there for it.
             return;
         }
-        self.state.query_mode = query_mode;
-        // Same mirroring the `KeyScanStarted` subscriber does for a scan
-        // started from elsewhere (the memory analyzer's "search this prefix"),
-        // whose event this view also missed.
-        self.state.keyword = keyword.clone();
-        self.current_keyword.update(cx, |state, _cx| *state = keyword.clone());
         if self.keyword_state.read(cx).value() != keyword {
             self.keyword_state.update(cx, |input, cx| {
                 input.set_value(keyword.clone(), window, cx);
@@ -795,7 +779,7 @@ impl ZedisKeyTree {
         self.check_and_expand_keys(cx);
         // What the displayed tree was scanned for, so the first refresh is
         // recognised as one (see `finish_scan_round`).
-        self.state.last_scan = Some((keyword, query_mode));
+        self.state.last_scan = Some(query_spec);
     }
 
     /// Settle a scan round that has stopped paging — either because all
@@ -811,11 +795,11 @@ impl ZedisKeyTree {
         // Record what the freshly-built tree was scanned for, so a later
         // same-target refresh (`⌘R`) is recognised — including on databases
         // larger than a single page where `KeyScanFinished` has not fired yet.
-        self.state.last_scan = Some((self.state.keyword.clone(), self.state.query_mode));
+        self.state.last_scan = Some(self.server_state.read(cx).query_spec().clone());
         if self.state.preserve_expand_on_scan && !self.state.expanded_items.is_empty() {
             let expanded = self.state.expanded_items.clone();
             self.server_state.update(cx, |state, cx| {
-                state.reload_expanded_prefixes(&expanded, cx);
+                state.reload_expanded_folders(&expanded, cx);
             });
         }
         cx.notify();
@@ -894,13 +878,6 @@ impl ZedisKeyTree {
             "Server state updated"
         );
 
-        self.state.query_mode = server_state.query_mode();
-        // One switch, read from where the scan reads it: this view starts
-        // over on a server switch and the state does not always, and a box
-        // that said substring over a scan that ran as a regex is how a
-        // search comes back short with nothing on screen to say why.
-        self.state.regex_mode = server_state.regex_keyword();
-
         // Skip rebuild if tree ID hasn't changed (same keys)
         if !force_update && self.state.key_tree_id == key_tree_id {
             return;
@@ -919,13 +896,12 @@ impl ZedisKeyTree {
         // the whole TTL map.
         let key_ttls_snapshot = server_state.key_ttls().clone();
         let readonly = server_state.readonly();
+        let query = server_state.query_spec().clone();
+        let folder_scan = server_state.folder_scan_snapshot();
         let scan_completed = server_state.scan_completed();
-        let query_mode = server_state.keyword_query_mode();
+        let query_mode = query.effective_mode();
         let total_dbsize = server_state.dbsize();
-        let top_level_scanning = server_state.scanning() && server_state.scanning_prefixes().is_empty();
-        let scanning_prefixes = server_state.scanning_prefixes().clone();
-        let incomplete_prefixes = server_state.incomplete_prefix_set();
-        let loaded_prefixes = server_state.loaded_prefixes().clone();
+        let top_level_scanning = server_state.scanning() && !folder_scan.has_scanning();
         let loaded = keys_snapshot.len();
         let top_load_more_label: SharedString = if let Some(total) = total_dbsize
             && total as usize >= loaded
@@ -965,17 +941,7 @@ impl ZedisKeyTree {
         let suppressed = self.state.suppressed_auto_expand.clone();
 
         let view_handle = cx.entity().downgrade();
-        // A regex that will not compile filters nothing: a half-typed
-        // pattern must not blank the tree.
-        let (keyword, regex_error) = match (self.state.regex_mode, self.state.keyword.as_ref()) {
-            (_, "") => (KeywordMatch::All, None),
-            (true, pattern) => match Regex::new(pattern) {
-                Ok(regex) => (KeywordMatch::Regex(Box::new(regex)), None),
-                Err(e) => (KeywordMatch::All, Some(SharedString::from(e.to_string()))),
-            },
-            (false, _) => (KeywordMatch::Contains(self.state.keyword.clone()), None),
-        };
-        self.state.regex_error = regex_error;
+        let keyword = query.keyword_match();
         let sort = self.state.sort;
         let flat = self.state.flat_view;
 
@@ -1026,26 +992,18 @@ impl ZedisKeyTree {
                         key_ttls: &key_ttls_snapshot,
                         metadata: &metadata_snapshot,
                     });
-                    // Stamp the inline-spinner flag on folders whose lazy
-                    // prefix-scan is still running. Skipped entirely when
-                    // nothing is scanning (the common case).
-                    if !scanning_prefixes.is_empty() {
+                    // Stamp the inline-spinner flag on folders whose lazy scan
+                    // is still running. Skipped entirely when nothing is
+                    // scanning (the common case).
+                    if folder_scan.has_scanning() {
                         for item in items.iter_mut() {
-                            if item.is_folder
-                                && scanning_prefixes.contains(&SharedString::from(format!("{}{separator}", item.id)))
-                            {
+                            if item.is_folder && folder_scan.is_folder_scanning(item.id.as_ref()) {
                                 item.is_scanning = true;
                             }
                         }
                     }
-                    stamp_incomplete_folders(
-                        &mut items,
-                        scan_completed,
-                        &incomplete_prefixes,
-                        &loaded_prefixes,
-                        &separator,
-                    );
-                    let mut items = append_load_more_rows(items, &incomplete_prefixes, &load_more_label, &separator);
+                    stamp_incomplete_folders(&mut items, &folder_scan);
+                    let mut items = append_load_more_rows(items, &folder_scan, &load_more_label);
                     if !scan_completed
                         && !top_level_scanning
                         && !items.is_empty()
@@ -1144,14 +1102,11 @@ impl ZedisKeyTree {
         // *initial* load — which never calls `handle_filter` — also
         // seeds it). Here we only read it to tell a refresh apart from
         // a new query.
-        let scan_sig = (keyword.clone(), self.state.query_mode);
-        self.state.preserve_expand_on_scan = !force_new_query && self.state.last_scan.as_ref() == Some(&scan_sig);
-        self.state.keyword = keyword.clone();
+        let next_spec = server_state.query_spec().with_keyword(keyword.clone());
+        self.state.preserve_expand_on_scan = !force_new_query && self.state.last_scan.as_ref() == Some(&next_spec);
 
         let server_id_clone = server_state.server_id().to_string();
         let keyword_clone = keyword.clone();
-        self.current_keyword
-            .update(cx, |state, _cx| *state = keyword_clone.clone());
         cx.spawn(async move |_, cx| {
             let result = cx
                 .background_spawn(async move {
@@ -1194,26 +1149,18 @@ impl ZedisKeyTree {
     fn select_item_by_index(&mut self, ix: &IndexPath, toggle: bool, cx: &mut Context<Self>) {
         let Some((id, is_folder, load_more, is_expanded)) = self.key_tree_list_state.update(cx, |state, _cx| {
             let item = state.delegate().items.get(ix.row)?;
-            Some((
-                item.id.clone(),
-                item.is_folder,
-                item.load_more_prefix.clone(),
-                item.expanded,
-            ))
+            Some((item.id.clone(), item.is_folder, item.load_more.clone(), item.expanded))
         }) else {
             return;
         };
         // Synthetic "Load more" row → resume the folder or root scan rather
         // than selecting/expanding a key.
-        if let Some(prefix) = load_more {
+        if let Some(target) = load_more {
             self.set_selected_folder(None, cx);
             if toggle {
-                self.server_state.update(cx, |state, cx| {
-                    if prefix.is_empty() {
-                        state.scan_next(cx);
-                    } else {
-                        state.load_more_prefix(prefix, cx);
-                    }
+                self.server_state.update(cx, |state, cx| match target {
+                    LoadMoreTarget::Root => state.scan_next(cx),
+                    LoadMoreTarget::Folder(folder_id) => state.load_more_folder(folder_id, cx),
                 });
             }
             return;
@@ -1251,9 +1198,8 @@ impl ZedisKeyTree {
                 // Expand a collapsed folder: clear any suppression and load it.
                 self.state.expanded_items.insert(item_id.clone());
                 self.state.suppressed_auto_expand.remove(&item_id);
-                let separator = self.server_state.read(cx).key_separator().to_string();
                 self.server_state.update(cx, |state, cx| {
-                    state.scan_prefix(format!("{}{separator}", item_id.as_str()).into(), cx);
+                    state.scan_folder(item_id, cx);
                 });
             }
             self.update_key_tree(true, cx);

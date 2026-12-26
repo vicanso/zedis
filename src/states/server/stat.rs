@@ -1085,7 +1085,7 @@ impl ZedisServerState {
                         }
                         if let Some(threshold_us) = probed_slowlog_threshold {
                             this.readings.set_slowlog_threshold(threshold_us);
-                            this.scan.adaptive_count.set_slowlog_threshold_us(threshold_us);
+                            this.scan.set_slowlog_threshold_us(threshold_us);
                         }
                         this.evaluate_server_alerts(has_info, false, cx);
                         cx.emit(ServerEvent::ServerRedisInfoUpdated);

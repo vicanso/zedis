@@ -22,7 +22,7 @@ use crate::connection::{
     set_ttl_matching_target,
 };
 use crate::db::move_local_records;
-use crate::helpers::{format_ttl_chip, parse_duration, parse_human_duration};
+use crate::helpers::{escape_glob, parse_duration, parse_human_duration};
 use crate::states::{i18n_key_tree, i18n_status_bar};
 use rust_i18n::t;
 use std::time::Duration;
@@ -68,19 +68,19 @@ impl ZedisServerState {
     }
 
     pub fn delete_folder(&mut self, folder: SharedString, cx: &mut Context<Self>) {
-        let prefix = self.folder_prefix(&folder);
         let pattern = self.folder_pattern(&folder);
-        self.delete_matching_with_prefix(pattern, Some(prefix), cx);
+        self.delete_matching_with_folder(pattern, Some(folder), cx);
     }
 
     /// Delete every key matching an arbitrary `SCAN MATCH` glob `pattern`
     /// across all masters (bounded like `delete_folder`).
     pub fn delete_keys_by_pattern(&mut self, pattern: SharedString, cx: &mut Context<Self>) {
-        self.delete_matching_with_prefix(pattern.to_string(), None, cx);
+        self.delete_matching_with_folder(pattern.to_string(), None, cx);
     }
 
-    fn delete_matching_with_prefix(&mut self, pattern: String, prefix: Option<String>, cx: &mut Context<Self>) {
+    fn delete_matching_with_folder(&mut self, pattern: String, folder: Option<SharedString>, cx: &mut Context<Self>) {
         let at = self.at_confirmed();
+        let prefix = folder.as_ref().map(|id| self.folder_prefix(id));
         let label = prefix.clone().unwrap_or_else(|| pattern.clone());
         self.spawn_with_arg(
             ServerTask::DeleteKeys,
@@ -94,21 +94,21 @@ impl ZedisServerState {
                         } else {
                             this.open.histories.clear();
                             this.refresh_dbsize_now(cx);
-                            this.refresh_prefix(SharedString::default(), cx);
+                            this.rescan_current_query(cx);
                         }
                     }
                     // The walk stopped at its round limit: some keys may
                     // still be there. Scan again rather than drop every
                     // loaded key as deleted.
                     Ok(false) => {
-                        if let Some(prefix) = prefix.as_ref() {
+                        if let (Some(folder_id), Some(prefix)) = (folder.as_ref(), prefix.as_ref()) {
                             this.open.histories.retain_keys(|key| !key.starts_with(prefix.as_str()));
-                            this.refresh_prefix(prefix.clone().into(), cx);
+                            this.refresh_folder(folder_id.clone(), cx);
                             if let Some(key) = this.open.key.clone().filter(|key| key.starts_with(prefix.as_str())) {
                                 this.reload_value(key, cx);
                             }
                         } else {
-                            this.refresh_prefix(SharedString::default(), cx);
+                            this.rescan_current_query(cx);
                             if let Some(key) = this.open.key.clone() {
                                 this.reload_value(key, cx);
                             }
@@ -150,8 +150,7 @@ impl ZedisServerState {
             },
             move |this, result, cx| {
                 if result.is_ok() {
-                    this.scan.keys.clear();
-                    this.scan.key_ttls = crate::states::LoadedKeyTtls::default();
+                    this.scan.clear_all_keys();
                     this.open.histories.clear();
                     this.open.close();
                     // The open database is empty now; and the next beat
@@ -159,8 +158,6 @@ impl ZedisServerState {
                     // status bar and the database list stop showing the old
                     // counts.
                     this.readings.flushed();
-                    // Force refresh of the key tree view
-                    this.scan.renew_tree_id();
                     let message = if all {
                         i18n_status_bar(cx, "flush_all_done_message")
                     } else {
@@ -229,7 +226,6 @@ impl ZedisServerState {
             return;
         }
         let at = self.at();
-        let key_type = self.scan.keys.get(&old).copied();
         let old_done = old.clone();
         let new_done = new.clone();
         let (server_id, db) = (self.server_id.clone(), self.db);
@@ -249,18 +245,8 @@ impl ZedisServerState {
             move |this, result, cx| {
                 match result {
                     Ok(true) => {
-                        if let Some(kt) = key_type {
-                            this.scan.keys.insert(new_done.clone(), kt);
-                        }
-                        this.scan.keys.remove(&old_done);
-                        // The key tree renders each key's TTL state from this
-                        // cache (no entry → the TTL icon goes missing), so move
-                        // it across too. RENAME preserves the TTL server-side.
-                        if let Some(ttl) = this.scan.key_ttls.remove(&old_done) {
-                            this.scan.key_ttls.insert(new_done.clone(), ttl);
-                        }
+                        this.scan.rename_key(&old_done, new_done.clone());
                         this.open.histories.rename(&old_done, new_done.clone());
-                        this.scan.renew_tree_id();
                         // Re-select via the normal path so the key tree expands
                         // to reveal the renamed node — `KeySelected` drives the
                         // tree's `update_expand`; a bare rebuild would leave the
@@ -296,25 +282,13 @@ impl ZedisServerState {
     /// Write `ttl_secs` into the tree cache when TTL chips are on and the
     /// chip would read differently — the same gate auto-refresh uses, so a
     /// select that still paints `10m` does not rebuild the tree.
+    #[cfg(test)]
     pub(super) fn sync_tree_ttl(&mut self, key: &SharedString, ttl_secs: i64) -> bool {
-        if !self.prefs.show_key_tree_ttl() {
-            return false;
-        }
-        let changed = self
-            .scan
-            .key_ttls
-            .get(key)
-            .is_none_or(|old| format_ttl_chip(*old) != format_ttl_chip(ttl_secs));
-        if !changed {
-            return false;
-        }
-        self.scan.key_ttls.insert(key.clone(), ttl_secs);
-        true
+        self.scan.sync_tree_ttl(key, ttl_secs, self.prefs.show_key_tree_ttl())
     }
 
     pub(super) fn apply_tree_ttl(&mut self, key: &SharedString, ttl_secs: i64, cx: &mut Context<Self>) {
-        if self.sync_tree_ttl(key, ttl_secs) {
-            self.scan.renew_tree_id();
+        if self.scan.apply_tree_ttl(key, ttl_secs, self.prefs.show_key_tree_ttl()) {
             cx.emit(ServerEvent::KeyTreeUpdated);
         }
     }
@@ -507,21 +481,20 @@ impl ZedisServerState {
             },
             move |this, result, cx| {
                 if let Ok(applied) = result {
-                    let mut changed = 0usize;
-                    let mut open_key_ttl = None;
-                    for (key, outcome) in affected.iter().zip(&applied) {
-                        if let Some(new_ttl) = outcome {
-                            this.scan.key_ttls.insert(key.clone(), *new_ttl);
-                            changed += 1;
-                            if this.open.key.as_ref() == Some(key) {
-                                open_key_ttl = Some((*new_ttl >= 0).then_some(*new_ttl as u64));
-                            }
-                        }
-                    }
+                    let updates: Vec<(SharedString, i64)> = affected
+                        .iter()
+                        .zip(&applied)
+                        .filter_map(|(key, outcome)| outcome.map(|new_ttl| (key.clone(), new_ttl)))
+                        .collect();
+                    let changed = updates.len();
+                    let open_key_ttl = updates
+                        .iter()
+                        .find(|(key, _)| this.open.key.as_ref() == Some(key))
+                        .map(|(_, new_ttl)| (*new_ttl >= 0).then_some(*new_ttl as u64));
                     if let Some(open_ttl) = open_key_ttl {
                         this.follow_batch_ttl(open_ttl);
                     }
-                    this.scan.renew_tree_id();
+                    this.scan.apply_batch_ttls(&updates, false);
                     this.notify_batch_ttl_outcome(condition, changed, affected.len().saturating_sub(changed), cx);
                 }
                 cx.emit(ServerEvent::KeyTreeUpdated);
@@ -575,21 +548,20 @@ impl ZedisServerState {
             move || async move { Ok(set_ttl_matching_target(&at, &pattern, target, condition).await?) },
             move |this, result, cx| {
                 if let Ok((changed, skipped)) = result {
-                    let changed_count = changed.len();
-                    let open_key_name = this.open.key.clone();
-                    let mut open_new_ttl = None;
-                    for (k, new_ttl) in changed {
-                        if open_key_name.as_ref().is_some_and(|open| open.as_ref() == k) {
-                            open_new_ttl = Some(new_ttl);
-                        }
-                        if this.scan.key_ttls.contains_key(k.as_str()) {
-                            this.scan.key_ttls.insert(SharedString::from(k), new_ttl);
-                        }
-                    }
+                    let updates: Vec<(SharedString, i64)> = changed
+                        .into_iter()
+                        .map(|(k, new_ttl)| (SharedString::from(k), new_ttl))
+                        .collect();
+                    let changed_count = updates.len();
+                    let open_new_ttl = this
+                        .open
+                        .key
+                        .as_ref()
+                        .and_then(|open| updates.iter().find(|(k, _)| k == open).map(|(_, ttl)| *ttl));
                     if let Some(new_ttl) = open_new_ttl {
                         this.follow_batch_ttl((new_ttl >= 0).then_some(new_ttl as u64));
                     }
-                    this.scan.renew_tree_id();
+                    this.scan.apply_batch_ttls(&updates, true);
                     this.notify_batch_ttl_outcome(condition, changed_count, skipped, cx);
                 }
                 cx.emit(ServerEvent::KeyTreeUpdated);
@@ -771,9 +743,7 @@ impl ZedisServerState {
             },
             move |this, result, cx| {
                 if result.is_ok() {
-                    this.scan.keys.insert(key_clone.clone(), key_type);
-                    this.scan.key_ttls.insert(key_clone.clone(), ttl_secs);
-                    this.scan.renew_tree_id();
+                    this.scan.insert_key(key_clone.clone(), key_type, ttl_secs);
                     this.select_key(key_clone, cx);
                     // Rebuild the tree from `keys` so the new row actually
                     // appears (without this it stays hidden until a refresh).

@@ -100,7 +100,8 @@ impl ZedisKeyTree {
         // server was selected found nothing (a failed connect finishes none,
         // and says so elsewhere). The mode is the one the query ran in: a
         // regex keyword is scanned whatever the box was left on.
-        let is_exact = server_state.keyword_query_mode() == QueryMode::Exact;
+        let query = server_state.query_spec();
+        let is_exact = query.effective_mode() == QueryMode::Exact;
         let text = if is_exact {
             match server_state.value() {
                 Some(value) if value.is_expired() => i18n_key_tree(cx, "key_not_exists"),
@@ -116,11 +117,11 @@ impl ZedisKeyTree {
         }
 
         let muted = cx.theme().muted_foreground;
-        let has_active_filter = !self.state.keyword.is_empty()
-            || server_state.type_filter().is_some()
+        let has_active_filter = !query.keyword_str().is_empty()
+            || query.type_filter().is_some()
             || (server_state.show_key_tree_ttl() && !matches!(self.state.selected_ttl_filter, TtlFilter::All))
             || self.state.selected_tag_filter.is_some()
-            || self.state.regex_mode
+            || query.regex_mode()
             || self.state.sort != KeySort::NameAsc;
         let can_create = Capability::CreateKey.allowed(server_state.readonly());
 
@@ -149,7 +150,7 @@ impl ZedisKeyTree {
                         .small()
                         .label(i18n_key_tree(cx, "clear_all_filters"))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            if !this.state.keyword.is_empty() {
+                            if !this.server_state.read(cx).keyword().is_empty() {
                                 this.keyword_state.update(cx, |s, cx| s.set_value("", window, cx));
                                 this.clear_all_filters(cx);
                                 this.handle_filter(false, cx);
@@ -404,11 +405,17 @@ impl ZedisKeyTree {
                 state.set_value(SharedString::default(), window, cx);
             });
         }
-        let query_mode = self.state.query_mode;
-        let regex_mode = self.state.regex_mode;
-        let type_filter = self.server_state.read(cx).type_filter();
-        let module_types = self.server_state.read(cx).module_types_seen();
-        let show_key_tree_ttl = self.server_state.read(cx).show_key_tree_ttl();
+        let (query, module_types, show_key_tree_ttl) = {
+            let server_state = self.server_state.read(cx);
+            (
+                server_state.query_spec().clone(),
+                server_state.module_types_seen(),
+                server_state.show_key_tree_ttl(),
+            )
+        };
+        let query_mode = query.query_mode();
+        let regex_mode = query.regex_mode();
+        let type_filter = query.type_filter();
         let ttl_filter = self.state.selected_ttl_filter;
         let sort = self.state.sort;
         // Always offer the tag filter next to Type/TTL (not buried in ⋯ and
@@ -467,7 +474,7 @@ impl ZedisKeyTree {
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, window, cx| {
                 filter_menu.build(menu, window, cx)
             });
-        let same_keyword_in_flight = scanning && self.keyword_state.read(cx).value() == self.state.keyword;
+        let same_keyword_in_flight = scanning && self.keyword_state.read(cx).value() == query.keyword_str();
         let search_btn = Button::new("key-tree-search-btn")
             .ghost()
             .small()
@@ -499,7 +506,6 @@ impl ZedisKeyTree {
         let enabled_multiple_selection = multi_select_mode || selected_count > 0;
         let refresh_interval_sec = self.state.refresh_interval_sec;
         let flat_view = self.state.flat_view;
-        let regex_mode = self.state.regex_mode;
 
         let more_menu = TreeMoreMenu {
             readonly,
@@ -516,11 +522,11 @@ impl ZedisKeyTree {
                 more_menu.build(menu, window, cx)
             });
 
-        let active_filters = self.active_filters(type_filter, show_key_tree_ttl, cx);
+        let active_filters = self.active_filters(type_filter, regex_mode, show_key_tree_ttl, cx);
 
         // A regex that will not compile is reported under the bar, not by
         // emptying the tree: half a pattern is a normal state while typing.
-        let regex_error = self.state.regex_error.clone();
+        let regex_error = query.regex_error().cloned();
         let danger = cx.theme().danger;
         let show_db_select = self.db_select.read(cx).should_show(cx);
         let bar = h_flex()
@@ -788,12 +794,12 @@ impl ZedisKeyTree {
     fn active_filters(
         &self,
         type_filter: Option<KeyType>,
+        regex_mode: bool,
         show_key_tree_ttl: bool,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         let ttl_filter = self.state.selected_ttl_filter;
         let tag_filter_active = self.state.selected_tag_filter;
-        let regex_mode = self.state.regex_mode;
         let sort = self.state.sort;
         let mut active_filters: Vec<AnyElement> = Vec::new();
         if let Some(key_type) = type_filter {
@@ -1224,7 +1230,6 @@ mod tests {
         tree.update(cx, |tree, cx| {
             tree.state.selected_ttl_filter = TtlFilter::Lt1h;
             tree.state.selected_tag_filter = Some(TagColor::Red);
-            tree.state.regex_mode = true;
             cx.notify();
         });
         cx.run_until_parked();
@@ -1266,8 +1271,10 @@ mod tests {
         })
         .expect("the window is open");
         cx.run_until_parked();
+        server_state.read_with(cx, |state, _| {
+            assert!(!state.regex_keyword());
+        });
         tree.read_with(cx, |tree, _| {
-            assert!(!tree.state.regex_mode);
             assert_eq!(tree.state.sort, KeySort::NameAsc);
         });
         cx.update_window(handle, |_, window, cx| {

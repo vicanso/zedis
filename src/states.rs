@@ -120,6 +120,7 @@ pub use server::key::{RestoredKey, recycles_deleted_keys};
 pub use server::module_create::ModuleKeyCreateSpec;
 pub use server::report::ReportFinding;
 pub use server::stream::project_stream_entries;
+pub use server::{FolderScanSnapshot, KeyQuerySpec, KeywordMatch, LoadMoreTarget};
 // Used by the value-diff view to render the same RFC 7396 merge patch
 // document the Save path sends as JSON.MERGE — single source of truth.
 pub use server::stat::{

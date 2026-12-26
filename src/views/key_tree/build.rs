@@ -17,8 +17,8 @@
 //! is unit-tested at the bottom of the file.
 
 use super::*;
+use crate::states::{FolderScanSnapshot, KeywordMatch, LoadMoreTarget};
 use imbl::{ordmap::Iter as OrdMapIter, shared_ptr::DefaultSharedPtr};
-use regex::Regex;
 use zedis_core::string::natural_cmp;
 
 /// When a tag-colour filter is active, derive the input key list
@@ -388,36 +388,6 @@ fn ttl_rank(item: &KeyTreeItem) -> (u8, i64) {
     }
 }
 
-/// How the keyword narrows the already-loaded keys during the build.
-pub(super) enum KeywordMatch {
-    /// Everything passes — no keyword, or a regex that would not compile.
-    All,
-    /// Substring, the same test the server-side `SCAN MATCH *kw*` makes.
-    Contains(SharedString),
-    /// A regex over the whole key name. Local only: `SCAN` has no regex, so
-    /// the scan that produced this list ran unfiltered.
-    Regex(Box<Regex>),
-}
-
-impl KeywordMatch {
-    fn matches(&self, key: &str) -> bool {
-        match self {
-            KeywordMatch::All => true,
-            KeywordMatch::Contains(keyword) => key.contains(keyword.as_str()),
-            KeywordMatch::Regex(regex) => regex.is_match(key),
-        }
-    }
-
-    /// The substring the folder passes use to keep a path visible. A regex
-    /// has no such prefix, so those passes fall back to "no keyword".
-    fn substring(&self) -> SharedString {
-        match self {
-            KeywordMatch::Contains(keyword) => keyword.clone(),
-            _ => SharedString::default(),
-        }
-    }
-}
-
 /// Inputs for [`new_key_tree_items`] — keeps the builder signature under
 /// clippy's argument limit without losing the per-concern docs.
 pub(super) struct KeyTreeBuildInput<'a> {
@@ -725,17 +695,15 @@ fn flat_key_items(
 }
 
 /// Appends a synthetic "Load more" row after the visible children of any
-/// expanded folder whose prefix scan stopped at the page cap (tracked in
-/// `incomplete`). Clicking that row resumes the scan. No-op when nothing is
-/// incomplete. `incomplete` holds prefixes in `"{folder_id}:"` form — the same
-/// shape `scan_prefix` receives.
+/// expanded folder whose scan stopped at the page cap (tracked in
+/// `folder_scan`). Clicking that row resumes the scan. No-op when nothing is
+/// incomplete.
 pub(super) fn append_load_more_rows(
     items: Vec<KeyTreeItem>,
-    incomplete: &AHashSet<SharedString>,
+    folder_scan: &FolderScanSnapshot,
     label: &SharedString,
-    separator: &str,
 ) -> Vec<KeyTreeItem> {
-    if incomplete.is_empty() {
+    if !folder_scan.has_incomplete() {
         return items;
     }
     let len = items.len();
@@ -743,11 +711,7 @@ pub(super) fn append_load_more_rows(
     // descendant (where the row belongs) and the row to insert there.
     let mut inserts: Vec<(usize, KeyTreeItem)> = Vec::new();
     for (i, item) in items.iter().enumerate() {
-        if !(item.is_folder && item.expanded) {
-            continue;
-        }
-        let prefix = SharedString::from(format!("{}{separator}", item.id));
-        if !incomplete.contains(&prefix) {
+        if !(item.is_folder && item.expanded) || !folder_scan.has_load_more(item.id.as_ref()) {
             continue;
         }
         // A folder's subtree is contiguous and strictly deeper; it ends at the
@@ -757,13 +721,13 @@ pub(super) fn append_load_more_rows(
             end += 1;
         }
         let row = KeyTreeItem {
-            id: SharedString::from(format!("{prefix}\u{1}load_more")),
+            id: SharedString::from(format!("{}\u{1}load_more", item.id)),
             // Suffix the folder name so stacked rows from nested incomplete
-            // folders ("bench:" and a deeper "…:rank:" both ending at the same
+            // folders ("bench" and a deeper "bench:rank" both ending at the same
             // list position) are tellable apart.
             label: SharedString::from(format!("{label} · {}", item.label)),
             depth: item.depth + 1,
-            load_more_prefix: Some(prefix),
+            load_more: Some(LoadMoreTarget::Folder(item.id.clone())),
             // Loaded-so-far count, rendered right-aligned exactly like the
             // folder rows' own count — same column, same meaning, so no
             // localized wording ("300 loaded") is needed.
@@ -798,32 +762,15 @@ pub(super) fn append_load_more_rows(
     result
 }
 
-/// True when `prefix` (form `"{folder_id}{separator}"`) or an ancestor was
-/// scanned completely via `scan_prefix`.
-pub(super) fn prefix_is_fully_loaded(prefix: &str, loaded_prefixes: &AHashSet<SharedString>) -> bool {
-    loaded_prefixes
-        .iter()
-        .any(|loaded| prefix == loaded.as_ref() || prefix.starts_with(loaded.as_ref()))
-}
-
 /// Marks folders whose child count is still incomplete because either their own
-/// lazy prefix scan paused at the page cap or the root scan is incomplete and
-/// the prefix has not been fully loaded yet.
-pub(super) fn stamp_incomplete_folders(
-    items: &mut [KeyTreeItem],
-    scan_completed: bool,
-    incomplete_prefixes: &AHashSet<SharedString>,
-    loaded_prefixes: &AHashSet<SharedString>,
-    separator: &str,
-) {
+/// lazy folder scan paused at the page cap or the root scan is incomplete and
+/// the folder has not been fully loaded yet.
+pub(super) fn stamp_incomplete_folders(items: &mut [KeyTreeItem], folder_scan: &FolderScanSnapshot) {
     for item in items.iter_mut() {
         if !item.is_folder {
             continue;
         }
-        let prefix = SharedString::from(format!("{}{separator}", item.id));
-        if incomplete_prefixes.contains(&prefix)
-            || (!scan_completed && !prefix_is_fully_loaded(prefix.as_ref(), loaded_prefixes))
-        {
+        if folder_scan.is_folder_incomplete(item.id.as_ref()) {
             item.is_incomplete_folder = true;
         }
     }
@@ -836,7 +783,7 @@ pub(super) fn append_top_level_load_more(items: &mut Vec<KeyTreeItem>, label: Sh
         id: "\u{1}top_load_more".into(),
         label,
         depth: 0,
-        load_more_prefix: Some(SharedString::default()),
+        load_more: Some(LoadMoreTarget::Root),
         children_count: 0,
         ..Default::default()
     });
@@ -892,7 +839,7 @@ pub(super) fn stamp_uniform_folder_types(items: &mut [KeyTreeItem]) {
 
     let mut stats = vec![FolderLeafStats::default(); items.len()];
     for item in items.iter() {
-        if item.is_folder || item.load_more_prefix.is_some() {
+        if item.is_folder || item.load_more.is_some() {
             continue;
         }
         let Some(parent_ix) = item.parent_ix else {
@@ -927,7 +874,7 @@ pub(super) fn stamp_uniform_folder_types(items: &mut [KeyTreeItem]) {
     }
 
     for i in 0..items.len() {
-        if items[i].is_folder || items[i].load_more_prefix.is_some() {
+        if items[i].is_folder || items[i].load_more.is_some() {
             continue;
         }
         if let Some(parent_ix) = items[i].parent_ix
@@ -1092,7 +1039,10 @@ mod sort_and_flat_tests {
     }
 
     #[test]
-    fn the_keyword_matcher_covers_substring_and_regex() {
+    fn the_keyword_matcher_covers_substring_prefix_and_regex() {
+        use regex::Regex;
+        use std::sync::Arc;
+
         assert!(KeywordMatch::All.matches("anything"));
         assert!(KeywordMatch::All.substring().is_empty());
 
@@ -1101,7 +1051,12 @@ mod sort_and_flat_tests {
         assert!(!contains.matches("order:1"));
         assert_eq!(contains.substring().as_ref(), "ser");
 
-        let regex = KeywordMatch::Regex(Box::new(Regex::new(r"^user:\d+$").expect("regex")));
+        let prefix = KeywordMatch::StartsWith("user:".into());
+        assert!(prefix.matches("user:1"));
+        assert!(!prefix.matches("pre:user:1"));
+        assert_eq!(prefix.substring().as_ref(), "user:");
+
+        let regex = KeywordMatch::Regex(Arc::new(Regex::new(r"^user:\d+$").expect("regex")));
         assert!(regex.matches("user:42"));
         assert!(!regex.matches("user:abc"));
         // A regex has no literal prefix for the folder passes to reason about.
@@ -1404,16 +1359,17 @@ mod load_more_tests {
         let mut rank = folder("bench:rank", "rank", 1);
         rank.children_count = 300;
         let items = vec![folder("bench", "bench", 0), rank, leaf("bench:rank:1", 2)];
-        let incomplete: AHashSet<SharedString> = ["bench:".into(), "bench:rank:".into()].into_iter().collect();
+        let incomplete: AHashSet<SharedString> = ["bench".into(), "bench:rank".into()].into_iter().collect();
+        let snapshot = FolderScanSnapshot::new(AHashSet::new(), incomplete, AHashSet::new(), ":".into(), false);
         let label = SharedString::from("Load more");
-        let out = append_load_more_rows(items, &incomplete, &label, ":");
-        let rows: Vec<_> = out.iter().filter(|i| i.load_more_prefix.is_some()).collect();
+        let out = append_load_more_rows(items, &snapshot, &label);
+        let rows: Vec<_> = out.iter().filter(|i| i.load_more.is_some()).collect();
         assert_eq!(rows.len(), 2, "one row per incomplete expanded folder");
-        assert_eq!(rows[0].load_more_prefix.as_deref(), Some("bench:rank:"));
+        assert_eq!(rows[0].load_more, Some(LoadMoreTarget::Folder("bench:rank".into())));
         assert_eq!(rows[0].label.as_ref(), "Load more · rank");
         assert_eq!(rows[0].depth, 2);
         assert_eq!(rows[0].children_count, 300, "loaded count carried onto the row");
-        assert_eq!(rows[1].load_more_prefix.as_deref(), Some("bench:"));
+        assert_eq!(rows[1].load_more, Some(LoadMoreTarget::Folder("bench".into())));
         assert_eq!(rows[1].label.as_ref(), "Load more · bench");
         assert_eq!(rows[1].depth, 1);
     }
@@ -1461,16 +1417,17 @@ mod load_more_tests {
             folder("user:profile", "profile", 1),
             folder("orders", "orders", 0),
         ];
-        let incomplete: AHashSet<SharedString> = ["orders:".into()].into_iter().collect();
-        let loaded: AHashSet<SharedString> = ["user:".into()].into_iter().collect();
-        stamp_incomplete_folders(&mut items, false, &incomplete, &loaded, ":");
-        assert!(!items[0].is_incomplete_folder, "user: fully loaded");
-        assert!(!items[1].is_incomplete_folder, "user:profile covered by ancestor user:");
-        assert!(items[2].is_incomplete_folder, "orders: incomplete");
+        let incomplete: AHashSet<SharedString> = ["orders".into()].into_iter().collect();
+        let loaded: AHashSet<SharedString> = ["user".into()].into_iter().collect();
+        let snapshot = FolderScanSnapshot::new(AHashSet::new(), incomplete, loaded, ":".into(), false);
+        stamp_incomplete_folders(&mut items, &snapshot);
+        assert!(!items[0].is_incomplete_folder, "user fully loaded");
+        assert!(!items[1].is_incomplete_folder, "user:profile covered by ancestor user");
+        assert!(items[2].is_incomplete_folder, "orders incomplete");
 
         append_top_level_load_more(&mut items, "Load more keys (1,000 / 10,000)".into());
         let last = items.last().expect("top load more appended");
-        assert_eq!(last.load_more_prefix.as_deref(), Some(""));
+        assert_eq!(last.load_more, Some(LoadMoreTarget::Root));
         assert_eq!(last.depth, 0);
         assert_eq!(last.children_count, 0);
     }

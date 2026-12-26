@@ -36,6 +36,7 @@ use crate::connection::{
 use bytes::Bytes;
 use futures::future::join;
 use rust_i18n::t;
+use std::sync::Arc;
 use zedis_core::change_log::ChangeEntry;
 
 impl ZedisServerState {
@@ -218,25 +219,14 @@ impl ZedisServerState {
                         if this.open.value.as_ref() == Some(&value) {
                             return;
                         }
-                        let mut tree_changed = false;
-                        if !value.is_expired() {
-                            tree_changed = if let Some(k) = this.scan.keys.get_mut(&current_key) {
-                                if *k != value.key_type {
-                                    *k = value.key_type();
-                                    true
-                                } else {
-                                    false
-                                }
-                            } else {
-                                this.scan.keys.insert(current_key.clone(), value.key_type());
-                                true
-                            };
-                        }
-                        if let Some(ttl_secs) = value.ttl_secs() {
-                            tree_changed |= this.sync_tree_ttl(&current_key, ttl_secs);
-                        }
+                        let tree_changed = this.scan.note_value_loaded(
+                            &current_key,
+                            value.key_type(),
+                            value.is_expired(),
+                            value.ttl_secs(),
+                            this.prefs.show_key_tree_ttl(),
+                        );
                         if tree_changed {
-                            this.scan.renew_tree_id();
                             cx.emit(ServerEvent::KeyTreeUpdated);
                         }
                         this.open.next_epoch();
@@ -434,18 +424,7 @@ impl ZedisServerState {
 
     /// The module types among the loaded keys, for the type-filter menu.
     pub fn module_types_seen(&self) -> Vec<ModuleTypeId> {
-        let mut ids: Vec<ModuleTypeId> = self
-            .scan
-            .keys
-            .values()
-            .filter_map(|t| match t {
-                KeyType::Module(id) => Some(*id),
-                _ => None,
-            })
-            .collect();
-        ids.sort();
-        ids.dedup();
-        ids
+        self.scan.module_types_seen()
     }
 
     /// Reloads the value for a key with the oversized-value gate disabled
@@ -583,11 +562,8 @@ impl ZedisServerState {
         // A different key drops the previous payload (type + rows) so the
         // editor cannot paint them under this name. The tree already knows
         // the type. Re-selecting the same key keeps its rows.
-        let tree_type = self.scan.keys.get(&key).copied().unwrap_or(KeyType::Unknown);
+        let tree_type = self.scan.note_key_selected(&key);
         self.open.value = Some(RedisValue::for_select(same_key, self.open.value.take(), tree_type));
-        if !self.scan.keys.contains_key(&key) {
-            self.scan.keys.insert(key.clone(), KeyType::Unknown);
-        }
         // MRU: most-recent first, capped per (server, db). Best-effort —
         // a full disk/db error must not block opening the key.
         let scope = recent_keys_scope(self.server_id.as_str(), self.db);

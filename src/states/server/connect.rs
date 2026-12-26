@@ -95,22 +95,22 @@ impl ZedisServerState {
                     (mode, wrap)
                 })
                 .unwrap_or((QueryMode::All, true));
-            self.scan.query_mode = query_mode;
+            self.scan.prepare_connect(
+                query_mode,
+                get_search_history_manager()
+                    .records(server_id.as_str())
+                    .unwrap_or_default(),
+            );
             self.prefs.set_soft_wrap(soft_wrap);
 
             debug!(server_id = self.server_id.as_str(), "Selecting server");
             // In the browser, the tags and notes other accounts set here
             // since the last round, before the tree is read (ADR 17).
             ask_for_fresh_page_data();
-            let search_history_manager = get_search_history_manager();
-            if let Ok(history) = search_history_manager.records(server_id.as_str()) {
-                self.scan.search_history = history.into_iter().map(Into::into).collect();
-            }
             cx.emit(ServerEvent::ServerSelected(server_id));
 
             // Set loading state
             self.link.server_status = RedisServerStatus::Loading;
-            self.scan.scanning = true;
             cx.notify();
 
             let server_id_clone = self.server_id.clone();
@@ -184,16 +184,16 @@ impl ZedisServerState {
                             let server_id = this.server_id.clone();
                             this.link.server_status = RedisServerStatus::Idle;
                             cx.emit(ServerEvent::ServerInfoUpdated);
-                            let is_exact_mode = this.scan.query_mode == QueryMode::Exact;
+                            let is_exact_mode = this.scan.query().query_mode() == QueryMode::Exact;
                             if is_exact_mode {
-                                this.scan.scanning = false;
+                                this.scan.abort_root_scan();
                             }
                             cx.notify();
                             // Auto-scan keys if not exact mode — and not on a
                             // server already known to lack SCAN (the key tree
                             // shows its open-by-name banner instead).
                             if !is_exact_mode && this.command_block(ServerCommand::Scan).is_none() {
-                                this.scan_keys(server_id, SharedString::default(), cx);
+                                this.scan_keys_page(server_id, 0, cx);
                             }
                         }
                         Err(error) => {
@@ -206,7 +206,7 @@ impl ZedisServerState {
                             // emitted in spawn_with_arg; skip the key scan
                             // since it would just fail again with a 2nd toast.
                             this.link.server_status = RedisServerStatus::Failed;
-                            this.scan.scanning = false;
+                            this.scan.abort_root_scan();
                             cx.emit(ServerEvent::ServerInfoUpdated);
                             cx.notify();
                         }
