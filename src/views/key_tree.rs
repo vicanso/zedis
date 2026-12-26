@@ -25,9 +25,9 @@ use crate::{
     },
     helpers::{
         DeepLink, EditorAction, KeyTreeNavAction, TtlChipKind, TtlFilter, TtlJitter, clearing_an_applied_filter,
-        folder_prefixes, format_ttl_chip, get_mono_font_family, group_thousands, humanize_keystroke, saves_files,
-        single_child_expanded_set, split_key_segments, theme_color_for_tag, ttl_chip_kind, ttl_secs, ttl_secs_range,
-        validate_long_string, with_hot_key,
+        folder_prefixes, format_ttl_chip, get_mono_font_family, group_thousands, humanize_keystroke, pacing,
+        saves_files, single_child_expanded_set, split_key_segments, theme_color_for_tag, ttl_chip_kind, ttl_secs,
+        ttl_secs_range, validate_long_string, with_hot_key,
     },
     states::{
         GlobalEvent, KeyQuerySpec, KeyType, KeyTypeFilter, LoadMoreTarget, LoadedKeyTtls, LoadedKeys, ProbKind,
@@ -100,10 +100,6 @@ use delegate::*;
 const TREE_INDENT_BASE: f32 = 16.0; // Base indentation per level in pixels
 const TREE_INDENT_OFFSET: f32 = 8.0; // Additional offset for all items
 const EXPANDED_ITEMS_INITIAL_CAPACITY: usize = 10;
-/// Coalescing window for `KeyTreeUpdated` bursts: the scanner emits one event
-/// per SCAN page, so a large keyspace would otherwise trigger a full-tree
-/// rebuild (clone + sort + build) hundreds of times per scan.
-const KEY_TREE_UPDATE_COALESCE: Duration = Duration::from_millis(100);
 /// Width of the hover-only inline delete button slot, in pixels. The button is
 /// absolutely positioned in this fixed slot at the row's right edge (out of
 /// flow → no reserved width); the TTL chip hides on hover so they don't overlap.
@@ -828,7 +824,7 @@ impl ZedisKeyTree {
     }
 
     /// Coalesce `KeyTreeUpdated` bursts into at most one rebuild per
-    /// [`KEY_TREE_UPDATE_COALESCE`] window. The first event of a burst
+    /// [`pacing::KEY_TREE_UPDATE_COALESCE`] window. The first event of a burst
     /// rebuilds immediately (so the first scan page renders at once); the
     /// rest fold into one trailing rebuild, which snapshots whatever pages
     /// have landed by the time it fires — no event is ever lost, later
@@ -840,12 +836,12 @@ impl ZedisKeyTree {
             return;
         }
         let since_last = self.last_tree_update_at.map(|at| at.elapsed()).unwrap_or(Duration::MAX);
-        if since_last >= KEY_TREE_UPDATE_COALESCE {
+        if since_last >= pacing::KEY_TREE_UPDATE_COALESCE {
             self.last_tree_update_at = Some(Instant::now());
             self.update_key_tree(true, cx);
             return;
         }
-        let wait = KEY_TREE_UPDATE_COALESCE - since_last;
+        let wait = pacing::KEY_TREE_UPDATE_COALESCE - since_last;
         self.pending_tree_update = Some(cx.spawn(async move |handle, cx| {
             cx.background_executor().timer(wait).await;
             let _ = handle.update(cx, |this, cx| {

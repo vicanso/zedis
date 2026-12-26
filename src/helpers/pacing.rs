@@ -99,11 +99,23 @@ pub const SERVER_LOAD_POLL_SECS: u64 = 3;
 #[cfg(target_family = "wasm")]
 pub const SERVER_LOAD_POLL_SECS: u64 = 10;
 
+/// The Server Load panel's `INFO commandstats` poll interval (`Duration`).
+#[cfg(not(target_family = "wasm"))]
+pub const SERVER_LOAD_POLL_INTERVAL: Duration = Duration::from_secs(SERVER_LOAD_POLL_SECS);
+#[cfg(target_family = "wasm")]
+pub const SERVER_LOAD_POLL_INTERVAL: Duration = Duration::from_secs(SERVER_LOAD_POLL_SECS);
+
 /// The Hot Keys panel's report, while it is open (seconds).
 #[cfg(not(target_family = "wasm"))]
 pub const HOTKEYS_POLL_SECS: u64 = 2;
 #[cfg(target_family = "wasm")]
 pub const HOTKEYS_POLL_SECS: u64 = 10;
+
+/// The Hot Keys panel's report poll interval (`Duration`).
+#[cfg(not(target_family = "wasm"))]
+pub const HOTKEYS_POLL_INTERVAL: Duration = Duration::from_secs(HOTKEYS_POLL_SECS);
+#[cfg(target_family = "wasm")]
+pub const HOTKEYS_POLL_INTERVAL: Duration = Duration::from_secs(HOTKEYS_POLL_SECS);
 
 /// The Key Timeline dialog's change-detection poll, while that dialog is open
 /// and not paused. Complements keyspace push notifications so mutations are
@@ -164,6 +176,49 @@ pub fn set_unattended(unattended: bool) {
 /// Zedis's own Settings window without the status bar going stale.
 #[cfg(not(target_family = "wasm"))]
 pub const WINDOW_IDLE_AFTER: Duration = Duration::from_secs(120);
+
+/// How long the desktop waits for the user to answer an SSH host-key
+/// confirmation dialog before declining the connection.
+#[cfg(not(target_family = "wasm"))]
+pub const HOST_KEY_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Quiet window before persisting desktop window placement to `zedis.toml`
+/// after a resize or move.
+#[cfg(not(target_family = "wasm"))]
+pub const WINDOW_PLACEMENT_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// How often the Pub/Sub panel repaints its elapsed-time status line while a
+/// subscription is active (UI-only repaint, sends no commands).
+#[cfg(not(target_family = "wasm"))]
+pub const PUBSUB_STATUS_TICK_INTERVAL: Duration = Duration::from_secs(5);
+#[cfg(target_family = "wasm")]
+pub const PUBSUB_STATUS_TICK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Coalescing window for `KeyTreeUpdated` bursts while a `SCAN` streams pages
+/// in, preventing hundreds of full-tree rebuilds per scan.
+#[cfg(not(target_family = "wasm"))]
+pub const KEY_TREE_UPDATE_COALESCE: Duration = Duration::from_millis(100);
+#[cfg(target_family = "wasm")]
+pub const KEY_TREE_UPDATE_COALESCE: Duration = Duration::from_millis(100);
+
+/// Minimum yield between memory-analysis `SCAN` rounds.
+#[cfg(not(target_family = "wasm"))]
+pub const MEMORY_SAMPLER_MIN_YIELD: Duration = Duration::from_micros(500);
+#[cfg(target_family = "wasm")]
+pub const MEMORY_SAMPLER_MIN_YIELD: Duration = Duration::from_micros(500);
+
+/// Maximum yield cap between memory-analysis `SCAN` rounds.
+#[cfg(not(target_family = "wasm"))]
+pub const MEMORY_SAMPLER_MAX_YIELD: Duration = Duration::from_millis(20);
+#[cfg(target_family = "wasm")]
+pub const MEMORY_SAMPLER_MAX_YIELD: Duration = Duration::from_millis(20);
+
+/// Grace period before the editor reveals a loading skeleton for a newly
+/// selected key, avoiding a flash on fast local `GET`s.
+#[cfg(not(target_family = "wasm"))]
+pub const EDITOR_LOADING_REVEAL_DELAY: Duration = Duration::from_millis(300);
+#[cfg(target_family = "wasm")]
+pub const EDITOR_LOADING_REVEAL_DELAY: Duration = Duration::from_millis(300);
 
 /// How often a browser page asks the bridge for the server list again.
 ///
@@ -246,12 +301,21 @@ mod tests {
         assert_eq!(SLOT_MIGRATION_POLL_INTERVAL, Duration::from_secs(2));
         assert_eq!(TRAY_REFRESH_INTERVAL, Duration::from_secs(5));
         assert_eq!(SERVER_LOAD_POLL_SECS, 3);
+        assert_eq!(SERVER_LOAD_POLL_INTERVAL, Duration::from_secs(3));
         assert_eq!(HOTKEYS_POLL_SECS, 2);
+        assert_eq!(HOTKEYS_POLL_INTERVAL, Duration::from_secs(2));
         assert_eq!(KEY_TIMELINE_POLL_INTERVAL, Duration::from_secs(2));
         assert_eq!(MONITOR_OWN_CLIENTS_REFRESH, Duration::from_secs(10));
         assert_eq!(HOUSEKEEPING_TICK, Duration::from_secs(30));
         assert_eq!(HOUSEKEEPING_HOURLY_TICKS, 120);
         assert_eq!(WINDOW_IDLE_AFTER, Duration::from_secs(120));
+        assert_eq!(HOST_KEY_PROMPT_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(WINDOW_PLACEMENT_SAVE_DEBOUNCE, Duration::from_millis(500));
+        assert_eq!(PUBSUB_STATUS_TICK_INTERVAL, Duration::from_secs(5));
+        assert_eq!(KEY_TREE_UPDATE_COALESCE, Duration::from_millis(100));
+        assert_eq!(MEMORY_SAMPLER_MIN_YIELD, Duration::from_micros(500));
+        assert_eq!(MEMORY_SAMPLER_MAX_YIELD, Duration::from_millis(20));
+        assert_eq!(EDITOR_LOADING_REVEAL_DELAY, Duration::from_millis(300));
         assert_eq!(TRANSFER_PAUSE_POLL, Duration::from_millis(100));
         assert_eq!(BATCH_PROGRESS_PACE, Duration::from_millis(16));
     }

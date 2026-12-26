@@ -22,7 +22,7 @@ use crate::states::{
     StreamRefPolicy, StreamTrim, ZedisGlobalStore, dialog_button_props, escalate_dangerous_body, i18n_common,
     i18n_stream_editor,
 };
-use gpui::{Context, Entity, Render, SharedString, Window, div, prelude::*, px};
+use gpui::{Context, Entity, Render, SharedString, Window, div, prelude::*, rems};
 use gpui_kit::TestSupportExt;
 use gpui_kit::component::{
     ActiveTheme, Selectable, Sizable, WindowExt,
@@ -96,7 +96,7 @@ impl ZedisStreamEditor {
         let server_state = self.server_state.clone();
 
         ZedisDialog::new(i18n_stream_editor(cx, "create_group_title"))
-            .w(px(480.))
+            .w(rems(30.).to_pixels(window.rem_size()))
             .ok_text(i18n_common(cx, "confirm"))
             .cancel_text(i18n_common(cx, "cancel"))
             .button_props(
@@ -139,7 +139,7 @@ impl ZedisStreamEditor {
         let server_state = self.server_state.clone();
 
         ZedisDialog::new(i18n_stream_editor(cx, "setid_title"))
-            .w(px(480.))
+            .w(rems(30.).to_pixels(window.rem_size()))
             .ok_text(i18n_common(cx, "confirm"))
             .cancel_text(i18n_common(cx, "cancel"))
             .button_props(
@@ -177,7 +177,7 @@ impl ZedisStreamEditor {
         let server_state = self.server_state.clone();
 
         ZedisDialog::new(i18n_stream_editor(cx, "create_consumer_title"))
-            .w(px(480.))
+            .w(rems(30.).to_pixels(window.rem_size()))
             .ok_text(i18n_common(cx, "confirm"))
             .cancel_text(i18n_common(cx, "cancel"))
             .button_props(
@@ -230,7 +230,7 @@ impl ZedisStreamEditor {
         ZedisDialog::new(i18n_stream_editor(cx, "delete_consumer_title"))
             .alert()
             .danger()
-            .w(px(480.))
+            .w(rems(30.).to_pixels(window.rem_size()))
             .ok_text(i18n_common(cx, "delete"))
             .cancel_text(i18n_common(cx, "cancel"))
             .ok_shortcut(humanize_keystroke("secondary-enter"))
@@ -271,7 +271,7 @@ impl ZedisStreamEditor {
         let server_id = self.server_state.read(cx).server_id().to_string();
 
         ZedisDialog::new(i18n_stream_editor(cx, "setid_stream_title"))
-            .w(px(480.))
+            .w(rems(30.).to_pixels(window.rem_size()))
             .ok_text(i18n_common(cx, "confirm"))
             .cancel_text(i18n_common(cx, "cancel"))
             .button_props(
@@ -360,7 +360,7 @@ impl ZedisStreamEditor {
         let server_state = self.server_state.clone();
 
         ZedisDialog::new(i18n_stream_editor(cx, "claim_title"))
-            .w(px(480.))
+            .w(rems(30.).to_pixels(window.rem_size()))
             .ok_text(i18n_common(cx, "confirm"))
             .cancel_text(i18n_common(cx, "cancel"))
             .button_props(
@@ -400,7 +400,7 @@ impl ZedisStreamEditor {
         let server_state = self.server_state.clone();
 
         ZedisDialog::new(i18n_stream_editor(cx, "autoclaim_title"))
-            .w(px(480.))
+            .w(rems(30.).to_pixels(window.rem_size()))
             .ok_text(i18n_common(cx, "confirm"))
             .cancel_text(i18n_common(cx, "cancel"))
             .button_props(
@@ -454,7 +454,7 @@ impl ZedisStreamEditor {
         let server_id = self.server_state.read(cx).server_id().to_string();
 
         ZedisDialog::new(i18n_stream_editor(cx, "trim_title"))
-            .w(px(480.))
+            .w(rems(30.).to_pixels(window.rem_size()))
             .ok_text(i18n_common(cx, "confirm"))
             .cancel_text(i18n_common(cx, "cancel"))
             .button_props(
@@ -536,7 +536,7 @@ impl ZedisStreamEditor {
         let server_state = self.server_state.clone();
 
         ZedisDialog::new(i18n_stream_editor(cx, "configure_idmp_title"))
-            .w(px(480.))
+            .w(rems(30.).to_pixels(window.rem_size()))
             .ok_text(i18n_common(cx, "confirm"))
             .cancel_text(i18n_common(cx, "cancel"))
             .button_props(
@@ -889,6 +889,12 @@ impl Render for StreamDeleteConsumerPicker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
+    use crate::states::ZedisServerState;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, TestAppContext, px, size};
+    use gpui_kit::component::{Root, Theme};
+    use gpui_kit::test::TestWindowExt;
 
     #[test]
     fn idmp_config_validation_enforces_bounds_and_at_least_one_field() {
@@ -913,5 +919,61 @@ mod tests {
             parse_idmp_cfg_inputs(" 86400 ", " 10000 "),
             Ok((Some(86400), Some(10000)))
         );
+    }
+
+    #[gpui::test]
+    fn stream_dialogs_scale_width_with_enlarged_rem_size(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let mut editor_slot = None;
+        let handle = cx.open_window(size(px(1000.), px(720.)), |window, cx| {
+            let view = cx.new(|cx| ZedisStreamEditor::new(server_state.clone(), window, cx));
+            editor_slot = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let editor = editor_slot.expect("stream editor created");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            editor.update(cx, |this, cx| this.configure_idmp_dialog(window, cx));
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        let width_14 = cx
+            .update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let input = window.find(IDMP_DURATION_INPUT_ID);
+                assert!(input.visible());
+                let w = input.bounds().size.width;
+                window.close_dialog(cx);
+                w
+            })
+            .expect("window is open");
+        cx.run_until_parked();
+
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(20.)));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            editor.update(cx, |this, cx| this.configure_idmp_dialog(window, cx));
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let duration_input = window.find(IDMP_DURATION_INPUT_ID);
+            let maxsize_input = window.find(IDMP_MAXSIZE_INPUT_ID);
+            assert!(duration_input.visible());
+            assert!(maxsize_input.visible());
+            assert!(
+                duration_input.bounds().size.width > width_14,
+                "dialog input width should scale from {width_14:?} to {:?} at 20px rem",
+                duration_input.bounds().size.width
+            );
+            window.close_dialog(cx);
+        })
+        .expect("window is open");
     }
 }

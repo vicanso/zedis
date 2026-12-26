@@ -51,9 +51,6 @@ use zedis_ui::panel_header;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// `HOTKEYS GET` is a tiny reply; poll fast enough that the duration and
-/// the filling top lists feel live while a collection runs.
-const POLL_SECS: u64 = pacing::HOTKEYS_POLL_SECS;
 const NUM_COL: f32 = 96.0;
 const PCT_COL: f32 = 64.0;
 const BAR_COL: f32 = 80.0;
@@ -141,7 +138,7 @@ impl ZedisHotkeys {
         self.poll = Some(PanelPoll::start(
             cx,
             self.server_state.clone(),
-            Duration::from_secs(POLL_SECS),
+            pacing::HOTKEYS_POLL_INTERVAL,
             fetch_report,
             |this, result, cx| {
                 match result {

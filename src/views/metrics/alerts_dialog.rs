@@ -21,8 +21,11 @@
 
 use crate::connection::get_server;
 use crate::helpers::{format_unix_millis_with, get_mono_font_family};
-use crate::states::{ZedisServerState, alert_metric_label, dialog_button_props, i18n_common, i18n_metrics};
-use gpui::{App, Entity, SharedString, Subscription, Window, div, prelude::*, px, rems};
+use crate::states::{
+    ZedisGlobalStore, ZedisServerState, alert_metric_label, dialog_button_props, i18n_common, i18n_metrics,
+};
+use gpui::{App, Entity, SharedString, Subscription, Window, div, prelude::*, rems};
+use gpui_kit::TestSupportExt;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable, WindowExt,
@@ -35,6 +38,9 @@ use gpui_kit::component::{
     scroll::ScrollableElement,
     v_flex,
 };
+use rust_i18n::t;
+use std::fmt::Display;
+use tracing::error;
 use zedis_core::alerts::{
     AlertComparator, AlertMetric, AlertRule, TriggeredAlert, default_alert_rules, validate_alert_webhook_url,
 };
@@ -65,6 +71,13 @@ pub struct ZedisServerAlertsDialog {
     webhook_error: Option<SharedString>,
     last_failed_webhook: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
+}
+
+fn format_alerts_save_error(err: &dyn Display, cx: &App) -> SharedString {
+    let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
+    t!("metrics.alerts_save_failed", error = err.to_string(), locale = locale)
+        .to_string()
+        .into()
 }
 
 fn format_threshold(val: f64) -> String {
@@ -154,7 +167,8 @@ impl ZedisServerAlertsDialog {
             (enabled, rules, dialog.server_id.clone())
         };
         if let Err(err) = get_alert_rules_manager().save_rules(&server_id, enabled, rules, webhook_url) {
-            window.push_notification(Notification::error(err.to_string()), cx);
+            error!(error = %err, server_id = server_id.as_str(), "failed to save alert rules");
+            window.push_notification(Notification::error(format_alerts_save_error(&err, cx)), cx);
             return false;
         }
         let saved_msg = i18n_metrics(cx, "alerts_saved");
@@ -405,36 +419,39 @@ impl ZedisServerAlertsDialog {
             } else {
                 v_flex()
                     .id("metrics-alerts-recent-scroll")
+                    .test_support()
                     .w_full()
-                    .h(px(96.))
-                    .overflow_y_scrollbar()
+                    .h(rems(6.0))
                     .rounded(cx.theme().radius)
                     .border_1()
                     .border_color(border)
-                    .p_2()
-                    .gap_1()
-                    .children(recent.iter().rev().take(20).zip(metric_labels).enumerate().map(
-                        |(ix, (alert, (_, label)))| {
-                            let time_str = format_unix_millis_with(alert.triggered_at_ms, "%H:%M:%S")
-                                .unwrap_or_else(|| "--:--:--".to_string());
-                            let line = if alert.metric == AlertMetric::LinkOffline {
-                                format!("[{time_str}] {label}")
-                            } else {
-                                let unit = alert.metric.unit();
-                                format!(
-                                    "[{time_str}] {label}: {:.1}{unit} ({} {:.1}{unit})",
-                                    alert.observed,
-                                    alert.comparator.symbol(),
-                                    alert.threshold
-                                )
-                            };
-                            Label::new(SharedString::from(line))
-                                .id(("alert-recent", ix))
-                                .text_xs()
-                                .text_color(warning)
-                                .font_family(get_mono_font_family())
-                        },
-                    ))
+                    .overflow_hidden()
+                    .child(
+                        v_flex().size_full().overflow_y_scrollbar().p_2().gap_1().children(
+                            recent.iter().rev().take(20).zip(metric_labels).enumerate().map(
+                                |(ix, (alert, (_, label)))| {
+                                    let time_str = format_unix_millis_with(alert.triggered_at_ms, "%H:%M:%S")
+                                        .unwrap_or_else(|| "--:--:--".to_string());
+                                    let line = if alert.metric == AlertMetric::LinkOffline {
+                                        format!("[{time_str}] {label}")
+                                    } else {
+                                        let unit = alert.metric.unit();
+                                        format!(
+                                            "[{time_str}] {label}: {:.1}{unit} ({} {:.1}{unit})",
+                                            alert.observed,
+                                            alert.comparator.symbol(),
+                                            alert.threshold
+                                        )
+                                    };
+                                    Label::new(SharedString::from(line))
+                                        .id(("alert-recent", ix))
+                                        .text_xs()
+                                        .text_color(warning)
+                                        .font_family(get_mono_font_family())
+                                },
+                            ),
+                        ),
+                    )
                     .into_any_element()
             })
     }
@@ -575,10 +592,10 @@ impl Render for ZedisServerAlertsDialog {
                     .child(
                         v_flex()
                             .id("metrics-alerts-rules-scroll")
+                            .test_support()
                             .w_full()
-                            .h(px(220.))
-                            .overflow_y_scrollbar()
-                            .children(rows_view),
+                            .h(rems(13.75))
+                            .child(v_flex().size_full().overflow_y_scrollbar().children(rows_view)),
                     ),
             )
             .child(self.render_webhook_section(cx))
@@ -598,11 +615,135 @@ pub fn open_server_alerts_dialog(server_state: Entity<ZedisServerState>, window:
     let cancel_label = i18n_common(cx, "cancel");
 
     ZedisDialog::new(i18n_metrics(cx, "alerts_dialog_title"))
-        .w((window.rem_size() * 48.5).max(px(680.)))
+        .w(rems(48.5).to_pixels(window.rem_size()))
         .ok_text(save_label.clone())
         .cancel_text(cancel_label.clone())
         .button_props(dialog_button_props(cx).ok_text(save_label).cancel_text(cancel_label))
         .child(move || view_child.clone())
         .on_ok(move |_, window, cx| ZedisServerAlertsDialog::submit(&view_ok, &server_state, window, cx))
         .open(window, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
+    use crate::states::get_active_alerts_snapshot;
+    use crate::test_support::{hold_the_alert_snapshot, init_ui};
+    use gpui::{AppContext, TestAppContext, px, size};
+    use gpui_kit::component::{Root, Theme};
+    use gpui_kit::test::TestWindowExt;
+    use zedis_core::alerts::{AlertComparator, AlertMetric, AlertRule, AlertSample};
+
+    #[gpui::test]
+    fn save_error_is_localized_with_user_guidance(cx: &mut TestAppContext) {
+        init_ui(cx);
+        for (locale, expected_prefix) in [("en", "Could not save alert rules"), ("zh", "无法保存告警规则")] {
+            cx.update(|cx| {
+                let store = cx.global::<ZedisGlobalStore>().clone();
+                store.update(cx, |state, _| state.set_locale(locale.to_string()));
+                let msg = format_alerts_save_error(&"disk full", cx);
+                assert!(
+                    msg.starts_with(expected_prefix),
+                    "unexpected message in `{locale}`: {msg}"
+                );
+                assert!(msg.contains("disk full"), "detail missing in `{locale}`: {msg}");
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn rules_and_recent_scroll_boxes_scale_with_enlarged_rem_size(cx: &mut TestAppContext) {
+        let _alert_guard = hold_the_alert_snapshot();
+        init_ui(cx);
+        get_active_alerts_snapshot().clear();
+
+        let server_id = "alerts-dialog-rem-scale-srv";
+        let rule = AlertRule {
+            metric: AlertMetric::MemoryPercent,
+            enabled: true,
+            comparator: AlertComparator::Above,
+            threshold: 80.0,
+            sustained_secs: 0,
+            cooldown_secs: 60,
+        };
+        get_alert_rules_manager()
+            .save_rules(server_id, true, vec![rule], None)
+            .expect("save alert rules");
+
+        let server_state = cx.new(|_| ZedisServerState::new_for_test(server_id));
+        server_state.update(cx, |state, cx| {
+            state.evaluate_alert_sample_for_test(
+                AlertSample {
+                    timestamp_ms: 10_000,
+                    used_memory: 900,
+                    maxmemory: 1_000,
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+
+        struct Host;
+        impl Render for Host {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let handle = cx.open_window(size(px(1100.), px(860.)), |window, cx| {
+            let host = cx.new(|_| Host);
+            Root::new(host, window, cx)
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            open_server_alerts_dialog(server_state.clone(), window, cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        let (rules_h_14, recent_h_14, webhook_w_14) = cx
+            .update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let rules_h = window.find("metrics-alerts-rules-scroll").bounds().size.height;
+                let recent_h = window.find("metrics-alerts-recent-scroll").bounds().size.height;
+                let webhook_w = window.find(ALERTS_WEBHOOK_INPUT_ID).bounds().size.width;
+                assert_eq!(rules_h, px(13.75 * DEFAULT_UI_FONT_SIZE));
+                assert_eq!(recent_h, px(6.0 * DEFAULT_UI_FONT_SIZE));
+                window.close_dialog(cx);
+                (rules_h, recent_h, webhook_w)
+            })
+            .expect("window is open");
+        cx.run_until_parked();
+
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(20.)));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            open_server_alerts_dialog(server_state.clone(), window, cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let rules = window.find("metrics-alerts-rules-scroll");
+            let recent = window.find("metrics-alerts-recent-scroll");
+            let webhook = window.find(ALERTS_WEBHOOK_INPUT_ID);
+            assert!(rules.visible());
+            assert!(recent.visible());
+            assert!(webhook.visible());
+            assert_eq!(rules.bounds().size.height, px(13.75 * 20.));
+            assert_eq!(recent.bounds().size.height, px(6.0 * 20.));
+            assert!(rules.bounds().size.height > rules_h_14);
+            assert!(recent.bounds().size.height > recent_h_14);
+            assert!(webhook.bounds().size.width > webhook_w_14);
+            window.close_dialog(cx);
+        })
+        .expect("window is open");
+
+        let _ = get_alert_rules_manager().save_rules(server_id, false, vec![], None);
+        get_active_alerts_snapshot().clear();
+    }
 }

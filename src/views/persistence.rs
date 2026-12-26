@@ -652,6 +652,7 @@ impl ZedisPersistence {
         const STATUS_COL_REMS: f32 = 7.5;
         const AOF_COL_REMS: f32 = 6.25;
 
+        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let mut rows: Vec<gpui::AnyElement> = Vec::with_capacity(nodes.len() + 1);
@@ -699,7 +700,8 @@ impl ZedisPersistence {
                 i18n_persistence(cx, "state_never").to_string()
             } else {
                 let elapsed = unix_ts().saturating_sub(n.rdb_last_save_time).max(0) as u64;
-                format_duration(Duration::from_secs(elapsed)) + " ago"
+                let duration = format_duration(Duration::from_secs(elapsed));
+                rust_i18n::t!("persistence.duration_ago", duration = duration, locale = &locale).to_string()
             };
             let status = if n.rdb_bgsave_in_progress {
                 i18n_persistence(cx, "bgsave_in_progress").to_string()
@@ -1046,6 +1048,7 @@ mod tests {
     use crate::helpers::DEFAULT_UI_FONT_SIZE;
     use crate::test_support::init_ui;
     use gpui::{AppContext, TestAppContext, px, size};
+    use gpui_kit::base::test_support::texts;
     use gpui_kit::component::{Root, Theme};
     use gpui_kit::test::TestWindowExt;
 
@@ -1103,5 +1106,50 @@ mod tests {
             );
         })
         .expect("window is open");
+    }
+
+    #[gpui::test]
+    fn node_rows_localize_last_save_duration_ago(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let saved_at = unix_ts() - 120;
+        let handle = cx.open_window(size(px(1100.), px(760.)), |window, cx| {
+            let view = cx.new(|cx| ZedisPersistence::new(server_state.clone(), window, cx));
+            view.update(cx, |this, cx| {
+                this.test_metrics = Some((
+                    RedisMetrics {
+                        rdb_last_bgsave_success: true,
+                        ..Default::default()
+                    },
+                    vec![PersistenceNodeSnapshot {
+                        label: "10.0.0.1:7000".into(),
+                        rdb_last_save_time: saved_at,
+                        rdb_last_bgsave_success: true,
+                        ..Default::default()
+                    }],
+                ));
+                cx.notify();
+            });
+            Root::new(view, window, cx)
+        });
+
+        for (locale, expected_suffix) in [("en", "ago"), ("zh", "前")] {
+            cx.update(|cx| {
+                let store = cx.global::<ZedisGlobalStore>().clone();
+                store.update(cx, |state, _| state.set_locale(locale.to_string()));
+            });
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let label_texts: Vec<String> = texts(window).into_iter().map(|t| t.text().to_string()).collect();
+                assert!(
+                    label_texts
+                        .iter()
+                        .any(|t| t.ends_with(expected_suffix) && t.contains('m')),
+                    "expected localized duration_ago ({expected_suffix}) in `{locale}`, got: {label_texts:?}"
+                );
+            })
+            .expect("window is open");
+        }
     }
 }

@@ -20,6 +20,7 @@
 use super::*;
 use crate::views::open_pattern_ops_dialog_with_pattern;
 use gpui::WeakEntity;
+use rust_i18n::{locale, t};
 use std::cell::Cell;
 use std::rc::Rc;
 use zedis_ui::{CellAction, CellActionProvider, TextColumn, ZedisTextTable};
@@ -131,18 +132,25 @@ pub(super) fn heat_sort_key(heat: HeatMetric) -> i64 {
     }
 }
 
-pub(super) fn format_heat(heat: HeatMetric) -> SharedString {
+pub(super) fn format_heat_for_locale(heat: HeatMetric, target_locale: &str) -> SharedString {
     match heat {
         HeatMetric::None => "—".into(),
         HeatMetric::Freq(v) => format!("{v} hits").into(),
         HeatMetric::IdleTime(secs) => {
-            if secs == 0 {
-                "0s idle".into()
-            } else {
-                format!("{} idle", format_duration(Duration::from_secs(secs))).into()
-            }
+            let duration = format_duration(Duration::from_secs(secs));
+            t!(
+                "memory_analysis.duration_idle",
+                duration = duration,
+                locale = target_locale
+            )
+            .to_string()
+            .into()
         }
     }
+}
+
+pub(super) fn format_heat(heat: HeatMetric) -> SharedString {
+    format_heat_for_locale(heat, &locale())
 }
 
 /// What to sort the TopN single-key list by. Hot/Cold only meaningful when
@@ -221,12 +229,24 @@ impl PrefixRow {
 
 impl SingleKeyRow {
     pub(super) fn cells(&self) -> Vec<SharedString> {
+        self.cells_with_heat(self.heat_display.clone())
+    }
+
+    pub(super) fn cells_for_locale(&self, locale: &str) -> Vec<SharedString> {
+        let heat_display = match self.heat {
+            HeatMetric::None => self.heat_display.clone(),
+            heat => format_heat_for_locale(heat, locale),
+        };
+        self.cells_with_heat(heat_display)
+    }
+
+    fn cells_with_heat(&self, heat_display: SharedString) -> Vec<SharedString> {
         vec![
             self.key.clone(),
             self.memory.clone(),
             self.ttl.clone(),
             self.key_type.clone(),
-            self.heat_display.clone(),
+            heat_display,
             self.memory_bytes.to_string().into(),
             self.ttl_secs.to_string().into(),
             heat_sort_key(self.heat).to_string().into(),
@@ -315,10 +335,11 @@ impl ZedisMemoryAnalysis {
         }
         self.sort_mode = mode;
         let rows = self.single_groups.rows_for(mode);
+        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
         self.single_count = rows.len();
         self.single_table.update(cx, |s, _| {
             s.delegate_mut()
-                .set_rows(rows.iter().map(SingleKeyRow::cells).collect())
+                .set_rows(rows.iter().map(|r| r.cells_for_locale(&locale)).collect())
         });
         self.single_rows = rows;
         cx.notify();
@@ -442,4 +463,42 @@ pub(super) fn single_key_table(
         .copy_tooltip(i18n_common(cx, "copy_cell_tooltip"))
         .cell_action(jump)
         .fitted_to(content_area_width(window, cx) - px(PAGE_PADDING))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HeatMetric, SingleKeyRow, format_heat_for_locale};
+
+    #[test]
+    fn heat_idle_duration_is_localized_across_locales() {
+        assert_eq!(
+            format_heat_for_locale(HeatMetric::IdleTime(0), "en").as_ref(),
+            "0s idle"
+        );
+        assert_eq!(
+            format_heat_for_locale(HeatMetric::IdleTime(125), "en").as_ref(),
+            "2.0m idle"
+        );
+        assert_eq!(
+            format_heat_for_locale(HeatMetric::IdleTime(125), "zh").as_ref(),
+            "空闲 2.0m"
+        );
+        assert_eq!(
+            format_heat_for_locale(HeatMetric::IdleTime(125), "de").as_ref(),
+            "2.0m inaktiv"
+        );
+
+        let row = SingleKeyRow {
+            key: "session:1".into(),
+            memory_bytes: 128,
+            memory: "128 B".into(),
+            key_type: "string".into(),
+            ttl: "-1".into(),
+            ttl_secs: -1,
+            heat: HeatMetric::IdleTime(125),
+            heat_display: "2.0m idle".into(),
+        };
+        assert_eq!(row.cells_for_locale("zh")[4].as_ref(), "空闲 2.0m");
+        assert_eq!(row.cells_for_locale("ja")[4].as_ref(), "アイドル 2.0m");
+    }
 }

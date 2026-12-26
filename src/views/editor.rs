@@ -26,8 +26,8 @@ use crate::{
     db::get_favorites_manager,
     helpers::{
         DeepLink, EditorAction, KeyOpAction, PickFailure, card_background, format_duration, format_duration_units,
-        format_human_duration, format_unix_secs, get_mono_font_family, hot_key_label, humanize_keystroke, ttl_secs,
-        unix_ts, validate_ttl, with_hot_key,
+        format_human_duration, format_unix_secs, get_mono_font_family, hot_key_label, humanize_keystroke, pacing,
+        ttl_secs, unix_ts, validate_ttl, with_hot_key,
     },
     states::{
         ConnectionErrorKind, DataFormat, HINT_EDITOR_GUIDE, KeyType, LinkProblem, MAX_INLINE_VALUE_SIZE, ServerEvent,
@@ -84,9 +84,8 @@ mod render;
 mod toolbar;
 
 // Constants
-const RECENTLY_SELECTED_THRESHOLD_MS: u64 = 300;
 
-/// A newly selected key with no payload yet: empty for the 300ms delay so a
+/// A newly selected key with no payload yet: empty for the reveal delay so a
 /// local GET does not flash grey bars, then the skeleton.
 fn pending_load_shows_skeleton(recently_selected: bool) -> bool {
     !recently_selected
@@ -663,14 +662,14 @@ impl ZedisEditor {
     /// Used to prevent showing loading indicator immediately after selection
     fn is_selected_key_recently(&self) -> bool {
         self.selected_key_at
-            .map(|t| t.elapsed() < Duration::from_millis(RECENTLY_SELECTED_THRESHOLD_MS))
+            .map(|t| t.elapsed() < pacing::EDITOR_LOADING_REVEAL_DELAY)
             .unwrap_or(false)
     }
 
-    /// Notify after the 300ms delay so a still-pending first load can show
+    /// Notify after the delay so a still-pending first load can show
     /// its skeleton. A faster GET drops this task on `ValueLoaded`.
     fn schedule_loading_reveal(&mut self, cx: &mut Context<Self>) {
-        let delay = Duration::from_millis(RECENTLY_SELECTED_THRESHOLD_MS);
+        let delay = pacing::EDITOR_LOADING_REVEAL_DELAY;
         self.loading_reveal_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |this, cx| {

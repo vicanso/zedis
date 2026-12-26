@@ -16,6 +16,7 @@
 //! offline RDB dump streaming for [`ZedisMemoryAnalysis`].
 
 use super::*;
+use crate::helpers::pacing;
 
 /// Where an offline analysis reads its dump from: the reader, and its length
 /// for the progress bar. A path streamed from disk on the desktop, an upload
@@ -206,8 +207,8 @@ impl ZedisMemoryAnalysis {
             // final update surfaces the failure instead of a fake "100%".
             let mut scan_error: Option<SharedString> = None;
             let redis_process_ratio = 0.5;
-            let min_sleep = Duration::from_micros(500);
-            let max_sleep = Duration::from_millis(20);
+            let min_sleep = pacing::MEMORY_SAMPLER_MIN_YIELD;
+            let max_sleep = pacing::MEMORY_SAMPLER_MAX_YIELD;
             // GPUI's timer rather than smol's: the background block cannot
             // reach `cx`, and smol has no browser backend (ADR 9).
             let executor = cx.background_executor().clone();
@@ -298,6 +299,7 @@ impl ZedisMemoryAnalysis {
                     this.schema = schema_snapshot;
                     this.rebuild_type_rows(cx);
                     let mode = this.sort_mode;
+                    let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
                     let single_rows = this.single_groups.rows_for(mode);
                     this.single_count = single_rows.len();
                     prefix_table.update(cx, |s, _| {
@@ -306,7 +308,7 @@ impl ZedisMemoryAnalysis {
                     });
                     single_table.update(cx, |s, _| {
                         s.delegate_mut()
-                            .set_rows(single_rows.iter().map(SingleKeyRow::cells).collect());
+                            .set_rows(single_rows.iter().map(|r| r.cells_for_locale(&locale)).collect());
                     });
                     this.prefix_rows = prefix_rows;
                     this.single_rows = single_rows;
@@ -366,6 +368,7 @@ impl ZedisMemoryAnalysis {
                 // The map is on the view now, so rows can be drilled into.
                 this.drillable.set(true);
                 let mode = this.sort_mode;
+                let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
                 let single_rows = this.single_groups.rows_for(mode);
                 this.single_count = single_rows.len();
                 prefix_table.update(cx, |s, _| {
@@ -374,7 +377,7 @@ impl ZedisMemoryAnalysis {
                 });
                 single_table.update(cx, |s, _| {
                     s.delegate_mut()
-                        .set_rows(single_rows.iter().map(SingleKeyRow::cells).collect());
+                        .set_rows(single_rows.iter().map(|r| r.cells_for_locale(&locale)).collect());
                 });
                 this.prefix_rows = prefix_rows;
                 this.single_rows = single_rows;
@@ -602,6 +605,7 @@ impl ZedisMemoryAnalysis {
                     this.single_groups = groups_snapshot;
                     this.ttl_histogram = ttl_snapshot;
                     let mode = this.sort_mode;
+                    let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
                     let single_rows = this.single_groups.rows_for(mode);
                     this.single_count = single_rows.len();
                     prefix_table.update(cx, |s, _| {
@@ -610,7 +614,7 @@ impl ZedisMemoryAnalysis {
                     });
                     single_table.update(cx, |s, _| {
                         s.delegate_mut()
-                            .set_rows(single_rows.iter().map(SingleKeyRow::cells).collect());
+                            .set_rows(single_rows.iter().map(|r| r.cells_for_locale(&locale)).collect());
                     });
                     this.prefix_rows = prefix_rows;
                     this.single_rows = single_rows;
@@ -659,6 +663,7 @@ impl ZedisMemoryAnalysis {
                 this.rebuild_type_rows(cx);
                 this.drillable.set(true);
                 let mode = this.sort_mode;
+                let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
                 let single_rows = this.single_groups.rows_for(mode);
                 this.single_count = single_rows.len();
                 prefix_table.update(cx, |s, _| {
@@ -667,7 +672,7 @@ impl ZedisMemoryAnalysis {
                 });
                 single_table.update(cx, |s, _| {
                     s.delegate_mut()
-                        .set_rows(single_rows.iter().map(SingleKeyRow::cells).collect());
+                        .set_rows(single_rows.iter().map(|r| r.cells_for_locale(&locale)).collect());
                 });
                 this.prefix_rows = prefix_rows;
                 this.single_rows = single_rows;

@@ -23,7 +23,7 @@ use crate::error::Error;
 /// Channels button opens the channel browser (`PUBSUB CHANNELS`), so a channel
 /// can be picked instead of typed.
 use crate::helpers::channel;
-use crate::helpers::{build_csv, format_duration, get_mono_font_family, now_datetime, saves_files, unix_ts};
+use crate::helpers::{build_csv, format_duration, get_mono_font_family, now_datetime, pacing, saves_files, unix_ts};
 use crate::states::{ZedisGlobalStore, ZedisServerState, detect_and_decode, i18n_common, i18n_pubsub_editor};
 use crate::views::{ChannelPick, export_to_file, open_pubsub_channels_dialog, unavailable_chip};
 use gpui::{Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
@@ -379,7 +379,9 @@ impl ZedisPubsubEditor {
         }
         self._tick_task = Some(cx.spawn(async move |handle, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(5)).await;
+                cx.background_executor()
+                    .timer(pacing::PUBSUB_STATUS_TICK_INTERVAL)
+                    .await;
                 let alive = handle
                     .update(cx, |this, cx| {
                         if this.subscribed_at.is_none() {

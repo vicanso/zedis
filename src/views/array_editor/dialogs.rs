@@ -18,8 +18,9 @@ use crate::{
     helpers::{get_mono_font_family, humanize_keystroke},
     states::{i18n_array_editor, i18n_common},
 };
-use gpui::{App, ClipboardItem, Context, Entity, SharedString, Window, prelude::*, px};
+use gpui::{App, ClipboardItem, Context, Entity, SharedString, Window, prelude::*, rems};
 use gpui_kit::{
+    TestSupportExt,
     base::SelectableText,
     component::{
         ActiveTheme, Sizable, WindowExt,
@@ -158,26 +159,33 @@ struct InspectValueView {
 
 impl Render for InspectValueView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut col = v_flex().id("array-inspect-view").w_full().gap_2();
+        let mut col = v_flex().id("array-inspect-view").test_support().w_full().gap_2();
         if let Some(note) = self.binary_note.as_ref() {
             col = col.child(Alert::info("array-binary-inspect-note", note.clone()).small());
         }
         col.child(
             v_flex()
+                .id("array-inspect-scroll")
+                .test_support()
                 .w_full()
-                .h(px(240.))
-                .overflow_y_scrollbar()
-                .p_2()
+                .h(rems(15.))
                 .rounded(cx.theme().radius)
                 .border_1()
                 .border_color(cx.theme().border)
                 .bg(cx.theme().muted.opacity(0.35))
-                .font_family(get_mono_font_family())
-                .text_xs()
-                .child(SelectableText::new(
-                    ("array-inspect-text", self.index),
-                    self.content.clone(),
-                )),
+                .overflow_hidden()
+                .child(
+                    v_flex()
+                        .size_full()
+                        .overflow_y_scrollbar()
+                        .p_2()
+                        .font_family(get_mono_font_family())
+                        .text_xs()
+                        .child(SelectableText::new(
+                            ("array-inspect-text", self.index),
+                            self.content.clone(),
+                        )),
+                ),
         )
     }
 }
@@ -408,7 +416,7 @@ impl ZedisArrayEditor {
         let title = i18n_array_editor(cx, "inspect_title").replace("%{index}", &row.index.to_string());
 
         ZedisDialog::new(title)
-            .w(px(540.))
+            .w(rems(33.75).to_pixels(window.rem_size()))
             .ok_text(i18n_array_editor(cx, "copy_action"))
             .cancel_text(i18n_common(cx, "close"))
             .child(move || view.clone())
@@ -636,7 +644,16 @@ impl ZedisArrayEditor {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_hex_dump, parse_inclusive_range, parse_non_negative_index, parse_positive_ring_size};
+    use super::{
+        ArrayRow, ZedisArrayEditor, format_hex_dump, parse_inclusive_range, parse_non_negative_index,
+        parse_positive_ring_size,
+    };
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
+    use crate::states::ZedisServerState;
+    use crate::test_support::init_ui;
+    use gpui::{AppContext, TestAppContext, px, size};
+    use gpui_kit::component::{Root, Theme, WindowExt};
+    use gpui_kit::test::TestWindowExt;
 
     #[test]
     fn parses_non_negative_indices_and_rejects_invalid_values() {
@@ -665,5 +682,65 @@ mod tests {
         let dump = format_hex_dump(&[0x41, 0x00, 0xff, b'!']);
         assert!(dump.starts_with("00000000  41 00 ff 21"));
         assert!(dump.ends_with("A..!"));
+    }
+
+    #[gpui::test]
+    fn inspect_dialog_scales_with_enlarged_rem_size(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let mut editor_slot = None;
+        let handle = cx.open_window(size(px(960.), px(720.)), |window, cx| {
+            let view = cx.new(|cx| ZedisArrayEditor::new(server_state.clone(), window, cx));
+            editor_slot = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let editor = editor_slot.expect("array editor created");
+        let row = ArrayRow {
+            index: 0,
+            raw: b"hello array element".to_vec(),
+            preview: "hello array element".into(),
+            is_utf8: true,
+        };
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            editor.update(cx, |this, cx| this.open_inspect_dialog(&row, window, cx));
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        let (view_w_14, scroll_h_14) = cx
+            .update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let w = window.find("array-inspect-view").bounds().size.width;
+                let h = window.find("array-inspect-scroll").bounds().size.height;
+                assert_eq!(h, px(15. * DEFAULT_UI_FONT_SIZE));
+                window.close_dialog(cx);
+                (w, h)
+            })
+            .expect("window is open");
+        cx.run_until_parked();
+
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(20.)));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            editor.update(cx, |this, cx| this.open_inspect_dialog(&row, window, cx));
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let view = window.find("array-inspect-view");
+            let scroll = window.find("array-inspect-scroll");
+            assert!(view.visible());
+            assert!(scroll.visible());
+            assert_eq!(scroll.bounds().size.height, px(15. * 20.));
+            assert!(scroll.bounds().size.height > scroll_h_14);
+            assert!(view.bounds().size.width > view_w_14);
+            window.close_dialog(cx);
+        })
+        .expect("window is open");
     }
 }

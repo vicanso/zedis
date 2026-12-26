@@ -404,9 +404,9 @@ impl Zedis {
             maximized,
         });
         let task = cx.spawn(async move |_, cx| {
-            // wait 500ms
+            // wait for quiet window before persisting placement
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(500))
+                .timer(pacing::WINDOW_PLACEMENT_SAVE_DEBOUNCE)
                 .await;
 
             // Snapshot *after* the quiet window, never before: `save_app_state`

@@ -38,7 +38,8 @@ use crate::states::{
     ZedisGlobalStore, ZedisServerState, content_area_width, dialog_button_props, i18n_common, i18n_timeseries,
 };
 use crate::views::{ChartParams, ChartSeries, ValueLabel, make_line_chart, make_series_chart, value_range};
-use gpui::{Context, Entity, SharedString, Task, Window, div, prelude::*, px};
+use gpui::{Context, Entity, SharedString, Task, Window, div, prelude::*, px, rems};
+use gpui_kit::TestSupportExt;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, IndexPath, Selectable, Sizable, StyledExt, WindowExt,
@@ -435,7 +436,7 @@ impl ZedisTimeSeriesEditor {
         let editor = cx.entity().downgrade();
 
         ZedisDialog::new(i18n_timeseries(cx, "add_title"))
-            .w(px(420.))
+            .w(rems(26.25).to_pixels(window.rem_size()))
             .ok_text(i18n_common(cx, "confirm"))
             .cancel_text(i18n_common(cx, "cancel"))
             .button_props(
@@ -514,7 +515,7 @@ impl ZedisTimeSeriesEditor {
         let editor = cx.entity().downgrade();
 
         ZedisDialog::new(i18n_timeseries(cx, "alter_title"))
-            .w(px(460.))
+            .w(rems(28.75).to_pixels(window.rem_size()))
             .ok_text(i18n_common(cx, "confirm"))
             .cancel_text(i18n_common(cx, "cancel"))
             .button_props(
@@ -591,7 +592,7 @@ impl ZedisTimeSeriesEditor {
         let editor = cx.entity().downgrade();
 
         ZedisDialog::new(i18n_timeseries(cx, "rule_title"))
-            .w(px(460.))
+            .w(rems(28.75).to_pixels(window.rem_size()))
             .ok_text(i18n_common(cx, "confirm"))
             .cancel_text(i18n_common(cx, "cancel"))
             .button_props(
@@ -922,9 +923,11 @@ impl Render for ZedisTimeSeriesEditor {
                     .when_some(self.table_state.clone(), |this, table| {
                         this.child(
                             div()
+                                .id("ts-editor-sample-table")
+                                .test_support()
                                 .flex_1()
                                 .w_full()
-                                .min_h(px(140.))
+                                .min_h(rems(8.75))
                                 .font_family(get_mono_font_family())
                                 .child(fitted_table(
                                     &table,
@@ -974,6 +977,8 @@ struct TsAddForm {
 impl Render for TsAddForm {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
+            .id("ts-add-form")
+            .test_support()
             .w_full()
             .gap_2()
             .child(Label::new(self.ts_label.clone()).text_xs())
@@ -1038,7 +1043,7 @@ mod tests {
     use crate::states::ZedisServerState;
     use crate::test_support::init_ui;
     use gpui::{AppContext, TestAppContext, px, size};
-    use gpui_kit::component::{Root, Theme};
+    use gpui_kit::component::{Root, Theme, WindowExt};
     use gpui_kit::test::TestWindowExt;
 
     #[test]
@@ -1143,5 +1148,83 @@ mod tests {
             assert_eq!(rows[0][1].as_ref(), "NaN");
             assert_eq!(rows[1][1].as_ref(), "NaN");
         });
+    }
+
+    #[gpui::test]
+    fn sample_table_and_dialogs_scale_with_enlarged_rem_size(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+
+        let mut view = None;
+        let handle = cx.open_window(size(px(960.), px(720.)), |window, cx| {
+            let panel = cx.new(|cx| ZedisTimeSeriesEditor::new(server_state.clone(), window, cx));
+            view = Some(panel.clone());
+            Root::new(panel, window, cx)
+        });
+        cx.run_until_parked();
+
+        let panel = view.expect("ts editor");
+        panel.update(cx, |editor, cx| {
+            editor.loading = false;
+            editor.data = Some(TsWindow {
+                info: TsInfo {
+                    total_samples: 2,
+                    ..Default::default()
+                },
+                samples: vec![(1000, 10.0), (2000, 20.0)],
+                band_min_max: Vec::new(),
+                nan_count: 0,
+            });
+            editor.table_state = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let (form_w_14, ok_x_14) = cx
+            .update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.find("ts-editor-sample-table").bounds().size.height >= px(8.75 * DEFAULT_UI_FONT_SIZE));
+                panel.update(cx, |editor, cx| editor.add_sample_dialog(window, cx));
+                window.render_frame(cx);
+                let form_w = window.find("ts-add-form").bounds().size.width;
+                let ok_x = window.find("zedis-dialog-ok").bounds().origin.x;
+                window.close_dialog(cx);
+                (form_w, ok_x)
+            })
+            .expect("window is open");
+        cx.run_until_parked();
+
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(20.)));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let table_bounds = window.find("ts-editor-sample-table").bounds();
+            assert!(
+                table_bounds.size.height >= px(8.75 * 20.),
+                "sample table min height should scale to >= 175px at 20px rem: {table_bounds:?}"
+            );
+            panel.update(cx, |editor, cx| editor.add_sample_dialog(window, cx));
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let form_bounds = window.find("ts-add-form").bounds();
+            let ok_bounds = window.find("zedis-dialog-ok").bounds();
+            assert!(
+                form_bounds.size.width > form_w_14,
+                "scaled dialog form width should grow ({form_w_14:?} -> {:?})",
+                form_bounds.size.width
+            );
+            assert!(
+                ok_bounds.origin.x > ok_x_14,
+                "scaled dialog footer button should move right ({ok_x_14:?} -> {:?})",
+                ok_bounds.origin.x
+            );
+            window.close_dialog(cx);
+        })
+        .expect("window is open");
     }
 }

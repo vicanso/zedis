@@ -46,13 +46,11 @@ use gpui_kit::component::{
 };
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::time::Duration;
 use web_time::Instant;
 use zedis_ui::ZedisDialog;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
-const POLL_SECS: u64 = pacing::SERVER_LOAD_POLL_SECS;
 const NUM_COL_REMS: f32 = 6.0;
 const PCT_COL_REMS: f32 = 4.5;
 const DEFAULT_TOP_N: usize = 50;
@@ -192,7 +190,7 @@ impl ZedisServerLoad {
         self.poll = Some(PanelPoll::start(
             cx,
             self.server_state.clone(),
-            Duration::from_secs(POLL_SECS),
+            pacing::SERVER_LOAD_POLL_INTERVAL,
             fetch_command_stats,
             |this, result, cx| this.apply_command_stats(result, cx),
         ));
@@ -429,9 +427,14 @@ impl ZedisServerLoad {
         } else if let Some(t) = self.last_sample_at {
             let ago = t.elapsed().as_secs();
             let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
-            rust_i18n::t!("server_load.sample_ago", secs = ago, poll = POLL_SECS, locale = locale)
-                .to_string()
-                .into()
+            rust_i18n::t!(
+                "server_load.sample_ago",
+                secs = ago,
+                poll = pacing::SERVER_LOAD_POLL_SECS,
+                locale = locale
+            )
+            .to_string()
+            .into()
         } else {
             SharedString::default()
         };

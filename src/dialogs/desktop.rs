@@ -22,7 +22,7 @@
 
 use crate::connection::{HostKeyPrompt, set_host_key_approver};
 use crate::helpers::channel;
-use crate::helpers::{CrashReport, card_background, get_mono_font_family, logs_dir};
+use crate::helpers::{CrashReport, card_background, get_mono_font_family, logs_dir, pacing};
 use crate::states::{ZedisGlobalStore, i18n_common, i18n_crash, i18n_servers, i18n_update};
 use gpui::{App, Pixels, SharedString, Window, div, prelude::*, px, rems};
 use gpui_kit::TestSupportExt;
@@ -37,7 +37,6 @@ use gpui_kit::component::{
 };
 use rust_i18n::t;
 use std::sync::Arc;
-use std::time::Duration;
 use tracing::error;
 use zedis_ui::ZedisDialog;
 
@@ -109,7 +108,7 @@ pub(crate) fn install_host_key_prompt(cx: &mut App) {
             }
             let wait = async { answer_rx.recv().await.unwrap_or(false) };
             let give_up = async {
-                smol::Timer::after(Duration::from_secs(120)).await;
+                smol::Timer::after(pacing::HOST_KEY_PROMPT_TIMEOUT).await;
                 false
             };
             smol::future::or(wait, give_up).await

@@ -34,7 +34,7 @@ use crate::states::{PaceDecision, PacedNotifier, ZedisGlobalStore, i18n_common, 
 use crate::views::{CopyPreset, open_key_copy};
 use gpui::{
     AnyElement, App, ClipboardItem, Entity, FocusHandle, Focusable, KeyDownEvent, SharedString, Subscription, Task,
-    Window, div, prelude::*, px,
+    Window, div, prelude::*, px, rems,
 };
 #[cfg(not(target_family = "wasm"))]
 use gpui::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, size};
@@ -693,21 +693,21 @@ impl Render for ZedisCompareWindow {
                             .gap_2()
                             .items_center()
                             .child(Label::new(i18n_copy(cx, "target_db")).text_sm())
-                            .child(Input::new(&self.target_db_input).w(px(80.)).disabled(is_running)),
+                            .child(Input::new(&self.target_db_input).w(rems(5.)).disabled(is_running)),
                     )
                     .child(
                         h_flex()
                             .gap_2()
                             .items_center()
                             .child(Label::new(i18n_compare(cx, "prefix_label")).text_sm())
-                            .child(Input::new(&self.prefix_input).w(px(260.)).disabled(is_running)),
+                            .child(Input::new(&self.prefix_input).w(rems(16.25)).disabled(is_running)),
                     )
                     .child(
                         h_flex()
                             .gap_2()
                             .items_center()
                             .child(Label::new(i18n_compare(cx, "limit_label")).text_sm())
-                            .child(Input::new(&self.limit_input).w(px(100.)).disabled(is_running)),
+                            .child(Input::new(&self.limit_input).w(rems(6.25)).disabled(is_running)),
                     )
                     .child(
                         Button::new("compare-run")
@@ -765,7 +765,7 @@ impl Render for ZedisCompareWindow {
                         }
                     })),
             )
-            .child(Input::new(&self.keyword_input).w(px(220.)));
+            .child(Input::new(&self.keyword_input).w(rems(13.75)));
 
         let table = self.tables[self.tab.index()].clone();
         let list = v_flex()
@@ -1239,6 +1239,77 @@ mod tests {
             assert!(window.try_find("key-export-start-copy").is_some());
         })
         .expect("verify unstacked copy dialog");
+
+        set_servers_cache(prev);
+    }
+
+    #[gpui::test]
+    fn toolbar_inputs_scale_with_enlarged_rem_size(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let _list = hold_the_server_list();
+        let prev = get_servers().unwrap_or_default();
+        let server = |id: &str| RedisServer {
+            id: id.into(),
+            name: id.into(),
+            host: "127.0.0.1".into(),
+            port: 6379,
+            ..Default::default()
+        };
+        set_servers_cache(vec![server("cmp-a"), server("cmp-b")]);
+
+        let mut view = None;
+        let handle: AnyWindowHandle = cx
+            .open_window(size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), |window, cx| {
+                let compare = cx.new(|cx| ZedisCompareWindow::new("cmp-a".into(), "cmp-a".into(), 0, window, cx));
+                view = Some(compare.clone());
+                Root::new(compare, window, cx)
+            })
+            .into();
+        cx.run_until_parked();
+        let view = view.expect("compare view built");
+
+        let widths_14 = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let state = view.read(cx);
+                let ids = [
+                    ("input", state.target_db_input.entity_id()),
+                    ("input", state.prefix_input.entity_id()),
+                    ("input", state.limit_input.entity_id()),
+                    ("input", state.keyword_input.entity_id()),
+                ];
+                ids.map(|id| window.find(id).bounds().size.width)
+            })
+            .expect("window is open");
+
+        assert_eq!(widths_14[0], px(5. * DEFAULT_UI_FONT_SIZE));
+        assert_eq!(widths_14[1], px(16.25 * DEFAULT_UI_FONT_SIZE));
+        assert_eq!(widths_14[2], px(6.25 * DEFAULT_UI_FONT_SIZE));
+        assert_eq!(widths_14[3], px(13.75 * DEFAULT_UI_FONT_SIZE));
+
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(20.)));
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let state = view.read(cx);
+            let ids = [
+                ("input", state.target_db_input.entity_id()),
+                ("input", state.prefix_input.entity_id()),
+                ("input", state.limit_input.entity_id()),
+                ("input", state.keyword_input.entity_id()),
+            ];
+            let widths_20 = ids.map(|id| window.find(id).bounds().size.width);
+            assert_eq!(widths_20[0], px(5. * 20.));
+            assert_eq!(widths_20[1], px(16.25 * 20.));
+            assert_eq!(widths_20[2], px(6.25 * 20.));
+            assert_eq!(widths_20[3], px(13.75 * 20.));
+            for (w14, w20) in widths_14.into_iter().zip(widths_20) {
+                assert!(w20 > w14, "input width should grow ({w14:?} -> {w20:?})");
+            }
+        })
+        .expect("window is open");
 
         set_servers_cache(prev);
     }
