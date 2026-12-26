@@ -289,7 +289,7 @@ Code map:
 | P3.1 | Trust | Split SignPath signing job for manual approval; close #15 after first signed release | Workflow split done; cert pending |
 | P3.2 | Trust | Windows/Linux CJK font fallback (#45) | Implemented — awaits native Windows/Linux visual confirmation |
 | P3.3 | Distribution | FlatPark in README | Done |
-| P3.4 | Repo | Advisory-issue noise (maintainer decision) | Needs decision |
+| P3.4 | Repo | Report-only scheduled `cargo audit` without auto-opening public issues | Done |
 | P4.1 | Positioning | README first screen: three promises + migration line | Done |
 | P4.2 | Positioning | `docs/COMPARISON*.md` with citations | Done |
 | P4.3 | Positioning | Release narrative drafts | Drafted (owner: maintainer) |

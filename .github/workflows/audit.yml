@@ -13,7 +13,8 @@ on:
       - ".cargo/audit.toml"
       - ".github/workflows/audit.yml"
   # PRs and pushes are gated by the cargo-deny job below (a Dependabot bump,
-  # a new crate); the rustsec issue-reporting job runs on schedule / dispatch.
+  # a new crate); the daily report-only cargo-audit scan runs on schedule /
+  # dispatch without opening public issues.
   pull_request:
     paths:
       - "**/Cargo.toml"
@@ -43,28 +44,38 @@ jobs:
           command: check advisories bans licenses sources
 
   security-audit:
-    # cargo-deny above already gates every push and PR in <1m. Keep
-    # rustsec/audit-check for the daily schedule (where it opens issues for
-    # new advisories) and manual dispatch, avoiding its 3m source build of
-    # cargo-audit and its Check Run POST→PATCH 404 race on push events.
+    # cargo-deny above already gates every push and PR in <1m. Run
+    # report-only `cargo audit` on the daily schedule and manual dispatch
+    # (reading `.cargo/audit.toml` ignores), writing results to the job
+    # summary and failing the run on non-ignored vulnerabilities without
+    # auto-opening public GitHub issues.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     permissions:
-      # rustsec/audit-check posts results as a Check Run. That API requires
-      # a GitHub App token — the automatic GITHUB_TOKEN qualifies; a classic
-      # PAT (secrets.GH_TOKEN) is rejected with:
-      #   "You must authenticate via a GitHub App"
-      checks: write
       contents: read
-      # Optional: open issues for advisories. Safe with GITHUB_TOKEN on
-      # the default branch; skip if you prefer report-only.
-      issues: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
       - name: Audit Check
-        # https://github.com/rustsec/audit-check
-        # Node 24 runtime is already selected by the action (v2.0.0+).
-        uses: rustsec/audit-check@v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          audit_log="$(mktemp)"
+          trap 'rm -f "$audit_log"' EXIT
+          # Run cargo-audit directly so rustup does not pull the pinned
+          # compiler in rust-toolchain.toml just to inspect Cargo.lock.
+          set +e
+          cargo-audit audit --color never > "$audit_log" 2>&1
+          status=$?
+          set -e
+          cat "$audit_log"
+          {
+            echo "### Cargo Audit"
+            echo ""
+            echo '```'
+            cat "$audit_log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"

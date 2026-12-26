@@ -2,7 +2,7 @@
 # the Cargo files (`.github/workflows/audit.yml`), and locally as
 # `make deny`. Four checks: advisories (RUSTSEC), licenses, bans, sources.
 #
-# The daily `rustsec/audit-check` job keeps its own ignore list in
+# The daily `cargo audit` job keeps its own ignore list in
 # `.cargo/audit.toml` (that tool cannot scope "unmaintained" to direct
 # dependencies); an advisory ignored for a real vulnerability must appear
 # in BOTH files, with the same reason.
