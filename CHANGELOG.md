@@ -29,6 +29,7 @@
 - *(ui)* Scale overlays, status bar, and filter input cleanly for large fonts and narrow windows - ([c224086](https://github.com/vicanso/zedis/commit/c2240868ead0fff6d90b67c92aec2f6a7862b611))
 - *(ui)* Commit overlay rows on click and keep a single global overlay open - ([3152d23](https://github.com/vicanso/zedis/commit/3152d23c7f1f5c466d270b6f03216acb3bf0fb84))
 - *(ui)* Scope ZedisCard description element id per card - ([ab9566b](https://github.com/vicanso/zedis/commit/ab9566bd17613518819d547668c97670d1cf17a9))
+- *(ui)* Polish key tree density, hoisted folder badges, db typography, and screenshot tooling - ([5ead485](https://github.com/vicanso/zedis/commit/5ead48569b4046c0188e2ceb821e9724ae7bf635))
 - *(views)* Clarify hidden-own clients state and declutter narrow kv split inspector - ([ed904bb](https://github.com/vicanso/zedis/commit/ed904bba6af7a6e35dcebc4e43324ab105e7fe0c))
 - *(window)* Align secondary window title bar height with main window chrome - ([0333a62](https://github.com/vicanso/zedis/commit/0333a626952e3a58088e692bc69e314e3ac3f196))
 
@@ -87,6 +88,7 @@
 
 ### ⚙️ Miscellaneous Tasks
 
+- *(deps)* Upgrade russh to 0.66.1, patch p521/ecdsa, and bump workspace deps ([#309](https://github.com/vicanso/zedis/issues/309)) - ([1b8dee4](https://github.com/vicanso/zedis/commit/1b8dee4058f6955965de83f8f86bffbc416cb97a))
 - *(i18n)* Unify ZH/EN terminology glossary and calm copy punctuation across locales - ([01850dd](https://github.com/vicanso/zedis/commit/01850ddcf5e3316d1e5c4ac2dc0410d02d5ba216))
 - Update dependencies - ([8e05946](https://github.com/vicanso/zedis/commit/8e059465b4ddfd4bec5d79bb83c9e91c951d797b))
 
@@ -156,11 +158,13 @@
 - *(stream)* Add pending entries filter, batch XACK, entry jump, and consumer quick-pick - ([b19e434](https://github.com/vicanso/zedis/commit/b19e434014fbce4eb9fbf073991d0ba16ad7b285))
 - *(ui)* Wire LCS, SMISMEMBER, and HRANDFIELD dialogs into key editors - ([89ac8a7](https://github.com/vicanso/zedis/commit/89ac8a78fe74fd0534c7907159b35763aba6cf4f))
 - *(ui)* Auto-split multi-line and delimited paste across collection add-item rows - ([36f8fc4](https://github.com/vicanso/zedis/commit/36f8fc439f379b93ddc5eb8ab85979b1d17cc18d))
+- *(ui)* Support adding multiple elements when creating or editing collection keys ([#269](https://github.com/vicanso/zedis/issues/269)) - ([96e473c](https://github.com/vicanso/zedis/commit/96e473c7697fecf15739a749a5b371e5cf3b9931))
 - *(ui,connection)* Support batch multi-element creation and paste splitting for collections ([#269](https://github.com/vicanso/zedis/issues/269)) - ([5c132bb](https://github.com/vicanso/zedis/commit/5c132bbe1097838f4a70934bae4c18aacf73711a))
 - *(ui,connection)* Add XML/YAML codecs, pattern bulk ops, BITFIELD_RO, sentinel replicas, and LCS/SMISMEMBER/HRANDFIELD - ([645f2c6](https://github.com/vicanso/zedis/commit/645f2c661e213eee52f374477cf615ec274ef5cc))
 - *(ui,connection,db)* Add query workbench, chunked string paging, cli script export, memory remediation, and module/queue ops - ([c9fb665](https://github.com/vicanso/zedis/commit/c9fb665ceb06f2caa72a8a835d029733e4cc3c28))
 - *(web,bridge)* Support diagnosing unsaved and edited connections in server form - ([8bbd5a4](https://github.com/vicanso/zedis/commit/8bbd5a4633ff42dc249bf6667fb79f88c6ebadc5))
 - *(web,connection,bridge)* Enable cluster and replication topology panel in browser build - ([353ca3b](https://github.com/vicanso/zedis/commit/353ca3b6603fa7a6c8cbcd33ddcc42039ba5db64))
+- Add cluster Lua debugging, prefix watch, paced MONITOR replay, and split oversized modules - ([d8dfa17](https://github.com/vicanso/zedis/commit/d8dfa17ec4f15b8ab57e014b8daa9ecf2ab34a39))
 
 ### 🐛 Bug Fixes
 

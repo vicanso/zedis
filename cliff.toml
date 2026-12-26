@@ -72,6 +72,9 @@ split_commits = false
 commit_preprocessors = [
     # Strip accidental leading horizontal whitespace on the first line.
     { pattern = '^[ \t]+', replace = "" },
+    # Separate unseparated body lines (file lists like 1bb1e82a, markdown bullets, or trailers)
+    # before collapsing soft-wrapped commit header continuation lines onto line 1.
+    { pattern = '^([^\r\n]+?)[ \t]*\r?\n([ \t]*(?:(?:src|crates|zedis-bridge|zedis-web|tests|locales|docs|scripts|assets|\.github)/[^\r\n]+|[^\s/]+(?:/[^\s]+)+\.[A-Za-z0-9]{1,5}(?:[ \t、,;][^\r\n]*)?$|[-*+][ \t][^\r\n]+|(?:Co-authored-by|Signed-off-by|Reviewed-by):[^\r\n]+))', replace = "${1}\n\n${2}" },
     # Collapse soft-wrapped commit header continuation lines onto line 1 without touching bodies after blank lines.
     { pattern = '^([^\r\n]+?)[ \t]*\r?\n[ \t]*([^\r\n]+)', replace = "${1} ${2}" },
     { pattern = '^([^\r\n]+?)[ \t]*\r?\n[ \t]*([^\r\n]+)', replace = "${1} ${2}" },
