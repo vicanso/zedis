@@ -1293,6 +1293,10 @@ fn standalone_timeseries_nan_countnan_and_multi_aggregator() {
             eprintln!("skipped: no TimeSeries module on this server");
             return;
         }
+        if !supports(&id, floors::TS_NAN_AGGREGATORS).await {
+            eprintln!("skipped: server does not support TimeSeries NaN samples (Redis 8.6+)");
+            return;
+        }
         let at = ServerDb::new(&id, 0);
         let key = unique("ts-nan");
 

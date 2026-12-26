@@ -28,37 +28,31 @@
 //! for the chart and sample table, so a multi-million-sample series never
 //! ships every point to the UI.
 
-use crate::connection::{
-    Capability, ServerCommand, ServerDb, TsAlter, TsInfo, TsWindow, floors, ts_add, ts_aggregators, ts_alter,
-    ts_create_rule, ts_delete_rule, ts_window,
-};
+mod dialogs;
+
+use crate::connection::{Capability, ServerCommand, ServerDb, TsWindow, ts_window};
 use crate::error::Error;
-use crate::helpers::{format_unix_millis_with, get_mono_font_family, humanize_keystroke};
-use crate::states::{
-    ZedisGlobalStore, ZedisServerState, content_area_width, dialog_button_props, i18n_common, i18n_timeseries,
-};
+use crate::helpers::{format_unix_millis_with, get_mono_font_family};
+use crate::states::{ZedisServerState, content_area_width, i18n_common, i18n_timeseries};
 use crate::views::{ChartParams, ChartSeries, ValueLabel, make_line_chart, make_series_chart, value_range};
 use gpui::{Context, Entity, SharedString, Task, Window, div, prelude::*, px, rems};
 use gpui_kit::TestSupportExt;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, IndexPath, Selectable, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Selectable, Sizable, StyledExt,
     alert::Alert,
     button::{Button, ButtonVariants},
     empty::{Empty, EmptyHeader, EmptyTitle},
     h_flex,
-    input::{Input, InputState, Textarea, TextareaState},
     label::Label,
-    select::{Select, SelectState},
     table::{DataTable, TableState},
     tag::Tag,
     v_flex,
 };
-use rust_i18n::t;
 use std::rc::Rc;
 use std::sync::Arc;
 use tracing::info;
-use zedis_ui::{CellStyle, CellStyleProvider, TextColumn, ZedisDialog, ZedisTextTable, fitted_table};
+use zedis_ui::{CellStyle, CellStyleProvider, TextColumn, ZedisTextTable, fitted_table};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -117,7 +111,7 @@ impl TsRange {
 }
 
 pub struct ZedisTimeSeriesEditor {
-    server_state: Entity<ZedisServerState>,
+    pub(super) server_state: Entity<ZedisServerState>,
     /// Key snapshotted at construction. The editor is recreated per key
     /// (taken on `ValueLoaded` by `ZedisEditor`), so this never goes
     /// stale relative to the live selection.
@@ -385,7 +379,7 @@ impl ZedisTimeSeriesEditor {
     /// something `TS.INFO` reports (retention, labels, rules) or adds a
     /// sample the chart has to re-range for, and the panel is one round trip
     /// away from the truth anyway.
-    fn run_write<F, Fut>(&mut self, op: F, cx: &mut Context<Self>)
+    pub(super) fn run_write<F, Fut>(&mut self, op: F, cx: &mut Context<Self>)
     where
         F: FnOnce(String, usize, String) -> Fut + 'static,
         Fut: std::future::Future<Output = Result<()>> + 'static,
@@ -415,264 +409,6 @@ impl ZedisTimeSeriesEditor {
                 }
             });
         }));
-    }
-
-    /// `TS.ADD`: a timestamp (blank = now) and a value (finite float or `NaN`).
-    fn add_sample_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ts_state = cx.new(|cx| InputState::new(window, cx).placeholder(i18n_timeseries(cx, "add_now")));
-        let value_state = cx.new(|cx| InputState::new(window, cx).default_value("0"));
-        let ts_label = i18n_timeseries(cx, "add_timestamp");
-        let value_label = i18n_timeseries(cx, "add_value");
-        let hint = i18n_timeseries(cx, "add_hint");
-        let body_view = cx.new(|_| TsAddForm {
-            ts: ts_state.clone(),
-            value: value_state.clone(),
-            ts_label,
-            value_label,
-            hint,
-        });
-        let focus_ts = ts_state.clone();
-        let submit = (ts_state, value_state);
-        let editor = cx.entity().downgrade();
-
-        ZedisDialog::new(i18n_timeseries(cx, "add_title"))
-            .w(rems(26.25).to_pixels(window.rem_size()))
-            .ok_text(i18n_common(cx, "confirm"))
-            .cancel_text(i18n_common(cx, "cancel"))
-            .button_props(
-                dialog_button_props(cx)
-                    .ok_text(i18n_common(cx, "confirm"))
-                    .cancel_text(i18n_common(cx, "cancel")),
-            )
-            .child(move || body_view.clone())
-            .on_ok(move |_, _window, cx| {
-                let raw_ts = submit.0.read(cx).value().trim().to_string();
-                let Ok(value) = submit.1.read(cx).value().trim().parse::<f64>() else {
-                    return false;
-                };
-                if !value.is_finite() && !value.is_nan() {
-                    return false;
-                }
-                // Blank means "now" (`*`); anything else must be a whole
-                // number of milliseconds, not a silent zero.
-                let timestamp = if raw_ts.is_empty() {
-                    None
-                } else {
-                    match raw_ts.parse::<i64>() {
-                        Ok(ts) => Some(ts),
-                        Err(_) => return false,
-                    }
-                };
-                if let Some(editor) = editor.upgrade() {
-                    editor.update(cx, |this, cx| {
-                        this.run_write(
-                            move |server_id, db, key| async move {
-                                ts_add(&ServerDb::new(server_id, db), &key, timestamp, value).await?;
-                                Ok(())
-                            },
-                            cx,
-                        );
-                    });
-                }
-                true
-            })
-            .open(window, cx);
-        focus_ts.update(cx, |state, cx| state.focus(window, cx));
-    }
-
-    /// `TS.ALTER`: retention and labels, prefilled from what the panel shows.
-    ///
-    /// Labels are edited as `k=v` lines. An omitted `LABELS` argument leaves
-    /// them alone while an empty one *clears* them, so the two are kept
-    /// distinct: an untouched field means "leave", and emptying the box
-    /// means "clear".
-    fn alter_dialog(&mut self, info: &TsInfo, window: &mut Window, cx: &mut Context<Self>) {
-        let original_labels: String = info
-            .labels
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let retention_state = cx.new(|cx| InputState::new(window, cx).default_value(info.retention_ms.to_string()));
-        let labels_state = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .rows(4)
-                .default_value(original_labels.clone())
-        });
-        let retention_label = i18n_timeseries(cx, "alter_retention");
-        let labels_label = i18n_timeseries(cx, "alter_labels");
-        let hint = i18n_timeseries(cx, "alter_hint");
-        let body_view = cx.new(|_| TsAlterForm {
-            retention: retention_state.clone(),
-            labels: labels_state.clone(),
-            retention_label,
-            labels_label,
-            hint,
-        });
-        let focus_retention = retention_state.clone();
-        let submit = (retention_state, labels_state);
-        let before_retention = info.retention_ms;
-        let editor = cx.entity().downgrade();
-
-        ZedisDialog::new(i18n_timeseries(cx, "alter_title"))
-            .w(rems(28.75).to_pixels(window.rem_size()))
-            .ok_text(i18n_common(cx, "confirm"))
-            .cancel_text(i18n_common(cx, "cancel"))
-            .button_props(
-                dialog_button_props(cx)
-                    .ok_text(i18n_common(cx, "confirm"))
-                    .cancel_text(i18n_common(cx, "cancel")),
-            )
-            .child(move || body_view.clone())
-            .on_ok(move |_, _window, cx| {
-                let Ok(retention) = submit.0.read(cx).value().trim().parse::<i64>() else {
-                    return false;
-                };
-                let raw_labels = submit.1.read(cx).value().to_string();
-                let labels: Vec<(String, String)> = raw_labels
-                    .lines()
-                    .filter_map(|line| {
-                        let line = line.trim();
-                        if line.is_empty() {
-                            return None;
-                        }
-                        let (name, value) = line.split_once('=')?;
-                        Some((name.trim().to_string(), value.trim().to_string()))
-                    })
-                    .collect();
-                let alter = TsAlter {
-                    retention_ms: (retention != before_retention).then_some(retention),
-                    // Sent whenever the text changed, including to empty —
-                    // that is how a label set is cleared.
-                    labels: (raw_labels != original_labels).then_some(labels),
-                };
-                if alter.is_empty() {
-                    return true;
-                }
-                if let Some(editor) = editor.upgrade() {
-                    editor.update(cx, |this, cx| {
-                        this.run_write(
-                            move |server_id, db, key| async move {
-                                ts_alter(&ServerDb::new(server_id, db), &key, &alter).await?;
-                                Ok(())
-                            },
-                            cx,
-                        );
-                    });
-                }
-                true
-            })
-            .open(window, cx);
-        focus_retention.update(cx, |state, cx| state.focus(window, cx));
-    }
-
-    /// `TS.CREATERULE`: destination series, aggregator picker (gated on
-    /// `floors::TS_NAN_AGGREGATORS`), bucket duration.
-    fn create_rule_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let supports_nan = self.server_state.read(cx).supports(floors::TS_NAN_AGGREGATORS);
-        let available_aggs: Vec<String> = ts_aggregators(supports_nan).iter().map(|s| (*s).to_string()).collect();
-        let dest_state = cx.new(|cx| InputState::new(window, cx).placeholder(i18n_timeseries(cx, "rule_destination")));
-        let bucket_state = cx.new(|cx| InputState::new(window, cx).default_value("60000"));
-        let agg_state = cx.new(|cx| SelectState::new(available_aggs.clone(), Some(IndexPath::new(0)), window, cx));
-        let dest_label = i18n_timeseries(cx, "rule_destination");
-        let bucket_label = i18n_timeseries(cx, "rule_bucket");
-        let agg_label = i18n_timeseries(cx, "rule_aggregation");
-        let hint: SharedString = format!("{} — {}", i18n_timeseries(cx, "rule_hint"), available_aggs.join(", ")).into();
-        let body_view = cx.new(|_| TsCreateRuleForm {
-            dest: dest_state.clone(),
-            bucket: bucket_state.clone(),
-            agg: agg_state.clone(),
-            dest_label,
-            bucket_label,
-            agg_label,
-            hint,
-        });
-        let focus_dest = dest_state.clone();
-        let submit = (dest_state, bucket_state, agg_state);
-        let editor = cx.entity().downgrade();
-
-        ZedisDialog::new(i18n_timeseries(cx, "rule_title"))
-            .w(rems(28.75).to_pixels(window.rem_size()))
-            .ok_text(i18n_common(cx, "confirm"))
-            .cancel_text(i18n_common(cx, "cancel"))
-            .button_props(
-                dialog_button_props(cx)
-                    .ok_text(i18n_common(cx, "confirm"))
-                    .cancel_text(i18n_common(cx, "cancel")),
-            )
-            .child(move || body_view.clone())
-            .on_ok(move |_, _window, cx| {
-                let destination = submit.0.read(cx).value().trim().to_string();
-                let aggregation = submit
-                    .2
-                    .read(cx)
-                    .selected_value()
-                    .cloned()
-                    .unwrap_or_else(|| "avg".to_string());
-                let Ok(bucket_ms) = submit.1.read(cx).value().trim().parse::<i64>() else {
-                    return false;
-                };
-                if destination.is_empty() || !available_aggs.contains(&aggregation) || bucket_ms <= 0 {
-                    return false;
-                }
-                if let Some(editor) = editor.upgrade() {
-                    editor.update(cx, |this, cx| {
-                        this.run_write(
-                            move |server_id, db, key| async move {
-                                ts_create_rule(
-                                    &ServerDb::new(server_id, db),
-                                    &key,
-                                    &destination,
-                                    &aggregation,
-                                    bucket_ms,
-                                )
-                                .await?;
-                                Ok(())
-                            },
-                            cx,
-                        );
-                    });
-                }
-                true
-            })
-            .open(window, cx);
-        focus_dest.update(cx, |state, cx| state.focus(window, cx));
-    }
-
-    /// `TS.DELETERULE` for one destination, behind a confirmation: the
-    /// destination series keeps whatever it already aggregated, but stops
-    /// receiving anything new, and nothing says so afterwards.
-    fn confirm_delete_rule(&mut self, destination: String, window: &mut Window, cx: &mut Context<Self>) {
-        let editor = cx.entity().downgrade();
-        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
-        let message = t!(
-            "timeseries.rule_delete_prompt",
-            destination = destination.as_str(),
-            locale = locale
-        )
-        .to_string();
-        ZedisDialog::new_alert(i18n_timeseries(cx, "rule_delete_title"), message)
-            .danger()
-            .ok_text(i18n_common(cx, "delete"))
-            .cancel_text(i18n_common(cx, "cancel"))
-            .ok_shortcut(humanize_keystroke("secondary-enter"))
-            .on_ok(move |_, window, cx| {
-                let destination = destination.clone();
-                if let Some(editor) = editor.upgrade() {
-                    editor.update(cx, |this, cx| {
-                        this.run_write(
-                            move |server_id, db, key| async move {
-                                ts_delete_rule(&ServerDb::new(server_id, db), &key, &destination).await?;
-                                Ok(())
-                            },
-                            cx,
-                        );
-                    });
-                }
-                window.close_dialog(cx);
-                true
-            })
-            .open(window, cx);
     }
 
     fn render_chart(&self, data: &TsWindow, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -966,77 +702,9 @@ fn human_ms(ms: i64) -> String {
     }
 }
 
-struct TsAddForm {
-    ts: Entity<InputState>,
-    value: Entity<InputState>,
-    ts_label: SharedString,
-    value_label: SharedString,
-    hint: SharedString,
-}
-
-impl Render for TsAddForm {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .id("ts-add-form")
-            .test_support()
-            .w_full()
-            .gap_2()
-            .child(Label::new(self.ts_label.clone()).text_xs())
-            .child(Input::new(&self.ts))
-            .child(Label::new(self.value_label.clone()).text_xs())
-            .child(Input::new(&self.value))
-            .child(Label::new(self.hint.clone()).text_xs())
-    }
-}
-
-struct TsAlterForm {
-    retention: Entity<InputState>,
-    labels: Entity<TextareaState>,
-    retention_label: SharedString,
-    labels_label: SharedString,
-    hint: SharedString,
-}
-
-impl Render for TsAlterForm {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .w_full()
-            .gap_2()
-            .child(Label::new(self.retention_label.clone()).text_xs())
-            .child(Input::new(&self.retention))
-            .child(Label::new(self.labels_label.clone()).text_xs())
-            .child(Textarea::new(&self.labels))
-            .child(Label::new(self.hint.clone()).text_xs())
-    }
-}
-
-struct TsCreateRuleForm {
-    dest: Entity<InputState>,
-    bucket: Entity<InputState>,
-    agg: Entity<SelectState<Vec<String>>>,
-    dest_label: SharedString,
-    bucket_label: SharedString,
-    agg_label: SharedString,
-    hint: SharedString,
-}
-
-impl Render for TsCreateRuleForm {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .w_full()
-            .gap_2()
-            .child(Label::new(self.dest_label.clone()).text_xs())
-            .child(Input::new(&self.dest))
-            .child(Label::new(self.bucket_label.clone()).text_xs())
-            .child(Input::new(&self.bucket))
-            .child(Label::new(self.agg_label.clone()).text_xs())
-            .child(div().w_full().child(Select::new(&self.agg).id("ts-rule-aggregation")))
-            .child(Label::new(self.hint.clone()).text_xs())
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::dialogs::TS_ADD_FORM_ID;
     use super::{ZedisTimeSeriesEditor, band_overall_range, format_ts_value};
     use crate::connection::{TsInfo, TsWindow};
     use crate::helpers::DEFAULT_UI_FONT_SIZE;
@@ -1187,7 +855,7 @@ mod tests {
                 assert!(window.find("ts-editor-sample-table").bounds().size.height >= px(8.75 * DEFAULT_UI_FONT_SIZE));
                 panel.update(cx, |editor, cx| editor.add_sample_dialog(window, cx));
                 window.render_frame(cx);
-                let form_w = window.find("ts-add-form").bounds().size.width;
+                let form_w = window.find(TS_ADD_FORM_ID).bounds().size.width;
                 let ok_x = window.find("zedis-dialog-ok").bounds().origin.x;
                 window.close_dialog(cx);
                 (form_w, ok_x)
@@ -1211,7 +879,7 @@ mod tests {
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            let form_bounds = window.find("ts-add-form").bounds();
+            let form_bounds = window.find(TS_ADD_FORM_ID).bounds();
             let ok_bounds = window.find("zedis-dialog-ok").bounds();
             assert!(
                 form_bounds.size.width > form_w_14,

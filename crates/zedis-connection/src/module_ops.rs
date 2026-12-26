@@ -27,7 +27,7 @@ use crate::error::Error;
 use crate::floors;
 use crate::reply;
 use crate::server_db::ServerDb;
-use redis::{RedisError, Value, cmd};
+use redis::{Cmd, RedisError, Value, cmd};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -64,12 +64,12 @@ pub async fn ts_create(at: &ServerDb, key: &str, spec: &TsCreate) -> Result<()> 
     Ok(command.query_async(&mut at.connection().await?).await?)
 }
 
-/// `TS.ADD key timestamp value` — append or backfill one sample.
-///
-/// `timestamp` is `None` for "now" (`*`). A sample older than the series'
-/// retention, or a duplicate the policy rejects, comes back as an error the
-/// caller surfaces; there is nothing sensible to do about it here.
-pub async fn ts_add(at: &ServerDb, key: &str, timestamp: Option<i64>, value: f64) -> Result<i64> {
+fn build_ts_add_cmd(key: &str, timestamp: Option<i64>, value: f64, supports_nan: bool) -> Result<Cmd> {
+    if value.is_nan() && !supports_nan {
+        return Err(Error::Invalid {
+            message: "TimeSeries NaN samples require Redis 8.6 or later".to_string(),
+        });
+    }
     let mut command = cmd("TS.ADD");
     command.arg(key);
     match timestamp {
@@ -81,6 +81,23 @@ pub async fn ts_add(at: &ServerDb, key: &str, timestamp: Option<i64>, value: f64
     } else {
         command.arg(value);
     }
+    Ok(command)
+}
+
+/// `TS.ADD key timestamp value` — append or backfill one sample.
+///
+/// `timestamp` is `None` for "now" (`*`). A sample older than the series'
+/// retention, or a duplicate the policy rejects, comes back as an error the
+/// caller surfaces; there is nothing sensible to do about it here.
+/// `NaN` samples require Redis 8.6+ ([`floors::TS_NAN_AGGREGATORS`]).
+pub async fn ts_add(at: &ServerDb, key: &str, timestamp: Option<i64>, value: f64) -> Result<i64> {
+    if value.is_nan() {
+        let client = at.client().await?;
+        let command = build_ts_add_cmd(key, timestamp, value, client.supports(floors::TS_NAN_AGGREGATORS))?;
+        let mut conn = client.connection();
+        return Ok(command.query_async(&mut conn).await?);
+    }
+    let command = build_ts_add_cmd(key, timestamp, value, false)?;
     Ok(command.query_async(&mut at.connection().await?).await?)
 }
 
@@ -672,10 +689,15 @@ fn parse_mrange(value: &Value) -> Vec<TsSeries> {
 #[cfg(test)]
 mod tests {
     use super::{
-        TS_AGGREGATORS, TsAlter, TsSeries, has_positive_matcher, parse_mrange, parse_ts_multi_range, parse_ts_samples,
-        ts_aggregators, window_bounds,
+        TS_AGGREGATORS, TsAlter, TsSeries, build_ts_add_cmd, has_positive_matcher, parse_mrange, parse_ts_multi_range,
+        parse_ts_samples, ts_add, ts_aggregators, window_bounds,
     };
-    use redis::Value;
+    use crate::config::RedisServer;
+    use crate::error::Error;
+    use crate::server_db::ServerDb;
+    use crate::{ScriptedRespCarrier, register_test_server};
+    use futures::executor::block_on;
+    use redis::{Arg, Cmd, Value};
 
     #[test]
     fn ts_info_is_read_from_both_protocols_and_survives_an_odd_field() {
@@ -969,5 +991,63 @@ mod tests {
         assert_eq!(window_bounds(0, 60_000, None, 0), Some((0, 60_000, 60_000)));
         // Nothing ever written: no range to ask for.
         assert_eq!(window_bounds(0, 0, None, 240), None);
+    }
+
+    fn cmd_words(command: &Cmd) -> Vec<String> {
+        command
+            .args_iter()
+            .map(|arg| match arg {
+                Arg::Simple(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                _ => String::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ts_add_gates_nan_samples_on_redis_8_6_floor() {
+        let err = build_ts_add_cmd("ts:k", Some(1000), f64::NAN, false).expect_err("NaN blocked below 8.6");
+        assert!(matches!(err, Error::Invalid { .. }));
+        assert!(err.to_string().contains("Redis 8.6"), "{err}");
+
+        let nan_cmd = build_ts_add_cmd("ts:k", None, f64::NAN, true).expect("NaN allowed on 8.6+");
+        assert_eq!(cmd_words(&nan_cmd), ["TS.ADD", "ts:k", "*", "NaN"]);
+
+        let finite_cmd = build_ts_add_cmd("ts:k", Some(1000), 12.5, false).expect("finite allowed below 8.6");
+        assert_eq!(cmd_words(&finite_cmd), ["TS.ADD", "ts:k", "1000", "12.5"]);
+
+        // Full async path via ScriptedRespCarrier: Redis 8.0 rejects NaN before sending TS.ADD.
+        let carrier_80 = ScriptedRespCarrier::standalone("8.0.0");
+        let guard_80 = register_test_server(RedisServer::default(), carrier_80.clone());
+        let at_80 = ServerDb::new(guard_80.server_id(), 0);
+        let nan_err =
+            block_on(ts_add(&at_80, "ts:k", Some(1000), f64::NAN)).expect_err("ts_add NaN must fail on Redis 8.0");
+        assert!(matches!(nan_err, Error::Invalid { .. }), "{nan_err}");
+        assert!(
+            carrier_80
+                .recorded_commands()
+                .iter()
+                .all(|args| args.first().map(String::as_str) != Some("TS.ADD")),
+            "TS.ADD must not be sent when NaN is gated"
+        );
+
+        carrier_80.enqueue_reply(&["TS.ADD", "ts:k"], b":1000\r\n");
+        let ts_finite = block_on(ts_add(&at_80, "ts:k", Some(1000), 12.5)).expect("finite sample succeeds on 8.0");
+        assert_eq!(ts_finite, 1000);
+
+        // Redis 8.6 allows NaN and sends "NaN" on the wire.
+        let carrier_86 = ScriptedRespCarrier::standalone("8.6.0");
+        let guard_86 = register_test_server(RedisServer::default(), carrier_86.clone());
+        let at_86 = ServerDb::new(guard_86.server_id(), 0);
+        carrier_86.enqueue_reply(&["TS.ADD", "ts:k"], b":2000\r\n");
+        let ts_nan = block_on(ts_add(&at_86, "ts:k", Some(2000), f64::NAN)).expect("NaN sample succeeds on 8.6");
+        assert_eq!(ts_nan, 2000);
+        assert!(
+            carrier_86
+                .recorded_commands()
+                .iter()
+                .any(|args| args == &["TS.ADD", "ts:k", "2000", "NaN"]),
+            "expected TS.ADD ts:k 2000 NaN in {:?}",
+            carrier_86.recorded_commands()
+        );
     }
 }
