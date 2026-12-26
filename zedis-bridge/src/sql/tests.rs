@@ -182,8 +182,8 @@ async fn the_database_keeps_the_contract() {
 async fn a_login_is_every_bridge_s() {
     let store = store().await;
     let stores = store.clone().stores();
-    let versions = stores.versions.clone().expect("versions");
-    let before = versions.read().await.expect("versions");
+    let versions = stores.peers.clone().expect("peers");
+    let before = versions.versions().await.expect("versions");
     let key = unique("login");
     let login = |last_used| Login {
         account: "alice".to_string(),
@@ -208,7 +208,7 @@ async fn a_login_is_every_bridge_s() {
         .await
         .expect("save");
     assert_eq!(stores.logins.get(key).await.expect("get"), None);
-    let after = versions.read().await.expect("versions");
+    let after = versions.versions().await.expect("versions");
     assert!(after.logins_revoked > before.logins_revoked);
 }
 
@@ -277,7 +277,7 @@ async fn the_last_administrator_holds_across_bridges() {
 #[tokio::test]
 #[ignore]
 async fn failed_sign_ins_are_counted_across_bridges() {
-    let shared = store().await.stores().throttle.expect("throttle");
+    let shared = store().await.stores().peers.expect("peers");
     let one = Throttle::shared(shared.clone(), unique("one"));
     let two = Throttle::shared(shared, unique("two"));
     let key = attempt_key(None, &unique("guess"));
@@ -318,13 +318,7 @@ async fn merged_until(throttle: &Throttle, key: &str, blocked: bool) -> bool {
 async fn the_server_list_is_kept_and_swapped() {
     let store = store().await;
     let stores = store.clone().stores();
-    let before = stores
-        .versions
-        .clone()
-        .expect("versions")
-        .read()
-        .await
-        .expect("versions");
+    let before = stores.peers.clone().expect("peers").versions().await.expect("versions");
     let id = unique("server");
     let first = RedisServer {
         id: id.clone(),
@@ -356,7 +350,7 @@ async fn the_server_list_is_kept_and_swapped() {
     );
     assert!(stores.servers.swap(edited, None).await.expect("swap"));
     assert!(get_server(&id).is_err(), "gone from the cache");
-    let after = stores.versions.expect("versions").read().await.expect("versions");
+    let after = stores.peers.expect("peers").versions().await.expect("versions");
     assert!(after.servers >= before.servers + 3);
 }
 
@@ -381,12 +375,10 @@ async fn a_local_directory_is_copied_into_the_database() {
     use crate::accounts::{InviteKind, InviteRecord, LocalAccounts, LocalSetup, SignupRecord};
     use crate::auth::LocalLogins;
     use crate::import::{copy, import_local};
-    use crate::metrics::LocalMetrics;
+    use crate::metrics::{self, LocalMetrics};
     use crate::page_data::{KeyNote, LocalKeyNotes, LocalPageRows, LocalScripts, ScriptRecord};
-    use crate::store::{
-        AccountStore, KeyNoteStore, LoginStore, PageRowStore, ScriptStore, SetupStore, local_paths as at,
-    };
-    use crate::trash::{LocalTrash, NewEntry};
+    use crate::store::{AccountStore, LoginStore, SetupStore, local_paths as at};
+    use crate::trash::{LocalTrash, Meta};
     use serde_json::value::RawValue;
 
     let store = store().await;
@@ -453,51 +445,50 @@ async fn a_local_directory_is_copied_into_the_database() {
         updated_by: account.clone(),
         updated_at: 3,
     };
-    ScriptStore::put(&LocalScripts::new(dir.join(at::SCRIPTS)), saved)
-        .await
-        .expect("script");
-    PageRowStore::put(
-        &LocalPageRows::new(dir.join(at::PAGE_ROWS)),
-        account.clone(),
-        "favorites".to_string(),
-        server.clone(),
-        Some("[\"k\"]".to_string()),
-    )
-    .await
-    .expect("row");
+    LocalScripts::new(dir.join(at::SCRIPTS)).put(saved).expect("script");
+    LocalPageRows::new(dir.join(at::PAGE_ROWS))
+        .put(
+            &account,
+            "favorites".to_string(),
+            server.clone(),
+            Some("[\"k\"]".to_string()),
+        )
+        .expect("row");
     let note = KeyNote {
         tag: None,
         note: "moved".to_string(),
         by: account.clone(),
         at: 4,
     };
-    KeyNoteStore::put(
-        &LocalKeyNotes::new(dir.join(at::KEY_NOTES)),
-        server.clone(),
-        "user:1".to_string(),
-        Some(note.clone()),
-    )
-    .await
-    .expect("note");
+    LocalKeyNotes::new(dir.join(at::KEY_NOTES))
+        .put(&server, "user:1".to_string(), Some(note.clone()))
+        .expect("note");
     let bin = LocalTrash::new(dir.join(at::TRASH));
-    let deleted = bin
-        .put(
-            &server,
-            NewEntry {
-                key: "user:2".to_string(),
-                db: 0,
-                pttl_ms: -1,
-                deleted_by: account.clone(),
-                payload: b"dump".to_vec(),
-                size: 4,
-                sealed: false,
-            },
-        )
-        .expect("bin");
+    let deleted_at = crate::trash::now_ms();
+    let deleted = Meta {
+        id: unique("trash"),
+        key: "user:2".to_string(),
+        db: 0,
+        pttl_ms: -1,
+        deleted_at_ms: deleted_at,
+        deleted_by: account.clone(),
+        size: 4,
+        sealed: false,
+    };
+    bin.write_sealed(
+        &server,
+        &deleted,
+        b"dump",
+        crate::trash::cutoff_ms(deleted_at),
+        crate::trash::MAX_ENTRIES,
+        crate::trash::MAX_BYTES,
+    )
+    .expect("bin");
     let sampled_at = crate::metrics::now_ms();
+    let minute = sampled_at.div_euclid(metrics::INTERVAL_MS);
     assert!(
         LocalMetrics::new(dir.join(at::METRICS))
-            .put(&server, sampled_at, r#"{"ops":7}"#)
+            .write_sample_if_new(&server, minute, sampled_at, r#"{"ops":7}"#)
             .expect("sample")
     );
     let token = unique("token");
@@ -537,23 +528,27 @@ async fn a_local_directory_is_copied_into_the_database() {
     );
     assert!(
         target
-            .scripts
-            .list()
+            .page_data
+            .list_scripts()
             .await
             .expect("scripts")
             .iter()
             .any(|s| s.id == script)
     );
     assert_eq!(
-        target.page_rows.rows(account).await.expect("rows")["favorites"][&server],
+        target.page_data.rows_for(&account, false).await.expect("rows")["favorites"][&server],
         "[\"k\"]"
     );
     assert_eq!(
-        target.key_notes.list(server.clone()).await.expect("notes")["user:1"],
+        target.page_data.list_notes(&server).await.expect("notes")["user:1"],
         note
     );
-    assert_eq!(target.trash.list(server.clone()).await.expect("bin"), vec![deleted]);
-    let samples = target.metrics.since(server, sampled_at - 1, 10).await.expect("samples");
+    assert_eq!(target.trash.list(&server).await.expect("bin"), vec![deleted]);
+    let samples = target
+        .metrics
+        .since(&server, sampled_at - 1, 10)
+        .await
+        .expect("samples");
     assert_eq!(
         samples.iter().map(|s| s.get()).collect::<Vec<_>>(),
         vec![r#"{"ops":7}"#]

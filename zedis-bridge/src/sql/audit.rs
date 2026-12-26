@@ -12,68 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The audit in the database (ADR 18): every process's lines in one table,
-//! looked up by time, account, event and server.
-//!
-//! Still fail-open (ADR 11): a line goes into a bounded queue and a task
-//! writes the queue in batches, so a slow or absent database never holds a
-//! request. A line that does not fit the queue, or that the database
-//! refuses, is an error in the process log, counted.
+//! SQL [`AuditBackend`] implementation (ADR 18). Batching and fail-open queue
+//! policy live in [`crate::audit::BatchedAudit`].
 
 use super::statements::{self as st};
 use super::{SqlStore, db};
-use crate::store::{AuditEntry, AuditLog, AuditPage, AuditQuery, StoreFuture};
+use crate::store::{AuditBackend, AuditEntry, AuditPage, AuditQuery, StoreFuture};
 use serde_json::value::RawValue;
 use sqlx::Row;
 use std::io;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
 
-/// Lines waiting to be written. Past this they are dropped, and counted.
-const QUEUE: usize = 10_000;
-/// The most lines one transaction writes.
-const BATCH: usize = 200;
-/// How often a run of dropped lines is reported.
-const DROP_REPORT_EVERY: Duration = Duration::from_secs(60);
-
-/// The audit's end in the database: a queue its writer drains.
-pub struct SqlAudit {
-    store: SqlStore,
-    tx: mpsc::Sender<AuditEntry>,
-    dropped: Arc<AtomicU64>,
-    last_drop_report: std::sync::Mutex<Option<Instant>>,
-}
-
-impl SqlAudit {
-    /// Start the writer. Inside the bridge's runtime: it spawns the task.
-    pub fn start(store: SqlStore) -> Self {
-        let (tx, rx) = mpsc::channel(QUEUE);
-        tokio::spawn(write_loop(store.clone(), rx));
-        Self {
-            store,
-            tx,
-            dropped: Arc::default(),
-            last_drop_report: std::sync::Mutex::default(),
-        }
-    }
-}
-
-/// Write what the queue holds, a batch to a transaction, for the life of
-/// the process.
-async fn write_loop(store: SqlStore, mut rx: mpsc::Receiver<AuditEntry>) {
-    let mut batch = Vec::with_capacity(BATCH);
-    while rx.recv_many(&mut batch, BATCH).await > 0 {
-        let count = batch.len();
-        if let Err(e) = write_batch(&store, std::mem::take(&mut batch)).await {
-            tracing::error!(error = %e, lost = count, "audit lines lost: the database did not take them");
-        }
-    }
-}
-
-/// Lines into the table, in one transaction: the writer's batches, and
-/// `import-local`'s.
+/// Inserts one batch of audit entries in a single SQL transaction.
 pub(crate) async fn write_batch(store: &SqlStore, batch: Vec<AuditEntry>) -> io::Result<()> {
     let mut tx = store.pool.begin().await.map_err(db)?;
     for entry in batch {
@@ -90,33 +39,14 @@ pub(crate) async fn write_batch(store: &SqlStore, batch: Vec<AuditEntry>) -> io:
     tx.commit().await.map_err(db)
 }
 
-impl AuditLog for SqlAudit {
-    /// Queued, never waited for. A full queue drops the line — the database
-    /// is behind, and the request is not to wait for it — and says so now
-    /// and then.
-    fn append(&self, entry: AuditEntry) {
-        if self.tx.try_send(entry).is_ok() {
-            return;
-        }
-        let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut last = self
-            .last_drop_report
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if last.is_none_or(|at| at.elapsed() >= DROP_REPORT_EVERY) {
-            *last = Some(Instant::now());
-            tracing::error!(
-                dropped,
-                "audit lines lost: the database is behind and its queue is full"
-            );
-        }
+impl AuditBackend for SqlStore {
+    fn write_batch(&self, batch: Vec<AuditEntry>) -> StoreFuture<()> {
+        let store = self.clone();
+        Box::pin(async move { write_batch(&store, batch).await })
     }
 
-    /// Newest first, a page at a time; `next` is the last line's sequence.
-    /// Each narrowing is bound twice — whether it is asked, and its value —
-    /// so the statement is one text whatever is asked.
     fn query(&self, query: AuditQuery) -> StoreFuture<AuditPage> {
-        let store = self.store.clone();
+        let store = self.clone();
         Box::pin(async move {
             let limit = query.limit();
             let before: Option<i64> = query.before.as_deref().and_then(|at| at.parse().ok());
@@ -152,7 +82,7 @@ impl AuditLog for SqlAudit {
     }
 
     fn prune(&self, before_ms: i64) -> StoreFuture<u64> {
-        let store = self.store.clone();
+        let store = self.clone();
         Box::pin(async move {
             Ok(sqlx::query(store.sql(&st::AUDIT_PRUNE))
                 .bind(before_ms)

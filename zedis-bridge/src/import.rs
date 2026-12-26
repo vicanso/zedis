@@ -33,10 +33,7 @@ use crate::page_data::{LocalKeyNotes, LocalPageRows, LocalScripts, RowError};
 use crate::redis_store::RedisStore;
 use crate::sql::SqlStore;
 use crate::sql::audit::write_batch;
-use crate::store::{
-    AccountStore, AuditEntry, KeyNoteStore, LoginStore, PageRowStore, ScriptStore, SetupStore, Stores,
-    local_paths as at,
-};
+use crate::store::{AccountStore, AuditEntry, LoginStore, SetupStore, Stores, local_paths as at};
 use crate::trash::{LocalTrash, Meta};
 use serde_json::value::RawValue;
 use std::fmt;
@@ -197,11 +194,11 @@ pub(crate) async fn copy<T: ImportTarget>(from: &Path, to: &T) -> io::Result<Imp
     // The file itself, not the list this process may have cached.
     let servers =
         read_servers_file(&from.join(at::SERVERS)).map_err(|e| io::Error::other(format!("{}: {e}", at::SERVERS)))?;
-    let scripts = ScriptStore::list(&LocalScripts::new(from.join(at::SCRIPTS))).await?;
+    let scripts = LocalScripts::new(from.join(at::SCRIPTS)).list()?;
     let page_rows = LocalPageRows::new(from.join(at::PAGE_ROWS));
     let mut rows = Vec::new();
     for account in &accounts.accounts {
-        for (table, keyed) in page_rows.rows(account.name.clone()).await? {
+        for (table, keyed) in page_rows.read(&account.name)? {
             for (key, value) in keyed {
                 rows.push((account.name.clone(), table.clone(), key, value));
             }
@@ -210,7 +207,7 @@ pub(crate) async fn copy<T: ImportTarget>(from: &Path, to: &T) -> io::Result<Imp
     let key_notes = LocalKeyNotes::new(from.join(at::KEY_NOTES));
     let mut notes = Vec::new();
     for server in key_notes.servers() {
-        for (key, note) in KeyNoteStore::list(&key_notes, server.clone()).await? {
+        for (key, note) in key_notes.list(&server)? {
             notes.push((server.clone(), key, note));
         }
     }
@@ -257,12 +254,12 @@ pub(crate) async fn copy<T: ImportTarget>(from: &Path, to: &T) -> io::Result<Imp
         target.servers.put(server).await?;
     }
     for script in scripts {
-        target.scripts.put(script).await?;
+        target.page_data.put_script_raw(script).await?;
     }
     for (account, table, key, value) in rows {
         target
-            .page_rows
-            .put(account.clone(), table, key, Some(value))
+            .page_data
+            .put_row_raw(account.clone(), table, key, Some(value))
             .await
             .map_err(|e| match e {
                 RowError::TooLarge => io::Error::other(format!("{account}'s rows are past the limit")),
@@ -270,7 +267,7 @@ pub(crate) async fn copy<T: ImportTarget>(from: &Path, to: &T) -> io::Result<Imp
             })?;
     }
     for (server, key, note) in notes {
-        target.key_notes.put(server, key, Some(note)).await?;
+        target.page_data.put_note_raw(server, key, Some(note)).await?;
     }
 
     let trash = LocalTrash::new(from.join(at::TRASH));

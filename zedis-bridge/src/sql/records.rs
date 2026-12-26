@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! What each process also holds in memory — the accounts, the server list,
-//! the logins — and the leases beside them: the setup token and the failed
-//! sign-ins.
+//! SQL record backends: accounts, logins, setup token, multi-process peer
+//! coordination ([`PeerStore`]), and sealed server entries ([`ServerBackend`]).
 
 use super::statements::{self as st};
 use super::{SqlStore, counter, db, stored};
@@ -22,20 +21,19 @@ use crate::accounts::{AccountOp, AccountRecord, InviteRecord, SignupRecord};
 use crate::auth::{Login, LoginChange, hex};
 use crate::presence::ProcessPresence;
 use crate::store::{
-    AccountStore, AccountsAt, LoginStore, PresenceStore, ServerStore, SetupStore, StoreFuture, ThrottleStore,
+    AccountStore, AccountsAt, LoginStore, PeerStore, ServerBackend, SetupStore, StoreFuture, Versions, open_server_doc,
+    seal_server_doc,
 };
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 use std::collections::HashMap;
 use std::io;
-use zedis_connection::{RedisServer, get_servers, open_server_secrets, seal_server_secrets, set_servers_cache};
+use zedis_connection::RedisServer;
 
-/// A record as its document.
 fn doc<T: serde::Serialize>(record: &T) -> io::Result<String> {
     serde_json::to_string(record).map_err(io::Error::other)
 }
 
-/// A document as its record.
 fn record<T: serde::de::DeserializeOwned>(doc: &str) -> io::Result<T> {
     serde_json::from_str(doc).map_err(io::Error::other)
 }
@@ -51,10 +49,6 @@ fn now_secs() -> i64 {
 // ---- accounts ---------------------------------------------------------------------
 
 impl AccountStore for SqlStore {
-    /// The version first, then the records: a change landing between the
-    /// two makes the records newer than the version says, so the next
-    /// change made on them is refused and read again — never the other way
-    /// round, which would let a change pass on records it never saw.
     fn load(&self) -> StoreFuture<AccountsAt> {
         let store = self.clone();
         Box::pin(async move {
@@ -109,9 +103,6 @@ impl AccountStore for SqlStore {
         })
     }
 
-    /// The counter moves first, and only from `seen`: the row stays locked
-    /// to the end of the transaction, so a second process changing the
-    /// accounts waits, then finds the counter moved and is refused.
     fn apply(&self, seen: u64, ops: Vec<AccountOp>) -> StoreFuture<Option<u64>> {
         let store = self.clone();
         Box::pin(async move {
@@ -154,8 +145,6 @@ impl AccountStore for SqlStore {
 
 // ---- logins --------------------------------------------------------------------------
 
-/// A login as its row keeps it: the last use is the column's, which only
-/// moves forward, not the document's.
 fn login_of(row: &sqlx::any::AnyRow) -> io::Result<(String, Login)> {
     let key: String = row.try_get(0).map_err(db)?;
     let last_used: i64 = row.try_get(1).map_err(db)?;
@@ -193,8 +182,6 @@ impl LoginStore for SqlStore {
         })
     }
 
-    /// A login that went — a sign-out, an expiry — moves `logins_revoked`,
-    /// on which every process drops the logins it holds.
     fn save(&self, changes: Vec<(String, LoginChange)>) -> StoreFuture<()> {
         let store = self.clone();
         Box::pin(async move {
@@ -297,7 +284,6 @@ impl SetupStore for SqlStore {
         })
     }
 
-    /// Never: only the token's hash is kept.
     fn shown(&self) -> StoreFuture<Option<String>> {
         Box::pin(async { Ok(None) })
     }
@@ -318,10 +304,34 @@ impl SetupStore for SqlStore {
     }
 }
 
-// ---- failed sign-ins ------------------------------------------------------------------------
+// ---- multi-process peer coordination ---------------------------------------------------------
 
-impl ThrottleStore for SqlStore {
-    fn failed(&self, process: String, key: String, at_ms: i64) -> StoreFuture<()> {
+const PRESENCE_META_PREFIX: &str = "presence:";
+
+impl PeerStore for SqlStore {
+    fn versions(&self) -> StoreFuture<Versions> {
+        let store = self.clone();
+        Box::pin(async move {
+            let rows = sqlx::query(store.sql(&st::VERSIONS))
+                .fetch_all(&store.pool)
+                .await
+                .map_err(db)?;
+            let mut versions = Versions::default();
+            for row in rows {
+                let name: String = row.try_get(0).map_err(db)?;
+                let version = counter(row.try_get(1).map_err(db)?);
+                match name.as_str() {
+                    "servers" => versions.servers = version,
+                    "accounts" => versions.accounts = version,
+                    "logins_revoked" => versions.logins_revoked = version,
+                    _ => {}
+                }
+            }
+            Ok(versions)
+        })
+    }
+
+    fn throttle_failed(&self, process: String, key: String, at_ms: i64) -> StoreFuture<()> {
         let store = self.clone();
         Box::pin(async move {
             sqlx::query(store.sql(&st::THROTTLE_ADD))
@@ -336,7 +346,7 @@ impl ThrottleStore for SqlStore {
         })
     }
 
-    fn succeeded(&self, key: String) -> StoreFuture<()> {
+    fn throttle_succeeded(&self, key: String) -> StoreFuture<()> {
         let store = self.clone();
         Box::pin(async move {
             sqlx::query(store.sql(&st::THROTTLE_CLEAR))
@@ -348,7 +358,7 @@ impl ThrottleStore for SqlStore {
         })
     }
 
-    fn others(&self, process: String, since_ms: i64) -> StoreFuture<Vec<(String, i64)>> {
+    fn throttle_others(&self, process: String, since_ms: i64) -> StoreFuture<Vec<(String, i64)>> {
         let store = self.clone();
         Box::pin(async move {
             sqlx::query(store.sql(&st::THROTTLE_OTHERS))
@@ -363,7 +373,7 @@ impl ThrottleStore for SqlStore {
         })
     }
 
-    fn prune(&self, before_ms: i64) -> StoreFuture<u64> {
+    fn throttle_prune(&self, before_ms: i64) -> StoreFuture<u64> {
         let store = self.clone();
         Box::pin(async move {
             Ok(sqlx::query(store.sql(&st::THROTTLE_PRUNE))
@@ -374,14 +384,8 @@ impl ThrottleStore for SqlStore {
                 .rows_affected())
         })
     }
-}
 
-// ---- online client presence ---------------------------------------------------------------
-
-const PRESENCE_META_PREFIX: &str = "presence:";
-
-impl PresenceStore for SqlStore {
-    fn put(&self, process: String, snapshot: ProcessPresence) -> StoreFuture<()> {
+    fn presence_put(&self, process: String, snapshot: ProcessPresence) -> StoreFuture<()> {
         let store = self.clone();
         Box::pin(async move {
             sqlx::query(store.sql(&st::META_PUT))
@@ -394,7 +398,7 @@ impl PresenceStore for SqlStore {
         })
     }
 
-    fn others(&self, process: String, since_secs: u64) -> StoreFuture<Vec<ProcessPresence>> {
+    fn presence_others(&self, process: String, since_secs: u64) -> StoreFuture<Vec<ProcessPresence>> {
         let store = self.clone();
         Box::pin(async move {
             let own_name = format!("{PRESENCE_META_PREFIX}{process}");
@@ -419,7 +423,7 @@ impl PresenceStore for SqlStore {
         })
     }
 
-    fn prune(&self, before_secs: u64) -> StoreFuture<u64> {
+    fn presence_prune(&self, before_secs: u64) -> StoreFuture<u64> {
         let store = self.clone();
         Box::pin(async move {
             let rows = sqlx::query(store.sql(&st::PRESENCE_LIST))
@@ -450,87 +454,40 @@ impl PresenceStore for SqlStore {
 
 // ---- the server list ------------------------------------------------------------------------
 
-/// An entry as the database keeps it: its secrets sealed.
-fn sealed_doc(server: &RedisServer) -> io::Result<String> {
-    let mut sealed = server.clone();
-    seal_server_secrets(&mut sealed).map_err(|e| io::Error::other(e.to_string()))?;
-    doc(&sealed)
-}
-
-/// An entry as the cache holds it: its secrets opened.
-fn opened(doc: &str) -> io::Result<RedisServer> {
-    let mut server: RedisServer = record(doc)?;
-    open_server_secrets(&mut server);
-    Ok(server)
-}
-
-/// The cache, with `id`'s entry replaced by `entry` (or gone, for `None`).
-fn cache_with(id: &str, entry: Option<RedisServer>) {
-    let mut servers = get_servers().unwrap_or_default();
-    servers.retain(|server| server.id != id);
-    servers.extend(entry);
-    set_servers_cache(servers);
-}
-
-impl SqlStore {
-    async fn read_servers(&self) -> io::Result<Vec<RedisServer>> {
-        sqlx::query(self.sql(&st::SERVERS))
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db)?
-            .iter()
-            .map(|row| opened(&row.try_get::<String, _>(0).map_err(db)?))
-            .collect()
-    }
-}
-
-impl ServerStore for SqlStore {
-    fn refresh(&self) -> StoreFuture<()> {
+impl ServerBackend for SqlStore {
+    fn load_all(&self) -> StoreFuture<Vec<RedisServer>> {
         let store = self.clone();
         Box::pin(async move {
-            let _edit = store.server_edit.lock().await;
-            set_servers_cache(store.read_servers().await?);
-            Ok(())
+            sqlx::query(store.sql(&st::SERVERS))
+                .fetch_all(&store.pool)
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|row| open_server_doc(&row.try_get::<String, _>(0).map_err(db)?))
+                .collect()
         })
     }
 
-    /// Read from the database, and into the cache with it — the first call,
-    /// at start-up, is what fills the cache.
-    fn list(&self) -> StoreFuture<Vec<RedisServer>> {
+    fn put_entry(&self, server: RedisServer) -> StoreFuture<()> {
         let store = self.clone();
         Box::pin(async move {
-            let _edit = store.server_edit.lock().await;
-            let servers = store.read_servers().await?;
-            set_servers_cache(servers.clone());
-            Ok(servers)
-        })
-    }
-
-    fn put(&self, server: RedisServer) -> StoreFuture<()> {
-        let store = self.clone();
-        Box::pin(async move {
-            let _edit = store.server_edit.lock().await;
             let mut tx = store.pool.begin().await.map_err(db)?;
             sqlx::query(store.sql(&st::SERVER_PUT))
                 .bind(server.id.clone())
                 .bind(server.owner.clone())
-                .bind(sealed_doc(&server)?)
+                .bind(seal_server_doc(&server)?)
                 .execute(&mut *tx)
                 .await
                 .map_err(db)?;
             store.bump(&mut tx, "servers").await?;
             tx.commit().await.map_err(db)?;
-            cache_with(&server.id.clone(), Some(server));
             Ok(())
         })
     }
 
-    /// The entry is read `FOR UPDATE` and compared opened — a seal has its
-    /// own nonce, so two seals of one entry never match as text.
-    fn swap(&self, expected: RedisServer, replacement: Option<RedisServer>) -> StoreFuture<bool> {
+    fn swap_entry(&self, expected: RedisServer, replacement: Option<RedisServer>) -> StoreFuture<bool> {
         let store = self.clone();
         Box::pin(async move {
-            let _edit = store.server_edit.lock().await;
             let mut tx = store.pool.begin().await.map_err(db)?;
             let row = sqlx::query(store.sql(&st::SERVER_FOR_UPDATE))
                 .bind(expected.id.clone())
@@ -538,7 +495,11 @@ impl ServerStore for SqlStore {
                 .await
                 .map_err(db)?;
             let current = row
-                .map(|row| row.try_get::<String, _>(0).map_err(db).and_then(|doc| opened(&doc)))
+                .map(|row| {
+                    row.try_get::<String, _>(0)
+                        .map_err(db)
+                        .and_then(|doc| open_server_doc(&doc))
+                })
                 .transpose()?;
             if current.as_ref() != Some(&expected) {
                 tx.rollback().await.map_err(db)?;
@@ -547,7 +508,7 @@ impl ServerStore for SqlStore {
             match &replacement {
                 Some(server) => sqlx::query(store.sql(&st::SERVER_REPLACE))
                     .bind(server.owner.clone())
-                    .bind(sealed_doc(server)?)
+                    .bind(seal_server_doc(server)?)
                     .bind(expected.id.clone()),
                 None => sqlx::query(store.sql(&st::SERVER_DELETE)).bind(expected.id.clone()),
             }
@@ -556,7 +517,6 @@ impl ServerStore for SqlStore {
             .map_err(db)?;
             store.bump(&mut tx, "servers").await?;
             tx.commit().await.map_err(db)?;
-            cache_with(&expected.id, replacement);
             Ok(true)
         })
     }

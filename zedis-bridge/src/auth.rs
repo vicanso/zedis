@@ -28,7 +28,7 @@
 //! code cannot be guessed at the speed of the network.
 
 use crate::accounts::Accounts;
-use crate::store::{LoginStore, StoreFuture, ThrottleStore, blocking};
+use crate::store::{LoginStore, PeerStore, StoreFuture, blocking};
 use axum::http::{HeaderMap, HeaderName};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
@@ -798,7 +798,7 @@ struct Failures {
 
 #[derive(Clone)]
 struct SharedThrottle {
-    store: Arc<dyn ThrottleStore>,
+    store: Arc<dyn PeerStore>,
     /// This process, so its own failures are not counted twice.
     process: String,
 }
@@ -815,7 +815,7 @@ impl Throttle {
     }
 
     /// A throttle that shares its failures through `store`, as `process`.
-    pub fn shared(store: Arc<dyn ThrottleStore>, process: String) -> Self {
+    pub fn shared(store: Arc<dyn PeerStore>, process: String) -> Self {
         Self {
             failures: Arc::default(),
             shared: Some(SharedThrottle { store, process }),
@@ -841,7 +841,7 @@ impl Throttle {
         if let Some(shared) = &self.shared {
             let kept = shared
                 .store
-                .failed(shared.process.clone(), key.to_string(), now_millis());
+                .throttle_failed(shared.process.clone(), key.to_string(), now_millis());
             spawn_store_write("a failed sign-in could not be shared", kept);
         }
     }
@@ -853,7 +853,7 @@ impl Throttle {
         if let Some(shared) = &self.shared {
             spawn_store_write(
                 "a sign-in's failures could not be forgotten",
-                shared.store.succeeded(key.to_string()),
+                shared.store.throttle_succeeded(key.to_string()),
             );
         }
     }
@@ -866,7 +866,7 @@ impl Throttle {
         };
         let now = now_millis();
         let window = i64::try_from(THROTTLE_WINDOW.as_millis()).unwrap_or(i64::MAX);
-        let seen = match shared.store.others(shared.process.clone(), now - window).await {
+        let seen = match shared.store.throttle_others(shared.process.clone(), now - window).await {
             Ok(seen) => seen,
             Err(e) => {
                 tracing::warn!(error = %e, "the other processes' failed sign-ins could not be read");
@@ -900,7 +900,7 @@ impl Throttle {
         };
         if let Some(shared) = &self.shared {
             let window = i64::try_from(THROTTLE_WINDOW.as_millis()).unwrap_or(i64::MAX);
-            if let Err(e) = shared.store.prune(now_millis() - window).await {
+            if let Err(e) = shared.store.throttle_prune(now_millis() - window).await {
                 tracing::warn!(error = %e, "old failed sign-ins could not be pruned");
             }
         }
@@ -1342,22 +1342,25 @@ mod tests {
     #[derive(Default)]
     struct MemoryThrottle(Mutex<Vec<(String, String, i64)>>);
 
-    impl ThrottleStore for MemoryThrottle {
-        fn failed(&self, process: String, key: String, at_ms: i64) -> StoreFuture<()> {
+    impl PeerStore for MemoryThrottle {
+        fn versions(&self) -> StoreFuture<crate::store::Versions> {
+            Box::pin(async { Ok(crate::store::Versions::default()) })
+        }
+        fn throttle_failed(&self, process: String, key: String, at_ms: i64) -> StoreFuture<()> {
             self.0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push((process, key, at_ms));
             Box::pin(async { Ok(()) })
         }
-        fn succeeded(&self, key: String) -> StoreFuture<()> {
+        fn throttle_succeeded(&self, key: String) -> StoreFuture<()> {
             self.0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .retain(|(_, k, _)| *k != key);
             Box::pin(async { Ok(()) })
         }
-        fn others(&self, process: String, since_ms: i64) -> StoreFuture<Vec<(String, i64)>> {
+        fn throttle_others(&self, process: String, since_ms: i64) -> StoreFuture<Vec<(String, i64)>> {
             let seen = self
                 .0
                 .lock()
@@ -1368,12 +1371,25 @@ mod tests {
                 .collect();
             Box::pin(async move { Ok(seen) })
         }
-        fn prune(&self, before_ms: i64) -> StoreFuture<u64> {
+        fn throttle_prune(&self, before_ms: i64) -> StoreFuture<u64> {
             let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             let before = held.len();
             held.retain(|(_, _, at)| *at >= before_ms);
             let gone = (before - held.len()) as u64;
             Box::pin(async move { Ok(gone) })
+        }
+        fn presence_put(&self, _process: String, _snapshot: crate::presence::ProcessPresence) -> StoreFuture<()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn presence_others(
+            &self,
+            _process: String,
+            _since_secs: u64,
+        ) -> StoreFuture<Vec<crate::presence::ProcessPresence>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn presence_prune(&self, _before_secs: u64) -> StoreFuture<u64> {
+            Box::pin(async { Ok(0) })
         }
     }
 
@@ -1388,7 +1404,7 @@ mod tests {
     /// each — and a success on one clears them for all (ADR 18).
     #[tokio::test]
     async fn failed_attempts_are_counted_across_processes() {
-        let store: Arc<dyn ThrottleStore> = Arc::new(MemoryThrottle::default());
+        let store: Arc<dyn PeerStore> = Arc::new(MemoryThrottle::default());
         let one = Throttle::shared(store.clone(), "one".to_string());
         let two = Throttle::shared(store, "two".to_string());
         let alice = attempt_key(Some(ip("10.0.0.7")), "alice");

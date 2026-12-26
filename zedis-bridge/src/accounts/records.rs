@@ -148,6 +148,7 @@ pub enum AccountError {
     /// An administrator would be locked: it could not change its own
     /// password.
     LockedAdmin,
+    InvalidHandover(String),
     Store(io::Error),
 }
 
@@ -177,6 +178,7 @@ impl std::fmt::Display for AccountError {
             AccountError::TooManySignups => {
                 write!(f, "too many requests are waiting for an administrator; try again later")
             }
+            AccountError::InvalidHandover(m) => write!(f, "{m}"),
             AccountError::Store(e) => write!(f, "the accounts could not be saved: {e}"),
         }
     }

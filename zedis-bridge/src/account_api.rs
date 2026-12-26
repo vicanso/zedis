@@ -93,7 +93,8 @@ impl From<AccountError> for ApiError {
             | AccountError::BadRule(_)
             | AccountError::InviteInvalid
             | AccountError::NotReadOnly
-            | AccountError::LockedAdmin => ApiError::BadRequest(e.to_string()),
+            | AccountError::LockedAdmin
+            | AccountError::InvalidHandover(_) => ApiError::BadRequest(e.to_string()),
             AccountError::Store(_) => ApiError::Upstream(e.to_string()),
         }
     }
@@ -613,24 +614,10 @@ async fn delete_account(
 ) -> ApiResult<axum::http::StatusCode> {
     let mut origin = Origin::new(peer, &headers);
     let admin = authorize_admin(&state, &headers, &mut origin, "account_delete").await?;
-    // Refused before anything is handed over: a deletion that then fails
-    // must not have moved the account's entries first.
-    if !state.accounts.exists(&name) {
-        return Err(AccountError::NotFound.into());
-    }
-    if state.accounts.is_admin(&name) && state.accounts.admin_count() <= 1 {
-        return Err(AccountError::LastAdmin.into());
-    }
     let private = body
         .map(|Json(request)| request.private)
         .unwrap_or_else(|| Disposition::HandTo(admin.clone()));
-    let owned = handover::settle(&state, &admin, &origin, &name, &private).await?;
-    state.accounts.delete(&name).await?;
-    // What it kept for itself alone — its favorites, its settings — goes
-    // with it; what it wrote for others, its notes on shared keys, stays.
-    if let Err(e) = state.page_rows.forget(name.clone()).await {
-        tracing::error!(error = %e, account = name, "the deleted account's own rows could not be removed");
-    }
+    let owned = handover::delete_account_and_settle(&state, &admin, &origin, &name, &private).await?;
     state.audit.record(
         &admin,
         &origin,
@@ -891,7 +878,6 @@ mod tests {
     use crate::audit::Audit;
     use axum::http::StatusCode;
     use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-    use std::sync::Arc;
 
     fn state(dir: &std::path::Path) -> AppState {
         AppState {
@@ -907,12 +893,10 @@ mod tests {
             mcp_calls: crate::mcp::Limiter::new(),
             presence: crate::presence::Presence::new(),
             watches: crate::watch::Watches::new(),
-            servers: Arc::new(crate::store::LocalServers),
-            trash: Arc::new(crate::trash::LocalTrash::new(dir.join("bridge-trash"))),
-            metrics: Arc::new(crate::metrics::LocalMetrics::new(dir.join("bridge-metrics"))),
-            page_rows: Arc::new(crate::page_data::LocalPageRows::new(dir.join("rows"))),
-            key_notes: Arc::new(crate::page_data::LocalKeyNotes::new(dir.join("notes"))),
-            scripts: Arc::new(crate::page_data::LocalScripts::new(dir.join("scripts.json"))),
+            servers: crate::store::Servers::local(),
+            trash: crate::trash::TrashBin::local(dir.join("bridge-trash")),
+            metrics: crate::metrics::MetricsHistory::local(dir.join("bridge-metrics")),
+            page_data: crate::page_data::PageData::local(dir),
             throttle: auth::Throttle::new(),
             setup: crate::accounts::Setup::in_dir(dir),
             signup: Signup::Off,
@@ -1234,7 +1218,7 @@ mod tests {
     }
 
     /// A server entry in the bridge's list, `owner`'s, or shared.
-    async fn entry(owner: Option<&str>) -> zedis_connection::RedisServer {
+    async fn entry(state: &AppState, owner: Option<&str>) -> zedis_connection::RedisServer {
         let server = zedis_connection::RedisServer {
             id: uuid::Uuid::new_v4().simple().to_string(),
             name: "handover".to_string(),
@@ -1243,9 +1227,7 @@ mod tests {
             owner: owner.map(str::to_string),
             ..Default::default()
         };
-        crate::store::ServerStore::put(&crate::store::LocalServers, server.clone())
-            .await
-            .expect("server");
+        state.servers.put(server.clone()).await.expect("server");
         server
     }
 
@@ -1257,15 +1239,22 @@ mod tests {
             updated_by: owner.unwrap_or("alice").to_string(),
             updated_at: 1,
         };
-        state.scripts.put(record).await.expect("script");
+        state.page_data.put_script_raw(record).await.expect("script");
     }
 
-    fn owner_of(id: &str) -> Option<Option<String>> {
-        zedis_connection::get_server(id).ok().map(|server| server.owner)
+    async fn owner_of(state: &AppState, id: &str) -> Option<Option<String>> {
+        state
+            .servers
+            .list()
+            .await
+            .expect("servers")
+            .into_iter()
+            .find(|s| s.id == id)
+            .map(|server| server.owner)
     }
 
     async fn script_owner(state: &AppState, id: &str) -> Option<Option<String>> {
-        let scripts = state.scripts.list().await.expect("scripts");
+        let scripts = state.page_data.list_scripts().await.expect("scripts");
         scripts.into_iter().find(|s| s.id == id).map(|s| s.owner)
     }
 
@@ -1295,8 +1284,8 @@ mod tests {
         let dir = scratch_dir();
         let (state, names) = handover_state(&dir);
         seat_alice(&state).await;
-        let bobs = entry(Some(&names.bob)).await;
-        let shared = entry(None).await;
+        let bobs = entry(&state, Some(&names.bob)).await;
+        let shared = entry(&state, None).await;
         script(&state, "bob-private", Some(&names.bob)).await;
         script(&state, "everyone", None).await;
 
@@ -1321,8 +1310,12 @@ mod tests {
 
         assert_eq!(delete(&state, &names.bob, None).await, StatusCode::NO_CONTENT);
         assert!(!state.accounts.exists(&names.bob));
-        assert_eq!(owner_of(&bobs.id), Some(Some("alice".to_string())));
-        assert_eq!(owner_of(&shared.id), Some(None), "what was everyone's stays so");
+        assert_eq!(owner_of(&state, &bobs.id).await, Some(Some("alice".to_string())));
+        assert_eq!(
+            owner_of(&state, &shared.id).await,
+            Some(None),
+            "what was everyone's stays so"
+        );
         assert_eq!(
             script_owner(&state, "bob-private").await,
             Some(Some("alice".to_string()))
@@ -1352,26 +1345,26 @@ mod tests {
         let dir = scratch_dir();
         let (state, names) = handover_state(&dir);
         seat_alice(&state).await;
-        let bobs = entry(Some(&names.bob)).await;
-        let carols = entry(Some(&names.carol)).await;
+        let bobs = entry(&state, Some(&names.bob)).await;
+        let carols = entry(&state, Some(&names.carol)).await;
         script(&state, "carol-private", Some(&names.carol)).await;
 
         let to_ro = Disposition::HandTo(names.ro.clone());
         assert_eq!(delete(&state, &names.bob, Some(to_ro)).await, StatusCode::BAD_REQUEST);
         assert!(state.accounts.exists(&names.bob), "nothing happened");
-        assert_eq!(owner_of(&bobs.id), Some(Some(names.bob.clone())));
+        assert_eq!(owner_of(&state, &bobs.id).await, Some(Some(names.bob.clone())));
 
         assert_eq!(
             delete(&state, &names.bob, Some(Disposition::Share)).await,
             StatusCode::NO_CONTENT
         );
-        assert_eq!(owner_of(&bobs.id), Some(None), "everyone's now");
+        assert_eq!(owner_of(&state, &bobs.id).await, Some(None), "everyone's now");
 
         assert_eq!(
             delete(&state, &names.carol, Some(Disposition::Delete)).await,
             StatusCode::NO_CONTENT
         );
-        assert_eq!(owner_of(&carols.id), None, "gone with the account");
+        assert_eq!(owner_of(&state, &carols.id).await, None, "gone with the account");
         assert_eq!(script_owner(&state, "carol-private").await, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1384,8 +1377,8 @@ mod tests {
         let (state, names) = handover_state(&dir);
         seat_alice(&state).await;
         let ghost = format!("ghost-{}", uuid::Uuid::new_v4().simple());
-        let left = entry(Some(&ghost)).await;
-        let bobs = entry(Some(&names.bob)).await;
+        let left = entry(&state, Some(&ghost)).await;
+        let bobs = entry(&state, Some(&names.bob)).await;
 
         let Ok(Json(orphans)) = list_orphans(State(state.clone()), peer(), basic("alice:alice-password")).await else {
             panic!("orphans");
@@ -1407,10 +1400,10 @@ mod tests {
             status(settle(names.bob.clone(), Disposition::Share).await),
             StatusCode::BAD_REQUEST
         );
-        assert_eq!(owner_of(&bobs.id), Some(Some(names.bob.clone())));
+        assert_eq!(owner_of(&state, &bobs.id).await, Some(Some(names.bob.clone())));
         let to_carol = Disposition::HandTo(names.carol.clone());
         assert_eq!(status(settle(ghost.clone(), to_carol).await), StatusCode::NO_CONTENT);
-        assert_eq!(owner_of(&left.id), Some(Some(names.carol.clone())));
+        assert_eq!(owner_of(&state, &left.id).await, Some(Some(names.carol.clone())));
         let log = std::fs::read_to_string(dir.join("audit.log")).expect("audit");
         assert!(log.contains(r#""event":"orphans_settled""#));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1613,6 +1606,93 @@ mod tests {
             assert!(log.contains(&format!(r#""action":"{action}""#)), "{action}");
         }
         assert!(log.contains(r#""locked":{"from":"false","to":"true"}"#), "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_last_admin_deletions_preserve_surviving_admins_private_assets() {
+        let cfg = std::env::temp_dir().join(format!("zedis-bridge-store-{}", std::process::id()));
+        std::fs::create_dir_all(&cfg).expect("cfg dir");
+        zedis_core::fs::override_config_dir(cfg);
+        zedis_connection::install_crypto_provider();
+        zedis_connection::disable_keychain();
+
+        let dir = scratch_dir();
+        let store = std::sync::Arc::new(crate::accounts::MemoryAccounts::default());
+        let state_a = AppState {
+            accounts: Accounts::load(store.clone()).await.expect("accounts a"),
+            servers: crate::store::Servers::in_memory_isolated_for_test(),
+            ..state(&dir)
+        };
+        seat_alice(&state_a).await;
+        state_a
+            .accounts
+            .make_admin("bob", Some(hash_password("bob-password").expect("hash")))
+            .await
+            .expect("bob admin");
+
+        let state_b = AppState {
+            accounts: Accounts::load(store).await.expect("accounts b"),
+            servers: state_a.servers.clone(),
+            ..state(&dir)
+        };
+
+        let alice_srv = entry(&state_a, Some("alice")).await;
+        let bob_srv = entry(&state_b, Some("bob")).await;
+        script(&state_a, "alice-priv", Some("alice")).await;
+        script(&state_b, "bob-priv", Some("bob")).await;
+
+        let del_bob = delete_account(
+            State(state_a.clone()),
+            peer(),
+            basic("alice:alice-password"),
+            Path("bob".to_string()),
+            Some(Json(HandoverWireRequest {
+                private: Disposition::HandTo("alice".to_string()),
+            })),
+        );
+        let del_alice = delete_account(
+            State(state_b.clone()),
+            peer(),
+            basic("bob:bob-password"),
+            Path("alice".to_string()),
+            Some(Json(HandoverWireRequest {
+                private: Disposition::HandTo("bob".to_string()),
+            })),
+        );
+
+        let (res_bob, res_alice) = tokio::join!(del_bob, del_alice);
+        let (st_bob, st_alice) = (status(res_bob), status(res_alice));
+        assert!(
+            matches!(
+                (st_bob, st_alice),
+                (StatusCode::NO_CONTENT, StatusCode::CONFLICT) | (StatusCode::CONFLICT, StatusCode::NO_CONTENT)
+            ),
+            "expected one 204 and one 409 LastAdmin, got ({st_bob}, {st_alice})"
+        );
+
+        state_a.accounts.refresh().await.expect("refresh a");
+        let (survivor, deleted, survivor_srv, deleted_srv, survivor_script, deleted_script) =
+            if st_bob == StatusCode::NO_CONTENT {
+                ("alice", "bob", &alice_srv.id, &bob_srv.id, "alice-priv", "bob-priv")
+            } else {
+                ("bob", "alice", &bob_srv.id, &alice_srv.id, "bob-priv", "alice-priv")
+            };
+
+        assert!(state_a.accounts.is_admin(survivor));
+        assert!(!state_a.accounts.exists(deleted));
+        assert_eq!(state_a.accounts.admin_count(), 1);
+        assert_eq!(owner_of(&state_a, survivor_srv).await, Some(Some(survivor.to_string())));
+        assert_eq!(owner_of(&state_a, deleted_srv).await, Some(Some(survivor.to_string())));
+        assert_eq!(
+            script_owner(&state_a, survivor_script).await,
+            Some(Some(survivor.to_string()))
+        );
+        assert_eq!(
+            script_owner(&state_a, deleted_script).await,
+            Some(Some(survivor.to_string()))
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

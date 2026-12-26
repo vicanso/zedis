@@ -12,49 +12,33 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Where the bridge keeps what it keeps (ADR 17).
+//! Persistence seams and deep domain modules for the HTTP bridge (ADR 17 & 18).
 //!
-//! Each kind of data is reached through a trait here, and the routes hold an
-//! `Arc<dyn …>` of it: the accounts, invites and requests ([`AccountStore`],
-//! records), the server list ([`ServerStore`], records), browser logins
-//! ([`LoginStore`], leases), the recycle bin ([`TrashStore`], blobs beside
-//! their metadata), the Metrics history ([`MetricsStore`], a log), the
-//! page's own data — an account's rows ([`PageRowStore`]), key tags and
-//! notes ([`KeyNoteStore`]) and saved scripts ([`ScriptStore`]), records —
-//! and the audit log ([`AuditLog`]), with the setup token ([`SetupStore`]).
-//! The implementations are the local directory's — [`LocalServers`] below,
-//! `accounts::{LocalAccounts, LocalSetup}`, `auth::LocalLogins`,
-//! `trash::LocalTrash`, `metrics::LocalMetrics`,
-//! `page_data::{LocalPageRows, LocalKeyNotes, LocalScripts}`,
-//! `audit::LocalAuditLog` — files beside the server list. A SQL store
-//! is another `impl` of the same traits, chosen at start-up; nothing that
-//! calls them changes.
-//!
-//! What only a store shared by several processes needs (ADR 18) is here
-//! too, and the local directory — one process — has none of it: the
-//! counters that tell a process another one changed what it keeps in
-//! memory ([`StoreVersions`]), and the failed sign-ins the others saw
-//! ([`ThrottleStore`]).
-//!
-//! Async, because a database is: the local implementations do their file
-//! work on the blocking pool ([`blocking`]), where the routes used to put it
-//! themselves. Arguments are owned and the futures `'static`, the shape
-//! `zedis_connection::bridge` gives the page's side of the same data.
+//! Callers in HTTP routes and background housekeeping interact with deep domain
+//! modules (`Accounts`, `Logins`, [`Servers`], `TrashBin`, `MetricsHistory`,
+//! `PageData`, `BatchedAudit`), which enforce validation, sealing, quota
+//! eviction, ordering, and concurrency invariants above slim persistence
+//! seams ([`ServerBackend`], [`TrashBackend`], [`MetricsBackend`],
+//! [`PageDataBackend`], [`AuditBackend`], [`PeerStore`]).
 
-use crate::accounts::Accounts;
-use crate::accounts::{AccountOp, AccountRecord, InviteRecord, LocalAccounts, LocalSetup, SignupRecord};
+use crate::accounts::{AccountOp, AccountRecord, Accounts, InviteRecord, LocalAccounts, LocalSetup, SignupRecord};
 use crate::auth::{LocalLogins, Login, LoginChange, Logins, Throttle};
-use crate::metrics::{self, LocalMetrics};
-use crate::page_data::{AccountRows, KeyNote, LocalKeyNotes, LocalPageRows, LocalScripts, RowError, ScriptRecord};
+use crate::metrics::MetricsHistory;
+use crate::page_data::{AccountRows, KeyNote, PageData, RowError, ScriptRecord};
 use crate::presence::{Presence, ProcessPresence};
-use crate::trash::{self, LocalTrash, Meta, NewEntry};
+use crate::trash::{self, TrashBin};
 use futures::future::BoxFuture;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
-use zedis_connection::{RedisServer, get_servers, save_servers};
+
+#[cfg(test)]
+pub(crate) mod conformance;
+pub mod servers;
+
+pub use servers::{ServerBackend, Servers, open_server_doc, seal_server_doc};
 
 /// What a store answers, when it is done.
 pub type StoreFuture<T> = BoxFuture<'static, io::Result<T>>;
@@ -64,22 +48,9 @@ pub fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) ->
     Box::pin(async move { tokio::task::spawn_blocking(work).await.map_err(io::Error::other) })
 }
 
-/// The server list: records, changed one entry at a time.
-///
-/// An implementation keeps `zedis_connection`'s cache — what `get_server`
-/// reads and the pool dials from — in step with what it stores.
-pub trait ServerStore: Send + Sync {
-    /// Read the list into the cache again: another process changed it
-    /// ([`StoreVersions`]).
-    fn refresh(&self) -> StoreFuture<()>;
-    /// Every entry, secrets decrypted.
-    fn list(&self) -> StoreFuture<Vec<RedisServer>>;
-    /// Add `server`, or put it in place of the entry with its id.
-    fn put(&self, server: RedisServer) -> StoreFuture<()>;
-    /// Put `replacement` in place of the entry `expected.id` — or remove the
-    /// entry, for `None` — if that entry is still exactly `expected`. Answers
-    /// whether it was: an entry someone changed in the meantime is theirs.
-    fn swap(&self, expected: RedisServer, replacement: Option<RedisServer>) -> StoreFuture<bool>;
+/// Fallible `work`, which touches the disk, on the blocking pool.
+pub fn blocking_io<T: Send + 'static>(work: impl FnOnce() -> io::Result<T> + Send + 'static) -> StoreFuture<T> {
+    Box::pin(async move { tokio::task::spawn_blocking(work).await.map_err(io::Error::other)? })
 }
 
 /// The accounts at one moment, and the count of changes that names it —
@@ -95,103 +66,74 @@ pub struct AccountsAt {
 
 /// The accounts (ADR 17): registered, each with its role, server rules and
 /// MCP tokens, the invitations that register the next ones, and the requests
-/// for one an administrator has yet to answer. Records;
-/// the bridge keeps them in memory in front (`accounts::Accounts`), decides
-/// a change there and writes it through.
+/// for one an administrator has yet to answer.
 pub trait AccountStore: Send + Sync {
     /// Every account, invitation and request, and the version they are at.
     fn load(&self) -> StoreFuture<AccountsAt>;
     /// The version alone: whether what a process holds is still current.
     fn version(&self) -> StoreFuture<u64>;
     /// Apply `ops` together, if the accounts are still at version `seen`.
-    /// Answers the version they are at now — or `None` when another process
-    /// changed them first, and the change was decided on what is no longer
-    /// there.
     fn apply(&self, seen: u64, ops: Vec<AccountOp>) -> StoreFuture<Option<u64>>;
 }
 
 /// Browser logins: leases, each keyed by the hash of its cookie id and
-/// carrying the credential version it was opened under. The bridge holds
-/// them in memory (`auth::Logins`) and hands the store what changed.
+/// carrying the credential version it was opened under.
 pub trait LoginStore: Send + Sync {
     /// Every saved login.
     fn load(&self) -> StoreFuture<HashMap<String, Login>>;
-    /// The saved login `key`, for a cookie this process has not seen —
-    /// another process opened it (ADR 18).
+    /// The saved login `key`, for a cookie this process has not seen.
     fn get(&self, key: String) -> StoreFuture<Option<Login>>;
-    /// Keep each sign-in, move each use's time forward on the login if it
-    /// is still there — never put it back — and forget each sign-out.
+    /// Keep each sign-in, move each use's time forward on the login, and
+    /// forget each sign-out.
     fn save(&self, changes: Vec<(String, LoginChange)>) -> StoreFuture<()>;
 }
 
-/// The recycle bin of the browser build: per server, a deleted key's `DUMP`
-/// beside what lists it, for [`trash::RETENTION`].
-pub trait TrashStore: Send + Sync {
-    /// Keep a deleted key, making room by dropping the oldest.
-    fn put(&self, server_id: String, entry: NewEntry) -> BoxFuture<'static, Result<Meta, trash::PutError>>;
-    /// What `server_id`'s bin holds, newest first.
-    fn list(&self, server_id: String) -> StoreFuture<Vec<Meta>>;
-    /// One deleted key, with its payload.
-    fn get(&self, server_id: String, id: String) -> StoreFuture<Option<(Meta, Vec<u8>)>>;
-    /// Forget one deleted key — restored, or not wanted — answering what it
-    /// was, or `None` if the bin did not hold it.
-    fn remove(&self, server_id: String, id: String) -> StoreFuture<Option<Meta>>;
-    /// Forget a server's whole bin: the entry itself is gone.
+/// Thin persistence backend for sealed recycle-bin entries behind [`TrashBin`].
+pub trait TrashBackend: Send + Sync {
+    fn put_sealed(
+        &self,
+        server_id: String,
+        meta: trash::Meta,
+        sealed_payload: Vec<u8>,
+        cutoff_ms: i64,
+        max_entries: usize,
+        max_bytes: u64,
+    ) -> StoreFuture<()>;
+    fn list_live(&self, server_id: String, cutoff_ms: i64) -> StoreFuture<Vec<trash::Meta>>;
+    fn get_live(&self, server_id: String, id: String, cutoff_ms: i64) -> StoreFuture<Option<(trash::Meta, Vec<u8>)>>;
+    fn remove(&self, server_id: String, id: String) -> StoreFuture<Option<trash::Meta>>;
     fn remove_server(&self, server_id: String) -> StoreFuture<()>;
-    /// Drop every entry past its retention, answering how many went.
-    fn purge_expired(&self) -> StoreFuture<usize>;
+    fn purge_before(&self, cutoff_ms: i64) -> StoreFuture<usize>;
 }
 
-/// The Metrics history of the browser build: one sample a minute per
-/// server, for [`metrics::RETENTION_DAYS`].
-pub trait MetricsStore: Send + Sync {
-    /// Keep `sample` for `server_id` at `ts_ms`, unless the server already
-    /// has this minute's. Answers whether it was kept.
-    fn put(&self, server_id: String, ts_ms: i64, sample: String)
-    -> BoxFuture<'static, Result<bool, metrics::PutError>>;
-    /// The samples since `from_ms`, oldest first, thinned to `max_points`.
-    fn since(&self, server_id: String, from_ms: i64, max_points: usize) -> StoreFuture<Vec<Box<RawValue>>>;
-    /// Forget a server's whole history: the entry itself is gone.
+/// Thin persistence backend for per-minute metrics samples behind [`MetricsHistory`].
+pub trait MetricsBackend: Send + Sync {
+    fn put_sample(&self, server_id: String, minute: i64, ts_ms: i64, sample_json: String) -> StoreFuture<bool>;
+    fn read_since(&self, server_id: String, from_ms: i64, now_ms: i64) -> StoreFuture<Vec<Box<RawValue>>>;
     fn remove_server(&self, server_id: String) -> StoreFuture<()>;
-    /// Delete what is past the retention, answering how much went.
-    fn prune(&self) -> StoreFuture<usize>;
+    fn prune_before_day(&self, oldest_day: i64, cutoff_ms: i64) -> StoreFuture<usize>;
 }
 
-/// An account's own rows of the page's data (ADR 17): favorites, recent
-/// keys, search history, preferences — private, keyed by table and key.
-pub trait PageRowStore: Send + Sync {
-    /// Every row `account` keeps.
+/// Combined thin persistence backend for [`PageData`] (account rows, key notes,
+/// and saved Lua scripts).
+pub trait PageDataBackend: Send + Sync {
     fn rows(&self, account: String) -> StoreFuture<AccountRows>;
-    /// Keep `value` under `table` / `key`, or forget it for `None`.
-    fn put(
+    fn put_row(
         &self,
         account: String,
         table: String,
         key: String,
         value: Option<String>,
     ) -> BoxFuture<'static, Result<(), RowError>>;
-    /// Forget every row of `account`: it is gone.
-    fn forget(&self, account: String) -> StoreFuture<()>;
-}
+    fn forget_rows(&self, account: String) -> StoreFuture<()>;
 
-/// Key tags and notes (ADR 17): per server, one key at a time, with who left
-/// each and when.
-pub trait KeyNoteStore: Send + Sync {
-    /// `server_id`'s notes, by key.
-    fn list(&self, server_id: String) -> StoreFuture<BTreeMap<String, KeyNote>>;
-    /// Keep `note` on `key`, or forget the key's for `None`.
-    fn put(&self, server_id: String, key: String, note: Option<KeyNote>) -> StoreFuture<()>;
-    /// Forget a server's notes: the entry itself is gone.
-    fn remove_server(&self, server_id: String) -> StoreFuture<()>;
-}
+    fn list_notes(&self, server_id: String) -> StoreFuture<BTreeMap<String, KeyNote>>;
+    fn put_note(&self, server_id: String, key: String, note: Option<KeyNote>) -> StoreFuture<()>;
+    fn remove_server_notes(&self, server_id: String) -> StoreFuture<()>;
 
-/// Saved Lua scripts (ADR 17): records, private or shared, one at a time.
-pub trait ScriptStore: Send + Sync {
-    fn list(&self) -> StoreFuture<Vec<ScriptRecord>>;
-    /// Add `record`, or put it in place of the one with its id.
-    fn put(&self, record: ScriptRecord) -> StoreFuture<()>;
-    /// Forget the script `id`, answering what it was.
-    fn remove(&self, id: String) -> StoreFuture<Option<ScriptRecord>>;
+    fn list_scripts(&self) -> StoreFuture<Vec<ScriptRecord>>;
+    fn put_script(&self, record: ScriptRecord) -> StoreFuture<()>;
+    fn remove_script(&self, id: String) -> StoreFuture<Option<ScriptRecord>>;
 }
 
 /// One line of the audit, with what it is looked up by.
@@ -235,15 +177,19 @@ impl AuditQuery {
 /// A page of the audit, newest first.
 pub type AuditPage = zedis_connection::bridge_wire::AuditPageWire<Box<RawValue>>;
 
+/// Thin batch storage backend behind [`crate::audit::BatchedAudit`].
+pub trait AuditBackend: Send + Sync {
+    fn write_batch(&self, batch: Vec<AuditEntry>) -> StoreFuture<()>;
+    fn query(&self, query: AuditQuery) -> StoreFuture<AuditPage>;
+    fn prune(&self, before_ms: i64) -> StoreFuture<u64>;
+}
+
 /// The audit log (ADR 11): appended to, one JSON line at a time, and read
 /// back by an administrator (ADR 18).
 pub trait AuditLog: Send + Sync {
-    /// Keep `entry`. Never fails the caller: an implementation that cannot
-    /// keep a line says so in the process log (ADR 11).
+    /// Keep `entry`. Never fails the caller.
     fn append(&self, entry: AuditEntry);
     fn query(&self, query: AuditQuery) -> StoreFuture<AuditPage>;
-    /// Forget the lines before `before_ms`, answering how many went. A file
-    /// keeps everything: rotating it is the host's.
     fn prune(&self, before_ms: i64) -> StoreFuture<u64>;
 }
 
@@ -256,48 +202,33 @@ pub trait SetupStore: Send + Sync {
     fn accepts(&self, token: String) -> StoreFuture<bool>;
     /// Keep `token` in place of any waiting one: `zedis-bridge setup-token`.
     fn put(&self, token: String) -> StoreFuture<()>;
-    /// Keep `token` unless one is waiting, answering whether it was kept —
-    /// so processes that start together mint one between them.
+    /// Keep `token` unless one is waiting, answering whether it was kept.
     fn put_if_none(&self, token: String) -> StoreFuture<bool>;
-    /// The waiting token itself, where the store can say it: the local
-    /// file can, a database keeps only its hash.
+    /// The waiting token itself, where the store can say it.
     fn shown(&self) -> StoreFuture<Option<String>>;
     /// The token did its work.
     fn take(&self) -> StoreFuture<()>;
-    /// Where it is kept, for the log: a path, or "the database".
+    /// Where it is kept, for the log.
     fn location(&self) -> String;
 }
 
-/// Failed sign-ins other processes saw (ADR 18). The throttle decides in
-/// each process's memory (`auth::Throttle`) and shares through this, so ten
-/// failed tries are ten across every process.
-pub trait ThrottleStore: Send + Sync {
-    /// Keep one failure of `key`, seen by `process` at `at_ms`.
-    fn failed(&self, process: String, key: String, at_ms: i64) -> StoreFuture<()>;
-    /// Forget `key`'s failures: it got in.
-    fn succeeded(&self, key: String) -> StoreFuture<()>;
-    /// The failures since `since_ms` seen by processes other than `process`.
-    fn others(&self, process: String, since_ms: i64) -> StoreFuture<Vec<(String, i64)>>;
-    /// Forget the failures before `before_ms`, answering how many went.
-    fn prune(&self, before_ms: i64) -> StoreFuture<u64>;
-}
+/// Combined multi-process peer state seam (cache versions, shared auth
+/// throttle, and shared client presence), absent in single-process local mode.
+pub trait PeerStore: Send + Sync {
+    fn versions(&self) -> StoreFuture<Versions>;
 
-/// Online clients other processes saw (`GET /v1/clients`). Each bridge
-/// publishes its own active client snapshot and reads the others' every
-/// [`STORE_POLL`] so `GET /v1/clients` lists active clients across all
-/// bridges sharing a store.
-pub trait PresenceStore: Send + Sync {
-    /// Keep `process`'s current online client snapshot.
-    fn put(&self, process: String, snapshot: ProcessPresence) -> StoreFuture<()>;
-    /// The snapshots updated since `since_secs` by processes other than `process`.
-    fn others(&self, process: String, since_secs: u64) -> StoreFuture<Vec<ProcessPresence>>;
-    /// Forget snapshots not updated since `before_secs`, answering how many went.
-    fn prune(&self, before_secs: u64) -> StoreFuture<u64>;
+    fn throttle_failed(&self, process: String, key: String, at_ms: i64) -> StoreFuture<()>;
+    fn throttle_succeeded(&self, key: String) -> StoreFuture<()>;
+    fn throttle_others(&self, process: String, since_ms: i64) -> StoreFuture<Vec<(String, i64)>>;
+    fn throttle_prune(&self, before_ms: i64) -> StoreFuture<u64>;
+
+    fn presence_put(&self, process: String, snapshot: ProcessPresence) -> StoreFuture<()>;
+    fn presence_others(&self, process: String, since_secs: u64) -> StoreFuture<Vec<ProcessPresence>>;
+    fn presence_prune(&self, before_secs: u64) -> StoreFuture<u64>;
 }
 
 /// The count of changes to each set a process keeps in memory, read every
-/// [`STORE_POLL`] by every process (ADR 18): a counter that moved is a set
-/// another process changed.
+/// [`STORE_POLL`] by every process (ADR 18).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Versions {
     pub servers: u64,
@@ -310,40 +241,31 @@ pub struct Versions {
 /// account, a server list or a login another process just changed.
 pub const STORE_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// This process, among the others on a shared store: a failed sign-in is
-/// filed under it so it is not counted twice, and `GET /v1/clients`, which
-/// answers for one process, says which.
+/// This process, among the others on a shared store.
 pub fn process_id() -> &'static str {
     static PROCESS: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().simple().to_string());
     &PROCESS
 }
 
-pub trait StoreVersions: Send + Sync {
-    fn read(&self) -> StoreFuture<Versions>;
-}
-
 /// What a process holds in memory of a store other processes change too.
 pub struct Held {
-    pub servers: Arc<dyn ServerStore>,
+    pub servers: Servers,
     pub accounts: Accounts,
     pub logins: Logins,
     pub throttle: Throttle,
     pub presence: Presence,
 }
 
-/// Keep `held` in step with `versions`, every [`STORE_POLL`], for the life
-/// of the process: the set whose counter moved is read again — the server
-/// list into `zedis_connection`'s cache, the accounts, the logins dropped
-/// to be taken in again one by one — and the other processes' failed
-/// sign-ins and online clients merged.
-pub async fn keep_in_step(versions: Arc<dyn StoreVersions>, held: Held) {
-    let mut seen = versions.read().await.unwrap_or_default();
+/// Keep `held` in step with `peers`, every [`STORE_POLL`], for the life
+/// of the process.
+pub async fn keep_in_step(peers: Arc<dyn PeerStore>, held: Held) {
+    let mut seen = peers.versions().await.unwrap_or_default();
     let mut tick = tokio::time::interval(STORE_POLL);
     loop {
         tick.tick().await;
         held.throttle.merge().await;
         held.presence.sync().await;
-        let now = match versions.read().await {
+        let now = match peers.versions().await {
             Ok(now) => now,
             Err(e) => {
                 tracing::warn!(error = %e, "the store's versions could not be read");
@@ -356,8 +278,6 @@ pub async fn keep_in_step(versions: Arc<dyn StoreVersions>, held: Held) {
             tracing::warn!(error = %e, "the server list could not be read again");
             continue;
         }
-        // Compared with what is held, not with the last poll: this
-        // process's own changes move the counter too, and are held already.
         if now.accounts != held.accounts.version_held()
             && let Err(e) = held.accounts.refresh().await
         {
@@ -371,24 +291,19 @@ pub async fn keep_in_step(versions: Arc<dyn StoreVersions>, held: Held) {
     }
 }
 
-/// The stores a bridge starts with.
+/// The deep domain modules and shared seams a bridge starts with.
 pub struct Stores {
     pub accounts: Arc<dyn AccountStore>,
     pub logins: Arc<dyn LoginStore>,
-    pub servers: Arc<dyn ServerStore>,
-    pub trash: Arc<dyn TrashStore>,
-    pub metrics: Arc<dyn MetricsStore>,
-    pub page_rows: Arc<dyn PageRowStore>,
-    pub key_notes: Arc<dyn KeyNoteStore>,
-    pub scripts: Arc<dyn ScriptStore>,
+    pub servers: Servers,
+    pub trash: TrashBin,
+    pub metrics: MetricsHistory,
+    pub page_data: PageData,
     pub setup: Arc<dyn SetupStore>,
-    /// The audit where the store keeps it — the database's — or `None`: the
-    /// local directory's audit is the file `--audit-log` names.
+    /// The audit where the store keeps it, or `None` when file-backed.
     pub audit: Option<Arc<dyn AuditLog>>,
-    /// What only several processes need — `None` for one.
-    pub throttle: Option<Arc<dyn ThrottleStore>>,
-    pub presence: Option<Arc<dyn PresenceStore>>,
-    pub versions: Option<Arc<dyn StoreVersions>>,
+    /// Present only on shared multi-process stores (SQL / Redis).
+    pub peers: Option<Arc<dyn PeerStore>>,
 }
 
 /// Where the local directory keeps each store, under the configuration
@@ -413,106 +328,26 @@ impl Stores {
         Self {
             accounts: Arc::new(LocalAccounts::new(dir.join(at::ACCOUNTS))),
             logins: Arc::new(LocalLogins::new(dir.join(at::LOGINS))),
-            servers: Arc::new(LocalServers),
-            trash: Arc::new(LocalTrash::new(dir.join(at::TRASH))),
-            metrics: Arc::new(LocalMetrics::new(dir.join(at::METRICS))),
-            page_rows: Arc::new(LocalPageRows::new(dir.join(at::PAGE_ROWS))),
-            key_notes: Arc::new(LocalKeyNotes::new(dir.join(at::KEY_NOTES))),
-            scripts: Arc::new(LocalScripts::new(dir.join(at::SCRIPTS))),
+            servers: Servers::local(),
+            trash: TrashBin::local(dir.join(at::TRASH)),
+            metrics: MetricsHistory::local(dir.join(at::METRICS)),
+            page_data: PageData::local(dir),
             setup: Arc::new(LocalSetup::new(dir.join(at::SETUP_TOKEN))),
             audit: None,
-            throttle: None,
-            presence: None,
-            versions: None,
+            peers: None,
         }
     }
 }
-
-/// The server list in `redis-servers.toml`, through `zedis_connection`'s own
-/// `get_servers` / `save_servers` — the desktop's functions, unchanged — so
-/// the file and the cache are what they always were.
-pub struct LocalServers;
-
-/// One change to `redis-servers.toml` at a time.
-///
-/// The file is read, changed and written whole — and saving it updates the
-/// in-memory copy first and writes the file afterwards, off the request — so
-/// two changes that overlapped kept only one of them: an entry added while
-/// another was edited could vanish from the list, from the file, or from
-/// one of the two. [`LocalServers::edit`] holds this from the read to the
-/// end of the write.
-static LIST_EDIT: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
-
-impl LocalServers {
-    /// Read the list, let `change` edit it, and save it if `change` says it
-    /// changed anything — under [`LIST_EDIT`]. Answers what `change` did.
-    async fn edit(change: impl FnOnce(&mut Vec<RedisServer>) -> bool) -> io::Result<bool> {
-        let _edit = LIST_EDIT.lock().await;
-        let mut servers = get_servers().map_err(|e| io::Error::other(e.to_string()))?;
-        if !change(&mut servers) {
-            return Ok(false);
-        }
-        save_servers(servers)
-            .await
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        Ok(true)
-    }
-}
-
-impl ServerStore for LocalServers {
-    /// Nothing to read again: the file is this process's own.
-    fn refresh(&self) -> StoreFuture<()> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn list(&self) -> StoreFuture<Vec<RedisServer>> {
-        Box::pin(async { get_servers().map_err(|e| io::Error::other(e.to_string())) })
-    }
-
-    fn put(&self, server: RedisServer) -> StoreFuture<()> {
-        Box::pin(async move {
-            Self::edit(move |servers| {
-                // In place, so an edit does not move the entry to the end.
-                match servers.iter_mut().find(|s| s.id == server.id) {
-                    Some(slot) => *slot = server,
-                    None => servers.push(server),
-                }
-                true
-            })
-            .await
-            .map(|_| ())
-        })
-    }
-
-    fn swap(&self, expected: RedisServer, replacement: Option<RedisServer>) -> StoreFuture<bool> {
-        Box::pin(Self::edit(move |servers| {
-            let Some(at) = servers.iter().position(|s| s.id == expected.id) else {
-                return false;
-            };
-            if servers[at] != expected {
-                return false;
-            }
-            match replacement {
-                Some(replacement) => servers[at] = replacement,
-                None => {
-                    servers.remove(at);
-                }
-            }
-            true
-        }))
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod conformance;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zedis_connection::{RedisServer, disable_keychain};
     use zedis_core::fs::{get_or_create_config_dir, override_config_dir};
 
     fn isolate() {
         override_config_dir(std::env::temp_dir().join(format!("zedis-bridge-store-{}", std::process::id())));
+        disable_keychain();
     }
 
     fn entry(id: &str) -> RedisServer {
@@ -526,20 +361,25 @@ mod tests {
     }
 
     /// Overlapping changes to the server list all land — in the list the
-    /// bridge serves and in the file it starts from next time. Without
-    /// [`LIST_EDIT`], two of them read the same list and the one saved last
-    /// dropped the other's entry, and the file writes, done off the request,
-    /// could land in either order.
+    /// bridge serves and in the file it starts from next time.
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn overlapping_edits_all_land_in_the_list_and_the_file() {
         isolate();
+        let servers = Servers::local();
         let ids: Vec<String> = (0..64).map(|n| format!("list-edit-{n}")).collect();
-        let puts: Vec<_> = ids.iter().map(|id| tokio::spawn(LocalServers.put(entry(id)))).collect();
+        let puts: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let servers = servers.clone();
+                let item = entry(id);
+                tokio::spawn(async move { servers.put(item).await })
+            })
+            .collect();
         for put in puts {
             put.await.expect("task").expect("put");
         }
 
-        let listed = LocalServers.list().await.expect("list");
+        let listed = servers.list().await.expect("list");
         let file = std::fs::read_to_string(get_or_create_config_dir().expect("dir").join("redis-servers.toml"))
             .expect("server file");
         for id in &ids {
@@ -556,25 +396,25 @@ mod tests {
     #[tokio::test]
     async fn a_swap_leaves_an_entry_someone_changed_alone() {
         isolate();
-        let store = LocalServers;
+        let servers = Servers::local();
         let first = entry("swap-target");
-        store.put(first.clone()).await.expect("put");
+        servers.put(first.clone()).await.expect("put");
         let edited = RedisServer {
             name: "edited meanwhile".to_string(),
             ..first.clone()
         };
-        store.put(edited.clone()).await.expect("edit");
+        servers.put(edited.clone()).await.expect("edit");
 
         assert!(
-            !store.swap(first.clone(), None).await.expect("swap"),
+            !servers.swap(first.clone(), None).await.expect("swap"),
             "not the entry it saw"
         );
         let still = |list: &[RedisServer]| list.iter().find(|s| s.id == "swap-target").cloned();
-        assert_eq!(still(&store.list().await.expect("list")), Some(edited.clone()));
+        assert_eq!(still(&servers.list().await.expect("list")), Some(edited.clone()));
 
-        assert!(store.swap(edited, Some(first.clone())).await.expect("swap"));
-        assert_eq!(still(&store.list().await.expect("list")), Some(first.clone()));
-        assert!(store.swap(first, None).await.expect("swap"));
-        assert_eq!(still(&store.list().await.expect("list")), None);
+        assert!(servers.swap(edited, Some(first.clone())).await.expect("swap"));
+        assert_eq!(still(&servers.list().await.expect("list")), Some(first.clone()));
+        assert!(servers.swap(first, None).await.expect("swap"));
+        assert_eq!(still(&servers.list().await.expect("list")), None);
     }
 }

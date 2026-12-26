@@ -91,10 +91,12 @@ fn setting(flag_name: &str, env_name: &str) -> Option<String> {
 
 /// Where the bridge keeps what it keeps (ADR 18): the database `--store`
 /// names (PostgreSQL, MySQL, or Redis/Valkey), or the local directory.
-async fn open_stores(data_dir: &std::path::Path) -> std::io::Result<store::Stores> {
+async fn open_stores(data_dir: &std::path::Path, audit_retention_days: u32) -> std::io::Result<store::Stores> {
     match store_url() {
         Some(url) if redis_store::is_redis_url(&url) => {
-            let store = redis_store::RedisStore::connect(&url).await?;
+            let store = redis_store::RedisStore::connect(&url)
+                .await?
+                .with_audit_retention_days(audit_retention_days);
             tracing::info!(
                 store = sql::redacted(&url),
                 prefix = store.prefix(),
@@ -183,7 +185,11 @@ async fn setup_token_command() -> Result<(), Box<dyn std::error::Error>> {
     }
     install_crypto_provider();
     disable_keychain();
-    let setup = Setup::new(open_stores(&get_or_create_config_dir()?).await?.setup);
+    let setup = Setup::new(
+        open_stores(&get_or_create_config_dir()?, audit::RETENTION_DAYS)
+            .await?
+            .setup,
+    );
     let token = setup.mint().await?;
     println!("Setup token — shown once, also in {}:", setup.location());
     println!();
@@ -248,8 +254,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // What the bridge keeps, in the local directory (ADR 17). The lists are
     // read now rather than by the first request that asks: a file that
     // cannot be read says so at start.
+    let audit_retention_days = flag("--audit-retention-days")
+        .or_else(|| std::env::var(audit::RETENTION_DAYS_ENV).ok())
+        .map(|days| days.trim().parse::<u32>())
+        .transpose()
+        .map_err(|e| format!("--audit-retention-days: {e}"))?
+        .unwrap_or(audit::RETENTION_DAYS);
+
     let data_dir = get_or_create_config_dir()?;
-    let stores = open_stores(&data_dir).await?;
+    let stores = open_stores(&data_dir, audit_retention_days).await?;
     let entries = stores.servers.list().await?.len();
     tracing::info!(entries, "server list loaded");
     let accounts = Accounts::load(stores.accounts.clone()).await?;
@@ -264,12 +277,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|setting| setting.trim().to_string())
         .filter(|setting| !setting.is_empty());
     let audit = open_audit(audit_setting.as_deref(), audit_writes, stores.audit.clone())?;
-    let audit_retention_days = flag("--audit-retention-days")
-        .or_else(|| std::env::var(audit::RETENTION_DAYS_ENV).ok())
-        .map(|days| days.trim().parse::<u32>())
-        .transpose()
-        .map_err(|e| format!("--audit-retention-days: {e}"))?
-        .unwrap_or(audit::RETENTION_DAYS);
     let audit = with_audit_webhook(audit)?;
 
     import_configured_users(&accounts, &audit).await?;
@@ -279,15 +286,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // which, while they lived in memory, it did, every time.
     let logins = auth::Logins::load(stores.logins.clone(), &accounts).await;
     tracing::info!(live = logins.len(), "saved logins restored");
-    let throttle = match stores.throttle.clone() {
-        Some(shared) => auth::Throttle::shared(shared, store::process_id().to_string()),
+    let throttle = match stores.peers.clone() {
+        Some(peers) => auth::Throttle::shared(peers, store::process_id().to_string()),
         None => auth::Throttle::new(),
     };
-    let presence = match stores.presence.clone() {
-        Some(shared) => presence::Presence::shared(shared, store::process_id().to_string()),
+    let presence = match stores.peers.clone() {
+        Some(peers) => presence::Presence::shared(peers, store::process_id().to_string()),
         None => presence::Presence::new(),
     };
-    if let Some(versions) = stores.versions.clone() {
+    if let Some(peers) = stores.peers.clone() {
         let held = store::Held {
             servers: stores.servers.clone(),
             accounts: accounts.clone(),
@@ -295,7 +302,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             throttle: throttle.clone(),
             presence: presence.clone(),
         };
-        tokio::spawn(store::keep_in_step(versions, held));
+        tokio::spawn(store::keep_in_step(peers, held));
     }
 
     let sessions = Sessions::new();
@@ -340,13 +347,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         servers: stores.servers,
         trash: stores.trash,
         metrics: stores.metrics,
-        page_rows: stores.page_rows,
-        key_notes: stores.key_notes,
-        scripts: stores.scripts,
+        page_data: stores.page_data,
         throttle,
         setup,
         signup,
-        store_probe: stores.versions.clone(),
+        store_probe: stores.peers.clone(),
     });
     // With the peer's address, which the audit log records beside whatever
     // a proxy wrote in `X-Forwarded-For`.
@@ -650,8 +655,8 @@ struct Housekeeping {
     unlocks: policy::Unlocks,
     presence: presence::Presence,
     watches: watch::Watches,
-    trash: Arc<dyn store::TrashStore>,
-    metrics: Arc<dyn store::MetricsStore>,
+    trash: trash::TrashBin,
+    metrics: metrics::MetricsHistory,
     audit: Option<Arc<dyn store::AuditLog>>,
     audit_retention_days: u32,
 }

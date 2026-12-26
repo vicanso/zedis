@@ -54,7 +54,10 @@ use crate::policy::{Verdict, words};
 use crate::presence::ClientKey;
 use crate::store::{AuditEntry, AuditLog, AuditPage, AuditQuery, StoreFuture, blocking};
 use crate::webhook::Webhook;
+
+pub(crate) mod batched;
 use axum::http::HeaderMap;
+pub(crate) use batched::BatchedAudit;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};

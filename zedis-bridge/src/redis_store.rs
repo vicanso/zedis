@@ -30,20 +30,20 @@
 mod auth;
 mod data;
 
-pub(crate) use data::RedisAudit;
-
+use crate::audit::BatchedAudit;
 use crate::auth::hex;
-use crate::metrics::{self, RETENTION_DAYS};
+use crate::metrics::{self, MetricsHistory, RETENTION_DAYS};
+use crate::page_data::PageData;
 use crate::sql::redacted;
-use crate::store::Stores;
-use crate::trash::{Meta, RETENTION};
+use crate::store::{Servers, Stores};
+use crate::trash::{Meta, RETENTION, TrashBin};
 use redis::aio::MultiplexedConnection;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::io;
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 use zedis_connection::string::{decrypt, encrypt};
 
 const DEFAULT_PREFIX: &str = "zedis";
@@ -59,8 +59,12 @@ const THROTTLE_TTL_SECS: i64 = 3_600;
 const PRESENCE_TTL_SECS: i64 = 600;
 const TRASH_TTL_SECS: i64 = RETENTION.as_secs() as i64 + 3_600;
 const METRICS_TTL_SECS: i64 = (RETENTION_DAYS + 1) * 86_400;
-const AUDIT_TTL_SECS: i64 = 90 * 86_400;
-const AUDIT_MAX_ENTRIES: isize = 50_000;
+
+/// Retention TTL in seconds for `{prefix}:audit` (`None` keeps audit records
+/// indefinitely via `PERSIST`).
+pub(crate) fn audit_ttl_secs(retention_days: u32) -> Option<i64> {
+    (retention_days > 0).then(|| (i64::from(retention_days) + 1) * 86_400)
+}
 
 /// Atomic optimistic-concurrency update for `AccountStore::apply`.
 ///
@@ -170,6 +174,79 @@ for _, m in ipairs(members) do
     end
 end
 return removed
+"#;
+
+/// Atomic compare-and-swap on `{prefix}:servers` paired with `{prefix}:versions`.
+///
+/// KEYS: `[servers_hash, versions_hash]`
+/// ARGV: `[id, expected_doc, mode, replacement_doc]` (`mode`: `'set'` or `'del'`)
+const SERVER_SWAP_LUA: &str = r#"
+local cur = redis.call('HGET', KEYS[1], ARGV[1])
+if cur ~= ARGV[2] then
+    return 0
+end
+if ARGV[3] == 'set' then
+    redis.call('HSET', KEYS[1], ARGV[1], ARGV[4])
+else
+    redis.call('HDEL', KEYS[1], ARGV[1])
+end
+redis.call('HINCRBY', KEYS[2], 'servers', 1)
+return 1
+"#;
+
+/// Atomic recycle-bin insertion with expired-entry cleanup and per-server
+/// `(max_entries, max_bytes)` quota eviction.
+///
+/// KEYS: `[trash_hash, trash_payload_hash, trash_servers_set]`
+/// ARGV: `[server_id, id, meta_doc, sealed_payload, incoming_size, cutoff_ms, max_entries, max_bytes, ttl_secs]`
+const TRASH_PUT_LUA: &str = r#"
+local server_id = ARGV[1]
+local id = ARGV[2]
+local meta_doc = ARGV[3]
+local payload = ARGV[4]
+local incoming_size = tonumber(ARGV[5])
+local cutoff_ms = tonumber(ARGV[6])
+local max_entries = tonumber(ARGV[7])
+local max_bytes = tonumber(ARGV[8])
+local ttl = tonumber(ARGV[9])
+
+local pairs = redis.call('HGETALL', KEYS[1])
+local live = {}
+local total_bytes = 0
+for i = 1, #pairs, 2 do
+    local k = pairs[i]
+    local ok, parsed = pcall(cjson.decode, pairs[i + 1])
+    if ok and type(parsed) == 'table' and tonumber(parsed.deleted_at_ms or 0) > cutoff_ms then
+        local sz = tonumber(parsed.size or 0)
+        total_bytes = total_bytes + sz
+        table.insert(live, { id = k, deleted_at_ms = tonumber(parsed.deleted_at_ms), size = sz })
+    else
+        redis.call('HDEL', KEYS[1], k)
+        redis.call('HDEL', KEYS[2], k)
+    end
+end
+
+table.sort(live, function(a, b)
+    if a.deleted_at_ms ~= b.deleted_at_ms then
+        return a.deleted_at_ms > b.deleted_at_ms
+    end
+    return a.id > b.id
+end)
+
+while #live > 0 and (#live + 1 > max_entries or total_bytes + incoming_size > max_bytes) do
+    local oldest = table.remove(live)
+    total_bytes = total_bytes - oldest.size
+    redis.call('HDEL', KEYS[1], oldest.id)
+    redis.call('HDEL', KEYS[2], oldest.id)
+end
+
+redis.call('SADD', KEYS[3], server_id)
+redis.call('EXPIRE', KEYS[3], ttl)
+redis.call('HSET', KEYS[1], id, meta_doc)
+redis.call('EXPIRE', KEYS[1], ttl)
+redis.call('HSET', KEYS[2], id, payload)
+redis.call('EXPIRE', KEYS[2], ttl)
+return 1
 "#;
 
 /// Atomic metric sample insertion (at most one per minute, rejecting late
@@ -333,8 +410,7 @@ pub struct RedisStore {
     client: redis::Client,
     conn: Arc<RwLock<MultiplexedConnection>>,
     prefix: Arc<str>,
-    server_edit: Arc<Mutex<()>>,
-    trash_edit: Arc<Mutex<()>>,
+    audit_retention_days: u32,
 }
 
 impl RedisStore {
@@ -352,11 +428,17 @@ impl RedisStore {
             client,
             conn: Arc::new(RwLock::new(conn)),
             prefix: Arc::from(prefix),
-            server_edit: Arc::default(),
-            trash_edit: Arc::default(),
+            audit_retention_days: crate::audit::RETENTION_DAYS,
         };
         store.check_master_key().await?;
         Ok(store)
+    }
+
+    /// Configures `--audit-retention-days` for audit writes on this Redis store
+    /// (`0` keeps audit entries indefinitely without an `EXPIRE`).
+    pub fn with_audit_retention_days(mut self, days: u32) -> Self {
+        self.audit_retention_days = days;
+        self
     }
 
     /// Key prefix configured for this store (e.g. `"zedis"`).
@@ -401,17 +483,13 @@ impl RedisStore {
         Stores {
             accounts: store.clone(),
             logins: store.clone(),
-            servers: store.clone(),
-            trash: store.clone(),
-            metrics: store.clone(),
-            page_rows: store.clone(),
-            key_notes: store.clone(),
-            scripts: store.clone(),
+            servers: Servers::new(store.clone()),
+            trash: TrashBin::new(store.clone()),
+            metrics: MetricsHistory::new(store.clone()),
+            page_data: PageData::new(store.clone()),
             setup: store.clone(),
-            audit: Some(Arc::new(RedisAudit::start(store.as_ref().clone()))),
-            throttle: Some(store.clone()),
-            presence: Some(store.clone()),
-            versions: Some(store),
+            audit: Some(Arc::new(BatchedAudit::start(store.clone()))),
+            peers: Some(store),
         }
     }
 
@@ -588,10 +666,7 @@ mod tests {
     use crate::accounts::{AccountOp, AccountRecord};
     use crate::auth::{Login, LoginChange};
     use crate::page_data::{KeyNote, ScriptRecord};
-    use crate::store::{
-        AccountStore, AuditEntry, AuditQuery, KeyNoteStore, LoginStore, PageRowStore, ScriptStore, SetupStore,
-    };
-    use crate::trash::NewEntry;
+    use crate::store::{AccountStore, AuditEntry, AuditQuery, LoginStore, SetupStore};
     use std::sync::Once;
     use std::time::Duration;
     use tokio::time::Instant;
@@ -600,6 +675,13 @@ mod tests {
     use zedis_connection::{disable_keychain, get_server, install_crypto_provider};
 
     const TEST_URL_ENV: &str = "ZEDIS_BRIDGE_TEST_REDIS";
+
+    #[test]
+    fn audit_ttl_policy_matches_retention_setting() {
+        assert_eq!(audit_ttl_secs(0), None, "zero disables expiry (ADR 18)");
+        assert_eq!(audit_ttl_secs(1), Some(2 * 86_400));
+        assert_eq!(audit_ttl_secs(365), Some(366 * 86_400));
+    }
 
     fn unique(prefix: &str) -> String {
         format!("{prefix}-{}", Uuid::new_v4().simple())
@@ -699,9 +781,9 @@ mod tests {
             .expect("open login");
         assert!(key_ttl(&store, &store.key("setup_token")).await > 0);
         assert!(key_ttl(&store, &store.key("logins")).await > 0);
-        let throttle = stores.throttle.as_ref().expect("throttle");
-        throttle
-            .failed("proc-a".to_string(), "ip:1.2.3.4".to_string(), 2_000)
+        let peers = stores.peers.as_ref().expect("peers");
+        peers
+            .throttle_failed("proc-a".to_string(), "ip:1.2.3.4".to_string(), 2_000)
             .await
             .expect("throttle failed");
         assert!(key_ttl(&store, &store.key("throttle")).await > 0);
@@ -861,51 +943,50 @@ mod tests {
             updated_by: account.clone(),
             updated_at: 3,
         };
-        ScriptStore::put(&LocalScripts::new(dir.join(at::SCRIPTS)), saved)
-            .await
-            .expect("script");
-        PageRowStore::put(
-            &LocalPageRows::new(dir.join(at::PAGE_ROWS)),
-            account.clone(),
-            "favorites".to_string(),
-            server.clone(),
-            Some("[\"k\"]".to_string()),
-        )
-        .await
-        .expect("row");
+        LocalScripts::new(dir.join(at::SCRIPTS)).put(saved).expect("script");
+        LocalPageRows::new(dir.join(at::PAGE_ROWS))
+            .put(
+                &account,
+                "favorites".to_string(),
+                server.clone(),
+                Some("[\"k\"]".to_string()),
+            )
+            .expect("row");
         let note = KeyNote {
             tag: None,
             note: "moved".to_string(),
             by: account.clone(),
             at: 4,
         };
-        KeyNoteStore::put(
-            &LocalKeyNotes::new(dir.join(at::KEY_NOTES)),
-            server.clone(),
-            "user:1".to_string(),
-            Some(note.clone()),
-        )
-        .await
-        .expect("note");
+        LocalKeyNotes::new(dir.join(at::KEY_NOTES))
+            .put(&server, "user:1".to_string(), Some(note.clone()))
+            .expect("note");
         let bin = LocalTrash::new(dir.join(at::TRASH));
-        let _deleted = bin
-            .put(
-                &server,
-                NewEntry {
-                    key: "user:2".to_string(),
-                    db: 0,
-                    pttl_ms: -1,
-                    deleted_by: account.clone(),
-                    payload: b"dump".to_vec(),
-                    size: 4,
-                    sealed: false,
-                },
-            )
-            .expect("bin");
+        let deleted_at = crate::trash::now_ms();
+        let meta = Meta {
+            id: unique("trash"),
+            key: "user:2".to_string(),
+            db: 0,
+            pttl_ms: -1,
+            deleted_at_ms: deleted_at,
+            deleted_by: account.clone(),
+            size: 4,
+            sealed: false,
+        };
+        bin.write_sealed(
+            &server,
+            &meta,
+            b"dump",
+            crate::trash::cutoff_ms(deleted_at),
+            crate::trash::MAX_ENTRIES,
+            crate::trash::MAX_BYTES,
+        )
+        .expect("bin");
         let sampled_at = crate::metrics::now_ms();
+        let minute = sampled_at.div_euclid(metrics::INTERVAL_MS);
         assert!(
             LocalMetrics::new(dir.join(at::METRICS))
-                .put(&server, sampled_at, r#"{"ops":7}"#)
+                .write_sample_if_new(&server, minute, sampled_at, r#"{"ops":7}"#)
                 .expect("sample")
         );
         let token = unique("token");

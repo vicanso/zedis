@@ -727,12 +727,39 @@ impl Accounts {
         .await
     }
 
+    fn validate_handover_recipient(state: &State, owner: &str, recipient: &str) -> Result<(), AccountError> {
+        if recipient == owner {
+            return Err(AccountError::InvalidHandover("hand it to another account".to_string()));
+        }
+        if !state.accounts.contains_key(recipient) {
+            return Err(AccountError::InvalidHandover(format!("no account {recipient:?}")));
+        }
+        // A read-only account could not edit what it was given, nor a disabled
+        // one sign in to see it.
+        if state.live(recipient).is_none_or(|e| e.record.role == Role::ReadOnly) {
+            return Err(AccountError::InvalidHandover(format!(
+                "{recipient} is read-only or disabled and cannot own entries"
+            )));
+        }
+        Ok(())
+    }
+
     /// Delete `name`, its logins lapsing with it.
+    #[cfg(test)]
     pub async fn delete(&self, name: &str) -> Result<(), AccountError> {
+        self.delete_with_handover(name, None).await
+    }
+
+    /// Atomically validates `LastAdmin` and optional handover `hand_to` recipient
+    /// inside a single CAS transaction before deleting `name`.
+    pub async fn delete_with_handover(&self, name: &str, hand_to: Option<&str>) -> Result<(), AccountError> {
         self.change(|state| {
             let entry = state.accounts.get(name).ok_or(AccountError::NotFound)?;
             if entry.live() && entry.record.role == Role::Admin && state.live_admins() <= 1 {
                 return Err(AccountError::LastAdmin);
+            }
+            if let Some(recipient) = hand_to {
+                Self::validate_handover_recipient(state, name, recipient)?;
             }
             // Invitations to reset its password go with it.
             let mut ops: Vec<AccountOp> = state

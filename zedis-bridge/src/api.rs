@@ -20,10 +20,12 @@
 
 use crate::accounts::{Accounts, Basic, Setup, Signup};
 use crate::audit::{self, Audit, Event, Origin, ServerRef};
+use crate::metrics::MetricsHistory;
+use crate::page_data::PageData;
 use crate::presence::{ClientKey, ONLINE_WINDOW, Presence};
 use crate::static_files::{Representation, WebBuild};
-use crate::store::{KeyNoteStore, MetricsStore, PageRowStore, ScriptStore, ServerStore, StoreVersions, TrashStore};
-use crate::trash::{NewEntry, PutError};
+use crate::store::{PeerStore, Servers};
+use crate::trash::TrashBin;
 use crate::watch::{Batch, WatchError, WatchKind, Watches};
 use crate::{
     account_api, auth, mcp, page_data, policy, resp,
@@ -53,7 +55,6 @@ use std::time::Duration;
 use tower_http::compression::{CompressionLayer, predicate::SizeAbove};
 use uuid::Uuid;
 use zedis_connection::bridge_wire::ErrorWireBody;
-use zedis_connection::string::{decrypt_bytes, encrypt_bytes};
 use zedis_connection::{
     BRIDGE_MAX_REQUEST_BYTES, DiagReportRow, DiagStage, DiagStatus, KillTarget, PipelineSpec, RedisServer,
     get_connection_manager, get_server, get_servers, kill_running, run_diagnostics,
@@ -109,16 +110,14 @@ pub struct AppState {
     pub watches: Watches,
     /// The server list (`/v1/servers`) — where a change is kept; reads go
     /// through `zedis_connection`'s cache, which the store keeps in step.
-    pub servers: Arc<dyn ServerStore>,
+    pub servers: Servers,
     /// The browser build's recycle bin (`/v1/servers/{id}/trash`).
-    pub trash: Arc<dyn TrashStore>,
+    pub trash: TrashBin,
     /// The browser build's Metrics history (`/v1/servers/{id}/metrics`).
-    pub metrics: Arc<dyn MetricsStore>,
+    pub metrics: MetricsHistory,
     /// The page's own data (`/v1/page-data`, ADR 17): each account's rows,
     /// the key tags and notes, the saved scripts.
-    pub page_rows: Arc<dyn PageRowStore>,
-    pub key_notes: Arc<dyn KeyNoteStore>,
-    pub scripts: Arc<dyn ScriptStore>,
+    pub page_data: PageData,
     /// Failed sign-ins, setup tokens and invitation codes, per address.
     pub throttle: auth::Throttle,
     /// The token that seats an administrator (ADR 17).
@@ -128,7 +127,20 @@ pub struct AppState {
     pub signup: Signup,
     /// The database the stores are in, asked by `/v1/ready`; `None` for the
     /// local directory, which is there while the process is.
-    pub store_probe: Option<Arc<dyn StoreVersions>>,
+    pub store_probe: Option<Arc<dyn PeerStore>>,
+}
+
+impl AppState {
+    /// Clears connection-pool state, sessions, watches, recycle bin, metrics
+    /// history, and key notes belonging to a removed `server`.
+    pub(crate) async fn purge_server_dependents(&self, server: &zedis_connection::RedisServer) {
+        zedis_connection::get_connection_manager().remove_server(server);
+        self.sessions.close_server(&server.id).await;
+        self.watches.close_server(&server.id);
+        let _ = self.trash.remove_server(&server.id).await;
+        let _ = self.metrics.remove_server(&server.id).await;
+        let _ = self.page_data.remove_server_notes(&server.id).await;
+    }
 }
 
 /// The smallest API answer worth compressing. Below a kilobyte the saving
@@ -525,22 +537,10 @@ mod mcp_auth_tests {
             mcp_calls: mcp::Limiter::new(),
             presence: Presence::new(),
             watches: Watches::new(),
-            servers: Arc::new(crate::store::LocalServers),
-            trash: Arc::new(crate::trash::LocalTrash::new(
-                std::env::temp_dir().join("zedis-bridge-test-trash"),
-            )),
-            metrics: Arc::new(crate::metrics::LocalMetrics::new(
-                std::env::temp_dir().join("zedis-bridge-test-metrics"),
-            )),
-            page_rows: Arc::new(crate::page_data::LocalPageRows::new(
-                std::env::temp_dir().join("zedis-bridge-test-rows"),
-            )),
-            key_notes: Arc::new(crate::page_data::LocalKeyNotes::new(
-                std::env::temp_dir().join("zedis-bridge-test-notes"),
-            )),
-            scripts: Arc::new(crate::page_data::LocalScripts::new(
-                std::env::temp_dir().join("zedis-bridge-test-scripts.json"),
-            )),
+            servers: Servers::local(),
+            trash: TrashBin::local(std::env::temp_dir().join("zedis-bridge-test-trash")),
+            metrics: MetricsHistory::local(std::env::temp_dir().join("zedis-bridge-test-metrics")),
+            page_data: PageData::local(&std::env::temp_dir().join("zedis-bridge-test-page-data")),
             throttle: auth::Throttle::new(),
             setup: Setup::in_dir(&std::env::temp_dir().join("zedis-bridge-test-setup")),
             signup: Signup::Off,

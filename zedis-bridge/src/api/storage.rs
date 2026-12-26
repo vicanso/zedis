@@ -42,10 +42,7 @@ pub(super) async fn put_metrics(
 ) -> ApiResult<StatusCode> {
     let account = authorize(&state, &headers, &mut Origin::new(peer, &headers)).await?;
     let server = visible_server(&state.accounts, &id, &account)?;
-    let kept = state
-        .metrics
-        .put(server.id, req.ts_ms, req.sample.get().to_string())
-        .await;
+    let kept = state.metrics.put(&server.id, req.ts_ms, req.sample.get()).await;
     match kept {
         // Kept, or this minute already was: both are what the page wanted.
         Ok(_) => Ok(StatusCode::NO_CONTENT),
@@ -71,7 +68,7 @@ pub(super) async fn metrics_since(
     let server = visible_server(&state.accounts, &id, &account)?;
     let samples = state
         .metrics
-        .since(server.id, query.from_ms, query.max_points)
+        .since(&server.id, query.from_ms, query.max_points)
         .await
         .map_err(|e| ApiError::Upstream(e.to_string()))?;
     Ok(Json(MetricsWireResponse { samples }))
@@ -104,7 +101,7 @@ pub(super) async fn list_trash(
     let server = visible_server(&state.accounts, &id, &account)?;
     let metas = state
         .trash
-        .list(server.id)
+        .list(&server.id)
         .await
         .map_err(|e| ApiError::Upstream(e.to_string()))?;
     Ok(Json(
@@ -133,32 +130,23 @@ pub(super) async fn put_trash(
         .decode(req.payload)
         .map_err(|e| ApiError::BadRequest(format!("the payload is not base64: {e}")))?;
     let too_large = || ApiError::BadRequest(format!("a value over {} bytes is not kept", crate::trash::MAX_PAYLOAD));
-    if payload.len() > crate::trash::MAX_PAYLOAD {
-        return Err(too_large());
-    }
-    // A value, so encrypted before it reaches a store (ADR 17).
-    let size = payload.len() as u64;
-    let payload =
-        encrypt_bytes(&payload).map_err(|e| ApiError::Upstream(format!("the value could not be sealed: {e}")))?;
     let reference = ServerRef::from(&server);
     let meta = state
         .trash
         .put(
-            server.id,
-            NewEntry {
+            &server.id,
+            crate::trash::NewTrashItem {
                 key: req.key,
                 db: req.db,
                 pttl_ms: req.pttl_ms,
                 deleted_by: account.clone(),
                 payload,
-                size,
-                sealed: true,
             },
         )
         .await
         .map_err(|e| match e {
-            PutError::TooLarge => too_large(),
-            PutError::Io(e) => ApiError::Upstream(format!("the bin could not be written: {e}")),
+            crate::trash::PutError::TooLarge => too_large(),
+            crate::trash::PutError::Io(e) => ApiError::Upstream(format!("the bin could not be written: {e}")),
         })?;
     if state.audit.logs_writes() {
         state.audit.record(
@@ -187,16 +175,11 @@ pub(super) async fn get_trash(
     let server = visible_server(&state.accounts, &id, &account)?;
     let found = state
         .trash
-        .get(server.id, entry)
+        .get_unsealed(&server.id, &entry)
         .await
         .map_err(|e| ApiError::Upstream(e.to_string()))?;
     let Some((meta, payload)) = found else {
         return Ok(Json(None));
-    };
-    let payload = if meta.sealed {
-        decrypt_bytes(&payload).map_err(|e| ApiError::Upstream(format!("the value could not be opened: {e}")))?
-    } else {
-        payload
     };
     Ok(Json(Some(TrashEntryBody {
         meta,
@@ -218,7 +201,7 @@ pub(super) async fn remove_trash(
     let reference = ServerRef::from(&server);
     let removed = state
         .trash
-        .remove(server.id, entry)
+        .remove(&server.id, &entry)
         .await
         .map_err(|e| ApiError::Upstream(e.to_string()))?;
     if let Some(meta) = removed {
@@ -256,9 +239,9 @@ mod bin_tests {
             port: 6379,
             ..Default::default()
         };
-        crate::store::LocalServers.put(server).await.expect("server");
+        Servers::local().put(server).await.expect("server");
 
-        let trash = crate::trash::LocalTrash::new(dir.join("bridge-trash"));
+        let trash = TrashBin::local(dir.join("bridge-trash"));
         let audit_path = dir.join("audit.log");
         let state = |writes: bool| AppState {
             accounts: Accounts::from_toml("[[users]]\nname = \"ops\"\npassword = \"secret\"").expect("accounts"),
@@ -273,12 +256,10 @@ mod bin_tests {
             mcp_calls: mcp::Limiter::new(),
             presence: Presence::new(),
             watches: Watches::new(),
-            servers: Arc::new(crate::store::LocalServers),
-            trash: Arc::new(trash.clone()),
-            metrics: Arc::new(crate::metrics::LocalMetrics::new(dir.join("bridge-metrics"))),
-            page_rows: Arc::new(crate::page_data::LocalPageRows::new(dir.join("rows"))),
-            key_notes: Arc::new(crate::page_data::LocalKeyNotes::new(dir.join("notes"))),
-            scripts: Arc::new(crate::page_data::LocalScripts::new(dir.join("scripts.json"))),
+            servers: Servers::local(),
+            trash: trash.clone(),
+            metrics: MetricsHistory::local(dir.join("bridge-metrics")),
+            page_data: PageData::local(&dir),
             throttle: auth::Throttle::new(),
             setup: Setup::in_dir(&dir),
             signup: Signup::Off,
@@ -343,21 +324,10 @@ mod bin_tests {
         assert!(audit_lines().contains("\"event\":\"trash_put\""), "{}", audit_lines());
 
         // Kept before the bin encrypted: read as it is.
-        let legacy = TrashStore::put(
-            &trash,
-            "bin-srv".to_string(),
-            NewEntry {
-                key: "legacy".to_string(),
-                db: 0,
-                pttl_ms: 0,
-                deleted_by: "ops".to_string(),
-                payload: value.clone(),
-                size: value.len() as u64,
-                sealed: false,
-            },
-        )
-        .await
-        .expect("legacy");
+        let legacy = trash
+            .put_legacy_unsealed_for_test("bin-srv", "legacy", "ops", value.clone())
+            .await
+            .expect("legacy");
         let Ok(Json(Some(read))) = get_trash(
             State(state(false)),
             ConnectInfo(peer),

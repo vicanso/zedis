@@ -41,7 +41,7 @@ pub(super) async fn ready(State(state): State<AppState>) -> Response {
     let Some(store) = state.store_probe.clone() else {
         return Json(serde_json::json!({ "status": "ok" })).into_response();
     };
-    let failure = match tokio::time::timeout(READY_TIMEOUT, store.read()).await {
+    let failure = match tokio::time::timeout(READY_TIMEOUT, store.versions()).await {
         Ok(Ok(_)) => None,
         Ok(Err(e)) => Some(e.to_string()),
         Err(_) => Some(format!("no answer within {}s", READY_TIMEOUT.as_secs())),
@@ -131,8 +131,8 @@ mod ready_tests {
     /// A database that answers, or one that does not.
     struct Probe(bool);
 
-    impl StoreVersions for Probe {
-        fn read(&self) -> StoreFuture<Versions> {
+    impl PeerStore for Probe {
+        fn versions(&self) -> StoreFuture<Versions> {
             let answers = self.0;
             Box::pin(async move {
                 if answers {
@@ -142,6 +142,38 @@ mod ready_tests {
                 }
             })
         }
+
+        fn throttle_failed(&self, _process: String, _key: String, _at_ms: i64) -> StoreFuture<()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn throttle_succeeded(&self, _key: String) -> StoreFuture<()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn throttle_others(&self, _process: String, _since_ms: i64) -> StoreFuture<Vec<(String, i64)>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn throttle_prune(&self, _before_ms: i64) -> StoreFuture<u64> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn presence_put(&self, _process: String, _snapshot: crate::presence::ProcessPresence) -> StoreFuture<()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn presence_others(
+            &self,
+            _process: String,
+            _since_secs: u64,
+        ) -> StoreFuture<Vec<crate::presence::ProcessPresence>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn presence_prune(&self, _before_secs: u64) -> StoreFuture<u64> {
+            Box::pin(async { Ok(0) })
+        }
     }
 
     /// Ready while the database answers and not while it does not — and
@@ -150,7 +182,7 @@ mod ready_tests {
     #[tokio::test]
     async fn ready_follows_the_database_and_health_does_not() {
         let state = |probe: Option<bool>| AppState {
-            store_probe: probe.map(|answers| Arc::new(Probe(answers)) as Arc<dyn StoreVersions>),
+            store_probe: probe.map(|answers| Arc::new(Probe(answers)) as Arc<dyn PeerStore>),
             ..crate::api::mcp_auth_tests::state("[[users]]\nname = \"alice\"\npassword = \"alice-password\"\n")
         };
         assert_eq!(ready(State(state(None))).await.status(), StatusCode::OK);
@@ -187,7 +219,7 @@ mod online_servers_tests {
             entry("online-bobs", "bob's own", Some("bob")),
             entry("online-opss", "ops's own", Some("ops")),
         ] {
-            crate::store::LocalServers.put(server).await.expect("server");
+            crate::store::Servers::local().put(server).await.expect("server");
         }
         let state = crate::api::mcp_auth_tests::state(
             "[[users]]\nname = \"ops\"\npassword = \"secret\"\n\n\

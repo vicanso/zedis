@@ -27,7 +27,6 @@
 use crate::api::{ApiError, ApiResult, AppState};
 use crate::audit::{Change, Event, Handover, Origin, ServerRef};
 use std::collections::{BTreeMap, BTreeSet};
-use zedis_connection::get_servers;
 pub(crate) use zedis_connection::{
     BridgeDisposition as Disposition, BridgeOwned as Owned, BridgeOwnedItem as OwnedItem,
 };
@@ -66,7 +65,7 @@ fn store_error(e: std::io::Error) -> ApiError {
 /// Everything kept to itself, by owner.
 async fn owned_by_owner(state: &AppState) -> ApiResult<BTreeMap<String, Owned>> {
     let mut owners: BTreeMap<String, Owned> = BTreeMap::new();
-    for server in get_servers().unwrap_or_default() {
+    for server in state.servers.list().await.map_err(store_error)? {
         if let Some(owner) = server.owner.filter(|owner| !owner.is_empty()) {
             owners.entry(owner).or_default().servers.push(OwnedItem {
                 id: server.id,
@@ -74,7 +73,7 @@ async fn owned_by_owner(state: &AppState) -> ApiResult<BTreeMap<String, Owned>> 
             });
         }
     }
-    for script in state.scripts.list().await.map_err(store_error)? {
+    for script in state.page_data.list_scripts().await.map_err(store_error)? {
         if let Some(owner) = script.owner.clone() {
             let name = script.name();
             owners
@@ -106,7 +105,7 @@ pub(crate) async fn orphans(state: &AppState) -> ApiResult<BTreeMap<String, Owne
 
 /// Settle what `owner` kept to itself as `disposition` says, each change an
 /// audit line under `admin` — the entries' as `server_updated` (the owner
-/// from → to) or `server_deleted`, the scripts' as `script_saved` or
+/// from -> to) or `server_deleted`, the scripts' as `script_saved` or
 /// `script_deleted`. Answers what there was.
 pub(crate) async fn settle(
     state: &AppState,
@@ -130,24 +129,53 @@ pub(crate) async fn settle(
             )));
         }
     }
+    settle_assets(state, admin, origin, owner, disposition).await
+}
+
+/// Commits account deletion (including `LastAdmin` and recipient checks inside
+/// the CAS transaction) *before* settling private entries, scripts, and
+/// personal rows so a refused deletion touches zero private assets.
+pub(crate) async fn delete_account_and_settle(
+    state: &AppState,
+    admin: &str,
+    origin: &Origin,
+    name: &str,
+    disposition: &Disposition,
+) -> ApiResult<Owned> {
+    let hand_to = match disposition {
+        Disposition::HandTo(to) => Some(to.as_str()),
+        Disposition::Share | Disposition::Delete => None,
+    };
+    state.accounts.delete_with_handover(name, hand_to).await?;
+    let owned = settle_assets(state, admin, origin, name, disposition).await?;
+    if let Err(e) = state.page_data.forget_account(name).await {
+        tracing::error!(error = %e, account = name, "the deleted account's own rows could not be removed");
+    }
+    Ok(owned)
+}
+
+async fn settle_assets(
+    state: &AppState,
+    admin: &str,
+    origin: &Origin,
+    owner: &str,
+    disposition: &Disposition,
+) -> ApiResult<Owned> {
     let owned = owned_by(state, owner).await?;
     let new_owner = disposition_new_owner(disposition);
 
-    for server in get_servers()
-        .unwrap_or_default()
+    for server in state
+        .servers
+        .list()
+        .await
+        .map_err(store_error)?
         .into_iter()
         .filter(|server| server.owner.as_deref() == Some(owner))
     {
         let reference = ServerRef::from(&server);
         if *disposition == Disposition::Delete {
             if state.servers.swap(server.clone(), None).await.map_err(store_error)? {
-                zedis_connection::get_connection_manager().remove_server(&server);
-                state.sessions.close_server(&server.id).await;
-                state.watches.close_server(&server.id);
-                // What was kept for it goes with it, as when an entry is deleted.
-                let _ = state.trash.remove_server(server.id.clone()).await;
-                let _ = state.metrics.remove_server(server.id.clone()).await;
-                let _ = state.key_notes.remove_server(server.id.clone()).await;
+                state.purge_server_dependents(&server).await;
                 state
                     .audit
                     .record(admin, origin, Event::ServerDeleted { server: reference });
@@ -188,8 +216,8 @@ pub(crate) async fn settle(
     }
 
     for mut script in state
-        .scripts
-        .list()
+        .page_data
+        .list_scripts()
         .await
         .map_err(store_error)?
         .into_iter()
@@ -197,13 +225,19 @@ pub(crate) async fn settle(
     {
         let (id, name) = (script.id.clone(), script.name());
         if *disposition == Disposition::Delete {
-            if state.scripts.remove(id.clone()).await.map_err(store_error)?.is_some() {
+            if state
+                .page_data
+                .remove_script_raw(&id)
+                .await
+                .map_err(store_error)?
+                .is_some()
+            {
                 state.audit.record(admin, origin, Event::ScriptDeleted { id, name });
             }
             continue;
         }
         script.owner = new_owner.clone();
-        state.scripts.put(script).await.map_err(store_error)?;
+        state.page_data.put_script_raw(script).await.map_err(store_error)?;
         state.audit.record(
             admin,
             origin,

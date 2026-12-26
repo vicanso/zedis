@@ -123,6 +123,11 @@ Architecture and conventions live in `CLAUDE.md`; decisions in `docs/adr/`.
 - **Owner** — the account a server entry belongs to on the bridge. An entry
   without one is **shared**; someone else's private entry answers like a
   missing one (ADR 9).
+- **Handover** — what becomes of a deleted account's private server entries and
+  saved Lua scripts: handed to another live writable account, made shared, or
+  deleted along with their server-scoped data. Private entries or scripts whose
+  owner is no longer a registered account are **orphans**, listed and settled
+  by an administrator in the same three ways.
 - **Audit log** — the bridge's one JSON line per event: sign-ins, refusals,
   entry changes, administration and confirmed commands, and every MCP call
   (ADR 11).

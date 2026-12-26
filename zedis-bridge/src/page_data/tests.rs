@@ -18,11 +18,11 @@
 use super::*;
 use crate::accounts::Accounts;
 use crate::audit::Audit;
-use crate::auth;
-use crate::store::ServerStore;
+use crate::auth::{self, hex};
+use crate::store::Servers;
 use axum::response::IntoResponse;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use std::path::Path as StdPath;
+use std::path::{Path as StdPath, PathBuf};
 use zedis_connection::RedisServer;
 
 fn scratch() -> PathBuf {
@@ -46,12 +46,10 @@ fn state(dir: &StdPath) -> AppState {
         mcp_calls: crate::mcp::Limiter::new(),
         presence: crate::presence::Presence::new(),
         watches: crate::watch::Watches::new(),
-        servers: Arc::new(crate::store::LocalServers),
-        trash: Arc::new(crate::trash::LocalTrash::new(dir.join("bridge-trash"))),
-        metrics: Arc::new(crate::metrics::LocalMetrics::new(dir.join("bridge-metrics"))),
-        page_rows: Arc::new(LocalPageRows::new(dir.join("rows"))),
-        key_notes: Arc::new(LocalKeyNotes::new(dir.join("notes"))),
-        scripts: Arc::new(LocalScripts::new(dir.join("scripts.json"))),
+        servers: Servers::local(),
+        trash: crate::trash::TrashBin::local(dir.join("bridge-trash")),
+        metrics: crate::metrics::MetricsHistory::local(dir.join("bridge-metrics")),
+        page_data: crate::page_data::PageData::local(dir),
         throttle: auth::Throttle::new(),
         setup: crate::accounts::Setup::in_dir(dir),
         signup: crate::accounts::Signup::Off,
@@ -77,7 +75,7 @@ fn status<T: IntoResponse>(result: ApiResult<T>) -> StatusCode {
     }
 }
 
-async fn data(state: &AppState, pair: &str) -> PageData {
+async fn data(state: &AppState, pair: &str) -> PageDataPayload {
     let ConnectInfo(at) = peer();
     let Ok(data) = gather(state, &as_account(pair), at).await else {
         panic!("{pair} reads its page data");
@@ -95,7 +93,7 @@ async fn server(owner: Option<&str>) -> RedisServer {
         owner: owner.map(str::to_string),
         ..Default::default()
     };
-    crate::store::LocalServers.put(server.clone()).await.expect("server");
+    Servers::local().put(server.clone()).await.expect("server");
     server
 }
 
@@ -262,7 +260,7 @@ async fn key_notes_follow_the_server() {
         StatusCode::NO_CONTENT
     );
 
-    let notes_of = |data: &PageData, server: &RedisServer| -> Vec<(String, String)> {
+    let notes_of = |data: &PageDataPayload, server: &RedisServer| -> Vec<(String, String)> {
         data.key_notes
             .iter()
             .filter(|n| n.server_id == server.id)
@@ -310,7 +308,7 @@ async fn scripts_are_private_or_shared() {
         StatusCode::FORBIDDEN
     );
 
-    let ids = |data: PageData| -> Vec<String> { data.scripts.into_iter().map(|s| s.id).collect() };
+    let ids = |data: PageDataPayload| -> Vec<String> { data.scripts.into_iter().map(|s| s.id).collect() };
     assert_eq!(ids(data(&state, "alice:alice-password").await), vec!["s1", "s2"]);
     assert_eq!(ids(data(&state, "bob:bob-password").await), vec!["s2"]);
     assert_eq!(
@@ -383,30 +381,16 @@ async fn the_files_are_owner_only_and_forgotten_with_the_account() {
     use std::os::unix::fs::PermissionsExt;
     let dir = scratch();
     let rows = LocalPageRows::new(dir.join("rows"));
-    PageRowStore::put(
-        &rows,
-        "../x".to_string(),
-        "favorites".to_string(),
-        "k".to_string(),
-        Some("v".to_string()),
-    )
-    .await
-    .expect("kept");
+    rows.put("../x", "favorites".to_string(), "k".to_string(), Some("v".to_string()))
+        .expect("kept");
     let file = dir.join("rows").join(format!("{}.json", hex(b"../x")));
     let mode = std::fs::metadata(&file).expect("file").permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
     let mode = std::fs::metadata(dir.join("rows")).expect("dir").permissions().mode();
     assert_eq!(mode & 0o777, 0o700);
-    PageRowStore::forget(&rows, "../x".to_string())
-        .await
-        .expect("forgotten");
+    rows.forget("../x").expect("forgotten");
     assert!(!file.exists());
-    assert!(
-        PageRowStore::rows(&rows, "../x".to_string())
-            .await
-            .expect("rows")
-            .is_empty()
-    );
+    assert!(rows.read("../x").expect("rows").is_empty());
 }
 
 /// A page asks again every minute: an answer that has not changed is a 304

@@ -16,16 +16,15 @@ use super::*;
 use crate::accounts::{AccountOp, AccountRecord, InviteRecord, SignupRecord};
 use crate::auth::{Login, LoginChange};
 use crate::presence::ProcessPresence;
-use crate::store::{
-    AccountStore, AccountsAt, LoginStore, PresenceStore, SetupStore, StoreFuture, StoreVersions, ThrottleStore,
-    Versions,
-};
+use crate::store::{AccountStore, AccountsAt, LoginStore, PeerStore, SetupStore, StoreFuture, Versions};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-impl StoreVersions for RedisStore {
-    fn read(&self) -> StoreFuture<Versions> {
+// ---- multi-process peer coordination ------------------------------------------
+
+impl PeerStore for RedisStore {
+    fn versions(&self) -> StoreFuture<Versions> {
         let store = self.clone();
         Box::pin(async move {
             let key = store.key("versions");
@@ -47,6 +46,213 @@ impl StoreVersions for RedisStore {
             Ok(versions)
         })
     }
+
+    fn throttle_failed(&self, process: String, key: String, at_ms: i64) -> StoreFuture<()> {
+        let store = self.clone();
+        Box::pin(async move {
+            let entry = ThrottleEntry {
+                p: process,
+                h: sha256_hex(&key),
+                k: key,
+                a: at_ms,
+                n: Uuid::new_v4().simple().to_string(),
+            };
+            let doc = to_json(&entry)?;
+            let throttle_key = store.key("throttle");
+            store
+                .run(|mut conn| {
+                    let throttle_key = throttle_key.clone();
+                    let doc = doc.clone();
+                    async move {
+                        redis::pipe()
+                            .cmd("ZADD")
+                            .arg(&throttle_key)
+                            .arg(at_ms as f64)
+                            .arg(&doc)
+                            .ignore()
+                            .cmd("EXPIRE")
+                            .arg(&throttle_key)
+                            .arg(THROTTLE_TTL_SECS)
+                            .ignore()
+                            .query_async::<()>(&mut conn)
+                            .await
+                    }
+                })
+                .await
+        })
+    }
+
+    fn throttle_succeeded(&self, key: String) -> StoreFuture<()> {
+        let store = self.clone();
+        Box::pin(async move {
+            let throttle_key = store.key("throttle");
+            let hash = sha256_hex(&key);
+            let script = redis::Script::new(THROTTLE_CLEAR_LUA);
+            let _: i64 = store
+                .run(|mut conn| {
+                    let script = script.clone();
+                    let throttle_key = throttle_key.clone();
+                    let hash = hash.clone();
+                    async move { script.key(&throttle_key).arg(&hash).invoke_async(&mut conn).await }
+                })
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn throttle_others(&self, process: String, since_ms: i64) -> StoreFuture<Vec<(String, i64)>> {
+        let store = self.clone();
+        Box::pin(async move {
+            let throttle_key = store.key("throttle");
+            let raw: Vec<String> = store
+                .run(|mut conn| {
+                    let throttle_key = throttle_key.clone();
+                    async move {
+                        redis::cmd("ZRANGEBYSCORE")
+                            .arg(&throttle_key)
+                            .arg(since_ms as f64)
+                            .arg("+inf")
+                            .query_async(&mut conn)
+                            .await
+                    }
+                })
+                .await?;
+            let mut out = Vec::new();
+            for doc in raw {
+                if let Ok(entry) = from_json::<ThrottleEntry>(&doc)
+                    && entry.p != process
+                {
+                    out.push((entry.k, entry.a));
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn throttle_prune(&self, before_ms: i64) -> StoreFuture<u64> {
+        let store = self.clone();
+        Box::pin(async move {
+            let throttle_key = store.key("throttle");
+            let max_score = format!("({before_ms}");
+            let removed: u64 = store
+                .run(|mut conn| {
+                    let throttle_key = throttle_key.clone();
+                    let max_score = max_score.clone();
+                    async move {
+                        redis::cmd("ZREMRANGEBYSCORE")
+                            .arg(&throttle_key)
+                            .arg("-inf")
+                            .arg(&max_score)
+                            .query_async(&mut conn)
+                            .await
+                    }
+                })
+                .await?;
+            Ok(removed)
+        })
+    }
+
+    fn presence_put(&self, process: String, snapshot: ProcessPresence) -> StoreFuture<()> {
+        let store = self.clone();
+        Box::pin(async move {
+            let doc = to_json(&snapshot)?;
+            let presence_key = store.key("presence");
+            store
+                .run(|mut conn| {
+                    let presence_key = presence_key.clone();
+                    let process = process.clone();
+                    let doc = doc.clone();
+                    async move {
+                        redis::pipe()
+                            .cmd("HSET")
+                            .arg(&presence_key)
+                            .arg(&process)
+                            .arg(&doc)
+                            .ignore()
+                            .cmd("EXPIRE")
+                            .arg(&presence_key)
+                            .arg(PRESENCE_TTL_SECS)
+                            .ignore()
+                            .query_async::<()>(&mut conn)
+                            .await
+                    }
+                })
+                .await
+        })
+    }
+
+    fn presence_others(&self, process: String, since_secs: u64) -> StoreFuture<Vec<ProcessPresence>> {
+        let store = self.clone();
+        Box::pin(async move {
+            let presence_key = store.key("presence");
+            let pairs: Vec<(String, String)> = store
+                .run(|mut conn| {
+                    let presence_key = presence_key.clone();
+                    async move { redis::cmd("HGETALL").arg(&presence_key).query_async(&mut conn).await }
+                })
+                .await?;
+            let mut out = Vec::new();
+            for (field, doc) in pairs {
+                if field != process
+                    && let Ok(snapshot) = from_json::<ProcessPresence>(&doc)
+                    && snapshot.updated_at >= since_secs
+                {
+                    out.push(snapshot);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn presence_prune(&self, before_secs: u64) -> StoreFuture<u64> {
+        let store = self.clone();
+        Box::pin(async move {
+            let presence_key = store.key("presence");
+            let pairs: Vec<(String, String)> = store
+                .run(|mut conn| {
+                    let presence_key = presence_key.clone();
+                    async move { redis::cmd("HGETALL").arg(&presence_key).query_async(&mut conn).await }
+                })
+                .await?;
+            let mut stale = Vec::new();
+            for (field, doc) in pairs {
+                let expired = match from_json::<ProcessPresence>(&doc) {
+                    Ok(snapshot) => snapshot.updated_at < before_secs,
+                    Err(_) => true,
+                };
+                if expired {
+                    stale.push(field);
+                }
+            }
+            if stale.is_empty() {
+                return Ok(0);
+            }
+            let removed: u64 = store
+                .run(|mut conn| {
+                    let presence_key = presence_key.clone();
+                    let stale = stale.clone();
+                    async move {
+                        let mut cmd = redis::cmd("HDEL");
+                        cmd.arg(&presence_key);
+                        for field in &stale {
+                            cmd.arg(field);
+                        }
+                        cmd.query_async(&mut conn).await
+                    }
+                })
+                .await?;
+            Ok(removed)
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ThrottleEntry {
+    p: String,
+    h: String,
+    k: String,
+    a: i64,
+    n: String,
 }
 
 // ---- accounts, invitations and signup requests ---------------------------------
@@ -382,216 +588,5 @@ impl SetupStore for RedisStore {
 
     fn location(&self) -> String {
         "the database".to_string()
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-struct ThrottleEntry {
-    p: String,
-    h: String,
-    k: String,
-    a: i64,
-    n: String,
-}
-
-impl ThrottleStore for RedisStore {
-    fn failed(&self, process: String, key: String, at_ms: i64) -> StoreFuture<()> {
-        let store = self.clone();
-        Box::pin(async move {
-            let entry = ThrottleEntry {
-                p: process,
-                h: sha256_hex(&key),
-                k: key,
-                a: at_ms,
-                n: Uuid::new_v4().simple().to_string(),
-            };
-            let doc = to_json(&entry)?;
-            let throttle_key = store.key("throttle");
-            store
-                .run(|mut conn| {
-                    let throttle_key = throttle_key.clone();
-                    let doc = doc.clone();
-                    async move {
-                        redis::pipe()
-                            .cmd("ZADD")
-                            .arg(&throttle_key)
-                            .arg(at_ms as f64)
-                            .arg(&doc)
-                            .ignore()
-                            .cmd("EXPIRE")
-                            .arg(&throttle_key)
-                            .arg(THROTTLE_TTL_SECS)
-                            .ignore()
-                            .query_async::<()>(&mut conn)
-                            .await
-                    }
-                })
-                .await
-        })
-    }
-
-    fn succeeded(&self, key: String) -> StoreFuture<()> {
-        let store = self.clone();
-        Box::pin(async move {
-            let throttle_key = store.key("throttle");
-            let hash = sha256_hex(&key);
-            let script = redis::Script::new(THROTTLE_CLEAR_LUA);
-            let _: i64 = store
-                .run(|mut conn| {
-                    let script = script.clone();
-                    let throttle_key = throttle_key.clone();
-                    let hash = hash.clone();
-                    async move { script.key(&throttle_key).arg(&hash).invoke_async(&mut conn).await }
-                })
-                .await?;
-            Ok(())
-        })
-    }
-
-    fn others(&self, process: String, since_ms: i64) -> StoreFuture<Vec<(String, i64)>> {
-        let store = self.clone();
-        Box::pin(async move {
-            let throttle_key = store.key("throttle");
-            let raw: Vec<String> = store
-                .run(|mut conn| {
-                    let throttle_key = throttle_key.clone();
-                    async move {
-                        redis::cmd("ZRANGEBYSCORE")
-                            .arg(&throttle_key)
-                            .arg(since_ms as f64)
-                            .arg("+inf")
-                            .query_async(&mut conn)
-                            .await
-                    }
-                })
-                .await?;
-            let mut out = Vec::new();
-            for doc in raw {
-                if let Ok(entry) = from_json::<ThrottleEntry>(&doc)
-                    && entry.p != process
-                {
-                    out.push((entry.k, entry.a));
-                }
-            }
-            Ok(out)
-        })
-    }
-
-    fn prune(&self, before_ms: i64) -> StoreFuture<u64> {
-        let store = self.clone();
-        Box::pin(async move {
-            let throttle_key = store.key("throttle");
-            let max_score = format!("({before_ms}");
-            let removed: u64 = store
-                .run(|mut conn| {
-                    let throttle_key = throttle_key.clone();
-                    let max_score = max_score.clone();
-                    async move {
-                        redis::cmd("ZREMRANGEBYSCORE")
-                            .arg(&throttle_key)
-                            .arg("-inf")
-                            .arg(&max_score)
-                            .query_async(&mut conn)
-                            .await
-                    }
-                })
-                .await?;
-            Ok(removed)
-        })
-    }
-}
-
-impl PresenceStore for RedisStore {
-    fn put(&self, process: String, snapshot: ProcessPresence) -> StoreFuture<()> {
-        let store = self.clone();
-        Box::pin(async move {
-            let doc = to_json(&snapshot)?;
-            let presence_key = store.key("presence");
-            store
-                .run(|mut conn| {
-                    let presence_key = presence_key.clone();
-                    let process = process.clone();
-                    let doc = doc.clone();
-                    async move {
-                        redis::pipe()
-                            .cmd("HSET")
-                            .arg(&presence_key)
-                            .arg(&process)
-                            .arg(&doc)
-                            .ignore()
-                            .cmd("EXPIRE")
-                            .arg(&presence_key)
-                            .arg(PRESENCE_TTL_SECS)
-                            .ignore()
-                            .query_async::<()>(&mut conn)
-                            .await
-                    }
-                })
-                .await
-        })
-    }
-
-    fn others(&self, process: String, since_secs: u64) -> StoreFuture<Vec<ProcessPresence>> {
-        let store = self.clone();
-        Box::pin(async move {
-            let presence_key = store.key("presence");
-            let pairs: Vec<(String, String)> = store
-                .run(|mut conn| {
-                    let presence_key = presence_key.clone();
-                    async move { redis::cmd("HGETALL").arg(&presence_key).query_async(&mut conn).await }
-                })
-                .await?;
-            let mut out = Vec::new();
-            for (field, doc) in pairs {
-                if field != process
-                    && let Ok(snapshot) = from_json::<ProcessPresence>(&doc)
-                    && snapshot.updated_at >= since_secs
-                {
-                    out.push(snapshot);
-                }
-            }
-            Ok(out)
-        })
-    }
-
-    fn prune(&self, before_secs: u64) -> StoreFuture<u64> {
-        let store = self.clone();
-        Box::pin(async move {
-            let presence_key = store.key("presence");
-            let pairs: Vec<(String, String)> = store
-                .run(|mut conn| {
-                    let presence_key = presence_key.clone();
-                    async move { redis::cmd("HGETALL").arg(&presence_key).query_async(&mut conn).await }
-                })
-                .await?;
-            let mut stale = Vec::new();
-            for (field, doc) in pairs {
-                let expired = match from_json::<ProcessPresence>(&doc) {
-                    Ok(snapshot) => snapshot.updated_at < before_secs,
-                    Err(_) => true,
-                };
-                if expired {
-                    stale.push(field);
-                }
-            }
-            if stale.is_empty() {
-                return Ok(0);
-            }
-            let removed: u64 = store
-                .run(|mut conn| {
-                    let presence_key = presence_key.clone();
-                    let stale = stale.clone();
-                    async move {
-                        let mut cmd = redis::cmd("HDEL");
-                        cmd.arg(&presence_key);
-                        for field in &stale {
-                            cmd.arg(field);
-                        }
-                        cmd.query_async(&mut conn).await
-                    }
-                })
-                .await?;
-            Ok(removed)
-        })
     }
 }

@@ -13,19 +13,18 @@
 // limitations under the License.
 
 //! What every implementation of the stores answers alike (ADR 18): run here
-//! on the local directory, and by `sql::tests` on a database. Every name is
-//! the run's own, so a database other runs used is no obstacle.
-//!
-//! The server list is left to each implementation's own tests: the local
-//! one writes the configuration directory every test in the process shares.
+//! on the local directory, and by `sql::tests` / `redis_store::tests` on shared
+//! databases. Every name is the run's own, so a database other runs used is no
+//! obstacle.
 
 use super::Stores;
 use crate::accounts::{AccountOp, AccountRecord, InviteKind, InviteRecord, Role, SignupRecord};
 use crate::auth::{Login, LoginChange};
-use crate::page_data::{KeyNote, MAX_ACCOUNT_BYTES, RowError, ScriptRecord};
+use crate::page_data::{MAX_ACCOUNT_BYTES, PageDataError, ScriptRecord};
 use crate::presence::{ClientKey, ProcessPresence, SharedClient};
-use crate::trash::{MAX_PAYLOAD, NewEntry};
+use crate::trash::{MAX_PAYLOAD, NewTrashItem};
 use serde_json::value::RawValue;
+use zedis_connection::RedisServer;
 
 /// A name no other run uses.
 fn unique(prefix: &str) -> String {
@@ -37,12 +36,13 @@ pub(crate) async fn keeps_the_contract(stores: &Stores) {
     accounts(stores).await;
     logins(stores).await;
     setup_token(stores).await;
+    servers(stores).await;
     recycle_bin(stores).await;
     metrics(stores).await;
     page_rows(stores).await;
     key_notes(stores).await;
     scripts(stores).await;
-    presence(stores).await;
+    peers(stores).await;
 }
 
 /// A change applies against the version it was decided on, and two names
@@ -192,57 +192,80 @@ async fn setup_token(stores: &Stores) {
     assert!(!store.waiting().await.expect("waiting"));
 }
 
-/// A payload as large as the bin takes comes back byte for byte.
+async fn servers(stores: &Stores) {
+    let store = &stores.servers;
+    let id = unique("conf-srv");
+    let first = RedisServer {
+        id: id.clone(),
+        name: "conformance".to_string(),
+        host: "127.0.0.1".to_string(),
+        port: 6379,
+        password: Some("hunter2".to_string()),
+        ..Default::default()
+    };
+    store.put(first.clone()).await.expect("put");
+    assert!(store.list().await.expect("list").iter().any(|s| s == &first));
+
+    let edited = RedisServer {
+        name: "edited".to_string(),
+        ..first.clone()
+    };
+    store.put(edited.clone()).await.expect("edit");
+    assert!(!store.swap(first, None).await.expect("stale swap refused"));
+    assert!(store.swap(edited, None).await.expect("cleanup swap"));
+    assert!(!store.list().await.expect("list").iter().any(|s| s.id == id));
+}
+
+/// A payload as large as the bin takes comes back byte for byte, unsealed.
 async fn recycle_bin(stores: &Stores) {
     let store = &stores.trash;
     let server = unique("server");
     let payload: Vec<u8> = (0..MAX_PAYLOAD).map(|n| (n % 251) as u8).collect();
     let meta = store
         .put(
-            server.clone(),
-            NewEntry {
+            &server,
+            NewTrashItem {
                 key: "user:1".to_string(),
                 db: 2,
                 pttl_ms: -1,
                 deleted_by: "alice".to_string(),
                 payload: payload.clone(),
-                size: payload.len() as u64,
-                sealed: false,
             },
         )
         .await
         .expect("put");
+    assert!(meta.sealed);
+    assert_eq!(meta.size, payload.len() as u64);
+
     let second = store
         .put(
-            server.clone(),
-            NewEntry {
+            &server,
+            NewTrashItem {
                 key: "user:2".to_string(),
                 db: 0,
                 pttl_ms: 5_000,
                 deleted_by: "bob".to_string(),
                 payload: b"small".to_vec(),
-                size: 5,
-                sealed: true,
             },
         )
         .await
         .expect("put");
-    let listed = store.list(server.clone()).await.expect("list");
+    let listed = store.list(&server).await.expect("list");
     assert_eq!(listed, vec![second.clone(), meta.clone()], "newest first");
     let (got, bytes) = store
-        .get(server.clone(), meta.id.clone())
+        .get_unsealed(&server, &meta.id)
         .await
         .expect("get")
         .expect("there");
     assert_eq!(got, meta);
     assert!(bytes == payload, "the payload comes back whole");
     assert_eq!(
-        store.remove(server.clone(), meta.id.clone()).await.expect("remove"),
+        store.remove(&server, &meta.id).await.expect("remove"),
         Some(meta.clone())
     );
-    assert_eq!(store.get(server.clone(), meta.id).await.expect("get"), None);
-    store.remove_server(server.clone()).await.expect("remove server");
-    assert!(store.list(server).await.expect("list").is_empty());
+    assert_eq!(store.get_unsealed(&server, &meta.id).await.expect("get"), None);
+    store.remove_server(&server).await.expect("remove server");
+    assert!(store.list(&server).await.expect("list").is_empty());
 }
 
 /// One sample a minute: a second for the same minute, or a late one for an
@@ -253,42 +276,25 @@ async fn metrics(stores: &Stores) {
     let now = crate::metrics::now_ms();
     let minute = crate::metrics::INTERVAL_MS;
     let at = now - now.rem_euclid(minute);
-    assert!(
-        store
-            .put(server.clone(), at, r#"{"n":1}"#.to_string())
-            .await
-            .expect("put")
-    );
-    assert!(
-        !store
-            .put(server.clone(), at + 1, r#"{"n":2}"#.to_string())
-            .await
-            .expect("put")
-    );
-    assert!(
-        !store
-            .put(server.clone(), at - minute, r#"{"n":0}"#.to_string())
-            .await
-            .expect("put")
-    );
-    assert!(
-        store.put(server.clone(), at - 1, "[]".to_string()).await.is_err(),
-        "an object only"
-    );
-    let samples = store.since(server.clone(), at - 1, 100).await.expect("since");
+    assert!(store.put(&server, at, r#"{"n":1}"#).await.expect("put"));
+    assert!(!store.put(&server, at + 1, r#"{"n":2}"#).await.expect("put"));
+    assert!(!store.put(&server, at - minute, r#"{"n":0}"#).await.expect("put"));
+    assert!(store.put(&server, at - 1, "[]").await.is_err(), "an object only");
+    let samples = store.since(&server, at - 1, 100).await.expect("since");
     let texts: Vec<&str> = samples.iter().map(|s| RawValue::get(s)).collect();
     assert_eq!(texts, vec![r#"{"n":1}"#]);
-    store.remove_server(server.clone()).await.expect("remove server");
-    assert!(store.since(server, 0, 100).await.expect("since").is_empty());
+    store.remove_server(&server).await.expect("remove server");
+    assert!(store.since(&server, 0, 100).await.expect("since").is_empty());
 }
 
 /// An account's rows, and the bound on all of them together.
 async fn page_rows(stores: &Stores) {
-    let store = &stores.page_rows;
+    let store = &stores.page_data;
     let account = unique("account");
     store
-        .put(
-            account.clone(),
+        .put_validated_row(
+            &account,
+            false,
             "favorites".to_string(),
             "srv".to_string(),
             Some("[\"a\"]".to_string()),
@@ -296,15 +302,16 @@ async fn page_rows(stores: &Stores) {
         .await
         .expect("put");
     store
-        .put(
-            account.clone(),
+        .put_validated_row(
+            &account,
+            false,
             "preferences".to_string(),
             "zedis.toml".to_string(),
             Some("x = 1".to_string()),
         )
         .await
         .expect("put");
-    let rows = store.rows(account.clone()).await.expect("rows");
+    let rows = store.rows_for(&account, false).await.expect("rows");
     assert_eq!(rows["favorites"]["srv"], "[\"a\"]");
     assert_eq!(rows["preferences"]["zedis.toml"], "x = 1");
 
@@ -312,8 +319,9 @@ async fn page_rows(stores: &Stores) {
     let mut refused = false;
     for n in 0..=(MAX_ACCOUNT_BYTES / big.len()) {
         match store
-            .put(
-                account.clone(),
+            .put_validated_row(
+                &account,
+                false,
                 "recent_keys".to_string(),
                 format!("db/{n}"),
                 Some(big.clone()),
@@ -321,73 +329,94 @@ async fn page_rows(stores: &Stores) {
             .await
         {
             Ok(()) => {}
-            Err(RowError::TooLarge) => {
+            Err(PageDataError::BadRequest(_)) => {
                 refused = true;
                 break;
             }
-            Err(RowError::Store(e)) => panic!("put: {e}"),
+            Err(other) => panic!("unexpected row error: {other:?}"),
         }
     }
     assert!(refused, "an account keeps at most {MAX_ACCOUNT_BYTES} bytes");
-    let rows = store.rows(account.clone()).await.expect("rows");
+    let rows = store.rows_for(&account, false).await.expect("rows");
     let total: usize = rows.values().flatten().map(|(k, v)| k.len() + v.len()).sum();
     assert!(total <= MAX_ACCOUNT_BYTES, "the refused row is not kept");
 
     store
-        .put(account.clone(), "favorites".to_string(), "srv".to_string(), None)
+        .put_validated_row(&account, false, "favorites".to_string(), "srv".to_string(), None)
         .await
         .expect("delete");
     assert!(
         !store
-            .rows(account.clone())
+            .rows_for(&account, false)
             .await
             .expect("rows")
             .contains_key("favorites")
     );
-    store.forget(account.clone()).await.expect("forget");
-    assert!(store.rows(account).await.expect("rows").is_empty());
+    store.forget_account(&account).await.expect("forget");
+    assert!(store.rows_for(&account, false).await.expect("rows").is_empty());
 }
 
 /// A key name past any index's limit, and two keys that differ in case.
 async fn key_notes(stores: &Stores) {
-    let store = &stores.key_notes;
+    let store = &stores.page_data;
     let server = unique("server");
-    let note = |text: &str| KeyNote {
-        tag: Some("red".to_string()),
-        note: text.to_string(),
-        by: "alice".to_string(),
-        at: 1,
-    };
     let long = "k".repeat(4096);
     store
-        .put(server.clone(), long.clone(), Some(note("long")))
+        .put_validated_note(
+            &server,
+            "alice",
+            long.clone(),
+            Some("red".to_string()),
+            "long".to_string(),
+        )
         .await
         .expect("put");
     store
-        .put(server.clone(), "A".to_string(), Some(note("upper")))
+        .put_validated_note(
+            &server,
+            "alice",
+            "A".to_string(),
+            Some("red".to_string()),
+            "upper".to_string(),
+        )
         .await
         .expect("put");
     store
-        .put(server.clone(), "a".to_string(), Some(note("lower")))
+        .put_validated_note(
+            &server,
+            "alice",
+            "a".to_string(),
+            Some("red".to_string()),
+            "lower".to_string(),
+        )
         .await
         .expect("put");
     store
-        .put(server.clone(), "a".to_string(), Some(note("lower, again")))
+        .put_validated_note(
+            &server,
+            "alice",
+            "a".to_string(),
+            Some("red".to_string()),
+            "lower, again".to_string(),
+        )
         .await
         .expect("put");
-    let notes = store.list(server.clone()).await.expect("list");
+    let notes = store.list_notes(&server).await.expect("list");
     assert_eq!(notes.len(), 3);
     assert_eq!(notes[&long].note, "long");
     assert_eq!(notes["A"].note, "upper");
     assert_eq!(notes["a"].note, "lower, again");
-    store.put(server.clone(), "A".to_string(), None).await.expect("delete");
-    assert!(!store.list(server.clone()).await.expect("list").contains_key("A"));
-    store.remove_server(server.clone()).await.expect("remove server");
-    assert!(store.list(server).await.expect("list").is_empty());
+    store
+        .put_validated_note(&server, "alice", "A".to_string(), None, String::new())
+        .await
+        .expect("delete");
+    assert!(!store.list_notes(&server).await.expect("list").contains_key("A"));
+    store.remove_server_notes(&server).await.expect("remove server");
+    assert!(store.list_notes(&server).await.expect("list").is_empty());
 }
 
 async fn scripts(stores: &Stores) {
-    let store = &stores.scripts;
+    let store = &stores.page_data;
     let id = unique("script");
     let script = |owner: Option<&str>| ScriptRecord {
         id: id.clone(),
@@ -396,21 +425,22 @@ async fn scripts(stores: &Stores) {
         updated_by: "alice".to_string(),
         updated_at: 2,
     };
-    store.put(script(Some("alice"))).await.expect("put");
-    store.put(script(None)).await.expect("put");
-    let listed = store.list().await.expect("list");
+    store.put_script_raw(script(Some("alice"))).await.expect("put");
+    store.put_script_raw(script(None)).await.expect("put");
+    let listed = store.list_scripts().await.expect("list");
     let kept = listed.iter().find(|s| s.id == id).expect("listed");
     assert_eq!(kept.owner, None, "put in place");
     assert_eq!(kept.name(), "top");
-    let removed = store.remove(id.clone()).await.expect("remove").expect("there");
+    let removed = store.remove_script_raw(&id).await.expect("remove").expect("there");
     assert_eq!(removed.id, id);
-    assert!(store.remove(id).await.expect("remove").is_none());
+    assert!(store.remove_script_raw(&id).await.expect("remove").is_none());
 }
 
-async fn presence(stores: &Stores) {
-    let Some(store) = &stores.presence else {
+async fn peers(stores: &Stores) {
+    let Some(store) = &stores.peers else {
         return;
     };
+    let _ = store.versions().await.expect("versions");
     let proc_a = unique("proc-a");
     let proc_b = unique("proc-b");
     let snap_a = ProcessPresence {
@@ -435,23 +465,53 @@ async fn presence(stores: &Stores) {
             servers: vec![],
         }],
     };
-    store.put(proc_a.clone(), snap_a.clone()).await.expect("put a");
-    store.put(proc_b.clone(), snap_b.clone()).await.expect("put b");
+    store.presence_put(proc_a.clone(), snap_a.clone()).await.expect("put a");
+    store.presence_put(proc_b.clone(), snap_b.clone()).await.expect("put b");
 
-    let seen_by_a = store.others(proc_a.clone(), 1_500).await.expect("others for a");
+    let seen_by_a = store
+        .presence_others(proc_a.clone(), 1_500)
+        .await
+        .expect("others for a");
     assert!(seen_by_a.contains(&snap_b), "process A sees process B's fresh snapshot");
     assert!(!seen_by_a.contains(&snap_a), "process A does not read its own snapshot");
 
-    let pruned = store.prune(1_500).await.expect("prune");
+    let pruned = store.presence_prune(1_500).await.expect("prune");
     assert!(pruned >= 1, "stale snapshot before 1500 is pruned");
-    let after = store.others(proc_b.clone(), 0).await.expect("others for b");
+    let after = store.presence_others(proc_b.clone(), 0).await.expect("others for b");
     assert!(!after.contains(&snap_a), "pruned snapshot is gone");
-    let _ = store.prune(u64::MAX).await;
+    let _ = store.presence_prune(u64::MAX).await;
+
+    let throttle_key = unique("guess");
+    store
+        .throttle_failed(proc_a.clone(), throttle_key.clone(), 2_000)
+        .await
+        .expect("throttle failed");
+    let seen = store.throttle_others(proc_b, 1_500).await.expect("throttle others");
+    assert!(seen.iter().any(|(k, _)| k == &throttle_key));
+    store
+        .throttle_succeeded(throttle_key.clone())
+        .await
+        .expect("throttle succeeded");
+    assert!(
+        !store
+            .throttle_others(proc_a, 1_500)
+            .await
+            .expect("throttle others after clear")
+            .iter()
+            .any(|(k, _)| k == &throttle_key)
+    );
+    let _ = store.throttle_prune(0).await;
 }
 
 /// The local directory, which `make test` always has.
 #[tokio::test]
 async fn the_local_directory_keeps_the_contract() {
+    let cfg = std::env::temp_dir().join(format!("zedis-bridge-store-{}", std::process::id()));
+    std::fs::create_dir_all(&cfg).expect("cfg dir");
+    zedis_core::fs::override_config_dir(cfg);
+    zedis_connection::install_crypto_provider();
+    zedis_connection::disable_keychain();
+
     let dir = std::env::temp_dir().join(unique("zedis-store-conformance"));
     std::fs::create_dir_all(&dir).expect("dir");
     keeps_the_contract(&Stores::local(&dir)).await;

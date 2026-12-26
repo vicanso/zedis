@@ -35,7 +35,7 @@
 //! every bridge process.
 
 use crate::audit::{Origin, rfc3339};
-use crate::store::PresenceStore;
+use crate::store::PeerStore;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -155,7 +155,7 @@ struct HeldPresence {
 
 #[derive(Clone)]
 struct Shared {
-    store: Arc<dyn PresenceStore>,
+    store: Arc<dyn PeerStore>,
     process: String,
 }
 
@@ -181,7 +181,7 @@ impl Presence {
 
     /// A presence tracker that publishes its clients to `store` as `process`
     /// and merges the other bridge processes' snapshots.
-    pub fn shared(store: Arc<dyn PresenceStore>, process: String) -> Self {
+    pub fn shared(store: Arc<dyn PeerStore>, process: String) -> Self {
         Self {
             held: Arc::default(),
             shared: Some(Shared { store, process }),
@@ -251,7 +251,7 @@ impl Presence {
             let store = shared.store.clone();
             let process = shared.process.clone();
             runtime.spawn(async move {
-                if let Err(e) = store.put(process, snapshot).await {
+                if let Err(e) = store.presence_put(process, snapshot).await {
                     tracing::warn!(error = %e, "could not publish presence after sign-out");
                 }
             });
@@ -306,12 +306,12 @@ impl Presence {
             }
         };
         if let Some(snapshot) = to_publish
-            && let Err(e) = shared.store.put(shared.process.clone(), snapshot).await
+            && let Err(e) = shared.store.presence_put(shared.process.clone(), snapshot).await
         {
             tracing::warn!(error = %e, "this process's online clients could not be written to the store");
         }
         let cutoff = now_unix.saturating_sub(ONLINE_WINDOW.as_secs());
-        match shared.store.others(shared.process.clone(), cutoff).await {
+        match shared.store.presence_others(shared.process.clone(), cutoff).await {
             Ok(others) => {
                 self.held.lock().unwrap_or_else(PoisonError::into_inner).others = others;
             }
@@ -327,7 +327,7 @@ impl Presence {
             return;
         };
         let cutoff = unix_now().saturating_sub(ONLINE_WINDOW.as_secs());
-        if let Err(e) = shared.store.prune(cutoff).await {
+        if let Err(e) = shared.store.presence_prune(cutoff).await {
             tracing::warn!(error = %e, "stale online client snapshots could not be pruned");
         }
     }
@@ -607,8 +607,28 @@ mod tests {
 
     struct MemPresenceStore(Mutex<HashMap<String, ProcessPresence>>);
 
-    impl PresenceStore for MemPresenceStore {
-        fn put(&self, process: String, snapshot: ProcessPresence) -> crate::store::StoreFuture<()> {
+    impl PeerStore for MemPresenceStore {
+        fn versions(&self) -> crate::store::StoreFuture<crate::store::Versions> {
+            Box::pin(async { Ok(crate::store::Versions::default()) })
+        }
+
+        fn throttle_failed(&self, _process: String, _key: String, _at_ms: i64) -> crate::store::StoreFuture<()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn throttle_succeeded(&self, _key: String) -> crate::store::StoreFuture<()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn throttle_others(&self, _process: String, _since_ms: i64) -> crate::store::StoreFuture<Vec<(String, i64)>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn throttle_prune(&self, _before_ms: i64) -> crate::store::StoreFuture<u64> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn presence_put(&self, process: String, snapshot: ProcessPresence) -> crate::store::StoreFuture<()> {
             self.0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -616,7 +636,7 @@ mod tests {
             Box::pin(async { Ok(()) })
         }
 
-        fn others(&self, process: String, since_secs: u64) -> crate::store::StoreFuture<Vec<ProcessPresence>> {
+        fn presence_others(&self, process: String, since_secs: u64) -> crate::store::StoreFuture<Vec<ProcessPresence>> {
             let map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             let out = map
                 .iter()
@@ -626,7 +646,7 @@ mod tests {
             Box::pin(async move { Ok(out) })
         }
 
-        fn prune(&self, before_secs: u64) -> crate::store::StoreFuture<u64> {
+        fn presence_prune(&self, before_secs: u64) -> crate::store::StoreFuture<u64> {
             let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             let before = map.len();
             map.retain(|_, v| v.updated_at >= before_secs);
@@ -639,7 +659,7 @@ mod tests {
     /// and union the servers a client used across both processes.
     #[tokio::test]
     async fn shared_presence_merges_clients_across_processes() {
-        let store: Arc<dyn PresenceStore> = Arc::new(MemPresenceStore(Mutex::default()));
+        let store: Arc<dyn PeerStore> = Arc::new(MemPresenceStore(Mutex::default()));
         let bridge_a = Presence::shared(store.clone(), "proc-a".to_string());
         let bridge_b = Presence::shared(store.clone(), "proc-b".to_string());
 

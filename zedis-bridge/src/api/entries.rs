@@ -192,7 +192,7 @@ const SAVE_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// So the dial is part of the request either way, and a failure leaves no
 /// trace in a list everyone shares.
 async fn save_and_dial(
-    servers: &Arc<dyn ServerStore>,
+    servers: &Servers,
     server: RedisServer,
     previous: Option<RedisServer>,
 ) -> ApiResult<AddServerResponse> {
@@ -274,6 +274,9 @@ pub(super) struct UpdateServerRequest {
 /// secret is saying it does not know it.
 fn merge_update(stored: &RedisServer, mut incoming: RedisServer, keep: &[String]) -> Result<RedisServer, String> {
     incoming.id = stored.id.clone();
+    if incoming.sort_order.is_none() {
+        incoming.sort_order = stored.sort_order;
+    }
     // A kept secret goes only where it went before. The bridge dials an edit
     // before it keeps it, with the stored secrets filled in, so an edit that
     // pointed the host — or the SSH hop in front of it — somewhere new
@@ -393,14 +396,7 @@ pub(super) async fn delete_server(
     // Only a deletion that deleted something: the second of two asks for
     // the same id changed nothing.
     if let Some((stored, server)) = removed {
-        get_connection_manager().remove_server(&stored);
-        state.sessions.close_server(&stored.id).await;
-        state.watches.close_server(&stored.id);
-        // What was deleted from it goes with it: nobody can restore into an
-        // entry that is not there, and the values were someone's.
-        let _ = state.trash.remove_server(server.id.clone()).await;
-        let _ = state.metrics.remove_server(server.id.clone()).await;
-        let _ = state.key_notes.remove_server(server.id.clone()).await;
+        state.purge_server_dependents(&stored).await;
         state.audit.record(&account, &origin, Event::ServerDeleted { server });
     }
     Ok(StatusCode::NO_CONTENT)
@@ -845,11 +841,8 @@ mod diagnose_tests {
             owner: owner.map(str::to_string),
             ..Default::default()
         };
-        crate::store::LocalServers
-            .put(entry("diag-shared", None))
-            .await
-            .expect("server");
-        crate::store::LocalServers
+        Servers::local().put(entry("diag-shared", None)).await.expect("server");
+        Servers::local()
             .put(entry("diag-bobs", Some("bob")))
             .await
             .expect("server");
@@ -927,11 +920,8 @@ mod diagnose_tests {
             owner: owner.map(str::to_string),
             ..Default::default()
         };
-        crate::store::LocalServers
-            .put(entry("kill-shared", None))
-            .await
-            .expect("server");
-        crate::store::LocalServers
+        Servers::local().put(entry("kill-shared", None)).await.expect("server");
+        Servers::local()
             .put(entry("kill-bobs", Some("bob")))
             .await
             .expect("server");
