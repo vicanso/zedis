@@ -174,7 +174,7 @@ Captured from the current debug build (`5a9336db`). Things to notice:
 
 ### R2.5 Maintainer backlog & issue cleanup
 - Close `#155` (Flatpak instructions landed in README via `product-polish-plan.md` P3.3) and triage `#9`.
-- Carry over deferred A3 items from `differentiation-plan.md` (alert webhook + tray/status-bar alert badge).
+- Deferred A3 items from `differentiation-plan.md` (alert webhook delivery + system tray alert indicator & quick jump) landed (`crates/zedis-core/src/alerts.rs`, `crates/zedis-db/src/alerts.rs`, `src/helpers/alert_webhook.rs`, `src/views/metrics/alerts_dialog.rs`, `src/states/server/alerts.rs`, `src/tray.rs`).
 - Track `#15` (Windows SignPath signing; awaits production certificate issuance before setting `SIGNPATH_RELEASE_SIGNING`).
 
 ---

@@ -57,6 +57,12 @@ impl ContentTab {
             if matches!(event, ServerEvent::ConnectionHealthChanged) {
                 this.sync_sidebar_health(cx);
             }
+            if matches!(
+                event,
+                ServerEvent::ServerRedisInfoUpdated | ServerEvent::ConnectionHealthChanged
+            ) {
+                this.sync_active_alerts(cx);
+            }
         });
         Self {
             server_id,
@@ -330,6 +336,34 @@ impl Zedis {
         get_metrics_cache().retain_servers(&active);
     }
 
+    /// Synchronize the shared per-server active alert counts across all open
+    /// tabs so closing one tab on a server drops its alerts unless another tab
+    /// still tracks the same server.
+    pub(super) fn sync_active_alerts(&self, cx: &mut Context<Self>) {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for tab in &self.tabs {
+            let state = tab.content.read(cx).server_state().read(cx);
+            let server_id = state.server_id();
+            if server_id.is_empty() {
+                continue;
+            }
+            let count = state.active_alerts().len();
+            if count > 0 {
+                counts
+                    .entry(server_id.to_string())
+                    .and_modify(|current| *current = (*current).max(count))
+                    .or_insert(count);
+            }
+        }
+        if get_active_alerts_snapshot().replace_all(counts) {
+            cx.defer(|cx| {
+                if let Some(store) = cx.try_global::<ZedisGlobalStore>().cloned() {
+                    store.update(cx, |_, cx| cx.emit(GlobalEvent::AlertsUpdated));
+                }
+            });
+        }
+    }
+
     /// Persist the strip's `(server_id, db)` list so the next launch restores
     /// the same workspace tabs. Home tabs persist as an empty id — dropping
     /// them here made every Home tab vanish on restart.
@@ -343,6 +377,7 @@ impl Zedis {
         // sidebar's dots are a view of that same set.
         self.sync_sidebar_health(cx);
         self.prune_closed_tab_metrics(cx);
+        self.sync_active_alerts(cx);
     }
 
     /// The workspace tab strip — full-height connected IDE tabs instead of

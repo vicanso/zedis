@@ -14,8 +14,10 @@
 
 use crate::connection::{RedisServer, get_servers};
 use crate::helpers::{channel, pacing};
-use crate::states::Route;
-use crate::states::{GlobalEvent, RedisMetrics, ZedisAppState, ZedisGlobalStore, get_metrics_cache, i18n_tray};
+use crate::states::{
+    GlobalEvent, RedisMetrics, Route, ZedisAppState, ZedisGlobalStore, get_active_alerts_snapshot, get_metrics_cache,
+    i18n_tray, pick_primary_alerting_server,
+};
 use crate::views::open_settings_window;
 use gpui::{App, BorrowAppContext, Context, Subscription};
 use image::RgbaImage;
@@ -31,6 +33,7 @@ use tray_icon::{Icon, TrayIconBuilder};
 
 const MENU_ID_QUIT: &str = "quit";
 const MENU_ID_SHOW: &str = "show";
+const MENU_ID_ALERTS: &str = "alerts";
 const MENU_ID_NEW_CONNECTION: &str = "new_connection";
 const MENU_ID_PREFERENCES: &str = "preferences";
 const MENU_ID_SERVER_PREFIX: &str = "server:";
@@ -82,11 +85,36 @@ fn fit_to_tray(icon: RgbaImage) -> RgbaImage {
     icon
 }
 
+fn format_alerts_menu_text(total_alerts: usize, locale: &str) -> String {
+    if total_alerts == 0 {
+        t!("tray.alerts_none", locale = locale).to_string()
+    } else if total_alerts == 1 {
+        t!("tray.alerts_active_one", locale = locale).to_string()
+    } else {
+        t!("tray.alerts_active", count = total_alerts, locale = locale).to_string()
+    }
+}
+
+fn format_quick_connect_label(name: &str, is_active: bool, alert_count: usize) -> String {
+    match (alert_count > 0, is_active) {
+        (true, true) => format!("⚠ ● {name}"),
+        (true, false) => format!("⚠ {name}"),
+        (false, true) => format!("● {name}"),
+        (false, false) => format!("○ {name}"),
+    }
+}
+
+fn resolve_alert_jump_server(servers: &[RedisServer], alert_counts: &HashMap<String, usize>) -> Option<String> {
+    let ordered_ids: Vec<&str> = servers.iter().map(|s| s.id.as_str()).collect();
+    pick_primary_alerting_server(alert_counts, &ordered_ids).map(|(id, _)| id)
+}
+
 /// Holds references to dynamic menu items so we can update text without rebuilding.
 struct TrayMenuState {
     active_label: MenuItem,
     mem_label: MenuItem,
     ops_label: MenuItem,
+    alerts_item: MenuItem,
     server_items: Vec<(String, MenuItem)>,
     server_ids_snapshot: Vec<String>,
 }
@@ -103,9 +131,11 @@ impl TrayMenuState {
         let active_label = MenuItem::new(i18n_tray(cx, "active_none"), false, None);
         let mem_label = MenuItem::new(i18n_tray(cx, "mem_none"), false, None);
         let ops_label = MenuItem::new(i18n_tray(cx, "ops_none"), false, None);
+        let alerts_item = MenuItem::with_id(MENU_ID_ALERTS, i18n_tray(cx, "alerts_none"), false, None);
         let _ = menu.append(&active_label);
         let _ = menu.append(&mem_label);
         let _ = menu.append(&ops_label);
+        let _ = menu.append(&alerts_item);
         let _ = menu.append(&PredefinedMenuItem::separator());
 
         // Quick Connect submenu
@@ -147,6 +177,7 @@ impl TrayMenuState {
             active_label,
             mem_label,
             ops_label,
+            alerts_item,
             server_items,
             server_ids_snapshot,
         };
@@ -159,6 +190,7 @@ impl TrayMenuState {
         servers: &[RedisServer],
         active: Option<&(String, usize)>,
         active_metrics: Option<&RedisMetrics>,
+        alert_counts: &HashMap<String, usize>,
         cx: &App,
     ) -> bool {
         // Check if server list changed (order / membership)
@@ -204,23 +236,34 @@ impl TrayMenuState {
             self.ops_label.set_text(i18n_tray(cx, "ops_none"));
         }
 
-        // Quick Connect ● tracks selected_server (not metrics cache).
+        let total_alerts: usize = alert_counts.values().sum();
+        self.alerts_item.set_text(format_alerts_menu_text(total_alerts, locale));
+        self.alerts_item.set_enabled(total_alerts > 0);
+
+        // Quick Connect ● tracks selected_server and ⚠ marks servers with active alerts.
         for (sid, item) in &self.server_items {
             let is_active = active_id == Some(sid.as_str());
-            let indicator = if is_active { "● " } else { "○ " };
+            let alert_count = alert_counts.get(sid.as_str()).copied().unwrap_or(0);
             let name = servers
                 .iter()
                 .find(|s| &s.id == sid)
                 .map(|s| s.name.as_str())
                 .unwrap_or(sid.as_str());
-            item.set_text(format!("{indicator}{name}"));
+            item.set_text(format_quick_connect_label(name, is_active, alert_count));
         }
 
         false
     }
 }
 
-fn collect_refresh_data(cx: &App) -> (Vec<RedisServer>, Option<(String, usize)>, Option<RedisMetrics>) {
+type TrayRefreshData = (
+    Vec<RedisServer>,
+    Option<(String, usize)>,
+    Option<RedisMetrics>,
+    HashMap<String, usize>,
+);
+
+fn collect_refresh_data(cx: &App) -> TrayRefreshData {
     let store = cx.global::<ZedisGlobalStore>().clone();
     let active = store.read(cx).selected_server().map(|(id, db)| (id.clone(), *db));
     let active_metrics = active
@@ -230,26 +273,101 @@ fn collect_refresh_data(cx: &App) -> (Vec<RedisServer>, Option<(String, usize)>,
         error!(error = %e, "tray: server list unavailable");
         Vec::new()
     });
-    (servers, active, active_metrics)
+    let alert_counts = get_active_alerts_snapshot().snapshot();
+    (servers, active, active_metrics, alert_counts)
 }
 
 /// Tray menu action sent from the blocking listener thread to the async handler.
 enum TrayAction {
     Quit,
     Show,
+    OpenAlerts,
     Preferences,
     NewConnection,
     SelectServer(String),
 }
 
+fn bring_main_window_to_front(cx: &mut App) {
+    cx.activate(true);
+    for handle in cx.windows() {
+        let _ = handle.update(cx, |_, window, _| window.activate_window());
+    }
+}
+
+fn handle_tray_action(action: TrayAction, cx: &mut App) -> bool {
+    match action {
+        TrayAction::Quit => {
+            cx.quit();
+            return false;
+        }
+        TrayAction::Show => {
+            bring_main_window_to_front(cx);
+        }
+        TrayAction::OpenAlerts => {
+            bring_main_window_to_front(cx);
+            let servers = get_servers().unwrap_or_else(|e| {
+                error!(error = %e, "tray: server list unavailable");
+                Vec::new()
+            });
+            let alert_counts = get_active_alerts_snapshot().snapshot();
+            if let Some(server_id) = resolve_alert_jump_server(&servers, &alert_counts) {
+                cx.update_global::<ZedisGlobalStore, ()>(|store: &mut ZedisGlobalStore, cx: &mut App| {
+                    store.update(cx, |state: &mut ZedisAppState, cx: &mut Context<ZedisAppState>| {
+                        state.open_server_metrics(server_id, cx);
+                    });
+                });
+            }
+        }
+        TrayAction::Preferences => {
+            bring_main_window_to_front(cx);
+            // The window itself: `Route::Settings` draws the
+            // connections page, which is where this used to land.
+            open_settings_window(cx);
+        }
+        TrayAction::NewConnection => {
+            bring_main_window_to_front(cx);
+            cx.update_global::<ZedisGlobalStore, ()>(|store: &mut ZedisGlobalStore, cx: &mut App| {
+                store.update(cx, |state: &mut ZedisAppState, cx: &mut Context<ZedisAppState>| {
+                    // Clear first: clear_selected_server routes Home
+                    // with no query, so calling it afterwards would
+                    // wipe the `new=true` that opens the dialog.
+                    state.clear_selected_server(cx);
+                    let mut query = HashMap::new();
+                    query.insert("new".to_string(), "true".to_string());
+                    state.go_with_query(Route::Home, query, cx);
+                });
+            });
+        }
+        TrayAction::SelectServer(server_id) => {
+            bring_main_window_to_front(cx);
+            // Same server already selected → only bring the window
+            // forward; avoid a redundant reconnect/route cycle.
+            let already_active = cx
+                .global::<ZedisGlobalStore>()
+                .read(cx)
+                .selected_server()
+                .is_some_and(|(id, _)| id == &server_id);
+            if !already_active {
+                cx.update_global::<ZedisGlobalStore, ()>(|store: &mut ZedisGlobalStore, cx: &mut App| {
+                    store.update(cx, |state: &mut ZedisAppState, cx: &mut Context<ZedisAppState>| {
+                        let db = state.open_db_for(&server_id);
+                        state.connect_server(server_id, db, cx);
+                    });
+                });
+            }
+        }
+    }
+    true
+}
+
 fn refresh_tray_menu(state: &Rc<RefCell<TrayMenuState>>, tray: &Rc<tray_icon::TrayIcon>, cx: &App) {
-    let (servers, active, active_metrics) = collect_refresh_data(cx);
+    let (servers, active, active_metrics, alert_counts) = collect_refresh_data(cx);
     let need_rebuild = state
         .borrow()
-        .refresh(&servers, active.as_ref(), active_metrics.as_ref(), cx);
+        .refresh(&servers, active.as_ref(), active_metrics.as_ref(), &alert_counts, cx);
     if need_rebuild {
         let (new_menu, new_state) = TrayMenuState::build(&servers, cx);
-        new_state.refresh(&servers, active.as_ref(), active_metrics.as_ref(), cx);
+        new_state.refresh(&servers, active.as_ref(), active_metrics.as_ref(), &alert_counts, cx);
         *state.borrow_mut() = new_state;
         tray.set_menu(Some(Box::new(new_menu)));
     }
@@ -291,6 +409,7 @@ pub fn init_tray(cx: &mut App) {
                     let action = match id_str.as_str() {
                         MENU_ID_QUIT => TrayAction::Quit,
                         MENU_ID_SHOW => TrayAction::Show,
+                        MENU_ID_ALERTS => TrayAction::OpenAlerts,
                         MENU_ID_PREFERENCES => TrayAction::Preferences,
                         MENU_ID_NEW_CONNECTION => TrayAction::NewConnection,
                         id if id.starts_with(MENU_ID_SERVER_PREFIX) => {
@@ -315,62 +434,8 @@ pub fn init_tray(cx: &mut App) {
                             return;
                         };
                         cx.update(|cx| {
-                            match action {
-                                TrayAction::Quit => {
-                                    cx.quit();
-                                    return;
-                                }
-                                TrayAction::Show => {
-                                    cx.activate(true);
-                                }
-                                TrayAction::Preferences => {
-                                    cx.activate(true);
-                                    // The window itself: `Route::Settings` draws the
-                                    // connections page, which is where this used to land.
-                                    open_settings_window(cx);
-                                }
-                                TrayAction::NewConnection => {
-                                    cx.activate(true);
-                                    cx.update_global::<ZedisGlobalStore, ()>(
-                                        |store: &mut ZedisGlobalStore, cx: &mut App| {
-                                            store.update(
-                                                cx,
-                                                |state: &mut ZedisAppState, cx: &mut Context<ZedisAppState>| {
-                                                    // Clear first: clear_selected_server routes Home
-                                                    // with no query, so calling it afterwards would
-                                                    // wipe the `new=true` that opens the dialog.
-                                                    state.clear_selected_server(cx);
-                                                    let mut query = HashMap::new();
-                                                    query.insert("new".to_string(), "true".to_string());
-                                                    state.go_with_query(Route::Home, query, cx);
-                                                },
-                                            );
-                                        },
-                                    );
-                                }
-                                TrayAction::SelectServer(server_id) => {
-                                    cx.activate(true);
-                                    // Same server already selected → only bring the window
-                                    // forward; avoid a redundant reconnect/route cycle.
-                                    let already_active = cx
-                                        .global::<ZedisGlobalStore>()
-                                        .read(cx)
-                                        .selected_server()
-                                        .is_some_and(|(id, _)| id == &server_id);
-                                    if !already_active {
-                                        cx.update_global::<ZedisGlobalStore, ()>(
-                                            |store: &mut ZedisGlobalStore, cx: &mut App| {
-                                                store.update(
-                                                    cx,
-                                                    |state: &mut ZedisAppState, cx: &mut Context<ZedisAppState>| {
-                                                        let db = state.open_db_for(&server_id);
-                                                        state.connect_server(server_id, db, cx);
-                                                    },
-                                                );
-                                            },
-                                        );
-                                    }
-                                }
+                            if !handle_tray_action(action, cx) {
+                                return;
                             }
                             // GlobalEvent subscription also refreshes; this covers actions
                             // that don't emit (Show) and keeps the menu snappy after a click.
@@ -381,9 +446,8 @@ pub fn init_tray(cx: &mut App) {
                 .detach();
             }
 
-            // Event-driven refresh: selection / disconnect / server list
-            // changes push immediately. Metrics still rely on the periodic
-            // tick below (they don't emit a GlobalEvent).
+            // Event-driven refresh: selection / disconnect / server list / active
+            // alerts push immediately. Metrics still rely on the periodic tick below.
             let global_state = cx.global::<ZedisGlobalStore>().state();
             {
                 let tray = Rc::clone(&tray);
@@ -391,7 +455,7 @@ pub fn init_tray(cx: &mut App) {
                 let subscription: Subscription = cx.subscribe(&global_state, move |_entity, event, cx| {
                     if matches!(
                         event,
-                        GlobalEvent::ServerSelected(_, _) | GlobalEvent::ServerListUpdated
+                        GlobalEvent::ServerSelected(_, _) | GlobalEvent::ServerListUpdated | GlobalEvent::AlertsUpdated
                     ) {
                         refresh_tray_menu(&state, &tray, cx);
                     }
@@ -418,14 +482,20 @@ pub fn init_tray(cx: &mut App) {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connection::save_servers;
+    use crate::states::ServerView;
+    use crate::test_support::{hold_the_alert_snapshot, hold_the_server_list, init_ui};
+    use gpui::TestAppContext;
+    #[cfg(target_os = "macos")]
     use image::Rgba;
 
     /// The menu bar gets a canvas as tall as its slot with the icon inset in
     /// the middle: an image that reached the edges again would be the tile
     /// that touched the bar top and bottom.
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_menu_bar_image_insets_the_icon_evenly() {
         let icon = RgbaImage::from_pixel(128, 128, Rgba([10, 20, 30, 255]));
@@ -443,5 +513,81 @@ mod tests {
                 assert_eq!(pixel[3], 0, "({x}, {y}) is margin");
             }
         }
+    }
+
+    #[test]
+    fn quick_connect_label_prefixes_alerting_and_active_servers() {
+        assert_eq!(format_quick_connect_label("prod", false, 0), "○ prod");
+        assert_eq!(format_quick_connect_label("prod", true, 0), "● prod");
+        assert_eq!(format_quick_connect_label("prod", false, 2), "⚠ prod");
+        assert_eq!(format_quick_connect_label("prod", true, 2), "⚠ ● prod");
+    }
+
+    #[test]
+    fn alerts_menu_text_formats_zero_singular_and_plural_counts() {
+        assert_eq!(format_alerts_menu_text(0, "en"), "  Alerts: none");
+        assert_eq!(format_alerts_menu_text(1, "en"), "  ⚠ 1 active alert");
+        assert_eq!(format_alerts_menu_text(3, "en"), "  ⚠ 3 active alerts");
+    }
+
+    #[gpui::test]
+    fn clicking_tray_alerts_routes_to_highest_or_first_alerting_server_metrics(cx: &mut TestAppContext) {
+        let _server_guard = hold_the_server_list();
+        let _alert_guard = hold_the_alert_snapshot();
+        init_ui(cx);
+        get_active_alerts_snapshot().clear();
+
+        let servers = vec![
+            RedisServer {
+                id: "tray-srv-1".to_string(),
+                name: "Primary".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 6379,
+                sort_order: Some(0),
+                ..Default::default()
+            },
+            RedisServer {
+                id: "tray-srv-2".to_string(),
+                name: "Cache".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 6380,
+                sort_order: Some(1),
+                ..Default::default()
+            },
+        ];
+        smol::block_on(save_servers(servers)).expect("save servers");
+
+        // Tied at 1 alert: first configured server (`tray-srv-1`) wins.
+        let snap = get_active_alerts_snapshot();
+        snap.set_server_alerts("tray-srv-1", 1);
+        snap.set_server_alerts("tray-srv-2", 1);
+        cx.update(|cx| {
+            assert!(handle_tray_action(TrayAction::OpenAlerts, cx));
+            assert_eq!(
+                cx.global::<ZedisGlobalStore>().read(cx).route(),
+                Route::Server {
+                    id: "tray-srv-1".into(),
+                    db: 0,
+                    view: ServerView::Metrics,
+                }
+            );
+        });
+
+        // Higher alert count (`tray-srv-2` = 3) overrides server order.
+        snap.set_server_alerts("tray-srv-2", 3);
+        cx.update(|cx| {
+            assert!(handle_tray_action(TrayAction::OpenAlerts, cx));
+            assert_eq!(
+                cx.global::<ZedisGlobalStore>().read(cx).route(),
+                Route::Server {
+                    id: "tray-srv-2".into(),
+                    db: 0,
+                    view: ServerView::Metrics,
+                }
+            );
+        });
+
+        snap.clear();
+        smol::block_on(save_servers(Vec::new())).expect("restore servers");
     }
 }

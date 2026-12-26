@@ -46,8 +46,9 @@ use crate::startup::{GIT_SHA, VERSION};
 use crate::states::i18n_update;
 use crate::states::{
     ConnectionHealth, GlobalEvent, LocaleAction, NotificationCategory, ReadySessionRestore, Route, SelectThemeAction,
-    ServerEvent, ServerToolsAction, ServerView, SettingsAction, ThemeAction, ZedisGlobalStore, get_metrics_cache,
-    i18n_common, i18n_sidebar, save_ui_locale, update_app_state_and_save,
+    ServerEvent, ServerToolsAction, ServerView, SettingsAction, ThemeAction, ZedisGlobalStore,
+    get_active_alerts_snapshot, get_metrics_cache, i18n_common, i18n_sidebar, save_ui_locale,
+    update_app_state_and_save,
 };
 // The window placement is written to `zedis.toml`; a tab has no file (ADR 9).
 #[cfg(not(target_family = "wasm"))]
@@ -159,6 +160,7 @@ fn start_housekeeping(cx: &mut Context<Zedis>) -> Task<()> {
                 // A week-long expiry needs no finer check than hourly.
                 let _ = this.update(cx, |root, cx| {
                     root.prune_closed_tab_metrics(cx);
+                    root.sync_active_alerts(cx);
                     for tab in &root.tabs {
                         let state = tab.content.read(cx).server_state();
                         state.update(cx, |state, cx| state.sweep_expired_histories(cx));

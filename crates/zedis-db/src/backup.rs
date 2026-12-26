@@ -284,7 +284,12 @@ mod tests {
         let mut custom_rules = get_alert_rules_manager().rules_for(server);
         custom_rules[0].threshold = 88.5;
         get_alert_rules_manager()
-            .save_config(server, true, custom_rules)
+            .save_rules(
+                server,
+                true,
+                custom_rules,
+                Some("https://hooks.example.com/backup".to_string()),
+            )
             .expect("alert rules");
 
         let backup = export_local_data("0.0.0-test", 42).expect("export");
@@ -334,6 +339,10 @@ mod tests {
         assert_eq!(summary.skipped, 0);
         assert!(get_alert_rules_manager().is_enabled(server, None));
         assert!((get_alert_rules_manager().rules_for(server)[0].threshold - 88.5).abs() < f64::EPSILON);
+        assert_eq!(
+            get_alert_rules_manager().webhook_url_for(server).as_deref(),
+            Some("https://hooks.example.com/backup")
+        );
         assert_eq!(
             ProtoManager::get_proto("backup-proto")
                 .expect("proto")

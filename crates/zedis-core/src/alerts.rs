@@ -21,6 +21,306 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+/// Event identifier included in every alert webhook JSON payload.
+pub const ALERT_WEBHOOK_EVENT: &str = "zedis.alert.triggered";
+
+/// Validation errors for per-server alert webhook URLs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertWebhookUrlError {
+    InvalidScheme,
+    MissingHost,
+    InvalidHost,
+    InvalidPort,
+    ContainsWhitespaceOrControl,
+    BlockedMetadataEndpoint,
+}
+
+impl AlertWebhookUrlError {
+    /// Localization key under `[metrics]` in `locales/*.toml`.
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::InvalidScheme => "alerts_webhook_err_scheme",
+            Self::MissingHost | Self::InvalidHost => "alerts_webhook_err_host",
+            Self::InvalidPort => "alerts_webhook_err_port",
+            Self::ContainsWhitespaceOrControl => "alerts_webhook_err_whitespace",
+            Self::BlockedMetadataEndpoint => "alerts_webhook_err_metadata",
+        }
+    }
+}
+
+impl fmt::Display for AlertWebhookUrlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidScheme => f.write_str("webhook URL must start with http:// or https://"),
+            Self::MissingHost => f.write_str("webhook URL must include a host"),
+            Self::InvalidHost => f.write_str("webhook URL host is invalid"),
+            Self::InvalidPort => f.write_str("webhook URL port is invalid"),
+            Self::ContainsWhitespaceOrControl => {
+                f.write_str("webhook URL must not contain whitespace or control chars")
+            }
+            Self::BlockedMetadataEndpoint => f.write_str("webhook URL cannot target a cloud metadata endpoint"),
+        }
+    }
+}
+
+impl std::error::Error for AlertWebhookUrlError {}
+
+fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_link_local() || ip == Ipv4Addr::new(100, 100, 100, 200)
+}
+
+fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+    let seg = ip.segments();
+    let is_aws_ec2_imds = seg[0] == 0xfd00 && seg[1] == 0x0ec2;
+    is_aws_ec2_imds || ip.is_unicast_link_local() || ip.to_ipv4_mapped().is_some_and(is_blocked_ipv4)
+}
+
+fn parse_ipv4_component(part: &str) -> Option<u32> {
+    if part.is_empty() {
+        return None;
+    }
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        (!hex.is_empty()).then(|| u32::from_str_radix(hex, 16).ok()).flatten()
+    } else if part.len() > 1 && part.starts_with('0') {
+        u32::from_str_radix(&part[1..], 8).ok()
+    } else {
+        part.parse::<u32>().ok()
+    }
+}
+
+/// Detects decimal, octal, or hex IPv4 representations such as `2852039166`,
+/// `0xa9fea9fe`, or `0251.0376.0251.0376`.
+fn parse_obscured_ipv4(host: &str) -> Option<Ipv4Addr> {
+    if !host.contains('.') {
+        return parse_ipv4_component(host).map(Ipv4Addr::from);
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let mut octets = [0u8; 4];
+    for (idx, part) in parts.into_iter().enumerate() {
+        let value = parse_ipv4_component(part)?;
+        octets[idx] = u8::try_from(value).ok()?;
+    }
+    Some(Ipv4Addr::from(octets))
+}
+
+fn validate_port(port_str: &str) -> Result<(), AlertWebhookUrlError> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AlertWebhookUrlError::InvalidPort);
+    }
+    let port = port_str.parse::<u16>().map_err(|_| AlertWebhookUrlError::InvalidPort)?;
+    if port == 0 {
+        return Err(AlertWebhookUrlError::InvalidPort);
+    }
+    Ok(())
+}
+
+fn validate_hostname(host_norm: &str) -> Result<(), AlertWebhookUrlError> {
+    let lower = host_norm.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "metadata" | "metadata.google.internal" | "metadata.goog" | "instance-data.ec2.internal"
+    ) {
+        return Err(AlertWebhookUrlError::BlockedMetadataEndpoint);
+    }
+    if let Ok(ip) = host_norm.parse::<Ipv4Addr>() {
+        if is_blocked_ipv4(ip) {
+            return Err(AlertWebhookUrlError::BlockedMetadataEndpoint);
+        }
+        return Ok(());
+    }
+    if let Some(ip) = parse_obscured_ipv4(host_norm) {
+        if is_blocked_ipv4(ip) {
+            return Err(AlertWebhookUrlError::BlockedMetadataEndpoint);
+        }
+        return Ok(());
+    }
+    if host_norm.starts_with('.') || host_norm.contains("..") {
+        return Err(AlertWebhookUrlError::InvalidHost);
+    }
+    for label in host_norm.split('.') {
+        if label.is_empty()
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(AlertWebhookUrlError::InvalidHost);
+        }
+    }
+    Ok(())
+}
+
+/// Validate and normalize an optional alert webhook URL.
+///
+/// - Trimmed empty strings return `Ok(None)`.
+/// - Requires `http://` or `https://` with a valid non-empty host.
+/// - Rejects whitespace, control characters, invalid ports, and cloud metadata
+///   endpoints such as `169.254.169.254`, `fd00:ec2::254`, `100.100.100.200`,
+///   and `metadata.google.internal`.
+pub fn validate_alert_webhook_url(raw: &str) -> Result<Option<String>, AlertWebhookUrlError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        if raw.chars().any(|c| c.is_control() && !c.is_whitespace()) {
+            return Err(AlertWebhookUrlError::ContainsWhitespaceOrControl);
+        }
+        return Ok(None);
+    }
+    if raw.chars().any(|c| c.is_control()) || trimmed.chars().any(|c| c.is_whitespace()) {
+        return Err(AlertWebhookUrlError::ContainsWhitespaceOrControl);
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err(AlertWebhookUrlError::InvalidScheme);
+    };
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if scheme_lower != "http" && scheme_lower != "https" {
+        return Err(AlertWebhookUrlError::InvalidScheme);
+    }
+
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err(AlertWebhookUrlError::MissingHost);
+    }
+    if authority.contains('\\') {
+        return Err(AlertWebhookUrlError::InvalidHost);
+    }
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+    if host_port.is_empty() {
+        return Err(AlertWebhookUrlError::MissingHost);
+    }
+
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        let Some((ip_part, after_bracket)) = bracketed.split_once(']') else {
+            return Err(AlertWebhookUrlError::InvalidHost);
+        };
+        if ip_part.is_empty() {
+            return Err(AlertWebhookUrlError::MissingHost);
+        }
+        if !after_bracket.is_empty() {
+            let Some(port_str) = after_bracket.strip_prefix(':') else {
+                return Err(AlertWebhookUrlError::InvalidHost);
+            };
+            validate_port(port_str)?;
+        }
+        let raw_ip = match ip_part.split_once('%') {
+            Some((addr, zone)) if !zone.is_empty() => addr,
+            Some(_) => return Err(AlertWebhookUrlError::InvalidHost),
+            None => ip_part,
+        };
+        let ip = raw_ip
+            .parse::<Ipv6Addr>()
+            .map_err(|_| AlertWebhookUrlError::InvalidHost)?;
+        if is_blocked_ipv6(ip) {
+            return Err(AlertWebhookUrlError::BlockedMetadataEndpoint);
+        }
+    } else {
+        if host_port.contains('[') || host_port.contains(']') {
+            return Err(AlertWebhookUrlError::InvalidHost);
+        }
+        let host = match host_port.split_once(':') {
+            Some((h, port_str)) => {
+                if port_str.contains(':') {
+                    return Err(AlertWebhookUrlError::InvalidHost);
+                }
+                validate_port(port_str)?;
+                h
+            }
+            None => host_port,
+        };
+        if host.is_empty() {
+            return Err(AlertWebhookUrlError::MissingHost);
+        }
+        let host_norm = host.trim_end_matches('.');
+        if host_norm.is_empty() {
+            return Err(AlertWebhookUrlError::InvalidHost);
+        }
+        validate_hostname(host_norm)?;
+    }
+
+    Ok(Some(format!("{scheme_lower}://{rest}")))
+}
+
+/// Extract only the host portion of a webhook URL for safe logging (never logs
+/// query strings, paths, or embedded credentials that may carry secrets).
+pub fn webhook_host_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let after_scheme = trimmed.split_once("://").map(|(_, r)| r).unwrap_or(trimmed);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
+    if let Some(bracketed) = host_port.strip_prefix('[')
+        && let Some((ip, _)) = bracketed.split_once(']')
+    {
+        return format!("[{ip}]");
+    }
+    host_port.split(':').next().unwrap_or("").to_string()
+}
+
+/// JSON payload dispatched via HTTP POST when a threshold alert fires.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AlertWebhookPayload {
+    pub event: &'static str,
+    pub server_id: String,
+    pub server_name: String,
+    pub metric: AlertMetric,
+    pub comparator: AlertComparator,
+    pub threshold: f64,
+    pub observed_value: f64,
+    pub triggered_at_ms: i64,
+    pub summary: String,
+}
+
+impl AlertWebhookPayload {
+    /// Construct a payload with a default summary string derived from `alert`.
+    pub fn new(server_id: impl Into<String>, server_name: impl Into<String>, alert: &TriggeredAlert) -> Self {
+        let server_name = server_name.into();
+        let summary = if alert.metric == AlertMetric::LinkOffline {
+            format!("{server_name}: {}", alert.metric.as_str())
+        } else {
+            format!(
+                "{server_name}: {} {} ({} {})",
+                alert.metric.as_str(),
+                alert.metric.format_value(alert.observed),
+                alert.comparator.symbol(),
+                alert.metric.format_value(alert.threshold)
+            )
+        };
+        Self::from_triggered(server_id, server_name, alert, summary)
+    }
+
+    /// Construct a payload with a caller-supplied summary string.
+    pub fn from_triggered(
+        server_id: impl Into<String>,
+        server_name: impl Into<String>,
+        alert: &TriggeredAlert,
+        summary: impl Into<String>,
+    ) -> Self {
+        Self {
+            event: ALERT_WEBHOOK_EVENT,
+            server_id: server_id.into(),
+            server_name: server_name.into(),
+            metric: alert.metric,
+            comparator: alert.comparator,
+            threshold: alert.threshold,
+            observed_value: alert.observed,
+            triggered_at_ms: alert.triggered_at_ms,
+            summary: summary.into(),
+        }
+    }
+
+    /// Override the payload summary string.
+    pub fn with_summary(mut self, summary: impl Into<String>) -> Self {
+        self.summary = summary.into();
+        self
+    }
+}
 
 /// Metric inspected by an [`AlertRule`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -558,5 +858,154 @@ mod tests {
         assert!(!latency.enabled);
         assert!((latency.threshold - 500.0).abs() < f64::EPSILON);
         assert_eq!(latency.sustained_secs, 30);
+    }
+
+    #[test]
+    fn validate_alert_webhook_url_accepts_empty_and_valid_http_https_urls() {
+        assert_eq!(validate_alert_webhook_url(""), Ok(None));
+        assert_eq!(validate_alert_webhook_url("   \t  "), Ok(None));
+
+        assert_eq!(
+            validate_alert_webhook_url("https://hooks.slack.com/services/T000/B000/XXXX"),
+            Ok(Some("https://hooks.slack.com/services/T000/B000/XXXX".to_string()))
+        );
+        assert_eq!(
+            validate_alert_webhook_url("  HTTPS://Alert.Example.COM:8443/hook?token=AbC  "),
+            Ok(Some("https://Alert.Example.COM:8443/hook?token=AbC".to_string()))
+        );
+        assert_eq!(
+            validate_alert_webhook_url("http://127.0.0.1:8080/webhook"),
+            Ok(Some("http://127.0.0.1:8080/webhook".to_string()))
+        );
+        assert_eq!(
+            validate_alert_webhook_url("http://[::1]:9093/api/v2/alerts"),
+            Ok(Some("http://[::1]:9093/api/v2/alerts".to_string()))
+        );
+        assert_eq!(
+            validate_alert_webhook_url("http://localhost:3000/alerts"),
+            Ok(Some("http://localhost:3000/alerts".to_string()))
+        );
+    }
+
+    #[test]
+    fn validate_alert_webhook_url_rejects_bad_schemes_hosts_ports_and_control_chars() {
+        assert_eq!(
+            validate_alert_webhook_url("ftp://example.com/hook"),
+            Err(AlertWebhookUrlError::InvalidScheme)
+        );
+        assert_eq!(
+            validate_alert_webhook_url("file:///etc/passwd"),
+            Err(AlertWebhookUrlError::InvalidScheme)
+        );
+        assert_eq!(
+            validate_alert_webhook_url("example.com/hook"),
+            Err(AlertWebhookUrlError::InvalidScheme)
+        );
+        assert_eq!(
+            validate_alert_webhook_url("https://"),
+            Err(AlertWebhookUrlError::MissingHost)
+        );
+        assert_eq!(
+            validate_alert_webhook_url("https:///hook"),
+            Err(AlertWebhookUrlError::MissingHost)
+        );
+        assert_eq!(
+            validate_alert_webhook_url("http://:8080/hook"),
+            Err(AlertWebhookUrlError::MissingHost)
+        );
+        assert_eq!(
+            validate_alert_webhook_url("http://bad..host/hook"),
+            Err(AlertWebhookUrlError::InvalidHost)
+        );
+        assert_eq!(
+            validate_alert_webhook_url("http://::1/hook"),
+            Err(AlertWebhookUrlError::InvalidHost)
+        );
+        assert_eq!(
+            validate_alert_webhook_url("http://example.com:0/hook"),
+            Err(AlertWebhookUrlError::InvalidPort)
+        );
+        assert_eq!(
+            validate_alert_webhook_url("http://example.com:99999/hook"),
+            Err(AlertWebhookUrlError::InvalidPort)
+        );
+        assert_eq!(
+            validate_alert_webhook_url("http://example.com:abc/hook"),
+            Err(AlertWebhookUrlError::InvalidPort)
+        );
+        assert_eq!(
+            validate_alert_webhook_url("https://example.com/foo bar"),
+            Err(AlertWebhookUrlError::ContainsWhitespaceOrControl)
+        );
+        assert_eq!(
+            validate_alert_webhook_url("https://example.com/hook\n"),
+            Err(AlertWebhookUrlError::ContainsWhitespaceOrControl)
+        );
+        assert_eq!(
+            validate_alert_webhook_url("https://example.com/hook\0"),
+            Err(AlertWebhookUrlError::ContainsWhitespaceOrControl)
+        );
+    }
+
+    #[test]
+    fn validate_alert_webhook_url_blocks_cloud_metadata_endpoints() {
+        for url in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://169.254.169.254:80/latest/api/token",
+            "http://169.254.170.2/v2/credentials",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[fe80::1]/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://metadata.google.internal./",
+            "http://metadata/",
+            "http://user:pass@169.254.169.254/",
+            "http://2852039166/",
+            "http://0xa9fea9fe/",
+            "http://0251.0376.0251.0376/",
+        ] {
+            assert_eq!(
+                validate_alert_webhook_url(url),
+                Err(AlertWebhookUrlError::BlockedMetadataEndpoint),
+                "expected {url} to be blocked"
+            );
+        }
+        assert_eq!(
+            validate_alert_webhook_url("http://169.254.169.254\\@example.com/"),
+            Err(AlertWebhookUrlError::InvalidHost)
+        );
+    }
+
+    #[test]
+    fn webhook_host_label_redacts_paths_queries_and_credentials() {
+        assert_eq!(
+            webhook_host_label("https://user:secret@hooks.example.com:8443/services/key?token=xyz"),
+            "hooks.example.com"
+        );
+        assert_eq!(webhook_host_label("http://[::1]:8080/hook?k=v"), "[::1]");
+    }
+
+    #[test]
+    fn alert_webhook_payload_serializes_expected_contract() {
+        let alert = TriggeredAlert {
+            metric: AlertMetric::MemoryPercent,
+            comparator: AlertComparator::Above,
+            threshold: 85.0,
+            observed: 92.4,
+            triggered_at_ms: 1_700_000_000_123,
+        };
+        let payload = AlertWebhookPayload::new("srv-1", "prod-redis", &alert)
+            .with_summary("prod-redis: Memory usage 92.4% (> 85.0%)");
+        let value = serde_json::to_value(&payload).expect("serialize payload");
+        assert_eq!(value["event"], ALERT_WEBHOOK_EVENT);
+        assert_eq!(value["server_id"], "srv-1");
+        assert_eq!(value["server_name"], "prod-redis");
+        assert_eq!(value["metric"], "memory_percent");
+        assert_eq!(value["comparator"], "above");
+        assert_eq!(value["threshold"], 85.0);
+        assert_eq!(value["observed_value"], 92.4);
+        assert_eq!(value["triggered_at_ms"], 1_700_000_000_123_i64);
+        assert_eq!(value["summary"], "prod-redis: Memory usage 92.4% (> 85.0%)");
     }
 }

@@ -59,6 +59,7 @@ use zedis_core::alerts::{AlertEvaluator, AlertRule, AlertSample, TriggeredAlert}
 use zedis_core::change_log::ChangeEntry;
 use zedis_core::report::Section;
 
+pub mod alerts;
 pub mod cluster;
 pub mod collection;
 mod connect;
@@ -439,6 +440,7 @@ impl ZedisServerState {
 
     /// Reset all state when switching to a different server
     fn reset(&mut self, cx: &mut Context<Self>) {
+        let prev_server_id = self.server_id.clone();
         // A window belongs to the server it was opened on.
         self.lock.forget_window();
         self.server_id = SharedString::default();
@@ -459,6 +461,9 @@ impl ZedisServerState {
         self.pending_keyspace_prefix = None;
         #[cfg(not(target_family = "wasm"))]
         self.stop_sentinel_watch();
+        if !prev_server_id.is_empty() && alerts::get_active_alerts_snapshot().remove_server(prev_server_id.as_ref()) {
+            Self::emit_alerts_updated(cx);
+        }
     }
 
     /// Add new keys with their types to the loaded ones ([`KeyScan::extend`]).

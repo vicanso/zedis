@@ -17,9 +17,10 @@ use crate::connection::{
     slow_logs, slowlog_settings,
 };
 use crate::db::get_alert_rules_manager;
-use crate::helpers::{pacing, unix_ts, unix_ts_millis};
+use crate::helpers::{dispatch_alert_webhooks, pacing, unix_ts, unix_ts_millis};
 use crate::states::{
-    ConnectionHealth, ServerEvent, ServerTask, ZedisGlobalStore, ZedisServerState, i18n_metrics, i18n_status_bar,
+    ConnectionHealth, GlobalEvent, ServerEvent, ServerTask, ZedisGlobalStore, ZedisServerState,
+    get_active_alerts_snapshot, i18n_metrics, i18n_status_bar,
 };
 use gpui::prelude::*;
 use gpui::{App, SharedString};
@@ -31,7 +32,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 use web_time::Instant;
-use zedis_core::alerts::{AlertMetric, AlertSample, TriggeredAlert};
+use zedis_core::alerts::{AlertMetric, AlertSample, AlertWebhookPayload, TriggeredAlert};
 
 // The Metrics history, written and read back: the local database on the
 // desktop, the bridge in the browser, whose page keeps nothing past a reload.
@@ -744,18 +745,42 @@ impl ZedisServerState {
         cx.notify();
     }
 
+    pub(super) fn emit_alerts_updated(cx: &mut Context<Self>) {
+        cx.defer(|cx| {
+            if let Some(store) = cx.try_global::<ZedisGlobalStore>().cloned() {
+                store.update(cx, |_, cx| cx.emit(GlobalEvent::AlertsUpdated));
+            }
+        });
+    }
+
+    fn sync_active_alerts_snapshot(&self) -> bool {
+        get_active_alerts_snapshot().set_server_alerts(self.server_id.as_str(), self.readings.active_alerts().len())
+    }
+
     /// Notify state after the user saves alert settings in the dialog.
     pub fn notify_alert_config_changed(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if !enabled {
             self.readings.reset_alert_evaluator();
+            if self.sync_active_alerts_snapshot() {
+                Self::emit_alerts_updated(cx);
+            }
         }
         cx.emit(ServerEvent::ServerRedisInfoUpdated);
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn evaluate_alert_sample_for_test(&mut self, sample: AlertSample, cx: &mut Context<Self>) {
+        self.evaluate_alert_sample(sample, false, cx);
+    }
+
     fn evaluate_server_alerts(&mut self, has_info: bool, link_offline: bool, cx: &mut Context<Self>) {
         if !self.alerts_enabled() {
             self.readings.reset_alert_evaluator();
+            if self.sync_active_alerts_snapshot() {
+                Self::emit_alerts_updated(cx);
+                cx.emit(ServerEvent::ServerRedisInfoUpdated);
+            }
             return;
         }
         let sample = if link_offline {
@@ -786,21 +811,39 @@ impl ZedisServerState {
         } else {
             return;
         };
+        self.evaluate_alert_sample(sample, link_offline, cx);
+    }
 
+    fn evaluate_alert_sample(&mut self, sample: AlertSample, link_offline: bool, cx: &mut Context<Self>) {
         let rules = get_alert_rules_manager().rules_for(self.server_id.as_str());
         let fired = self.readings.evaluate_alerts(&rules, sample);
+        let snapshot_changed = self.sync_active_alerts_snapshot();
+        if snapshot_changed {
+            Self::emit_alerts_updated(cx);
+            if link_offline || fired.is_empty() {
+                cx.emit(ServerEvent::ServerRedisInfoUpdated);
+            }
+        }
         if fired.is_empty() {
             return;
         }
-        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+        let locale = cx
+            .try_global::<ZedisGlobalStore>()
+            .map(|store| store.read(cx).locale().to_string())
+            .unwrap_or_else(|| "en".to_string());
         let server_name = get_server(&self.server_id)
             .ok()
             .map(|s| s.name)
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| self.server_id.to_string());
-        let title: SharedString = t!("metrics.alert_triggered_title", server = server_name, locale = &locale)
+        let title: SharedString = t!("metrics.alert_triggered_title", server = &server_name, locale = &locale)
             .to_string()
             .into();
+        let webhook_url = get_alert_rules_manager().webhook_url_for(self.server_id.as_str());
+        let mut webhook_payloads = webhook_url
+            .as_ref()
+            .map(|_| Vec::with_capacity(fired.len()))
+            .unwrap_or_default();
         for alert in fired {
             let metric_name = alert_metric_label(cx, alert.metric);
             let body = if alert.metric == AlertMetric::LinkOffline {
@@ -816,7 +859,19 @@ impl ZedisServerState {
                 )
                 .to_string()
             };
+            if webhook_url.is_some() {
+                let summary = format!("{server_name}: {body}");
+                webhook_payloads.push(AlertWebhookPayload::from_triggered(
+                    self.server_id.as_str(),
+                    &server_name,
+                    &alert,
+                    summary,
+                ));
+            }
             self.emit_warning_notification_with_title(body.into(), title.clone(), cx);
+        }
+        if let Some(url) = webhook_url {
+            dispatch_alert_webhooks(url, webhook_payloads, cx);
         }
     }
 
@@ -868,11 +923,17 @@ impl ZedisServerState {
             return;
         }
         let changed = self.link.go_offline();
+        self.readings.reset_alert_evaluator();
+        let alerts_changed = self.sync_active_alerts_snapshot();
         #[cfg(not(target_family = "wasm"))]
         self.stop_sentinel_watch();
         forget_client(&self.at());
         if changed {
             cx.emit(ServerEvent::ConnectionHealthChanged);
+        }
+        if alerts_changed {
+            Self::emit_alerts_updated(cx);
+            cx.emit(ServerEvent::ServerRedisInfoUpdated);
         }
     }
 

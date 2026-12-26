@@ -932,11 +932,20 @@ fn metrics_csv(samples: &[RedisMetrics]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_family = "wasm"))]
+    use crate::helpers::set_configured_proxy;
+    use crate::states::get_active_alerts_snapshot;
     use crate::test_support::init_ui;
-    use alerts_dialog::{ALERTS_MASTER_CHECKBOX_ID, ALERTS_RESET_BTN_ID, ZedisServerAlertsDialog};
+    #[cfg(not(target_family = "wasm"))]
+    use crate::test_support::{hold_the_alert_snapshot, hold_the_proxy};
+    use alerts_dialog::{
+        ALERTS_MASTER_CHECKBOX_ID, ALERTS_RESET_BTN_ID, ALERTS_WEBHOOK_ERROR_ID, ALERTS_WEBHOOK_INPUT_ID,
+        ZedisServerAlertsDialog,
+    };
     use gpui::{AppContext, TestAppContext, size};
     use gpui_kit::component::Root;
     use gpui_kit::test::TestWindowExt;
+    use zedis_core::alerts::{AlertComparator, AlertMetric, AlertRule, AlertSample};
     use zedis_db::get_alert_rules_manager;
 
     #[test]
@@ -1302,5 +1311,251 @@ mod tests {
         .expect("metrics scroll window open");
 
         cache.remove_server(server_id);
+    }
+
+    #[gpui::test]
+    fn alerts_dialog_validates_and_persists_webhook_url(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let server_id = "metrics-alert-webhook-dialog-srv";
+        let _ = get_alert_rules_manager().save_rules(server_id, false, vec![], None);
+
+        let server_state = cx.new(|_| ZedisServerState::new_for_test(server_id));
+        let mut metrics_view = None;
+        let handle = cx.open_window(size(px(960.), px(760.)), |window, cx| {
+            let view = cx.new(|cx| ZedisMetrics::new(server_state.clone(), window, cx));
+            metrics_view = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let _metrics = metrics_view.expect("metrics view created");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            open_server_alerts_dialog(server_state.clone(), window, cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+
+        // Enter a blocked cloud metadata URL and click Save -> stays open with inline error.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(ALERTS_WEBHOOK_INPUT_ID).is_some());
+            assert!(window.try_find(ALERTS_WEBHOOK_ERROR_ID).is_none());
+            window.click(ALERTS_WEBHOOK_INPUT_ID, cx);
+            window.render_frame(cx);
+            window.input("http://169.254.169.254/latest", cx);
+            window.click("zedis-dialog-ok", cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find(ALERTS_WEBHOOK_ERROR_ID).is_some(),
+                "invalid webhook URL shows inline error"
+            );
+            assert!(
+                window.try_find(ALERTS_WEBHOOK_INPUT_ID).is_some(),
+                "dialog remains open on validation failure"
+            );
+            assert_eq!(get_alert_rules_manager().webhook_url_for(server_id), None);
+
+            // Select all and clear the invalid URL cleanly, then type valid URL.
+            window.click(ALERTS_WEBHOOK_INPUT_ID, cx);
+            window.press("secondary-a", cx);
+            window.press("backspace", cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(ALERTS_WEBHOOK_INPUT_ID).value(), Some(""));
+            window.input("https://hooks.example.com/alerts", cx);
+            window.click(ALERTS_MASTER_CHECKBOX_ID, cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find(ALERTS_WEBHOOK_ERROR_ID).is_none(),
+                "editing webhook clears inline error"
+            );
+            window.click("zedis-dialog-ok", cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find(ALERTS_WEBHOOK_INPUT_ID).is_none(),
+                "valid webhook closes the dialog"
+            );
+            assert!(get_alert_rules_manager().is_enabled(server_id, None));
+            assert_eq!(
+                get_alert_rules_manager().webhook_url_for(server_id).as_deref(),
+                Some("https://hooks.example.com/alerts")
+            );
+            // Re-open dialog and verify prefilled webhook URL.
+            open_server_alerts_dialog(server_state.clone(), window, cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(ALERTS_WEBHOOK_INPUT_ID).value(),
+                Some("https://hooks.example.com/alerts")
+            );
+        })
+        .expect("window open");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn evaluated_alerts_update_snapshot_and_dispatch_webhook(cx: &mut TestAppContext) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let _proxy_guard = hold_the_proxy();
+        let _alert_guard = hold_the_alert_snapshot();
+        set_configured_proxy("none");
+        init_ui(cx);
+        get_active_alerts_snapshot().clear();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind webhook listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server_thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept webhook");
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 1024];
+            let header_end = loop {
+                let n = stream.read(&mut buf).expect("read webhook");
+                assert!(n > 0, "unexpected EOF before HTTP headers");
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&raw[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, val) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| val.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while raw.len() < header_end + content_length {
+                let n = stream.read(&mut buf).expect("read webhook body");
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let req = String::from_utf8_lossy(&raw).to_string();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .expect("write webhook ack");
+            req
+        });
+
+        let server_id = "metrics-alert-dispatch-srv";
+        let rule = AlertRule {
+            metric: AlertMetric::MemoryPercent,
+            enabled: true,
+            comparator: AlertComparator::Above,
+            threshold: 80.0,
+            sustained_secs: 0,
+            cooldown_secs: 60,
+        };
+        get_alert_rules_manager()
+            .save_rules(server_id, true, vec![rule], Some(format!("http://{addr}/hook")))
+            .expect("save alert rules");
+
+        let server_state = cx.new(|_| ZedisServerState::new_for_test(server_id));
+        server_state.update(cx, |state, cx| {
+            state.evaluate_alert_sample_for_test(
+                AlertSample {
+                    timestamp_ms: 10_000,
+                    used_memory: 900,
+                    maxmemory: 1_000,
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert_eq!(state.active_alerts().len(), 1);
+            assert_eq!(get_active_alerts_snapshot().count_for(server_id), 1);
+        });
+        cx.run_until_parked();
+
+        let raw_req = server_thread.join().expect("webhook server thread");
+        assert!(raw_req.starts_with("POST /hook HTTP/"), "{raw_req}");
+        assert!(
+            raw_req.to_ascii_lowercase().contains("content-type: application/json"),
+            "{raw_req}"
+        );
+        let body = raw_req.split("\r\n\r\n").nth(1).unwrap_or("");
+        let json: serde_json::Value = serde_json::from_str(body).expect("webhook json");
+        assert_eq!(json["event"], "zedis.alert.triggered");
+        assert_eq!(json["server_id"], server_id);
+        assert_eq!(json["metric"], "memory_percent");
+        assert_eq!(json["observed_value"], 90.0);
+
+        // Recovery clears the shared active alert snapshot.
+        server_state.update(cx, |state, cx| {
+            state.evaluate_alert_sample_for_test(
+                AlertSample {
+                    timestamp_ms: 20_000,
+                    used_memory: 400,
+                    maxmemory: 1_000,
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert!(state.active_alerts().is_empty());
+            assert_eq!(get_active_alerts_snapshot().count_for(server_id), 0);
+        });
+
+        // Re-breach after cooldown -> disabling alerts clears the snapshot.
+        server_state.update(cx, |state, cx| {
+            state.evaluate_alert_sample_for_test(
+                AlertSample {
+                    timestamp_ms: 90_000,
+                    used_memory: 950,
+                    maxmemory: 1_000,
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert_eq!(get_active_alerts_snapshot().count_for(server_id), 1);
+            state.notify_alert_config_changed(false, cx);
+            assert_eq!(get_active_alerts_snapshot().count_for(server_id), 0);
+        });
+
+        // Re-enable and trigger again -> disconnect clears the snapshot cleanly.
+        server_state.update(cx, |state, cx| {
+            state.evaluate_alert_sample_for_test(
+                AlertSample {
+                    timestamp_ms: 160_000,
+                    used_memory: 950,
+                    maxmemory: 1_000,
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert_eq!(get_active_alerts_snapshot().count_for(server_id), 1);
+            state.disconnect(cx);
+            assert_eq!(get_active_alerts_snapshot().count_for(server_id), 0);
+        });
+
+        set_configured_proxy("");
+        get_active_alerts_snapshot().clear();
     }
 }

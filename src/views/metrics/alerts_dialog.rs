@@ -22,24 +22,30 @@
 use crate::connection::get_server;
 use crate::helpers::{format_unix_millis_with, get_mono_font_family};
 use crate::states::{ZedisServerState, alert_metric_label, dialog_button_props, i18n_common, i18n_metrics};
-use gpui::{App, Entity, SharedString, Window, div, prelude::*, px, rems};
+use gpui::{App, Entity, SharedString, Subscription, Window, div, prelude::*, px, rems};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Sizable,
+    ActiveTheme, Disableable, Icon, Sizable, WindowExt,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     h_flex,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     label::Label,
+    notification::Notification,
     scroll::ScrollableElement,
     v_flex,
 };
-use zedis_core::alerts::{AlertComparator, AlertMetric, AlertRule, TriggeredAlert, default_alert_rules};
+use zedis_core::alerts::{
+    AlertComparator, AlertMetric, AlertRule, TriggeredAlert, default_alert_rules, validate_alert_webhook_url,
+};
 use zedis_db::get_alert_rules_manager;
 use zedis_ui::ZedisDialog;
 
 pub(crate) const ALERTS_MASTER_CHECKBOX_ID: &str = "metrics-alerts-master-enable";
 pub(crate) const ALERTS_RESET_BTN_ID: &str = "metrics-alerts-reset-defaults";
 pub(crate) const ALERTS_CLEAR_HISTORY_BTN_ID: &str = "metrics-alerts-clear-history";
+pub(crate) const ALERTS_WEBHOOK_INPUT_ID: &str = "metrics-alerts-webhook-url";
+pub(crate) const ALERTS_WEBHOOK_ERROR_ID: &str = "metrics-alerts-webhook-error";
 
 struct RuleRowState {
     metric: AlertMetric,
@@ -55,6 +61,10 @@ pub struct ZedisServerAlertsDialog {
     server_state: Entity<ZedisServerState>,
     enabled: bool,
     rows: Vec<RuleRowState>,
+    webhook_url: Entity<InputState>,
+    webhook_error: Option<SharedString>,
+    last_failed_webhook: Option<SharedString>,
+    _subscriptions: Vec<Subscription>,
 }
 
 fn format_threshold(val: f64) -> String {
@@ -73,12 +83,86 @@ impl ZedisServerAlertsDialog {
         let enabled = manager.is_enabled(&server_id, config_enabled);
         let rules = manager.rules_for(&server_id);
         let rows = Self::build_rows(&rules, window, cx);
+        let initial_webhook = manager.webhook_url_for(&server_id).unwrap_or_default();
+        let webhook_placeholder = i18n_metrics(cx, "alerts_webhook_placeholder");
+        let webhook_url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(webhook_placeholder)
+                .default_value(initial_webhook)
+        });
+        let sub = cx.subscribe(&webhook_url, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) && this.webhook_error.is_some() {
+                let current = input.read(cx).value();
+                if this.last_failed_webhook.as_ref() != Some(&current) {
+                    this.webhook_error = None;
+                    this.last_failed_webhook = None;
+                    cx.notify();
+                }
+            }
+        });
         Self {
             server_id,
             server_state,
             enabled,
             rows,
+            webhook_url,
+            webhook_error: None,
+            last_failed_webhook: None,
+            _subscriptions: vec![sub],
         }
+    }
+
+    pub fn validate_webhook_url(&mut self, cx: &mut Context<Self>) -> Result<Option<String>, SharedString> {
+        let raw = self.webhook_url.read(cx).value();
+        match validate_alert_webhook_url(raw.as_ref()) {
+            Ok(normalized) => {
+                if self.webhook_error.is_some() || self.last_failed_webhook.is_some() {
+                    self.webhook_error = None;
+                    self.last_failed_webhook = None;
+                    cx.notify();
+                }
+                Ok(normalized)
+            }
+            Err(err) => {
+                let message = i18n_metrics(cx, err.i18n_key());
+                self.webhook_error = Some(message.clone());
+                self.last_failed_webhook = Some(raw);
+                cx.notify();
+                Err(message)
+            }
+        }
+    }
+
+    pub fn submit(
+        view: &Entity<Self>,
+        server_state: &Entity<ZedisServerState>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let webhook_url = match view.update(cx, |dialog, cx| dialog.validate_webhook_url(cx)) {
+            Ok(url) => url,
+            Err(err_msg) => {
+                let input = view.read(cx).webhook_url.clone();
+                input.update(cx, |state, cx| state.focus(window, cx));
+                window.push_notification(Notification::error(err_msg), cx);
+                return false;
+            }
+        };
+        let (enabled, rules, server_id) = {
+            let dialog = view.read(cx);
+            let (enabled, rules) = dialog.collect_config(cx);
+            (enabled, rules, dialog.server_id.clone())
+        };
+        if let Err(err) = get_alert_rules_manager().save_rules(&server_id, enabled, rules, webhook_url) {
+            window.push_notification(Notification::error(err.to_string()), cx);
+            return false;
+        }
+        let saved_msg = i18n_metrics(cx, "alerts_saved");
+        server_state.update(cx, |state, cx| {
+            state.notify_alert_config_changed(enabled, cx);
+            state.emit_info_notification(saved_msg, cx);
+        });
+        true
     }
 
     fn build_rows(rules: &[AlertRule], window: &mut Window, cx: &mut Context<Self>) -> Vec<RuleRowState> {
@@ -322,7 +406,7 @@ impl ZedisServerAlertsDialog {
                 v_flex()
                     .id("metrics-alerts-recent-scroll")
                     .w_full()
-                    .h(px(108.))
+                    .h(px(96.))
                     .overflow_y_scrollbar()
                     .rounded(cx.theme().radius)
                     .border_1()
@@ -352,6 +436,44 @@ impl ZedisServerAlertsDialog {
                         },
                     ))
                     .into_any_element()
+            })
+    }
+
+    fn render_webhook_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(
+                Label::new(i18n_metrics(cx, "alerts_webhook_label"))
+                    .text_xs()
+                    .text_color(muted),
+            )
+            .child(
+                div().w_full().overflow_hidden().child(
+                    Input::new(&self.webhook_url)
+                        .id(ALERTS_WEBHOOK_INPUT_ID)
+                        .small()
+                        .cleanable(true),
+                ),
+            )
+            .child(match &self.webhook_error {
+                Some(err) => h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(Icon::new(IconName::TriangleAlert).xsmall().text_color(danger))
+                    .child(
+                        Label::new(err.clone())
+                            .id(ALERTS_WEBHOOK_ERROR_ID)
+                            .text_xs()
+                            .text_color(danger),
+                    )
+                    .into_any_element(),
+                None => Label::new(i18n_metrics(cx, "alerts_webhook_hint"))
+                    .text_xs()
+                    .text_color(muted)
+                    .into_any_element(),
             })
     }
 }
@@ -454,11 +576,12 @@ impl Render for ZedisServerAlertsDialog {
                         v_flex()
                             .id("metrics-alerts-rules-scroll")
                             .w_full()
-                            .h(px(260.))
+                            .h(px(220.))
                             .overflow_y_scrollbar()
                             .children(rows_view),
                     ),
             )
+            .child(self.render_webhook_section(cx))
             .child(self.render_recent_alerts(&recent, cx))
     }
 }
@@ -480,16 +603,6 @@ pub fn open_server_alerts_dialog(server_state: Entity<ZedisServerState>, window:
         .cancel_text(cancel_label.clone())
         .button_props(dialog_button_props(cx).ok_text(save_label).cancel_text(cancel_label))
         .child(move || view_child.clone())
-        .on_ok(move |_, _window, cx| {
-            let (enabled, rules) = view_ok.read(cx).collect_config(cx);
-            let server_id = view_ok.read(cx).server_id.clone();
-            let _ = get_alert_rules_manager().save_config(&server_id, enabled, rules);
-            let saved_msg = i18n_metrics(cx, "alerts_saved");
-            server_state.update(cx, |state, cx| {
-                state.notify_alert_config_changed(enabled, cx);
-                state.emit_info_notification(saved_msg, cx);
-            });
-            true
-        })
+        .on_ok(move |_, window, cx| ZedisServerAlertsDialog::submit(&view_ok, &server_state, window, cx))
         .open(window, cx);
 }

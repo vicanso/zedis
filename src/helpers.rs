@@ -15,6 +15,11 @@
 mod action;
 #[cfg(not(target_family = "wasm"))]
 mod ai;
+#[cfg(not(target_family = "wasm"))]
+mod alert_webhook;
+#[cfg(target_family = "wasm")]
+#[path = "helpers/alert_webhook_web.rs"]
+mod alert_webhook;
 mod app_identity;
 mod build_variant;
 /// `async-channel`, the background loops' batch pipe (see the module doc
@@ -53,6 +58,7 @@ mod zip;
 pub use action::*;
 #[cfg(not(target_family = "wasm"))]
 pub use ai::{AiEndpoint, analyze_report, suggest_command};
+pub use alert_webhook::dispatch_alert_webhooks;
 pub use app_identity::with_app_identity;
 pub use build_variant::BuildVariant;
 pub use color::contrast_ratio;

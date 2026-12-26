@@ -299,6 +299,8 @@ pub enum GlobalEvent {
     UpdateAvailable,
     /// Installer download progress changed.
     UpdateDownloadProgress,
+    /// Active server alert counts changed.
+    AlertsUpdated,
     /// In the browser: page data refreshed from the bridge (ADR 17).
     PageDataRefreshed {
         key_notes_of: Vec<String>,

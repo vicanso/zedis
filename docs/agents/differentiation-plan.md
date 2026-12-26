@@ -50,7 +50,7 @@ Drawn up 2026-10-31 after comparing `docs/FEATURES.md` with what other Redis GUI
   - `crates/zedis-db/src/key_timeline.rs` (`KeyTimelineManager`): persists single-key snapshots locally in `redb` (≤50 snapshots per key, 7-day retention, integrated with `move_local_records` on key rename).
   - `src/views/key_tree/row_menu.rs` & `src/views/keyspace_notifications.rs`: **Watch This Prefix** right-click entry opens Keyspace Notifications narrowed to escaped `__keyspace@<db>__:<prefix>*`, locks DB/source/prefix filters, and provides a per-row clock button to open `KeyTimelineDialog`.
 
-### A3. Background Alerts & Desktop Notifications — **Done (core)**
+### A3. Background Alerts & Desktop Notifications — **Done**
 - **Why**: Today the client is useful only while someone is looking at it. Threshold alerts with OS notifications or a tray badge would make it a resident watchdog and greatly increase retention.
 - **Builds on**:
   - Heartbeat and link health (`CLAUDE.md` line 22), `crates/zedis-db/src/metrics_history.rs` (7-day metrics), `src/views/metrics.rs`
@@ -63,8 +63,8 @@ Drawn up 2026-10-31 after comparing `docs/FEATURES.md` with what other Redis GUI
 - **Constraints**:
   - Must not keep idle connections to servers the user never opened in this session unless the user explicitly marked them "monitor in background".
   - Respect `keep-alive` limits on managed clouds and back off like the heartbeat (ADR 5).
-- **Remaining**:
-  - Desktop alert webhook + system tray / status-bar alert badge (deferred).
+- **Implemented**:
+  - Core rule evaluation (`crates/zedis-core/src/alerts.rs`), `zedis-db` persistence (`crates/zedis-db/src/alerts.rs` with `webhook_url`), alert settings dialog with URL validation (`src/views/metrics/alerts_dialog.rs`), desktop background JSON POST webhook dispatcher (`src/helpers/alert_webhook.rs` using `ureq`, 5s timeout, blocking cloud metadata endpoints), status-bar alert badge, and system tray alert indicator + Quick Connect `⚠` prefix + one-click jump to `Metrics` (`src/tray.rs` & `src/states/server/alerts.rs`).
 
 ### A4. Keyspace Schema Inference & Data Dictionary Export — **Done (2026-10-31)**
 - **Why**: Engineers who inherit a Redis instance have no documentation of what lives in it. An automatically inferred data dictionary (prefix → type → fields / JSON shape → TTL policy → size distribution) is unique, and it is easy to share inside a team.
@@ -146,7 +146,7 @@ Drawn up 2026-10-31 after comparing `docs/FEATURES.md` with what other Redis GUI
 |---|---|---|---|---|
 | A1 | Scripting | Lua script debugger (`SCRIPT DEBUG` / LDB) | **Done** (desktop, standalone/Sentinel/Cluster) | — |
 | A2 | Debugging | Key timeline / watch via keyspace notifications | **Done** (`zedis-db` snapshots ≤50/key 7d, Watch This Prefix, KeyTimelineDialog diff & Markdown export) | — |
-| A3 | Monitoring | Background alert rules + desktop notifications | **Done (core)** (opt-in per server via Safety tab or Metrics Alerts dialog) | Desktop alert webhook + system tray / status-bar badge (deferred) |
+| A3 | Monitoring | Background alert rules + desktop notifications | **Done** (opt-in per server, webhook JSON POST, tray indicator & Metrics quick jump) | — |
 | A4 | Insight | Keyspace schema inference & data dictionary export | **Done** (online SCAN + offline RDB pattern collapsing, field type inference, Markdown/JSON export) | — |
 | A5 | Data Ops | Bulk migration: throttle, resume, verify, follow mode | **Done** (pattern + type `SCAN`, `zedis-db` job checkpoints & resume, rate limit, verify + Compare jump, best-effort `follow` live sync) | — |
 | B1 | Performance | Built-in benchmark with charts and run comparison | **Done** (6 presets, pipeline/concurrency knobs, histogram + timeline charts, baseline diff, auto-cleanup) | — |

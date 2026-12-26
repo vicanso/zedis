@@ -34,6 +34,10 @@ fn default_version() -> u32 {
     ENVELOPE_VERSION
 }
 
+fn normalize_webhook_url(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
 /// On-disk JSON envelope stored per `server_id`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -45,6 +49,8 @@ pub struct ServerAlertConfig {
     /// to `false`).
     pub enabled: Option<bool>,
     pub rules: Vec<AlertRule>,
+    #[serde(default)]
+    pub webhook_url: Option<String>,
 }
 
 pub struct AlertRulesManager {
@@ -100,7 +106,7 @@ impl AlertRulesManager {
     }
 
     /// Update only the per-server `enabled` switch (e.g. when saving the
-    /// connection form), preserving any customized rules.
+    /// connection form), preserving any customized rules and webhook URL.
     pub fn set_enabled(&self, server_id: &str, enabled: bool) -> Result<()> {
         if server_id.is_empty() {
             return Ok(());
@@ -111,6 +117,7 @@ impl AlertRulesManager {
         if config.rules.is_empty() {
             config.rules = default_alert_rules();
         }
+        config.webhook_url = normalize_webhook_url(config.webhook_url);
         self.cache.insert(server_id.to_string(), config.clone());
         self.persist(server_id, &config)
     }
@@ -125,8 +132,32 @@ impl AlertRulesManager {
         normalize_alert_rules(&config.rules)
     }
 
-    /// Save both the per-server `enabled` switch and the customized `rules`.
+    /// Configured optional webhook URL for `server_id`, if non-empty.
+    pub fn webhook_url_for(&self, server_id: &str) -> Option<String> {
+        if server_id.is_empty() {
+            return None;
+        }
+        normalize_webhook_url(self.load_or_default(server_id).webhook_url)
+    }
+
+    /// Save the per-server `enabled` switch and customized `rules`, preserving
+    /// any previously configured `webhook_url`.
     pub fn save_config(&self, server_id: &str, enabled: bool, rules: Vec<AlertRule>) -> Result<()> {
+        if server_id.is_empty() {
+            return Ok(());
+        }
+        let existing_webhook = self.webhook_url_for(server_id);
+        self.save_rules(server_id, enabled, rules, existing_webhook)
+    }
+
+    /// Save the per-server `enabled` switch, customized `rules`, and optional `webhook_url`.
+    pub fn save_rules(
+        &self,
+        server_id: &str,
+        enabled: bool,
+        rules: Vec<AlertRule>,
+        webhook_url: Option<String>,
+    ) -> Result<()> {
         if server_id.is_empty() {
             return Ok(());
         }
@@ -135,6 +166,7 @@ impl AlertRulesManager {
             v: ENVELOPE_VERSION,
             enabled: Some(enabled),
             rules: normalized,
+            webhook_url: normalize_webhook_url(webhook_url),
         };
         self.cache.insert(server_id.to_string(), config.clone());
         self.persist(server_id, &config)
@@ -161,6 +193,7 @@ impl AlertRulesManager {
                 && parsed.v == ENVELOPE_VERSION
             {
                 parsed.rules = normalize_alert_rules(&parsed.rules);
+                parsed.webhook_url = normalize_webhook_url(parsed.webhook_url);
                 out.push((server_id.value().to_string(), parsed));
             }
         }
@@ -176,6 +209,7 @@ impl AlertRulesManager {
         }
         config.v = ENVELOPE_VERSION;
         config.rules = normalize_alert_rules(&config.rules);
+        config.webhook_url = normalize_webhook_url(config.webhook_url);
         self.cache.insert(server_id.to_string(), config.clone());
         self.persist(server_id, &config)
     }
@@ -221,5 +255,61 @@ mod tests {
 
         mgr.set_enabled(server_id, false).expect("disable alerts");
         assert!(!mgr.is_enabled(server_id, Some(true)));
+    }
+
+    #[test]
+    fn webhook_url_roundtrips_is_preserved_across_rule_and_enable_updates_and_reads_legacy_rows() {
+        override_config_dir(std::env::temp_dir().join(format!("zedis-test-config-{}", std::process::id())));
+        init_database_for_tests();
+
+        let mgr = get_alert_rules_manager();
+        let server_id = "alert-webhook-srv";
+
+        // Simulate a legacy JSON row written before `webhook_url` existed.
+        let legacy_json = br#"{"v":1,"enabled":true,"rules":[]}"#;
+        let db = get_database().expect("db");
+        let write_txn = db.begin_write().expect("write txn");
+        {
+            let mut table = write_txn.open_table(ALERT_RULES_TABLE).expect("open table");
+            table.insert(server_id, legacy_json.as_slice()).expect("insert legacy");
+        }
+        write_txn.commit().expect("commit");
+        mgr.cache.remove(server_id);
+
+        assert!(mgr.is_enabled(server_id, None));
+        assert_eq!(mgr.webhook_url_for(server_id), None);
+
+        let rules = mgr.rules_for(server_id);
+        mgr.save_rules(
+            server_id,
+            true,
+            rules.clone(),
+            Some("  https://hooks.example.com/alerts  ".to_string()),
+        )
+        .expect("save rules with webhook");
+
+        mgr.cache.remove(server_id);
+        assert_eq!(
+            mgr.webhook_url_for(server_id).as_deref(),
+            Some("https://hooks.example.com/alerts")
+        );
+
+        // set_enabled and save_config both preserve the webhook URL.
+        mgr.set_enabled(server_id, false).expect("set_enabled");
+        assert_eq!(
+            mgr.webhook_url_for(server_id).as_deref(),
+            Some("https://hooks.example.com/alerts")
+        );
+        mgr.save_config(server_id, true, rules.clone()).expect("save_config");
+        assert_eq!(
+            mgr.webhook_url_for(server_id).as_deref(),
+            Some("https://hooks.example.com/alerts")
+        );
+
+        // Clearing with empty/None drops the webhook URL.
+        mgr.save_rules(server_id, true, rules, Some("   ".to_string()))
+            .expect("clear webhook");
+        mgr.cache.remove(server_id);
+        assert_eq!(mgr.webhook_url_for(server_id), None);
     }
 }

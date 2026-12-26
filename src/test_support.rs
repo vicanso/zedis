@@ -92,6 +92,13 @@ pub(crate) fn hold_the_datetime_prefs() -> std::sync::MutexGuard<'static, ()> {
     DATETIME_PREFS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Held by any test that inspects or clears the process-wide
+/// `ActiveAlertsSnapshot` (`get_active_alerts_snapshot()`).
+pub(crate) fn hold_the_alert_snapshot() -> std::sync::MutexGuard<'static, ()> {
+    static ALERT_SNAPSHOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ALERT_SNAPSHOT.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// What a server state said, in the order it said it: each `ServerEvent` as
 /// its `Debug` text, each notice it put up as `notice <category>: <message>`.
 pub(crate) type EventLog = Rc<RefCell<Vec<String>>>;

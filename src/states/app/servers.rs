@@ -19,6 +19,7 @@
 
 use super::*;
 use crate::helpers::DeepLink;
+use crate::states::get_active_alerts_snapshot;
 use rust_i18n::t;
 use zedis_core::string::format_host_port;
 use zedis_db::get_alert_rules_manager;
@@ -167,8 +168,24 @@ impl ZedisAppState {
         );
     }
 
+    /// Bring an alerting server into focus on its Metrics Overview panel
+    /// (used by the system tray active-alerts action).
+    pub fn open_server_metrics(&mut self, id: String, cx: &mut Context<Self>) {
+        self.cancel_pending_restore();
+        self.set_pending_metrics_tab(Some(MetricsTab::Overview));
+        self.go_to(
+            Route::Server {
+                id: id.into(),
+                db: 0,
+                view: ServerView::Metrics,
+            },
+            cx,
+        );
+    }
+
     pub fn remove_server(&mut self, id: &str, cx: &mut Context<Self>) {
         let id = id.to_string();
+        let alerts_removed = get_active_alerts_snapshot().remove_server(&id);
         cx.spawn(async move |handle, cx| {
             let task = cx.background_spawn(async move {
                 let mut servers = get_servers()?;
@@ -182,6 +199,9 @@ impl ZedisAppState {
             }
             handle.update(cx, |_this, cx| {
                 cx.emit(GlobalEvent::ServerListUpdated);
+                if alerts_removed {
+                    cx.emit(GlobalEvent::AlertsUpdated);
+                }
                 cx.notify();
             })
         })
