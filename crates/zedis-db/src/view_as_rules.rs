@@ -213,6 +213,32 @@ impl ViewAsRuleManager {
         items
     }
 
+    /// Lists every persisted rule belonging to `server_id`, sorted by
+    /// evaluation precedence (`Exact > Prefix|Suffix > Regex`, longest
+    /// pattern first, then lexicographical pattern and `id`).
+    pub fn list_for_server(server_id: &str) -> Vec<(String, ViewAsRule)> {
+        if server_id.is_empty() {
+            return Vec::new();
+        }
+        Self::ensure_loaded();
+        let mut items = VIEW_AS_INDEX.filter_raw(|_, r| r.server_id == server_id);
+        items.sort_by(|(id_a, a), (id_b, b)| {
+            (
+                Reverse(a.mode.rank()),
+                Reverse(a.match_pattern.len()),
+                a.match_pattern.as_str(),
+                id_a.as_str(),
+            )
+                .cmp(&(
+                    Reverse(b.mode.rank()),
+                    Reverse(b.match_pattern.len()),
+                    b.match_pattern.as_str(),
+                    id_b.as_str(),
+                ))
+        });
+        items
+    }
+
     pub fn get(id: &str) -> Result<ViewAsRule> {
         let db = get_database()?;
         let read_txn = db.begin_read()?;
@@ -271,21 +297,64 @@ impl ViewAsRuleManager {
     /// Creates or replaces the persisted rule matching the exact tuple
     /// `(server_id, mode, match_pattern)` and returns its store `id`.
     pub fn upsert_rule(server_id: &str, mode: MatchMode, match_pattern: &str, format: DecodeFormat) -> Result<String> {
+        Self::save_rule(None, server_id, mode, match_pattern, format)
+    }
+
+    /// Creates or updates a persisted rule, returning its store `id`.
+    ///
+    /// When `existing_id` is `Some(id)` (referring to an existing rule on
+    /// `server_id`), updates that rule record in place instead of leaving the
+    /// old rule behind to shadow a widened `(mode, match_pattern)`. Any other
+    /// rule on `server_id` already carrying the new `(mode, match_pattern)` is
+    /// removed in the same write transaction so duplicates cannot shadow the
+    /// update.
+    pub fn save_rule(
+        existing_id: Option<&str>,
+        server_id: &str,
+        mode: MatchMode,
+        match_pattern: &str,
+        format: DecodeFormat,
+    ) -> Result<String> {
         Self::ensure_loaded();
-        let existing_id = VIEW_AS_INDEX
-            .filter_raw(|_, r| r.server_id == server_id && r.mode == mode && r.match_pattern == match_pattern)
-            .into_iter()
-            .map(|(id, _)| id)
-            .min();
-        let id = existing_id.unwrap_or_else(|| allocate_rule_id(server_id, &mode, match_pattern));
         let rule = ViewAsRule {
             server_id: server_id.to_string(),
             match_pattern: match_pattern.to_string(),
-            mode,
+            mode: mode.clone(),
             format: format.id().to_string(),
         };
-        Self::upsert(&id, rule)?;
-        Ok(id)
+        let replace_id = existing_id.filter(|id| {
+            !id.is_empty()
+                && !VIEW_AS_INDEX
+                    .filter_raw(|entry_id, r| entry_id == *id && r.server_id == server_id)
+                    .is_empty()
+        });
+        let duplicate_ids: Vec<String> = VIEW_AS_INDEX
+            .filter_raw(|_, r| r.server_id == server_id && r.mode == mode && r.match_pattern == match_pattern)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let target_id = replace_id
+            .map(str::to_string)
+            .or_else(|| duplicate_ids.iter().min().cloned())
+            .unwrap_or_else(|| allocate_rule_id(server_id, &mode, match_pattern));
+        let validated_format = validate_rule(&target_id, &rule)?;
+        let superseded_ids: Vec<String> = duplicate_ids.into_iter().filter(|id| id != &target_id).collect();
+
+        let db = get_database()?;
+        let payload = serde_json::to_vec(&rule)?;
+        let write_txn = db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(VIEW_AS_RULES_TABLE)?;
+            for id in &superseded_ids {
+                table.remove(id.as_str())?;
+            }
+            table.insert(target_id.as_str(), payload.as_slice())?;
+        }
+        write_txn.commit()?;
+
+        VIEW_AS_INDEX.apply_mutations(&superseded_ids, vec![to_spec(target_id.clone(), rule)]);
+        let _ = validated_format;
+        Ok(target_id)
     }
 
     pub fn delete(id: &str) -> Result<()> {
@@ -547,5 +616,100 @@ mod tests {
         for (id, _, _, _) in &rules {
             let _ = ViewAsRuleManager::delete(id);
         }
+    }
+
+    #[test]
+    fn list_for_server_filters_and_sorts_by_specificity() {
+        setup();
+        let srv_a = "vr-list-srv-a";
+        let srv_b = "vr-list-srv-b";
+        let re_id = ViewAsRuleManager::upsert_rule(srv_a, MatchMode::Regex, "^user:.*", DecodeFormat::Xml).expect("re");
+        let short_id =
+            ViewAsRuleManager::upsert_rule(srv_a, MatchMode::Prefix, "user:", DecodeFormat::Json).expect("short");
+        let long_id =
+            ViewAsRuleManager::upsert_rule(srv_a, MatchMode::Prefix, "user:vip:", DecodeFormat::Cbor).expect("long");
+        let exact_id = ViewAsRuleManager::upsert_rule(srv_a, MatchMode::Exact, "user:vip:1", DecodeFormat::Float32Le)
+            .expect("exact");
+        let other_id =
+            ViewAsRuleManager::upsert_rule(srv_b, MatchMode::Prefix, "other:", DecodeFormat::Json).expect("other");
+
+        let listed: Vec<(String, MatchMode, String)> = ViewAsRuleManager::list_for_server(srv_a)
+            .into_iter()
+            .map(|(id, r)| (id, r.mode, r.match_pattern))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                (exact_id.clone(), MatchMode::Exact, "user:vip:1".to_string()),
+                (long_id.clone(), MatchMode::Prefix, "user:vip:".to_string()),
+                (short_id.clone(), MatchMode::Prefix, "user:".to_string()),
+                (re_id.clone(), MatchMode::Regex, "^user:.*".to_string()),
+            ]
+        );
+        assert!(ViewAsRuleManager::list_for_server("").is_empty());
+        assert_eq!(ViewAsRuleManager::list_for_server(srv_b).len(), 1);
+
+        for id in [re_id, short_id, long_id, exact_id, other_id] {
+            let _ = ViewAsRuleManager::delete(&id);
+        }
+    }
+
+    #[test]
+    fn save_rule_updates_existing_id_in_place_and_replaces_colliding_rule() {
+        setup();
+        let srv = "vr-save-in-place";
+        let exact_id = ViewAsRuleManager::upsert_rule(srv, MatchMode::Exact, "user:vip:1", DecodeFormat::Float32Le)
+            .expect("exact");
+        let broad_id =
+            ViewAsRuleManager::upsert_rule(srv, MatchMode::Prefix, "user:", DecodeFormat::Json).expect("broad");
+
+        // Widening exact_id from Exact("user:vip:1") to Prefix("user:vip:") updates
+        // that rule ID in place so no stale Exact rule remains to shadow it.
+        let updated_id =
+            ViewAsRuleManager::save_rule(Some(&exact_id), srv, MatchMode::Prefix, "user:vip:", DecodeFormat::Cbor)
+                .expect("widen");
+        assert_eq!(updated_id, exact_id);
+        assert_eq!(
+            ViewAsRuleManager::match_format(srv, "user:vip:1"),
+            Some(DecodeFormat::Cbor)
+        );
+        assert_eq!(
+            ViewAsRuleManager::match_format(srv, "user:vip:2"),
+            Some(DecodeFormat::Cbor)
+        );
+        assert_eq!(ViewAsRuleManager::list_for_server(srv).len(), 2);
+
+        // Invalid edit must fail without deleting either rule.
+        assert!(ViewAsRuleManager::save_rule(Some(&exact_id), srv, MatchMode::Regex, "[", DecodeFormat::Cbor).is_err());
+        assert_eq!(
+            ViewAsRuleManager::match_format(srv, "user:vip:1"),
+            Some(DecodeFormat::Cbor)
+        );
+
+        // Widening further into an already-existing (mode, pattern) supersedes
+        // the colliding duplicate instead of leaving two rules for "user:".
+        let merged_id = ViewAsRuleManager::save_rule(
+            Some(&exact_id),
+            srv,
+            MatchMode::Prefix,
+            "user:",
+            DecodeFormat::MessagePack,
+        )
+        .expect("merge into broad");
+        assert_eq!(merged_id, exact_id);
+        let remaining = ViewAsRuleManager::list_for_server(srv);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].0, exact_id);
+        assert_eq!(
+            ViewAsRuleManager::match_format(srv, "user:vip:1"),
+            Some(DecodeFormat::MessagePack)
+        );
+        assert_eq!(
+            ViewAsRuleManager::match_format(srv, "user:std:1"),
+            Some(DecodeFormat::MessagePack)
+        );
+
+        let _ = ViewAsRuleManager::delete(&exact_id);
+        let _ = ViewAsRuleManager::delete(&broad_id);
     }
 }

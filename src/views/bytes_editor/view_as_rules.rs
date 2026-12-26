@@ -22,14 +22,21 @@ use crate::states::{
     DataFormat, GlobalEvent, ZedisGlobalStore, ZedisServerState, dialog_button_props, i18n_common, i18n_editor,
     session_element_view_as, session_view_as, set_session_element_view_as, set_session_view_as,
 };
-use gpui::{AnyElement, App, Context, Entity, EntityId, SharedString, Subscription, Window, prelude::*};
+use gpui::{
+    AnyElement, App, Context, Entity, EntityId, ScrollHandle, SharedString, Subscription, Window, div, prelude::*, rems,
+};
+use gpui_kit::TestSupportExt;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::select::{Select, SelectItem, SelectState};
+use gpui_kit::component::separator::Separator;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Disableable, IndexPath, Selectable, Sizable, WindowExt, h_flex, v_flex};
 use rust_i18n::t;
 use zedis_core::codec::DecodeFormat;
@@ -157,10 +164,7 @@ fn emit_rules_changed(cx: &mut App) {
     }
 }
 
-fn clear_active_rule(rule_id: &str, ctx: &ViewAsRuleContext, cx: &mut App) {
-    if ViewAsRuleManager::delete(rule_id).is_err() {
-        return;
-    }
+fn clear_auto_session_override(ctx: &ViewAsRuleContext, cx: &mut App) {
     if session_view_as(cx, ctx.server_state_id, &ctx.server_id, ctx.db, &ctx.key) == Some(DecodeFormat::Auto) {
         set_session_view_as(cx, ctx.server_state_id, &ctx.server_id, ctx.db, &ctx.key, None);
     }
@@ -170,12 +174,22 @@ fn clear_active_rule(rule_id: &str, ctx: &ViewAsRuleContext, cx: &mut App) {
     {
         set_session_element_view_as(cx, ctx.server_state_id, &ctx.server_id, ctx.db, &ctx.key, el_id, None);
     }
+}
+
+fn clear_active_rule(rule_id: &str, ctx: &ViewAsRuleContext, cx: &mut App) {
+    if ViewAsRuleManager::delete(rule_id).is_err() {
+        return;
+    }
+    clear_auto_session_override(ctx, cx);
     emit_rules_changed(cx);
 }
 
 /// View entity backing the compact `"Remember View as format"` [`ZedisDialog`].
 pub(crate) struct ViewAsRuleDialog {
     ctx: ViewAsRuleContext,
+    existing_id: Option<String>,
+    saved_rules: Vec<(String, ViewAsRule)>,
+    rules_scroll_handle: ScrollHandle,
     pattern_input: Entity<InputState>,
     mode_select: Entity<SelectState<Vec<MatchModeOption>>>,
     format_select: Entity<SelectState<Vec<ViewAsOption>>>,
@@ -185,15 +199,21 @@ pub(crate) struct ViewAsRuleDialog {
 
 impl ViewAsRuleDialog {
     fn new(ctx: ViewAsRuleContext, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let existing = ViewAsRuleManager::match_rule(&ctx.server_id, &ctx.key);
-        let (initial_pattern, initial_mode, matched_format) = match &existing {
-            Some((_, rule, fmt)) => (rule.match_pattern.clone(), rule.mode.clone(), Some(*fmt)),
+        let matched = ViewAsRuleManager::match_rule(&ctx.server_id, &ctx.key);
+        // Keep the matched rule ID only when the current format comes from that
+        // rule (no differing session override). If the user overrode a broader
+        // rule with another format, start a narrower new rule instead of
+        // overwriting the broad rule.
+        let matched_without_override = matched.filter(|(_, _, fmt)| ctx.current_format == *fmt);
+        let (existing_id, initial_pattern, initial_mode, matched_format) = match matched_without_override {
+            Some((id, rule, fmt)) => (Some(id), rule.match_pattern, rule.mode, Some(fmt)),
             None => {
                 let (pattern, mode) = suggest_rule_pattern(&ctx.key, &ctx.key_separator);
-                (pattern, mode, None)
+                (None, pattern, mode, None)
             }
         };
         let initial_format = default_rule_format(ctx.current_format, matched_format, ctx.data_format);
+        let saved_rules = ViewAsRuleManager::list_for_server(&ctx.server_id);
 
         let pattern_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -227,14 +247,39 @@ impl ViewAsRuleDialog {
             }
             _ => {}
         });
+        let mut subscriptions = vec![sub];
+        if let Some(global_state) = cx.try_global::<ZedisGlobalStore>().map(ZedisGlobalStore::state) {
+            let store_sub = cx.subscribe(&global_state, |this, _, event, cx| {
+                if matches!(
+                    event,
+                    GlobalEvent::ViewAsRulesChanged
+                        | GlobalEvent::PageDataRefreshed {
+                            view_as_rules: true,
+                            ..
+                        }
+                ) {
+                    this.saved_rules = ViewAsRuleManager::list_for_server(&this.ctx.server_id);
+                    if let Some(id) = &this.existing_id
+                        && !this.saved_rules.iter().any(|(rule_id, _)| rule_id == id)
+                    {
+                        this.existing_id = None;
+                    }
+                    cx.notify();
+                }
+            });
+            subscriptions.push(store_sub);
+        }
 
         Self {
             ctx,
+            existing_id,
+            saved_rules,
+            rules_scroll_handle: ScrollHandle::default(),
             pattern_input,
             mode_select,
             format_select,
             error: None,
-            _subscriptions: vec![sub],
+            _subscriptions: subscriptions,
         }
     }
 
@@ -257,19 +302,30 @@ impl ViewAsRuleDialog {
             .selected_value()
             .copied()
             .unwrap_or(DecodeFormat::Json);
-        if let Err(err) = ViewAsRuleManager::upsert_rule(&self.ctx.server_id, mode, &pattern, format) {
-            let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
-            let message = t!(
-                "editor.view_as_rule_invalid_regex",
-                error = err.to_string(),
-                locale = locale
-            )
-            .to_string()
-            .into();
-            self.error = Some(message);
-            cx.notify();
-            return false;
-        }
+        let saved_id = match ViewAsRuleManager::save_rule(
+            self.existing_id.as_deref(),
+            &self.ctx.server_id,
+            mode,
+            &pattern,
+            format,
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
+                let message = t!(
+                    "editor.view_as_rule_invalid_regex",
+                    error = err.to_string(),
+                    locale = locale
+                )
+                .to_string()
+                .into();
+                self.error = Some(message);
+                cx.notify();
+                return false;
+            }
+        };
+        self.existing_id = Some(saved_id);
+        self.saved_rules = ViewAsRuleManager::list_for_server(&self.ctx.server_id);
         set_session_view_as(
             cx,
             self.ctx.server_state_id,
@@ -291,6 +347,122 @@ impl ViewAsRuleDialog {
         }
         emit_rules_changed(cx);
         true
+    }
+
+    pub(crate) fn delete_rule(&mut self, rule_id: &str, cx: &mut Context<Self>) {
+        let was_active =
+            ViewAsRuleManager::match_rule(&self.ctx.server_id, &self.ctx.key).is_some_and(|(id, _, _)| id == rule_id);
+        if let Err(err) = ViewAsRuleManager::delete(rule_id) {
+            self.error = Some(err.to_string().into());
+            cx.notify();
+            return;
+        }
+        if self.existing_id.as_deref() == Some(rule_id) {
+            self.existing_id = None;
+        }
+        if was_active {
+            clear_auto_session_override(&self.ctx, cx);
+        }
+        self.saved_rules = ViewAsRuleManager::list_for_server(&self.ctx.server_id);
+        emit_rules_changed(cx);
+        cx.notify();
+    }
+
+    fn render_saved_rules(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let list_hover = theme.list_hover;
+        let list_active = theme.list_active;
+        let radius = theme.radius;
+        let delete_tooltip = i18n_editor(cx, "view_as_delete_rule_tooltip");
+
+        let rows = self.saved_rules.iter().map(|(rule_id, rule)| {
+            let is_editing = self.existing_id.as_deref() == Some(rule_id.as_str());
+            let mode = mode_label(&rule.mode, cx);
+            let format_label: SharedString = rule
+                .decode_format()
+                .map_or_else(|| rule.format.clone(), |fmt| fmt.label().to_string())
+                .into();
+            let pattern_text: SharedString = rule.match_pattern.clone().into();
+            let pattern_tip = pattern_text.clone();
+            let delete_id = rule_id.clone();
+            let btn_id = SharedString::from(format!("view-as-rule-delete-{rule_id}"));
+            let row_id = SharedString::from(format!("view-as-rule-row-{rule_id}"));
+            let pat_id = SharedString::from(format!("view-as-rule-pattern-{rule_id}"));
+            let a11y_label: SharedString = format!("{delete_tooltip}: {pattern_text}").into();
+
+            h_flex()
+                .id(row_id)
+                .test_support()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded(radius)
+                .when(is_editing, |this| this.bg(list_active))
+                .when(!is_editing, |this| this.hover(move |s| s.bg(list_hover)))
+                .child(Tag::secondary().small().flex_none().child(Label::new(mode).text_xs()))
+                .child(
+                    div()
+                        .id(pat_id)
+                        .flex_1()
+                        .min_w_0()
+                        .tooltip(move |window, cx| Tooltip::new(pattern_tip.clone()).build(window, cx))
+                        .child(
+                            Label::new(pattern_text)
+                                .text_xs()
+                                .font_family(get_mono_font_family())
+                                .truncate(),
+                        ),
+                )
+                .child(Label::new(format_label).text_xs().text_color(muted).flex_none())
+                .child(
+                    Button::new(btn_id)
+                        .ghost()
+                        .small()
+                        .icon(IconName::Delete)
+                        .tooltip(delete_tooltip.clone())
+                        .accessibility_label(a11y_label)
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.delete_rule(&delete_id, cx);
+                        })),
+                )
+        });
+
+        v_flex()
+            .w_full()
+            .gap_1p5()
+            .child(Separator::horizontal())
+            .child(
+                Label::new(i18n_editor(cx, "view_as_saved_rules"))
+                    .text_xs()
+                    .text_color(muted),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("view-as-saved-rules-list")
+                            .w_full()
+                            .max_h(rems(12.0))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.rules_scroll_handle)
+                            .pr_2()
+                            .child(v_flex().w_full().gap_1().children(rows)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .bottom_0()
+                            .child(Scrollbar::vertical(&self.rules_scroll_handle).mode(ScrollbarMode::Always)),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
@@ -348,6 +520,9 @@ impl Render for ViewAsRuleDialog {
             )
             .when_some(self.error.clone(), |this, message| {
                 this.child(Alert::error("view-as-rule-error", message).small())
+            })
+            .when(!self.saved_rules.is_empty(), |this| {
+                this.child(self.render_saved_rules(cx))
             })
     }
 }
@@ -656,5 +831,254 @@ mod tests {
             assert_eq!(editor.view_as, DecodeFormat::Auto);
             assert!(editor.is_hex_data());
         });
+    }
+
+    #[gpui::test]
+    fn view_as_rule_dialog_widens_matched_rule_in_place_without_shadowing(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let srv = "srv-rule-widen";
+        let exact_id = ViewAsRuleManager::upsert_rule(srv, MatchMode::Exact, "widen:1", DecodeFormat::Float32Le)
+            .expect("seed exact");
+
+        let mut f32_bytes = Vec::new();
+        f32_bytes.extend_from_slice(&3.0_f32.to_le_bytes());
+        f32_bytes.extend_from_slice(&4.0_f32.to_le_bytes());
+
+        let server_state = cx.new(|_| ZedisServerState::new_for_test(srv));
+        server_state.update(cx, |state, cx| state.select_key("widen:1".into(), cx));
+        cx.run_until_parked();
+        server_state.update(cx, |state, _| {
+            state.show_value_for_test(bytes_val(f32_bytes, srv, "widen:1"));
+        });
+
+        let mut editor_slot = None;
+        let handle = cx.open_window(size(px(1080.), px(640.)), |window, cx| {
+            let editor = cx.new(|cx| ZedisBytesEditor::new(server_state.clone(), window, cx));
+            editor_slot = Some(editor.clone());
+            Root::new(editor, window, cx)
+        });
+        let editor = editor_slot.expect("open editor");
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .expect("render frame");
+
+        // Current format comes from the matched rule -> keep existing_id.
+        let dialog_entity = cx
+            .update_window(handle.into(), |_, window, cx| {
+                let current_format = editor.read(cx).view_as;
+                let ctx = build_view_as_rule_context(&server_state, None, current_format, None, cx);
+                cx.new(|cx| ViewAsRuleDialog::new(ctx, window, cx))
+            })
+            .expect("build dialog");
+
+        dialog_entity.read_with(cx, |dialog, cx| {
+            assert_eq!(dialog.existing_id.as_deref(), Some(exact_id.as_str()));
+            assert_eq!(dialog.pattern_input.read(cx).value().as_ref(), "widen:1");
+            assert_eq!(dialog.mode_select.read(cx).selected_value(), Some(&MatchMode::Exact));
+            assert_eq!(
+                dialog.format_select.read(cx).selected_value(),
+                Some(&DecodeFormat::Float32Le)
+            );
+        });
+
+        // Widen to Prefix "widen:" with a different format (Base64). Updating
+        // in place replaces the old Exact rule instead of leaving it behind
+        // to shadow "widen:1".
+        let saved_ok = cx
+            .update_window(handle.into(), |_, window, cx| {
+                let (input, mode_select, format_select) = {
+                    let d = dialog_entity.read(cx);
+                    (d.pattern_input.clone(), d.mode_select.clone(), d.format_select.clone())
+                };
+                input.update(cx, |state, cx| state.set_value("widen:", window, cx));
+                mode_select.update(cx, |s, cx| s.set_selected_index(Some(IndexPath::new(0)), window, cx));
+                let b64_ix = rule_format_options()
+                    .iter()
+                    .position(|opt| opt.format == DecodeFormat::Base64)
+                    .expect("Base64 option");
+                format_select.update(cx, |s, cx| {
+                    s.set_selected_index(Some(IndexPath::new(b64_ix)), window, cx)
+                });
+                dialog_entity.update(cx, |dialog, cx| dialog.save(cx))
+            })
+            .expect("save widened rule");
+        assert!(saved_ok);
+        cx.run_until_parked();
+
+        let rules = ViewAsRuleManager::list_for_server(srv);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].0, exact_id);
+        assert_eq!(rules[0].1.mode, MatchMode::Prefix);
+        assert_eq!(rules[0].1.match_pattern, "widen:");
+        assert_eq!(
+            ViewAsRuleManager::match_format(srv, "widen:1"),
+            Some(DecodeFormat::Base64)
+        );
+        assert_eq!(
+            ViewAsRuleManager::match_format(srv, "widen:2"),
+            Some(DecodeFormat::Base64)
+        );
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(editor.view_as, DecodeFormat::Base64);
+        });
+
+        let _ = ViewAsRuleManager::delete(&exact_id);
+    }
+
+    #[gpui::test]
+    fn view_as_rule_dialog_creates_narrow_rule_when_overriding_broad_rule(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let srv = "srv-rule-override";
+        let broad_id =
+            ViewAsRuleManager::upsert_rule(srv, MatchMode::Prefix, "user:", DecodeFormat::Json).expect("seed broad");
+
+        let mut f32_bytes = Vec::new();
+        f32_bytes.extend_from_slice(&1.5_f32.to_le_bytes());
+        f32_bytes.extend_from_slice(&2.5_f32.to_le_bytes());
+
+        let server_state = cx.new(|_| ZedisServerState::new_for_test(srv));
+        server_state.update(cx, |state, cx| state.select_key("user:vip:1".into(), cx));
+        cx.run_until_parked();
+        server_state.update(cx, |state, _| {
+            state.show_value_for_test(bytes_val(f32_bytes, srv, "user:vip:1"));
+        });
+
+        let mut editor_slot = None;
+        let handle = cx.open_window(size(px(1080.), px(640.)), |window, cx| {
+            let editor = cx.new(|cx| ZedisBytesEditor::new(server_state.clone(), window, cx));
+            editor_slot = Some(editor.clone());
+            Root::new(editor, window, cx)
+        });
+        let editor = editor_slot.expect("open editor");
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .expect("render frame");
+
+        // User applies a session format override on top of the broad "user:" -> Json rule.
+        editor.update(cx, |editor, cx| editor.set_view_as(DecodeFormat::Float32Le, cx));
+        cx.run_until_parked();
+
+        let dialog_entity = cx
+            .update_window(handle.into(), |_, window, cx| {
+                let current_format = editor.read(cx).view_as;
+                let ctx = build_view_as_rule_context(&server_state, None, current_format, None, cx);
+                cx.new(|cx| ViewAsRuleDialog::new(ctx, window, cx))
+            })
+            .expect("build dialog");
+
+        dialog_entity.read_with(cx, |dialog, cx| {
+            assert_eq!(dialog.existing_id, None);
+            assert_eq!(dialog.pattern_input.read(cx).value().as_ref(), "user:vip:");
+            assert_eq!(dialog.mode_select.read(cx).selected_value(), Some(&MatchMode::Prefix));
+            assert_eq!(
+                dialog.format_select.read(cx).selected_value(),
+                Some(&DecodeFormat::Float32Le)
+            );
+        });
+
+        let saved_ok = cx
+            .update_window(handle.into(), |_, window, cx| {
+                let _ = window;
+                dialog_entity.update(cx, |dialog, cx| dialog.save(cx))
+            })
+            .expect("save narrower rule");
+        assert!(saved_ok);
+        cx.run_until_parked();
+
+        let rules = ViewAsRuleManager::list_for_server(srv);
+        assert_eq!(rules.len(), 2);
+        assert_eq!(
+            ViewAsRuleManager::match_format(srv, "user:vip:1"),
+            Some(DecodeFormat::Float32Le)
+        );
+        // Broad prefix rule must remain intact for sibling keys.
+        assert_eq!(
+            ViewAsRuleManager::match_format(srv, "user:std:1"),
+            Some(DecodeFormat::Json)
+        );
+        let broad_rule = ViewAsRuleManager::get(&broad_id).expect("broad rule intact");
+        assert_eq!(broad_rule.match_pattern, "user:");
+        assert_eq!(broad_rule.decode_format(), Some(DecodeFormat::Json));
+
+        for (id, _) in rules {
+            let _ = ViewAsRuleManager::delete(&id);
+        }
+    }
+
+    #[gpui::test]
+    fn view_as_rule_dialog_lists_and_deletes_orphan_rules(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let srv = "srv-rule-orphan";
+        let other_srv = "srv-rule-other";
+        let orphan_kb_id =
+            ViewAsRuleManager::upsert_rule(srv, MatchMode::Prefix, "typo:", DecodeFormat::Xml).expect("orphan 1");
+        let orphan_click_id =
+            ViewAsRuleManager::upsert_rule(srv, MatchMode::Regex, "^stale:[0-9]+$", DecodeFormat::Cbor)
+                .expect("orphan 2");
+        let other_id =
+            ViewAsRuleManager::upsert_rule(other_srv, MatchMode::Prefix, "typo:", DecodeFormat::Json).expect("other");
+
+        let server_state = cx.new(|_| ZedisServerState::new_for_test(srv));
+        server_state.update(cx, |state, cx| state.select_key("normal:1".into(), cx));
+        cx.run_until_parked();
+        server_state.update(cx, |state, _| {
+            state.show_value_for_test(bytes_val(b"hello".to_vec(), srv, "normal:1"));
+        });
+
+        let handle = cx.open_window(size(px(1080.), px(720.)), |window, cx| {
+            let editor = cx.new(|cx| ZedisBytesEditor::new(server_state.clone(), window, cx));
+            Root::new(editor, window, cx)
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let ctx = build_view_as_rule_context(&server_state, None, DecodeFormat::Auto, None, cx);
+            open_view_as_rule_dialog(ctx, window, cx);
+        })
+        .expect("open dialog");
+        cx.run_until_parked();
+
+        let kb_btn_id: SharedString = format!("view-as-rule-delete-{orphan_kb_id}").into();
+        let click_btn_id: SharedString = format!("view-as-rule-delete-{orphan_click_id}").into();
+        let other_btn_id: SharedString = format!("view-as-rule-delete-{other_id}").into();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let kb_btn = window.find(kb_btn_id.clone());
+            assert!(kb_btn.label().is_some_and(|l| !l.is_empty()));
+            assert!(window.try_find(click_btn_id.clone()).is_some());
+            assert!(window.try_find(other_btn_id.clone()).is_none());
+
+            // Keyboard Tab + Enter deletes the focused orphan rule without closing the dialog.
+            for _ in 0..24 {
+                if window.find(kb_btn_id.clone()).focused() == Some(true) {
+                    break;
+                }
+                window.press("tab", cx);
+            }
+            assert_eq!(window.find(kb_btn_id.clone()).focused(), Some(true));
+            window.press("enter", cx);
+        })
+        .expect("delete via keyboard");
+        cx.run_until_parked();
+
+        assert!(ViewAsRuleManager::get(&orphan_kb_id).is_err());
+
+        // Pointer click deletes the remaining orphan rule; other server's rule stays intact.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(kb_btn_id.clone()).is_none());
+            window.click(click_btn_id.clone(), cx);
+        })
+        .expect("delete via click");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(click_btn_id.clone()).is_none());
+        })
+        .expect("verify removed from UI");
+
+        assert!(ViewAsRuleManager::list_for_server(srv).is_empty());
+        assert!(ViewAsRuleManager::get(&other_id).is_ok());
+
+        let _ = ViewAsRuleManager::delete(&other_id);
     }
 }
