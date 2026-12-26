@@ -92,10 +92,13 @@ Architecture and conventions live in `CLAUDE.md`; decisions in `docs/adr/`.
 
 ## App
 
-- **Workspace tab** — one connection with its own key tree, editor and
-  terminal; up to eight side by side.
-- **Route** — which panel a tab shows; tool panels are created on first visit
-  and dropped on route change, so only `ZedisAppState` persists.
+- **Workspace tab** — one connection (or the connections page) with its own
+  key tree, editor and terminal; up to eight side by side, remembered per device
+  or browser session.
+- **Route** — which panel a tab shows, remembered per device or browser session;
+  long-running scan panels and passive draft or query panels stay alive across
+  hops on the same connection, while background-polling and live-stream panels
+  drop on route change.
 - **Server tool** — a panel about the server rather than a key: metrics,
   memory analysis, slow log, clients, config, ACL, topology, …
 - **Troubleshooting report** — what the server says about itself, read once

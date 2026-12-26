@@ -32,6 +32,8 @@ use crate::{
     views::{CopyDialogPurpose, ZedisCopyKeyDialog, config_doc::load_config_docs, confirm_dangerous_command},
 };
 use catalog::*;
+#[cfg(test)]
+use gpui::Focusable;
 use gpui::{App, Entity, FocusHandle, Hsla, SharedString, Subscription, Task, Window, div, prelude::*, px, rems};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -273,6 +275,16 @@ impl ZedisConfigEditor {
         this.load_configs(cx);
         this.ensure_config_docs(cx);
         this
+    }
+
+    /// Focus the config parameter filter input (`⌘F`).
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_state.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_search_focus(&self, cx: &App) -> FocusHandle {
+        self.filter_state.focus_handle(cx)
     }
 
     /// Reload help JSON only when the UI language no longer matches the map.

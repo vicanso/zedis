@@ -21,7 +21,7 @@ use crate::{
     helpers::{EditorAction, effective_key_tree_width},
     states::{
         GlobalEvent, Route, ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, content_area_width,
-        i18n_common, update_app_state_and_save_quiet_debounced,
+        i18n_common, update_session_and_save_quiet_debounced,
     },
     views::{
         ZedisAclManager, ZedisClientsManager, ZedisConfigEditor, ZedisEditor, ZedisFunctionEditor, ZedisHotkeys,
@@ -37,12 +37,59 @@ use gpui_kit::component::{
     resizable::{ResizableState, h_resizable, resizable_panel},
     v_flex,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use tracing::{debug, info};
 use zedis_ui::ZedisSkeletonLoading;
 
 // Constants for UI dimensions
 const LOADING_SKELETON_MAX_REMS: f32 = 37.5;
+
+type FocusSearchHook = Box<dyn Fn(&mut Window, &mut App)>;
+type RevisitHook = Box<dyn Fn(&mut App)>;
+
+/// Type-erased cached tool view together with its statically bound hooks.
+struct PanelSlot {
+    view: AnyView,
+    is_placeholder: bool,
+    focus_search: Option<FocusSearchHook>,
+    on_revisit: Option<RevisitHook>,
+}
+
+impl PanelSlot {
+    fn placeholder(view: AnyView) -> Self {
+        Self {
+            view,
+            is_placeholder: true,
+            focus_search: None,
+            on_revisit: None,
+        }
+    }
+
+    fn panel<V: Render>(entity: &Entity<V>) -> Self {
+        Self {
+            view: entity.clone().into(),
+            is_placeholder: false,
+            focus_search: None,
+            on_revisit: None,
+        }
+    }
+
+    fn with_search<V: Render>(mut self, entity: &Entity<V>, focus: fn(&mut V, &mut Window, &mut Context<V>)) -> Self {
+        let entity = entity.clone();
+        self.focus_search = Some(Box::new(move |window, cx| {
+            entity.update(cx, |panel, cx| focus(panel, window, cx));
+        }));
+        self
+    }
+
+    fn with_revisit<V: Render>(mut self, entity: &Entity<V>, revisit: fn(&mut V, &mut Context<V>)) -> Self {
+        let entity = entity.clone();
+        self.on_revisit = Some(Box::new(move |cx| {
+            entity.update(cx, revisit);
+        }));
+        self
+    }
+}
 
 /// Main content area component for the Zedis application
 ///
@@ -68,15 +115,11 @@ pub struct ZedisContent {
     value_editor: Option<Entity<ZedisEditor>>,
     terminal: Option<Entity<ZedisTerminal>>,
     key_tree: Option<Entity<ZedisKeyTree>>,
-    /// Server tool panels (Metrics, Slowlog, Monitor, …) keyed by their route
-    /// view — one map instead of fifteen `Option<Entity<…>>` fields. Created
-    /// on first visit (`tool_view`), dropped uniformly by `clear_views` when
-    /// the route moves elsewhere.
-    tool_views: HashMap<ServerView, AnyView>,
-    /// Which `tool_views` entries are `ZedisUnsupportedPanel` placeholders
-    /// (the route's panel can't work on this server). Re-evaluated when the
-    /// feature matrix changes so a re-probe swaps them for the real panel.
-    placeholders: HashSet<ServerView>,
+    /// Cached tool-panel slots (Metrics, Slowlog, Monitor, …) keyed by their
+    /// route view. Created on first visit (`tool_view`) with typed `focus_search`
+    /// and `on_revisit` hooks bound statically — zero `AnyView::downcast` on
+    /// hot paths — and dropped uniformly by `clear_views`.
+    tool_views: HashMap<ServerView, PanelSlot>,
     status_bar: Entity<ZedisStatusBar>,
 
     /// Persisted width of the key tree panel (resizable by user)
@@ -120,7 +163,6 @@ impl ZedisContent {
 
     fn drop_tool_views(&mut self) {
         self.tool_views.clear();
-        self.placeholders.clear();
     }
 
     fn clear_views(&mut self) {
@@ -148,42 +190,39 @@ impl ZedisContent {
         // result: it goes with the route like any other, or it would stay
         // "unavailable" after the command it waited for had come.
         let current_tool = route.server_view();
-        let placeholders = &self.placeholders;
-        self.tool_views.retain(|view, _| {
-            Some(*view) == current_tool
-                || (route.is_server() && view.survives_navigation() && !placeholders.contains(view))
+        self.tool_views.retain(|view, slot| {
+            Some(*view) == current_tool || (route.is_server() && view.survives_navigation() && !slot.is_placeholder)
         });
-        self.placeholders.retain(|view| Some(*view) == current_tool);
     }
 
     /// The route is back on a panel that was kept while it was away. Such a
     /// panel is not built again, so what a new one does on its first render
-    /// has to be asked for.
+    /// has to be asked for via its statically bound `on_revisit` hook.
     fn revisit_kept_panel(&mut self, cx: &mut Context<Self>) {
-        if self.current_route.server_view() != Some(ServerView::ValueSearch) {
-            return;
-        }
-        if let Some(view) = self.tool_views.get(&ServerView::ValueSearch).cloned()
-            && let Ok(panel) = view.downcast::<ZedisValueSearch>()
+        if let Some(view) = self.current_route.server_view()
+            && let Some(revisit) = self.tool_views.get(&view).and_then(|slot| slot.on_revisit.as_ref())
         {
-            panel.update(cx, |panel, cx| panel.shown_again(cx));
+            revisit(cx);
         }
     }
 
-    /// The feature matrix changed: drop every cached panel whose
+    /// The feature matrix or server facts changed: drop every cached panel whose
     /// placeholder-or-real status no longer matches, so the next render
     /// builds the right one. Real panels that are still fine keep their state.
     fn reconcile_tool_views(&mut self, cx: &mut Context<Self>) {
-        let state = self.server_state.read(cx);
-        let stale: Vec<ServerView> = self
-            .tool_views
-            .keys()
-            .copied()
-            .filter(|view| self.placeholders.contains(view) != state.panel_block(*view).is_some())
-            .collect();
+        let stale: Vec<ServerView> = {
+            let state = self.server_state.read(cx);
+            self.tool_views
+                .iter()
+                .filter(|(view, slot)| slot.is_placeholder != state.panel_block(**view).is_some())
+                .map(|(view, _)| *view)
+                .collect()
+        };
+        if stale.is_empty() {
+            return;
+        }
         for view in stale {
             self.tool_views.remove(&view);
-            self.placeholders.remove(&view);
         }
         cx.notify();
     }
@@ -339,6 +378,9 @@ impl ZedisContent {
                         this.was_busy = is_busy;
                         cx.notify();
                     }
+                    if !is_busy {
+                        this.reconcile_tool_views(cx);
+                    }
                 }
                 ServerEvent::FeaturesProbed => this.reconcile_tool_views(cx),
                 _ => {}
@@ -361,7 +403,6 @@ impl ZedisContent {
             value_editor: None,
             terminal: None,
             tool_views: HashMap::new(),
-            placeholders: HashSet::new(),
             key_tree: None,
             key_tree_width,
             editor_resizable_state,
@@ -402,18 +443,10 @@ impl ZedisContent {
                     servers.focus_search(window, cx);
                 });
             }
-            // Tool pages that own a search box get the action; the key tree
-            // only answers on the editor route, where it is actually on
-            // screen. Previously every server route fell through to the key
-            // tree, so ⌘F on a tool page focused a hidden input.
+            // Tool pages that own a search box get the action via their
+            // statically bound `PanelSlot::focus_search` hook; the key tree
+            // only answers on the editor route, where it is actually on screen.
             _ if route.is_server() => match route.server_view() {
-                Some(ServerView::ValueSearch) => {
-                    if let Some(view) = self.tool_views.get(&ServerView::ValueSearch).cloned()
-                        && let Ok(panel) = view.downcast::<ZedisValueSearch>()
-                    {
-                        panel.update(cx, |panel, cx| panel.focus_search(window, cx));
-                    }
-                }
                 Some(ServerView::Editor) => {
                     if let Some(key_tree) = self.key_tree.clone() {
                         key_tree.update(cx, |tree, cx| {
@@ -421,7 +454,12 @@ impl ZedisContent {
                         });
                     }
                 }
-                _ => {}
+                Some(view) => {
+                    if let Some(focus) = self.tool_views.get(&view).and_then(|slot| slot.focus_search.as_ref()) {
+                        focus(window, cx);
+                    }
+                }
+                None => {}
             },
             _ => {}
         }
@@ -509,7 +547,7 @@ impl ZedisContent {
     /// typed elsewhere (terminal toggle, key-tree width persistence).
     fn tool_view(&mut self, view: ServerView, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyView> {
         if let Some(existing) = self.tool_views.get(&view) {
-            return Some(existing.clone());
+            return Some(existing.view.clone());
         }
         let state = self.server_state.clone();
         // The panel's hard dependency is missing or denied on this server:
@@ -523,31 +561,82 @@ impl ZedisContent {
             let placeholder: AnyView = cx
                 .new(|_| ZedisUnsupportedPanel::new(state, view, command, status))
                 .into();
-            self.tool_views.insert(view, placeholder.clone());
-            self.placeholders.insert(view);
+            self.tool_views
+                .insert(view, PanelSlot::placeholder(placeholder.clone()));
             return Some(placeholder);
         }
         debug!(view = ?view, "creating tool view");
-        let created: AnyView = match view {
+        let slot = match view {
             ServerView::Editor => return None,
-            ServerView::Metrics => cx.new(|cx| ZedisMetrics::new(state, window, cx)).into(),
-            ServerView::Slowlog => cx.new(|cx| ZedisSlowlogEditor::new(state, window, cx)).into(),
-            ServerView::MemoryAnalysis => cx.new(|cx| ZedisMemoryAnalysis::new(state, window, cx)).into(),
-            ServerView::Clients => cx.new(|cx| ZedisClientsManager::new(state, window, cx)).into(),
-            ServerView::Monitor => cx.new(|cx| ZedisMonitor::new(state, window, cx)).into(),
-            ServerView::Config => cx.new(|cx| ZedisConfigEditor::new(state, window, cx)).into(),
-            ServerView::Acl => cx.new(|cx| ZedisAclManager::new(state, window, cx)).into(),
-            ServerView::Search => cx.new(|cx| ZedisSearchManager::new(state, window, cx)).into(),
-            ServerView::Functions => cx.new(|cx| ZedisFunctionEditor::new(state, window, cx)).into(),
-            ServerView::LuaScripts => cx.new(|cx| ZedisLuaScriptLibrary::new(state, window, cx)).into(),
-            ServerView::Persistence => cx.new(|cx| ZedisPersistence::new(state, window, cx)).into(),
-            ServerView::KeyspaceNotifications => cx.new(|cx| ZedisKeyspaceNotifications::new(state, window, cx)).into(),
-            ServerView::Topology => cx.new(|cx| ZedisTopology::new(state, window, cx)).into(),
-            ServerView::Hotkeys => cx.new(|cx| ZedisHotkeys::new(state, window, cx)).into(),
-            ServerView::TimeSeriesExplorer => cx.new(|cx| ZedisTimeSeriesExplorer::new(state, window, cx)).into(),
-            ServerView::ValueSearch => cx.new(|cx| ZedisValueSearch::new(state, window, cx)).into(),
+            ServerView::Metrics => {
+                let entity = cx.new(|cx| ZedisMetrics::new(state, window, cx));
+                PanelSlot::panel(&entity).with_search(&entity, ZedisMetrics::focus_search)
+            }
+            ServerView::Slowlog => {
+                let entity = cx.new(|cx| ZedisSlowlogEditor::new(state, window, cx));
+                PanelSlot::panel(&entity).with_search(&entity, ZedisSlowlogEditor::focus_search)
+            }
+            ServerView::MemoryAnalysis => {
+                let entity = cx.new(|cx| ZedisMemoryAnalysis::new(state, window, cx));
+                PanelSlot::panel(&entity)
+            }
+            ServerView::Clients => {
+                let entity = cx.new(|cx| ZedisClientsManager::new(state, window, cx));
+                PanelSlot::panel(&entity).with_search(&entity, ZedisClientsManager::focus_search)
+            }
+            ServerView::Monitor => {
+                let entity = cx.new(|cx| ZedisMonitor::new(state, window, cx));
+                PanelSlot::panel(&entity).with_search(&entity, ZedisMonitor::focus_search)
+            }
+            ServerView::Config => {
+                let entity = cx.new(|cx| ZedisConfigEditor::new(state, window, cx));
+                PanelSlot::panel(&entity).with_search(&entity, ZedisConfigEditor::focus_search)
+            }
+            ServerView::Acl => {
+                let entity = cx.new(|cx| ZedisAclManager::new(state, window, cx));
+                PanelSlot::panel(&entity)
+            }
+            ServerView::Search => {
+                let entity = cx.new(|cx| ZedisSearchManager::new(state, window, cx));
+                PanelSlot::panel(&entity).with_search(&entity, ZedisSearchManager::focus_search)
+            }
+            ServerView::Functions => {
+                let entity = cx.new(|cx| ZedisFunctionEditor::new(state, window, cx));
+                PanelSlot::panel(&entity).with_search(&entity, ZedisFunctionEditor::focus_search)
+            }
+            ServerView::LuaScripts => {
+                let entity = cx.new(|cx| ZedisLuaScriptLibrary::new(state, window, cx));
+                PanelSlot::panel(&entity).with_search(&entity, ZedisLuaScriptLibrary::focus_search)
+            }
+            ServerView::Persistence => {
+                let entity = cx.new(|cx| ZedisPersistence::new(state, window, cx));
+                PanelSlot::panel(&entity)
+            }
+            ServerView::KeyspaceNotifications => {
+                let entity = cx.new(|cx| ZedisKeyspaceNotifications::new(state, window, cx));
+                PanelSlot::panel(&entity).with_search(&entity, ZedisKeyspaceNotifications::focus_search)
+            }
+            ServerView::Topology => {
+                let entity = cx.new(|cx| ZedisTopology::new(state, window, cx));
+                PanelSlot::panel(&entity)
+            }
+            ServerView::Hotkeys => {
+                let entity = cx.new(|cx| ZedisHotkeys::new(state, window, cx));
+                PanelSlot::panel(&entity)
+            }
+            ServerView::TimeSeriesExplorer => {
+                let entity = cx.new(|cx| ZedisTimeSeriesExplorer::new(state, window, cx));
+                PanelSlot::panel(&entity).with_search(&entity, ZedisTimeSeriesExplorer::focus_search)
+            }
+            ServerView::ValueSearch => {
+                let entity = cx.new(|cx| ZedisValueSearch::new(state, window, cx));
+                PanelSlot::panel(&entity)
+                    .with_search(&entity, ZedisValueSearch::focus_search)
+                    .with_revisit(&entity, ZedisValueSearch::shown_again)
+            }
         };
-        self.tool_views.insert(view, created.clone());
+        let created = slot.view.clone();
+        self.tool_views.insert(view, slot);
         Some(created)
     }
 
@@ -639,7 +728,7 @@ impl ZedisContent {
                 // event, write the config once the drag settles. Quiet: the
                 // width repaints locally via `this.key_tree_width` already.
                 let width = *width;
-                update_app_state_and_save_quiet_debounced(cx, "save_key_tree_width", move |state, _| {
+                update_session_and_save_quiet_debounced(cx, "save_key_tree_width", move |state, _| {
                     state.set_key_tree_width(width);
                 });
             }))
@@ -827,5 +916,135 @@ mod tests {
             0,
             "subsequent ServerInfoUpdated with unchanged busy flag should be ignored"
         );
+    }
+
+    #[gpui::test]
+    fn panel_slot_focuses_search_across_tool_panels_and_route_hops(cx: &mut TestAppContext) {
+        use crate::states::MetricsTab;
+
+        init_ui(cx);
+        let mut content_view = None;
+        let handle = cx.open_window(size(px(1100.), px(760.)), |window, cx| {
+            let view = cx.new(|cx| ZedisContent::new(window, cx));
+            content_view = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let content = content_view.expect("content built");
+        cx.run_until_parked();
+
+        let goto_view = |view: ServerView, tab: Option<MetricsTab>, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                cx.global::<ZedisGlobalStore>().clone().update(cx, |state, cx| {
+                    state.set_pending_metrics_tab(tab);
+                    state.go_to(
+                        Route::Server {
+                            id: "srv-slot-test".into(),
+                            db: 0,
+                            view,
+                        },
+                        cx,
+                    );
+                });
+            });
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+                .expect("window open");
+            cx.run_until_parked();
+        };
+
+        // Config: ⌘F focuses Config filter input.
+        goto_view(ServerView::Config, None, cx);
+        let config_focus = cx
+            .update_window(handle.into(), |_, window, cx| {
+                content.update(cx, |c, cx| c.focus_search(window, cx));
+                window.render_frame(cx);
+                let slot = content
+                    .read(cx)
+                    .tool_views
+                    .get(&ServerView::Config)
+                    .expect("config slot");
+                let cfg = slot
+                    .view
+                    .clone()
+                    .downcast::<ZedisConfigEditor>()
+                    .expect("config entity");
+                let focus = cfg.read(cx).active_search_focus(cx);
+                assert_eq!(window.focused(cx), Some(focus.clone()));
+                focus
+            })
+            .expect("window open");
+
+        // Hop Config -> Editor -> Config: Config survives navigation in PanelSlot and keeps focus hook.
+        goto_view(ServerView::Editor, None, cx);
+        goto_view(ServerView::Config, None, cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            content.update(cx, |c, cx| c.focus_search(window, cx));
+            window.render_frame(cx);
+            assert_eq!(window.focused(cx), Some(config_focus));
+        })
+        .expect("window open");
+
+        // Clients & Slowlog panels focus their keyword filters.
+        goto_view(ServerView::Clients, None, cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            content.update(cx, |c, cx| c.focus_search(window, cx));
+            let slot = content
+                .read(cx)
+                .tool_views
+                .get(&ServerView::Clients)
+                .expect("clients slot");
+            let clients = slot
+                .view
+                .clone()
+                .downcast::<ZedisClientsManager>()
+                .expect("clients entity");
+            assert_eq!(window.focused(cx), Some(clients.read(cx).active_search_focus(cx)));
+        })
+        .expect("window open");
+
+        goto_view(ServerView::Slowlog, None, cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            content.update(cx, |c, cx| c.focus_search(window, cx));
+            let slot = content
+                .read(cx)
+                .tool_views
+                .get(&ServerView::Slowlog)
+                .expect("slowlog slot");
+            let slowlog = slot
+                .view
+                .clone()
+                .downcast::<ZedisSlowlogEditor>()
+                .expect("slowlog entity");
+            assert_eq!(window.focused(cx), Some(slowlog.read(cx).active_search_focus(cx)));
+        })
+        .expect("window open");
+
+        // Metrics CommandStats & RawInfo sub-tabs delegate focus to their active child filter.
+        goto_view(ServerView::Metrics, Some(MetricsTab::CommandStats), cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            content.update(cx, |c, cx| c.focus_search(window, cx));
+            let slot = content
+                .read(cx)
+                .tool_views
+                .get(&ServerView::Metrics)
+                .expect("metrics slot");
+            let metrics = slot.view.clone().downcast::<ZedisMetrics>().expect("metrics entity");
+            assert_eq!(window.focused(cx), metrics.read(cx).active_search_focus(cx));
+        })
+        .expect("window open");
+
+        goto_view(ServerView::Editor, None, cx);
+        goto_view(ServerView::Metrics, Some(MetricsTab::RawInfo), cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            content.update(cx, |c, cx| c.focus_search(window, cx));
+            let slot = content
+                .read(cx)
+                .tool_views
+                .get(&ServerView::Metrics)
+                .expect("metrics slot");
+            let metrics = slot.view.clone().downcast::<ZedisMetrics>().expect("metrics entity");
+            assert_eq!(window.focused(cx), metrics.read(cx).active_search_focus(cx));
+        })
+        .expect("window open");
     }
 }

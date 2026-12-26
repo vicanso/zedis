@@ -211,6 +211,13 @@ impl ZedisFunctionEditor {
         cx.notify();
     }
 
+    /// Focus the function library filter input when mounted (`⌘F`).
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        if !self.unsupported && self.edit_form.is_none() && !self.libraries.is_empty() {
+            self.filter.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
     fn toggle_run(&mut self, fn_name: SharedString, window: &mut Window, cx: &mut gpui::Context<Self>) {
         if !self.run_expanded.insert(fn_name.clone()) {
             self.run_expanded.remove(&fn_name);

@@ -28,7 +28,7 @@ use crate::{
         DataFormat, DecodedView, GlobalEvent, JsonView, KeyType, KvElement, RowDensity, ServerEvent, ViewerKind,
         ZedisGlobalStore, ZedisServerState, has_script_viewer, i18n_common, i18n_editor, i18n_key_ops, i18n_key_tree,
         i18n_kv_table, i18n_list_editor, i18n_zset_editor, session_element_view_as, set_session_element_view_as,
-        soft_wrap_fits, update_app_state_and_save_quiet_debounced,
+        soft_wrap_fits, update_session_and_save_quiet_debounced,
     },
     views::{
         JsonTreeEvent, JsonTreeTarget, ZedisJsonTree, export_to_file, key_op_title_key, open_key_op_dialog,
@@ -767,7 +767,7 @@ impl Render for ZedisKvTable {
                             return;
                         };
                         this.panel_width = Some(width);
-                        update_app_state_and_save_quiet_debounced(cx, "save_kv_edit_panel_width", move |state, _| {
+                        update_session_and_save_quiet_debounced(cx, "save_kv_edit_panel_width", move |state, _| {
                             state.set_kv_edit_panel_width(width);
                         });
                     }))

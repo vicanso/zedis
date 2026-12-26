@@ -180,19 +180,17 @@ impl ZedisStatusBar {
         let tag_text = server_state.tag.clone();
         let tag_chip = resolve_tag_chip(server_state.tag_color_key.as_deref(), cx.theme().is_dark());
         let is_replica = server_state.is_replica;
-        let supports_search = server_state.supports_search;
-        let supports_acl = server_state.supports_acl;
-        let supports_functions = server_state.supports_functions;
-        let supports_topology = server_state.supports_topology;
-        let readonly = self.readonly;
-        let features = server_state.features.clone();
-        let gates = ToolsMenuGates {
-            supports_search,
-            supports_acl,
-            supports_functions,
-            supports_topology,
-            readonly,
-            features,
+        let gates = ToolGateSnapshot {
+            has_server_state: true,
+            facts_loaded: server_state.facts_loaded,
+            supports_search: server_state.supports_search,
+            supports_acl: server_state.supports_acl,
+            supports_functions: server_state.supports_functions,
+            supports_topology: server_state.supports_topology,
+            supports_hotkeys: server_state.supports_hotkeys,
+            supports_timeseries: server_state.supports_timeseries,
+            readonly: self.readonly,
+            features: server_state.features.clone(),
         };
         let status_text = cx.theme().muted_foreground;
         let badge_radius = cx.theme().radius * 0.5;

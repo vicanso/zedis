@@ -17,12 +17,13 @@
 //! them as pills.
 
 use super::*;
+use crate::states::{MAX_WORKSPACE_TABS, update_session_and_save_quiet};
 use gpui::KeyDownEvent;
 
 /// Upper bound on workspace tabs — each tab holds its own `ZedisServerState`
 /// (heartbeat, pooled connections, loaded keys), so the cap keeps a runaway
 /// tab strip from piling up background Redis traffic.
-pub(crate) const MAX_TABS: usize = 8;
+pub(crate) const MAX_TABS: usize = MAX_WORKSPACE_TABS;
 
 /// Element ID for the pinned trailing "+ New tab" button on the workspace strip.
 pub(crate) const WORKSPACE_NEW_TAB_ID: &str = "workspace-tab-new";
@@ -333,8 +334,11 @@ impl Zedis {
     /// the same workspace tabs. Home tabs persist as an empty id — dropping
     /// them here made every Home tab vanish on restart.
     pub(super) fn persist_tabs(&self, cx: &mut Context<Self>) {
+        if cx.global::<ZedisGlobalStore>().read(cx).has_pending_server_restore() {
+            return;
+        }
         let tabs: Vec<(String, usize)> = self.tabs.iter().map(|tab| (tab.server_id.clone(), tab.db)).collect();
-        update_app_state_and_save_quiet(cx, "save_open_tabs", move |state, _| state.set_open_tabs(tabs.clone()));
+        update_session_and_save_quiet(cx, "save_open_tabs", move |state, _| state.set_open_tabs(tabs.clone()));
         // Every change to the set of tabs comes through here, and the
         // sidebar's dots are a view of that same set.
         self.sync_sidebar_health(cx);
@@ -601,39 +605,18 @@ impl Zedis {
     }
 }
 
-/// The strip a session ended with, and which of its tabs to activate.
-pub(super) fn restore_tabs(window: &mut Window, cx: &mut Context<Zedis>) -> (Vec<ContentTab>, usize) {
-    let content = cx.new(|cx| ZedisContent::new(window, cx));
+fn populate_tabs_from_saved(
+    first_content: Option<Entity<ZedisContent>>,
+    saved_tabs: &[(String, usize)],
+    selected: Option<&(String, usize)>,
+    window: &mut Window,
+    cx: &mut Context<Zedis>,
+) -> (Vec<ContentTab>, usize) {
+    let content = first_content.unwrap_or_else(|| cx.new(|cx| ZedisContent::new(window, cx)));
+    content.update(cx, |content, cx| content.set_active(true, cx));
     let mut tabs = vec![ContentTab::new(String::new(), 0, content, cx)];
     let mut active_tab = 0;
-    // Restore the last session's workspace tabs. Only the strip layout is
-    // rebuilt here — a restored tab's connection loads lazily on first
-    // activation (its server state stays empty, so its heartbeat is idle),
-    // and the startup composer below activates the remembered
-    // `selected_server`, which lands on the matching tab.
-    let (saved_tabs, selected) = {
-        let store = cx.global::<ZedisGlobalStore>().read(cx);
-        // An empty id is a persisted Home tab; server tabs are dropped
-        // only when their server no longer exists.
-        let saved: Vec<(String, usize)> = store
-            .open_tabs()
-            .iter()
-            .filter(|(id, _)| id.is_empty() || get_server(id).is_ok())
-            // Re-resolve each tab's DB so a pinned server restores onto
-            // its pin, matching the connection the composer below
-            // activates — otherwise the strip and the active connection
-            // would disagree about the same server.
-            .map(|(id, db)| {
-                let db = if id.is_empty() {
-                    *db
-                } else {
-                    store.open_db_from(id, *db)
-                };
-                (id.clone(), db)
-            })
-            .collect();
-        (saved, store.selected_server().cloned())
-    };
+
     if let Some((id, db)) = saved_tabs.first() {
         tabs[0].server_id = id.clone();
         tabs[0].db = *db;
@@ -643,11 +626,7 @@ pub(super) fn restore_tabs(window: &mut Window, cx: &mut Context<Zedis>) -> (Vec
         content.update(cx, |content, cx| content.set_active(false, cx));
         tabs.push(ContentTab::new(id.clone(), *db, content, cx));
     }
-    // Reactivate the tab the user left off on: the remembered selection's
-    // tab, or — when the session ended on Home (no selection) — the first
-    // Home tab, so a restored Home tab actually hosts the Home route
-    // instead of tab 0 showing Home under a server-bound tab.
-    let remembered = match &selected {
+    let remembered = match selected {
         Some((id, db)) => tabs.iter().position(|tab| &tab.server_id == id && tab.db == *db),
         None => tabs.iter().position(|tab| tab.server_id.is_empty()),
     };
@@ -659,6 +638,68 @@ pub(super) fn restore_tabs(window: &mut Window, cx: &mut Context<Zedis>) -> (Vec
         tabs[ix].content.update(cx, |content, cx| content.set_active(true, cx));
     }
     (tabs, active_tab)
+}
+
+impl Zedis {
+    /// Materialize a deferred session restore prepared after initial server list load.
+    pub(super) fn apply_restored_session(
+        &mut self,
+        plan: ReadySessionRestore,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (selected, route) = {
+            let store = cx.global::<ZedisGlobalStore>().read(cx);
+            (store.selected_server().cloned(), store.route())
+        };
+        let first_content = self.tabs.drain(..).next().map(|tab| tab.content);
+        let (tabs, active_tab) =
+            populate_tabs_from_saved(first_content, &plan.open_tabs, selected.as_ref(), window, cx);
+        self.tabs = tabs;
+        self.active_tab = active_tab;
+        self.rebind_palettes(cx);
+        self.sync_sidebar_health(cx);
+        if self.pending_new_tab.is_none() {
+            cx.global::<ZedisGlobalStore>()
+                .clone()
+                .update(cx, |state, cx| state.activate(route, cx));
+        }
+    }
+}
+
+/// The strip a session ended with, and which of its tabs to activate.
+pub(super) fn restore_tabs(window: &mut Window, cx: &mut Context<Zedis>) -> (Vec<ContentTab>, usize) {
+    let (deferred, saved_tabs, selected) = {
+        let store = cx.global::<ZedisGlobalStore>().read(cx);
+        if store.has_pending_server_restore() {
+            (true, Vec::new(), None)
+        } else {
+            // An empty id is a persisted Home tab; server tabs are dropped
+            // only when their server no longer exists.
+            let saved: Vec<(String, usize)> = store
+                .open_tabs()
+                .iter()
+                .filter(|(id, _)| id.is_empty() || get_server(id).is_ok())
+                // Re-resolve each tab's DB so a pinned server restores onto
+                // its pin, matching the connection the composer below
+                // activates — otherwise the strip and the active connection
+                // would disagree about the same server.
+                .map(|(id, db)| {
+                    let db = if id.is_empty() {
+                        *db
+                    } else {
+                        store.open_db_from(id, *db)
+                    };
+                    (id.clone(), db)
+                })
+                .collect();
+            (false, saved, store.selected_server().cloned())
+        }
+    };
+    if deferred {
+        return populate_tabs_from_saved(None, &[], None, window, cx);
+    }
+    populate_tabs_from_saved(None, &saved_tabs, selected.as_ref(), window, cx)
 }
 
 #[cfg(test)]

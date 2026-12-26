@@ -15,10 +15,8 @@
 use super::{ListLook, sidebar_focus_button};
 use crate::connection::ServerFeatures;
 use crate::states::{
-    ServerView, SidebarShortcut, ZedisGlobalStore, ZedisServerState, i18n_acl, i18n_clients_manager,
-    i18n_config_editor, i18n_functions, i18n_hotkeys, i18n_keyspace_notifications, i18n_lua_scripts,
-    i18n_memory_analysis, i18n_metrics, i18n_monitor, i18n_persistence, i18n_search, i18n_sidebar, i18n_slowlog_editor,
-    i18n_timeseries, i18n_topology, i18n_value_search, update_app_state_and_save,
+    ServerView, SidebarShortcut, ToolCatalog, ToolGateSnapshot, ToolVerdict, ZedisGlobalStore, ZedisServerState,
+    i18n_sidebar, update_app_state_and_save,
 };
 use crate::views::ZedisStatusBar;
 use gpui::{Anchor, AnyElement, App, ClickEvent, Entity, SharedString, Window, div, prelude::*};
@@ -39,10 +37,6 @@ use std::sync::Arc;
 const SIDEBAR_TOOLS_ID: &str = "sidebar-active-tools";
 const SIDEBAR_TOOL_KEYS_ID: &str = "sidebar-tool-keys";
 const SIDEBAR_TOOL_TERMINAL_ID: &str = "sidebar-tool-terminal";
-const SIDEBAR_TOOL_METRICS_ID: &str = "sidebar-tool-metrics";
-const SIDEBAR_TOOL_SLOWLOG_ID: &str = "sidebar-tool-slowlog";
-const SIDEBAR_TOOL_MEMORY_ID: &str = "sidebar-tool-memory";
-const SIDEBAR_TOOL_CLIENTS_ID: &str = "sidebar-tool-clients";
 const SIDEBAR_TOOL_ALL_ID: &str = "sidebar-tool-all";
 
 struct SidebarToolSpec {
@@ -62,72 +56,10 @@ fn shortcut_spec(shortcut: SidebarShortcut, cx: &App) -> SidebarToolSpec {
             IconName::SquareTerminal,
             i18n_sidebar(cx, "tool_terminal"),
         ),
-        SidebarShortcut::Panel(ServerView::Metrics) => {
-            (SIDEBAR_TOOL_METRICS_ID, IconName::Activity, i18n_metrics(cx, "title"))
+        SidebarShortcut::Panel(view) => {
+            let meta = ToolCatalog::sidebar_meta(view, cx).expect("every tool ServerView is in ToolCatalog");
+            (meta.id, meta.icon, meta.label)
         }
-        SidebarShortcut::Panel(ServerView::Slowlog) => (
-            SIDEBAR_TOOL_SLOWLOG_ID,
-            IconName::Snail,
-            i18n_slowlog_editor(cx, "panel_title"),
-        ),
-        SidebarShortcut::Panel(ServerView::MemoryAnalysis) => (
-            SIDEBAR_TOOL_MEMORY_ID,
-            IconName::MemoryStick,
-            i18n_memory_analysis(cx, "title"),
-        ),
-        SidebarShortcut::Panel(ServerView::Clients) => (
-            SIDEBAR_TOOL_CLIENTS_ID,
-            IconName::AudioWaveform,
-            i18n_clients_manager(cx, "title"),
-        ),
-        SidebarShortcut::Panel(ServerView::Monitor) => {
-            ("sidebar-tool-monitor", IconName::Radar, i18n_monitor(cx, "title"))
-        }
-        SidebarShortcut::Panel(ServerView::Config) => (
-            "sidebar-tool-config",
-            IconName::Settings,
-            i18n_config_editor(cx, "title"),
-        ),
-        SidebarShortcut::Panel(ServerView::Acl) => ("sidebar-tool-acl", IconName::CircleUser, i18n_acl(cx, "title")),
-        SidebarShortcut::Panel(ServerView::Search) => {
-            ("sidebar-tool-search", IconName::Search, i18n_search(cx, "title"))
-        }
-        SidebarShortcut::Panel(ServerView::Functions) => (
-            "sidebar-tool-functions",
-            IconName::Asterisk,
-            i18n_functions(cx, "title"),
-        ),
-        SidebarShortcut::Panel(ServerView::LuaScripts) => (
-            "sidebar-tool-lua-scripts",
-            IconName::SquareTerminal,
-            i18n_lua_scripts(cx, "title"),
-        ),
-        SidebarShortcut::Panel(ServerView::Persistence) => (
-            "sidebar-tool-persistence",
-            IconName::HardDrive,
-            i18n_persistence(cx, "title"),
-        ),
-        SidebarShortcut::Panel(ServerView::KeyspaceNotifications) => (
-            "sidebar-tool-keyspace-notifications",
-            IconName::AudioWaveform,
-            i18n_keyspace_notifications(cx, "title"),
-        ),
-        SidebarShortcut::Panel(ServerView::Topology) => {
-            ("sidebar-tool-topology", IconName::Network, i18n_topology(cx, "title"))
-        }
-        SidebarShortcut::Panel(ServerView::Hotkeys) => {
-            ("sidebar-tool-hotkeys", IconName::Flame, i18n_hotkeys(cx, "title"))
-        }
-        SidebarShortcut::Panel(ServerView::ValueSearch) => (
-            "sidebar-tool-value-search",
-            IconName::Search,
-            i18n_value_search(cx, "title"),
-        ),
-        SidebarShortcut::Panel(ServerView::TimeSeriesExplorer) => (
-            "sidebar-tool-timeseries",
-            IconName::Activity,
-            i18n_timeseries(cx, "explorer_title"),
-        ),
     };
     SidebarToolSpec {
         id,
@@ -192,20 +124,32 @@ fn resolve_gate(
     test_features: Option<&Arc<ServerFeatures>>,
     cx: &App,
 ) -> Option<Result<(), SharedString>> {
-    match shortcut {
+    let verdict = match shortcut {
         SidebarShortcut::Keys | SidebarShortcut::Panel(ServerView::Editor) => {
-            ZedisStatusBar::server_view_gate(ServerView::Editor, state_ref, cx)
+            let gates = state_ref.map(ToolGateSnapshot::from_server_state).unwrap_or_default();
+            ToolCatalog::view_verdict(ServerView::Editor, &gates, cx)
         }
-        SidebarShortcut::Terminal => Some(Ok(())),
+        SidebarShortcut::Terminal => ToolVerdict::Enabled,
         SidebarShortcut::Panel(view) => {
             #[cfg(test)]
-            if let Some(features) = test_features {
+            let gates = if let Some(features) = test_features {
                 let readonly = state_ref.is_some_and(ZedisServerState::readonly);
-                return ZedisStatusBar::server_view_gate_for_features(view, features.clone(), readonly, cx);
-            }
-            let _ = test_features;
-            ZedisStatusBar::server_view_gate(view, state_ref, cx)
+                ToolGateSnapshot::optimistic_for_features(features.clone(), readonly)
+            } else {
+                state_ref.map(ToolGateSnapshot::from_server_state).unwrap_or_default()
+            };
+            #[cfg(not(test))]
+            let gates = {
+                let _ = test_features;
+                state_ref.map(ToolGateSnapshot::from_server_state).unwrap_or_default()
+            };
+            ToolCatalog::view_verdict(view, &gates, cx)
         }
+    };
+    match verdict {
+        ToolVerdict::Hidden => None,
+        ToolVerdict::Enabled => Some(Ok(())),
+        ToolVerdict::Disabled { reason, .. } => Some(Err(reason)),
     }
 }
 
@@ -629,7 +573,7 @@ mod tests {
     use super::*;
     use crate::connection::{CommandStatus, ServerCommand};
     use crate::constants::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH};
-    use crate::states::{ConnectionHealth, ZedisGlobalStore, update_app_state_and_save};
+    use crate::states::{ConnectionHealth, ZedisGlobalStore, i18n_monitor, update_app_state_and_save};
     use crate::test_support::{init_ui, reload_persisted_app_state};
     use crate::views::sidebar::{SIDEBAR_CONTAINER_ID, SidebarSection, SidebarServerEntry, ZedisSidebar, list_look};
     use gpui::{AnyWindowHandle, Context, Entity, Fill, MouseButton, Pixels, Render, TestAppContext, px, size};
@@ -638,6 +582,11 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::rc::Rc;
+
+    const SIDEBAR_TOOL_METRICS_ID: &str = "sidebar-tool-metrics";
+    const SIDEBAR_TOOL_SLOWLOG_ID: &str = "sidebar-tool-slowlog";
+    const SIDEBAR_TOOL_MEMORY_ID: &str = "sidebar-tool-memory";
+    const SIDEBAR_TOOL_CLIENTS_ID: &str = "sidebar-tool-clients";
 
     const TOOL_IDS: [&str; 7] = [
         SIDEBAR_TOOL_KEYS_ID,

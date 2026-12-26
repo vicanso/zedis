@@ -13,21 +13,25 @@
 // limitations under the License.
 
 use crate::error::Error;
+#[cfg(target_family = "wasm")]
+use crate::helpers::browser_store_path;
 #[cfg(not(target_family = "wasm"))]
 use crate::helpers::get_or_create_config_dir;
+use crate::helpers::{LoadedConfig, load_config_with_recovery, write_file_atomic};
+#[cfg(target_family = "wasm")]
+use crate::states::page_account;
 use arc_swap::ArcSwap;
+use futures::lock::Mutex as AsyncMutex;
 use gpui::{Action, App, AppContext};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-#[cfg(not(target_family = "wasm"))]
-use smol::fs;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{fmt, str};
-#[cfg(not(target_family = "wasm"))]
-use std::{fs::read_to_string, path::PathBuf};
 #[cfg(not(target_family = "wasm"))]
 use tracing::debug;
 use tracing::error;
@@ -35,7 +39,7 @@ use tracing::error;
 type Result<T, E = Error> = std::result::Result<T, E>;
 
 #[cfg(not(target_family = "wasm"))]
-fn get_or_create_session_config() -> Result<PathBuf> {
+fn session_config_path() -> Result<PathBuf> {
     let config_dir = get_or_create_config_dir()?;
     let path = config_dir.join("redis-sessions.toml");
     debug!(file = path.display().to_string(), "get or create server config");
@@ -44,6 +48,14 @@ fn get_or_create_session_config() -> Result<PathBuf> {
     }
     std::fs::write(&path, "")?;
     Ok(path)
+}
+
+#[cfg(target_family = "wasm")]
+fn session_config_path() -> Result<PathBuf> {
+    Ok(match page_account().filter(|a| !a.is_empty()) {
+        Some(account) => browser_store_path(&format!("redis-sessions/{account}.toml")),
+        None => browser_store_path("redis-sessions.toml"),
+    })
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, JsonSchema, Action)]
@@ -116,7 +128,6 @@ pub struct SessionOption {
     pub last_connected_at: Option<i64>,
 }
 
-#[cfg(not(target_family = "wasm"))]
 #[derive(Debug, Default, Deserialize, Clone, Serialize)]
 struct SessionOptions {
     options: Vec<SessionOption>,
@@ -125,26 +136,25 @@ struct SessionOptions {
 static SESSION_OPTION_MAP: LazyLock<ArcSwap<HashMap<String, SessionOption>>> =
     LazyLock::new(|| ArcSwap::from_pointee(HashMap::new()));
 
-/// Held while `redis-sessions.toml` is written, so saves reach the file in
-/// turn.
-#[cfg(not(target_family = "wasm"))]
-static SESSION_FILE_WRITE: smol::lock::Mutex<()> = smol::lock::Mutex::new(());
+static SESSION_LOADED: AtomicBool = AtomicBool::new(false);
+
+/// Held while `redis-sessions.toml` is written, so saves reach the file in turn.
+static SESSION_FILE_WRITE: AsyncMutex<()> = AsyncMutex::new(());
 
 fn get_session_options() -> Result<Arc<HashMap<String, SessionOption>>> {
-    #[cfg(not(target_family = "wasm"))]
-    if SESSION_OPTION_MAP.load().is_empty() {
-        let path = get_or_create_session_config()?;
-        let value = read_to_string(path)?;
-        if value.is_empty() {
-            return Ok(Arc::new(HashMap::new()));
-        }
-        let data: SessionOptions = toml::from_str(&value)?;
-        let options = data.options;
+    if !SESSION_LOADED.load(Ordering::Acquire) {
+        let path = session_config_path()?;
+        let LoadedConfig { value, .. } = load_config_with_recovery(&path, |text| {
+            toml::from_str::<SessionOptions>(text).map_err(|e| e.to_string())
+        })?;
         let mut configs = HashMap::new();
-        for option in options.iter() {
-            configs.insert(option.id.clone(), option.clone());
+        if let Some(data) = value {
+            for option in data.options {
+                configs.insert(option.id.clone(), option);
+            }
         }
         SESSION_OPTION_MAP.store(Arc::new(configs));
+        SESSION_LOADED.store(true, Ordering::Release);
     }
     Ok(SESSION_OPTION_MAP.load().clone())
 }
@@ -165,28 +175,18 @@ pub fn save_session_option(id: &str, mut option: SessionOption, cx: &App) {
     option.id = id.clone();
     cx.spawn(async move |cx| {
         let task = cx.background_spawn(async move {
-            // Loaded from the file first, if it has not been yet.
+            // Loaded from disk / localStorage first, if it has not been yet.
             get_session_options()?;
-            // One read-modify-write: two saves in flight used to read the
-            // same map and store their own copies, and the second dropped
-            // the first's change.
             SESSION_OPTION_MAP.rcu(|current| {
                 let mut next = HashMap::clone(current);
                 next.insert(id.clone(), option.clone());
                 next
             });
-            // The cache above is what the UI reads; the file is only how it
-            // survives a restart, and a browser tab has neither. One writer
-            // at a time, each writing the map as it is when its turn comes,
-            // so the last file written holds every change.
-            #[cfg(not(target_family = "wasm"))]
-            {
-                let _turn = SESSION_FILE_WRITE.lock().await;
-                let options: Vec<SessionOption> = SESSION_OPTION_MAP.load().values().cloned().collect();
-                let path = get_or_create_session_config()?;
-                let value = toml::to_string(&SessionOptions { options })?;
-                fs::write(&path, value).await?;
-            }
+            let _turn = SESSION_FILE_WRITE.lock().await;
+            let options: Vec<SessionOption> = SESSION_OPTION_MAP.load().values().cloned().collect();
+            let path = session_config_path()?;
+            let value = toml::to_string(&SessionOptions { options })?;
+            write_file_atomic(&path, value.as_bytes())?;
             Ok(())
         });
         let result: Result<()> = task.await;

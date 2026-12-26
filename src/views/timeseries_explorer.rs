@@ -227,6 +227,11 @@ impl ZedisTimeSeriesExplorer {
         }
     }
 
+    /// Focus the TimeSeries label matcher input (`⌘F`).
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
     fn sync_aggregator_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let supports_nan = self.server_state.read(cx).supports(floors::TS_NAN_AGGREGATORS);
         if supports_nan == self.supports_nan_aggregators {

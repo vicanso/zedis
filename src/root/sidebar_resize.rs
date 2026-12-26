@@ -25,7 +25,7 @@
 
 use super::Zedis;
 use crate::constants::{effective_sidebar_width, sidebar_collapse_threshold, sidebar_max_width, sidebar_min_width};
-use crate::states::{ZedisGlobalStore, update_app_state_and_save_quiet, update_app_state_and_save_quiet_debounced};
+use crate::states::{ZedisGlobalStore, update_session_and_save_quiet, update_session_and_save_quiet_debounced};
 use gpui::{
     App, AppContext, Axis, Context, DragMoveEvent, Empty, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     Pixels, Render, Window, px,
@@ -205,7 +205,7 @@ impl Zedis {
                 state.set_sidebar_collapsed(next_collapsed);
                 state.set_sidebar_width(next_saved);
             });
-            update_app_state_and_save_quiet_debounced(cx, "save_sidebar_layout", move |state, _| {
+            update_session_and_save_quiet_debounced(cx, "save_sidebar_layout", move |state, _| {
                 state.set_sidebar_collapsed(next_collapsed);
                 state.set_sidebar_width(next_saved);
             });
@@ -222,7 +222,7 @@ impl Zedis {
         store.update(cx, |state, _| {
             state.set_sidebar_width(None);
         });
-        update_app_state_and_save_quiet(cx, "reset_sidebar_width", |state, _| {
+        update_session_and_save_quiet(cx, "reset_sidebar_width", |state, _| {
             state.set_sidebar_width(None);
         });
         self.notify_sidebar_layout(false, cx);

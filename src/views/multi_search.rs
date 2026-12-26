@@ -37,6 +37,7 @@ use crate::connection::{
 use crate::helpers::{build_csv, saves_files};
 use crate::states::{
     KeyType, MultiSearchScope, ZedisGlobalStore, i18n_common, i18n_multi_search, update_app_state_and_save_quiet,
+    update_session_and_save_quiet,
 };
 use crate::views::OverlayLayout;
 use crate::views::export_to_file_global;
@@ -324,7 +325,7 @@ impl ZedisMultiSearch {
                 MultiSearchScope::Servers(self.selected_servers.iter().map(|s| s.to_string()).collect())
             }
         };
-        update_app_state_and_save_quiet(cx, "save_multi_search_scope", move |state, _| {
+        update_session_and_save_quiet(cx, "save_multi_search_scope", move |state, _| {
             state.set_multi_search_scope(scope.clone());
         });
     }

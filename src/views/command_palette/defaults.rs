@@ -18,7 +18,10 @@
 use super::AppChore;
 use super::{PaletteCommand, PaletteItem, PaletteSection, ZedisCommandPalette};
 use crate::connection::get_servers;
-use crate::states::{Route, ServerView, command_status_label, i18n_command_palette, i18n_shortcuts};
+use crate::states::{
+    Route, ServerToolsAction, ServerView, ToolCatalog, ToolGateSnapshot, ToolVerdict, i18n_command_palette,
+    i18n_shortcuts,
+};
 use gpui::{Context, SharedString};
 use tracing::warn;
 
@@ -80,11 +83,8 @@ pub(super) fn build_empty_general_items(
                 ("cmd_memory", ServerView::MemoryAnalysis),
                 ("cmd_clients", ServerView::Clients),
             ];
-            let server_state = palette.server_state.read(cx);
+            let gates = ToolGateSnapshot::from_server_state(palette.server_state.read(cx));
             for (key, view) in quick_views {
-                if !view.in_this_build() {
-                    continue;
-                }
                 let route = Route::Server {
                     id: id.clone(),
                     db,
@@ -93,10 +93,9 @@ pub(super) fn build_empty_general_items(
                 if route == *current_route {
                     continue;
                 }
-                let hint = server_state
-                    .panel_block(view)
-                    .map(|(command, status)| command_status_label(cx, command, status))
-                    .unwrap_or_default();
+                let Some(hint) = ToolCatalog::view_verdict(view, &gates, cx).palette_hint(cx) else {
+                    continue;
+                };
                 let label = i18n_command_palette(cx, key);
                 items.push(PaletteItem {
                     label: label.clone(),
@@ -108,15 +107,17 @@ pub(super) fn build_empty_general_items(
                 });
             }
 
-            let pubsub_label = i18n_command_palette(cx, "cmd_pubsub");
-            items.push(PaletteItem {
-                label: pubsub_label.clone(),
-                hint: SharedString::default(),
-                search: pubsub_label.to_string(),
-                prescore: None,
-                section: Some(PaletteSection::QuickActions),
-                command: PaletteCommand::PubsubMode,
-            });
+            if ToolCatalog::action_verdict(ServerToolsAction::PubsubMode, &gates, cx) == ToolVerdict::Enabled {
+                let pubsub_label = i18n_command_palette(cx, "cmd_pubsub");
+                items.push(PaletteItem {
+                    label: pubsub_label.clone(),
+                    hint: SharedString::default(),
+                    search: pubsub_label.to_string(),
+                    prescore: None,
+                    section: Some(PaletteSection::QuickActions),
+                    command: PaletteCommand::PubsubMode,
+                });
+            }
         }
 
         let settings_label = i18n_command_palette(cx, "cmd_settings");

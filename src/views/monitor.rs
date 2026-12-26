@@ -588,6 +588,11 @@ impl ZedisMonitor {
         self.events_per_sec() > AUTO_STOP_EVENTS_PER_SEC
     }
 
+    /// Focus the monitor keyword filter input (`⌘F`).
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.keyword_state.update(cx, |input, cx| input.focus(window, cx));
+    }
+
     pub(super) fn handle_filter(&mut self, cx: &mut Context<Self>) {
         let keyword = self.keyword_state.read(cx).value().to_string();
         let terms: Vec<String> = keyword.split_whitespace().map(|s| s.to_ascii_lowercase()).collect();

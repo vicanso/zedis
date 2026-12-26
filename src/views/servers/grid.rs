@@ -15,7 +15,7 @@
 //! Toolbar, group sections, and connection cards for `ZedisServers`.
 
 use super::*;
-use crate::states::get_metrics_cache;
+use crate::states::{get_metrics_cache, update_session_and_save};
 use gpui::rems;
 
 /// Width of the toolbar search input in `rems` so it scales with UI font size.
@@ -248,7 +248,7 @@ pub(super) fn group_section(
                 .child(Separator::horizontal().flex_1())
                 .on_click(cx.listener(move |_this, _, _window, cx| {
                     let key = toggle_key.clone();
-                    update_app_state_and_save(cx, "toggle_server_group_collapsed", move |state, _| {
+                    update_session_and_save(cx, "toggle_server_group_collapsed", move |state, _| {
                         state.toggle_server_group_collapsed(&key);
                     });
                 })),

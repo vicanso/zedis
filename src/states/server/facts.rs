@@ -123,9 +123,30 @@ impl ServerFacts {
     }
 
     /// The first command `view` cannot function without that this server
-    /// lacks.
+    /// lacks — either probed missing/denied or excluded by version floor /
+    /// loaded module once server info has arrived.
     pub(super) fn panel_block(&self, view: ServerView) -> Option<(ServerCommand, CommandStatus)> {
-        self.features.first_unusable(view.required_commands())
+        if let Some(block) = self.features.first_unusable(view.required_commands()) {
+            return Some(block);
+        }
+        if !self.version.is_empty() {
+            match view {
+                ServerView::Acl if !self.supports(floors::ACL) => {
+                    return Some((ServerCommand::AclList, CommandStatus::Missing));
+                }
+                ServerView::Functions if !self.supports(floors::FUNCTIONS) => {
+                    return Some((ServerCommand::FunctionList, CommandStatus::Missing));
+                }
+                ServerView::Hotkeys if !self.supports(floors::HOTKEYS) => {
+                    return Some((ServerCommand::HotkeysGet, CommandStatus::Missing));
+                }
+                ServerView::TimeSeriesExplorer if !self.supports_timeseries => {
+                    return Some((ServerCommand::TsMRange, CommandStatus::Missing));
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     /// Why `command` is unusable here, if it is.

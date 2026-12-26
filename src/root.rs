@@ -45,13 +45,13 @@ use crate::startup::{GIT_SHA, VERSION};
 #[cfg(not(target_family = "wasm"))]
 use crate::states::i18n_update;
 use crate::states::{
-    ConnectionHealth, GlobalEvent, LocaleAction, NotificationCategory, Route, SelectThemeAction, ServerEvent,
-    ServerToolsAction, ServerView, SettingsAction, ThemeAction, ZedisGlobalStore, get_metrics_cache, i18n_common,
-    i18n_sidebar, save_ui_locale, update_app_state_and_save, update_app_state_and_save_quiet,
+    ConnectionHealth, GlobalEvent, LocaleAction, NotificationCategory, ReadySessionRestore, Route, SelectThemeAction,
+    ServerEvent, ServerToolsAction, ServerView, SettingsAction, ThemeAction, ZedisGlobalStore, get_metrics_cache,
+    i18n_common, i18n_sidebar, save_ui_locale, update_app_state_and_save,
 };
 // The window placement is written to `zedis.toml`; a tab has no file (ADR 9).
 #[cfg(not(target_family = "wasm"))]
-use crate::states::{WindowPlacement, save_app_state};
+use crate::states::{WindowPlacement, save_app_state, update_app_state_and_save_quiet};
 use crate::views::{
     ExportSource, ZedisCommandPalette, ZedisContent, ZedisMultiSearch, ZedisRecentKeysPalette, ZedisShortcutsOverlay,
     ZedisSidebar, ZedisTitleBar, confirm_dangerous_command, confirm_remove_server, open_account, open_compare,
@@ -116,9 +116,10 @@ pub struct Zedis {
     /// The tab strip's sideways scroll: eight pills with long connection
     /// names are wider than a narrow window.
     tab_scroll: ScrollHandle,
-    /// A cmd+click "open in new tab" request awaiting `render` (which has the
-    /// `Window` needed to build a `ZedisContent`).
-    pending_new_tab: Option<(String, usize)>,
+    /// A cmd+click "open in new tab" request awaiting `render` (`Window` needed).
+    pending_new_tab: Option<(String, usize, bool)>,
+    /// Deferred workspace-tab restoration ready to materialize on the next frame.
+    pending_session_restore: Option<ReadySessionRestore>,
     command_palette: Entity<ZedisCommandPalette>,
     recent_keys_palette: Entity<ZedisRecentKeysPalette>,
     /// The multi-database search palette (⌘⇧F).
@@ -221,6 +222,7 @@ impl Zedis {
             active_tab,
             tab_scroll: ScrollHandle::new(),
             pending_new_tab: None,
+            pending_session_restore: None,
             command_palette,
             recent_keys_palette,
             multi_search,
@@ -631,27 +633,42 @@ impl Zedis {
         if let Some(font_size) = cx.global::<ZedisGlobalStore>().read(cx).font_rem_px() {
             window.set_rem_size(font_size);
         }
-        if let Some((id, db)) = self.pending_new_tab.take() {
-            // Build the new tab's content now that we have the `Window`, make
-            // it the active tab, then project the connection — the fresh
-            // content (already subscribed) receives the `ServerSelected` and
-            // loads the server.
-            let content = cx.new(|cx| ZedisContent::new(window, cx));
-            self.tabs[self.active_tab]
-                .content
-                .update(cx, |content, cx| content.set_active(false, cx));
-            self.tabs.push(ContentTab::new(id.clone(), db, content, cx));
-            self.active_tab = self.tabs.len() - 1;
-            self.rebind_palettes(cx);
-            cx.global::<ZedisGlobalStore>().clone().update(cx, |state, cx| {
-                // An empty server id is a Home tab: route to Home instead of
-                // connecting (matches the sidebar Home button's new-tab path).
-                if id.is_empty() {
-                    state.clear_selected_server(cx);
-                } else {
-                    state.connect_server(id, db, cx);
-                }
-            });
+        if let Some(plan) = self.pending_session_restore.take() {
+            self.apply_restored_session(plan, window, cx);
+        }
+        if let Some((id, db, force)) = self.pending_new_tab.take() {
+            let existing = (!force)
+                .then(|| {
+                    self.tabs
+                        .iter()
+                        .position(|tab| tab.server_id.as_str() == id.as_str() && tab.db == db)
+                })
+                .flatten();
+            if let Some(ix) = existing {
+                self.activate_tab(ix, Some(window), cx);
+                self.project_active_tab(cx);
+            } else {
+                // Build the new tab's content now that we have the `Window`, make
+                // it the active tab, then project the connection — the fresh
+                // content (already subscribed) receives the `ServerSelected` and
+                // loads the server.
+                let content = cx.new(|cx| ZedisContent::new(window, cx));
+                self.tabs[self.active_tab]
+                    .content
+                    .update(cx, |content, cx| content.set_active(false, cx));
+                self.tabs.push(ContentTab::new(id.clone(), db, content, cx));
+                self.active_tab = self.tabs.len() - 1;
+                self.rebind_palettes(cx);
+                cx.global::<ZedisGlobalStore>().clone().update(cx, |state, cx| {
+                    // An empty server id is a Home tab: route to Home instead of
+                    // connecting (matches the sidebar Home button's new-tab path).
+                    if id.is_empty() {
+                        state.clear_selected_server(cx);
+                    } else {
+                        state.connect_server(id, db, cx);
+                    }
+                });
+            }
         }
     }
 }
@@ -1291,5 +1308,87 @@ mod ui_tests {
             (after_tree_width - before_tree_width).abs() <= px(1.0),
             "key tree width drifted during sidebar resize: before={before_tree_width:?}, after={after_tree_width:?}"
         );
+    }
+
+    #[gpui::test]
+    fn deferred_web_session_restore_reconciles_multi_tab_and_empty_server_list(cx: &mut TestAppContext) {
+        use crate::states::{UserPreferences, WorkspaceSession};
+
+        init_ui(cx);
+        let _list = hold_the_server_list();
+        let before = get_servers().unwrap_or_default();
+        let entry = |id: &str| RedisServer {
+            id: id.to_string(),
+            name: id.to_string(),
+            ..Default::default()
+        };
+
+        // Case 1: Empty server cache at startup + deferred restore keeps remembered session
+        // intact during Home boot, then restores valid tabs & active route on initial fetch.
+        set_servers_cache(Vec::new());
+        let mut session = WorkspaceSession::default();
+        session.set_route_and_selection_for_test(
+            "config",
+            Some(("srv-b".to_string(), 2)),
+            owned(&[("srv-a", 0), ("gone", 0), ("srv-b", 2)]),
+        );
+        let deferred_state = cx.new(|_| ZedisAppState::from_parts(UserPreferences::default(), session, false));
+        cx.update(|cx| {
+            cx.set_global(ZedisGlobalStore::new(deferred_state.clone()));
+            deferred_state.update(cx, |state, cx| state.activate_deferred_boot(cx));
+        });
+        assert!(stored(cx, |s| s.has_pending_server_restore()));
+        assert_eq!(stored(cx, |s| s.route()), Route::Home);
+
+        let (handle, root) = open_root(cx);
+        assert_eq!(strip(cx, &root), (owned(&[("", 0)]), 0));
+
+        set_servers_cache(vec![entry("srv-a"), entry("srv-b")]);
+        cx.update(|cx| {
+            deferred_state.update(cx, |state, cx| state.on_initial_server_list_loaded(cx));
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("the window is open");
+        cx.run_until_parked();
+
+        assert!(!stored(cx, |s| s.has_pending_server_restore()));
+        assert_eq!(strip(cx, &root), (owned(&[("srv-a", 0), ("srv-b", 2)]), 1));
+        assert_eq!(
+            stored(cx, |s| s.route()),
+            Route::Server {
+                id: "srv-b".into(),
+                db: 2,
+                view: ServerView::Config,
+            }
+        );
+
+        // Case 2: Initial server list arrives empty `[]` — must still clear pending state and settle on Home.
+        set_servers_cache(Vec::new());
+        let mut empty_session = WorkspaceSession::default();
+        empty_session.set_route_and_selection_for_test(
+            "metrics",
+            Some(("srv-missing".to_string(), 0)),
+            owned(&[("srv-missing", 0)]),
+        );
+        let empty_state = cx.new(|_| ZedisAppState::from_parts(UserPreferences::default(), empty_session, false));
+        cx.update(|cx| {
+            cx.set_global(ZedisGlobalStore::new(empty_state.clone()));
+            empty_state.update(cx, |state, cx| state.activate_deferred_boot(cx));
+        });
+        let (handle2, root2) = open_root(cx);
+        cx.update(|cx| {
+            empty_state.update(cx, |state, cx| state.on_initial_server_list_loaded(cx));
+        });
+        cx.run_until_parked();
+        cx.update_window(handle2, |_, window, cx| window.render_frame(cx))
+            .expect("the window is open");
+        cx.run_until_parked();
+
+        assert!(!stored(cx, |s| s.has_pending_server_restore()));
+        assert_eq!(strip(cx, &root2), (owned(&[("", 0)]), 0));
+        assert_eq!(stored(cx, |s| s.route()), Route::Home);
+
+        set_servers_cache(before);
     }
 }

@@ -194,6 +194,13 @@ impl ZedisLuaScriptLibrary {
         this
     }
 
+    /// Focus the saved-scripts filter input when mounted (`⌘F`).
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        if self.edit_form.is_none() && !self.scripts.is_empty() {
+            self.filter.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
     /// Refresh the in-memory list without dropping code viewers
     /// (callers that change source should invalidate specifically).
     fn refresh_list(&mut self, cx: &mut gpui::Context<Self>) {

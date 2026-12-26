@@ -39,7 +39,7 @@ pub fn default_server_name(server: &RedisServer) -> String {
 
 impl ZedisAppState {
     pub fn selected_server(&self) -> Option<&(String, usize)> {
-        self.selected_server.as_ref()
+        self.session.selected_server.as_ref()
     }
 
     /// Drop the active connection (Home click): clear the snapshot, announce
@@ -96,7 +96,8 @@ impl ZedisAppState {
     }
 
     pub fn clear_selected_server(&mut self, cx: &mut Context<Self>) {
-        self.selected_server = None;
+        self.cancel_pending_restore();
+        self.session.selected_server = None;
         cx.emit(GlobalEvent::ServerSelected(SharedString::default(), 0));
         self.go_to(Route::Home, cx);
     }
@@ -112,8 +113,9 @@ impl ZedisAppState {
     /// session yet — relying on it alone would skip the `ServerSelected` that
     /// actually loads the connection (the "tray click does nothing" bug).
     pub fn connect_server(&mut self, id: String, db: usize, cx: &mut Context<Self>) {
-        self.last_db.insert(id.clone(), db);
-        self.selected_server = Some((id.clone(), db));
+        self.cancel_pending_restore();
+        self.session.last_db.insert(id.clone(), db);
+        self.session.selected_server = Some((id.clone(), db));
         cx.emit(GlobalEvent::ServerSelected(id.clone().into(), db));
         self.go_to(
             Route::Server {
@@ -131,6 +133,7 @@ impl ZedisAppState {
     /// creates the tab and then projects the selection back through
     /// `connect_server`.
     pub fn reveal_or_open_server_tab(&mut self, id: String, db: usize, cx: &mut Context<Self>) {
+        self.cancel_pending_restore();
         cx.emit(GlobalEvent::ServerOpenInNewTab(id.into(), db, false));
     }
 
@@ -139,6 +142,7 @@ impl ZedisAppState {
     /// workspaces on the same connection. Same broadcast path as
     /// [`Self::reveal_or_open_server_tab`], with dedup skipped by the root.
     pub fn open_server_in_new_tab(&mut self, id: String, db: usize, cx: &mut Context<Self>) {
+        self.cancel_pending_restore();
         cx.emit(GlobalEvent::ServerOpenInNewTab(id.into(), db, true));
     }
 
@@ -356,8 +360,9 @@ impl ZedisAppState {
         if multi_tab && !same_as_active && view == ServerView::Editor {
             self.reveal_or_open_server_tab(found.id, db, cx);
         } else {
-            self.last_db.insert(found.id.clone(), db);
-            self.selected_server = Some((found.id.clone(), db));
+            self.cancel_pending_restore();
+            self.session.last_db.insert(found.id.clone(), db);
+            self.session.selected_server = Some((found.id.clone(), db));
             cx.emit(GlobalEvent::ServerSelected(found.id.clone().into(), db));
             self.go_to(
                 Route::Server {

@@ -765,6 +765,32 @@ impl ZedisServerState {
         self.facts.command_block(command)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_facts_for_test(
+        &mut self,
+        version: &str,
+        supports_search: bool,
+        supports_timeseries: bool,
+        features: ServerFeatures,
+        cx: &mut Context<Self>,
+    ) {
+        self.facts.note_connect(
+            version.to_string().into(),
+            16,
+            true,
+            facts::ModuleFlags {
+                rejson: false,
+                search: supports_search,
+                timeseries: supports_timeseries,
+                bf: false,
+            },
+        );
+        self.facts.set_features(Arc::new(features));
+        cx.emit(ServerEvent::ServerInfoUpdated);
+        cx.emit(ServerEvent::FeaturesProbed);
+        cx.notify();
+    }
+
     /// Runs the command probe in the background. Skipped when a probed
     /// matrix is already cached for this server (a db switch, a reconnect);
     /// `force` discards the cache and probes again.
@@ -1244,11 +1270,19 @@ impl ZedisServerState {
     }
 
     /// Whether `view` is available in this build and supported by the
-    /// connected server's probed command set and version floor.
+    /// connected server's probed command set, module flags, topology, and version floor.
     pub fn supports_view(&self, view: ServerView) -> bool {
         view.in_this_build()
             && self.panel_block(view).is_none()
-            && (!matches!(view, ServerView::Hotkeys) || self.supports(floors::HOTKEYS))
+            && match view {
+                ServerView::Search => self.supports_search(),
+                ServerView::Acl => self.supports_acl(),
+                ServerView::Functions => self.supports_functions(),
+                ServerView::Topology => self.supports_topology(),
+                ServerView::Hotkeys => self.supports(floors::HOTKEYS),
+                ServerView::TimeSeriesExplorer => self.supports_timeseries(),
+                _ => true,
+            }
     }
 
     /// Queue a key prefix for the Keyspace Notifications view to pick up

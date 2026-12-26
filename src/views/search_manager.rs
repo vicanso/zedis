@@ -375,6 +375,22 @@ impl ZedisSearchManager {
         this
     }
 
+    /// Focus the active query input when the query bar is mounted (`⌘F`).
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        if self.module_unsupported
+            || self.indexes.is_empty()
+            || self.create_form.is_some()
+            || self.add_field_form.is_some()
+        {
+            return;
+        }
+        let target = match self.mode {
+            SearchMode::Hybrid => &self.hybrid_query_input,
+            SearchMode::Search | SearchMode::Aggregate => &self.query_input,
+        };
+        target.update(cx, |input, cx| input.focus(window, cx));
+    }
+
     /// Re-fetch the list of indexes via `FT._LIST`. Triggered on view
     /// creation, when the server changes, and from the refresh button.
     fn refresh_indexes(&mut self, cx: &mut gpui::Context<Self>) {

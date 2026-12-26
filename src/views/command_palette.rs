@@ -19,12 +19,11 @@
 
 use super::key_tree::db_select::{open_switch_db_dialog, selectable_db_indices, should_show_db_switcher};
 use crate::db::{get_favorites_manager, get_recent_keys_manager, recent_keys_scope};
-use crate::helpers::{ShortcutsAction, fuzzy_score_prepared, get_mono_font_family, prepare_fuzzy_query, saves_files};
+use crate::helpers::{ShortcutsAction, fuzzy_score_prepared, get_mono_font_family, prepare_fuzzy_query};
 use crate::states::{
-    LoadedKeys, MetricsTab, RedisKeySpaceStats, Route, ServerToolsAction, ServerView, SettingsAction, ZedisGlobalStore,
-    ZedisServerState, command_status_label, i18n_command_palette, i18n_features, i18n_shortcuts,
+    LoadedKeys, MetricsTab, RedisKeySpaceStats, Route, ServerToolsAction, ServerView, SettingsAction, ToolCatalog,
+    ToolGateSnapshot, ToolVerdict, ZedisGlobalStore, ZedisServerState, i18n_command_palette, i18n_shortcuts,
 };
-use crate::states::{i18n_status_bar, i18n_trash, i18n_troubleshoot};
 // The application's own chores: About is a window and the rest are about an
 // installed program, none of which a page has (#240).
 use crate::views::OverlayLayout;
@@ -553,102 +552,59 @@ impl ZedisCommandPalette {
         // `None` (not on a server route) hides them, replacing the old
         // `needs_server` gate.
         let conn = current_route.server();
-        let view_route = |view: ServerView| conn.clone().map(|(id, db)| Route::Server { id, db, view });
-        // Same capability gates as the status-bar Tools menu — the
-        // menu shows those entries disabled with a reason; a palette
-        // row can't carry that affordance, so gated tools are hidden
-        // outright instead of failing after navigation.
-        let (supports_search, supports_acl, supports_functions, supports_topology) = {
-            let state = self.server_state.read(cx);
-            (
-                state.supports_search(),
-                state.supports_acl(),
-                state.supports_functions(),
-                state.supports_topology(),
-            )
-        };
-        // (i18n key, target, available) — order defines empty-query
-        // display order.
-        let commands: [(&str, Option<Route>, bool); 18] = [
-            ("cmd_home", Some(Route::Home), true),
-            ("cmd_editor", view_route(ServerView::Editor), true),
-            ("cmd_metrics", view_route(ServerView::Metrics), true),
-            ("cmd_performance", view_route(ServerView::Slowlog), true),
-            ("cmd_memory", view_route(ServerView::MemoryAnalysis), true),
-            ("cmd_clients", view_route(ServerView::Clients), true),
-            ("cmd_monitor", view_route(ServerView::Monitor), true),
-            ("cmd_hotkeys", view_route(ServerView::Hotkeys), true),
-            (
-                "cmd_timeseries_explorer",
-                view_route(ServerView::TimeSeriesExplorer),
-                true,
-            ),
-            ("cmd_persistence", view_route(ServerView::Persistence), true),
-            (
-                "cmd_keyspace_notifications",
-                view_route(ServerView::KeyspaceNotifications),
-                true,
-            ),
-            ("cmd_topology", view_route(ServerView::Topology), supports_topology),
-            ("cmd_config", view_route(ServerView::Config), true),
-            ("cmd_acl", view_route(ServerView::Acl), supports_acl),
-            ("cmd_value_search", view_route(ServerView::ValueSearch), true),
-            ("cmd_search", view_route(ServerView::Search), supports_search),
-            ("cmd_functions", view_route(ServerView::Functions), supports_functions),
-            ("cmd_lua_scripts", view_route(ServerView::LuaScripts), true),
-        ];
-        for (key, route, available) in commands {
-            if !available {
-                continue;
-            }
-            let Some(route) = route else { continue };
-            // A panel this build does not have is not a command here either
-            // (the browser has no `MONITOR`, keyspace events or Topology).
-            if route.server_view().is_some_and(|view| !view.in_this_build()) {
-                continue;
-            }
-            // Don't offer to navigate to the page we're already on.
-            if route == *current_route {
-                continue;
-            }
-            // A panel the probe found unusable on this server stays
-            // listed (navigating lands on the explanatory placeholder)
-            // but carries the reason as its hint.
-            let hint = route
-                .server_view()
-                .and_then(|view| self.server_state.read(cx).panel_block(view))
-                .map(|(command, status)| command_status_label(cx, command, status))
-                .unwrap_or_default();
-            let label = i18n_command_palette(cx, key);
+        let gates = ToolGateSnapshot::from_server_state(self.server_state.read(cx));
+
+        let home_label = i18n_command_palette(cx, "cmd_home");
+        if *current_route != Route::Home {
             items.push(PaletteItem {
-                label: label.clone(),
-                hint,
-                search: label.to_string(),
+                label: home_label.clone(),
+                hint: gpui::SharedString::default(),
+                search: home_label.to_string(),
                 prescore: None,
                 section: None,
-                command: PaletteCommand::Route(route),
+                command: PaletteCommand::Route(Route::Home),
             });
         }
-        if conn.is_some() {
-            let hint = self
-                .server_state
-                .read(cx)
-                .panel_block(ServerView::Metrics)
-                .map(|(command, status)| command_status_label(cx, command, status))
-                .unwrap_or_default();
-            for (key, tab) in [
-                ("cmd_server_load", MetricsTab::CommandStats),
-                ("cmd_server_info", MetricsTab::RawInfo),
-            ] {
-                let label = i18n_command_palette(cx, key);
+
+        if let Some((id, db)) = conn.clone() {
+            for entry in ToolCatalog::palette_views() {
+                let route = Route::Server {
+                    id: id.clone(),
+                    db,
+                    view: entry.view,
+                };
+                if route == *current_route {
+                    continue;
+                }
+                let Some(hint) = ToolCatalog::view_verdict(entry.view, &gates, cx).palette_hint(cx) else {
+                    continue;
+                };
+                let label = i18n_command_palette(cx, entry.cmd_key);
                 items.push(PaletteItem {
                     label: label.clone(),
-                    hint: hint.clone(),
+                    hint,
                     search: label.to_string(),
                     prescore: None,
                     section: None,
-                    command: PaletteCommand::MetricsTab(tab),
+                    command: PaletteCommand::Route(route),
                 });
+            }
+
+            if let Some(hint) = ToolCatalog::view_verdict(ServerView::Metrics, &gates, cx).palette_hint(cx) {
+                for (key, tab) in [
+                    ("cmd_server_load", MetricsTab::CommandStats),
+                    ("cmd_server_info", MetricsTab::RawInfo),
+                ] {
+                    let label = i18n_command_palette(cx, key);
+                    items.push(PaletteItem {
+                        label: label.clone(),
+                        hint: hint.clone(),
+                        search: label.to_string(),
+                        prescore: None,
+                        section: None,
+                        command: PaletteCommand::MetricsTab(tab),
+                    });
+                }
             }
         }
         let settings_label = i18n_command_palette(cx, "cmd_settings");
@@ -662,73 +618,27 @@ impl ZedisCommandPalette {
         });
         #[cfg(not(target_family = "wasm"))]
         self.push_app_chores(items, cx);
-        // Pub/Sub mode only makes sense against a connection.
+        // Pub/Sub mode and non-route Tools menu actions share the catalog's gates.
         if conn.is_some() {
-            let label = i18n_command_palette(cx, "cmd_pubsub");
-            items.push(PaletteItem {
-                label: label.clone(),
-                hint: gpui::SharedString::default(),
-                search: label.to_string(),
-                prescore: None,
-                section: None,
-                command: PaletteCommand::PubsubMode,
-            });
-        }
-        // The Tools menu's dialogs and windows, on the menu's terms (#221):
-        // import and export are desktop features, and import writes, so a
-        // read-only connection does not list it — a palette row cannot carry
-        // the menu's "disabled, and why".
-        if conn.is_some() {
-            let mut tools: Vec<(gpui::SharedString, Option<gpui::SharedString>, ServerToolsAction)> = Vec::new();
-            tools.push((
-                i18n_trash(cx, "menu"),
-                Some(i18n_command_palette(cx, "recycle_bin_keywords")),
-                ServerToolsAction::Trash,
-            ));
-            #[cfg(not(target_family = "wasm"))]
-            if !self.server_state.read(cx).readonly() {
-                tools.push((
-                    i18n_status_bar(cx, "import_keys_menu"),
-                    None,
-                    ServerToolsAction::ImportKeys,
-                ));
-            }
-            if saves_files() {
-                tools.push((
-                    i18n_status_bar(cx, "export_keys_menu"),
-                    None,
-                    ServerToolsAction::ExportKeys,
-                ));
-            }
-            tools.push((
-                i18n_status_bar(cx, "compare_keys_menu"),
-                None,
-                ServerToolsAction::CompareKeys,
-            ));
-            tools.push((
-                format!("{}…", i18n_features(cx, "dialog_title")).into(),
-                None,
-                ServerToolsAction::Capabilities,
-            ));
-            tools.push((
-                i18n_troubleshoot(cx, "menu"),
-                Some(i18n_troubleshoot(cx, "keywords")),
-                ServerToolsAction::TroubleshootingReport,
-            ));
-            for (label, keywords, action) in tools {
-                // Other names people look for it by, as the issue did: the
-                // label alone answered "recycle" and not "trash".
-                let search = match keywords {
-                    Some(keywords) => format!("{label} {keywords}"),
-                    None => label.to_string(),
-                };
+            if ToolCatalog::action_verdict(ServerToolsAction::PubsubMode, &gates, cx) == ToolVerdict::Enabled {
+                let label = i18n_command_palette(cx, "cmd_pubsub");
                 items.push(PaletteItem {
-                    label,
+                    label: label.clone(),
                     hint: gpui::SharedString::default(),
-                    search,
+                    search: label.to_string(),
                     prescore: None,
                     section: None,
-                    command: PaletteCommand::Tool(action),
+                    command: PaletteCommand::PubsubMode,
+                });
+            }
+            for tool in ToolCatalog::palette_actions(&gates, cx) {
+                items.push(PaletteItem {
+                    label: tool.label,
+                    hint: gpui::SharedString::default(),
+                    search: tool.search,
+                    prescore: None,
+                    section: None,
+                    command: PaletteCommand::Tool(tool.action),
                 });
             }
             let (databases, databases_known, is_cluster, current_db, keyspace) = {
@@ -1747,5 +1657,90 @@ mod tests {
         .expect("window open");
 
         set_servers_cache(before);
+    }
+
+    #[gpui::test]
+    fn command_palette_enforces_catalog_gates_for_missing_denied_floors_and_readonly(cx: &mut TestAppContext) {
+        use crate::connection::{CommandStatus, ServerCommand, ServerFeatures};
+
+        init_ui(cx);
+        cx.update(|cx| {
+            let store = cx.global::<ZedisGlobalStore>().clone();
+            store.update(cx, |state, cx| {
+                state.go_to(
+                    Route::Server {
+                        id: "server-1".into(),
+                        db: 0,
+                        view: ServerView::Editor,
+                    },
+                    cx,
+                )
+            });
+        });
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let mut palette = None;
+        cx.open_window(size(px(640.), px(480.)), |window, cx| {
+            let page_focus = cx.focus_handle();
+            let view = cx.new(|cx| ZedisCommandPalette::new(server_state.clone(), page_focus, window, cx));
+            palette = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let palette = palette.expect("palette built");
+
+        server_state.update(cx, |state, cx| {
+            let mut features = ServerFeatures::default();
+            features.set(ServerCommand::SlowlogGet, CommandStatus::Missing);
+            features.set(ServerCommand::ClientList, CommandStatus::Denied);
+            // Redis 7.4 without TimeSeries module: Hotkeys & TimeSeriesExplorer must hide pre-probe.
+            state.set_facts_for_test("7.4.0", false, false, features, cx);
+        });
+        cx.run_until_parked();
+
+        palette.update(cx, |palette, cx| {
+            let items = palette.build_items(Scope::Commands, "", cx);
+            let has_view = |target: ServerView| {
+                items
+                    .iter()
+                    .any(|it| matches!(it.command, PaletteCommand::Route(Route::Server { view, .. }) if view == target))
+            };
+            assert!(!has_view(ServerView::Slowlog), "missing command must hide route in ⌘K");
+            assert!(!has_view(ServerView::Hotkeys), "pre-8.6 server must hide Hotkeys in ⌘K");
+            assert!(
+                !has_view(ServerView::TimeSeriesExplorer),
+                "server without TimeSeries module must hide TimeSeriesExplorer in ⌘K"
+            );
+            let clients_item = items
+                .iter()
+                .find(|it| {
+                    matches!(
+                        it.command,
+                        PaletteCommand::Route(Route::Server {
+                            view: ServerView::Clients,
+                            ..
+                        })
+                    )
+                })
+                .expect("denied route remains listed with hint");
+            assert!(!clients_item.hint.is_empty());
+            assert!(
+                items
+                    .iter()
+                    .any(|it| matches!(it.command, PaletteCommand::Tool(ServerToolsAction::ImportKeys))),
+                "writable connection lists ImportKeys in ⌘K"
+            );
+        });
+
+        server_state.update(cx, |state, cx| state.toggle_readonly(cx));
+        cx.run_until_parked();
+
+        palette.update(cx, |palette, cx| {
+            let items = palette.build_items(Scope::Commands, "", cx);
+            assert!(
+                !items
+                    .iter()
+                    .any(|it| matches!(it.command, PaletteCommand::Tool(ServerToolsAction::ImportKeys))),
+                "readonly connection omits ImportKeys from ⌘K"
+            );
+        });
     }
 }

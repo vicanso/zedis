@@ -41,6 +41,8 @@ use ahash::AHashMap;
 use gpui::{
     AnyElement, Edges, Entity, SharedString, Subscription, Task, WeakEntity, Window, div, prelude::*, px, rems,
 };
+#[cfg(test)]
+use gpui::{App, FocusHandle, Focusable};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
@@ -536,6 +538,18 @@ impl ZedisSlowlogEditor {
             PerformanceTab::Latency => self.start_latency_polling(cx),
             PerformanceTab::SlowLog | PerformanceTab::TopCommands => self.stop_latency_polling(),
         }
+    }
+
+    /// Focus the SlowLog keyword filter input when the SlowLog sub-tab is active (`⌘F`).
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        if self.current_tab == PerformanceTab::SlowLog {
+            self.keyword_state.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_search_focus(&self, cx: &App) -> FocusHandle {
+        self.keyword_state.focus_handle(cx)
     }
 }
 

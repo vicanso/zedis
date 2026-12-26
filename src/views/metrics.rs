@@ -28,6 +28,8 @@ use crate::states::{
 use crate::views::{ServerReport, export_to_file, open_server_report_dialog};
 use alerts_dialog::open_server_alerts_dialog;
 use command_stats::ZedisServerLoad;
+#[cfg(test)]
+use gpui::FocusHandle;
 use gpui::{App, Entity, Pixels, ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px};
 use gpui_kit::TestSupportExt;
 use gpui_kit::assets::IconName;
@@ -465,6 +467,38 @@ impl ZedisMetrics {
             self.raw_info = None;
         }
         cx.notify();
+    }
+
+    /// Focus the active Metrics sub-tab's search/filter input (`⌘F`).
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_tab {
+            MetricsTab::Overview => {}
+            MetricsTab::CommandStats => {
+                if let Some(panel) = &self.command_stats {
+                    panel.update(cx, |panel, cx| panel.focus_search(window, cx));
+                }
+            }
+            MetricsTab::RawInfo => {
+                if let Some(panel) = &self.raw_info {
+                    panel.update(cx, |panel, cx| panel.focus_search(window, cx));
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_search_focus(&self, cx: &App) -> Option<FocusHandle> {
+        match self.active_tab {
+            MetricsTab::Overview => None,
+            MetricsTab::CommandStats => self
+                .command_stats
+                .as_ref()
+                .map(|panel| panel.read(cx).search_focus_handle(cx)),
+            MetricsTab::RawInfo => self
+                .raw_info
+                .as_ref()
+                .map(|panel| panel.read(cx).search_focus_handle(cx)),
+        }
     }
 
     /// Switch the chart window. `Live` re-renders from the in-memory cache

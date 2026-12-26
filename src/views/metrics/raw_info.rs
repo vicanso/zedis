@@ -32,6 +32,8 @@ use crate::states::{
     InfoSnapshot, ServerEvent, ZedisGlobalStore, ZedisServerState, content_area_width, i18n_common, i18n_server_info,
 };
 use crate::views::export_to_file;
+#[cfg(test)]
+use gpui::{App, FocusHandle, Focusable};
 use gpui::{Entity, SharedString, Task, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants;
@@ -252,6 +254,16 @@ impl ZedisServerInfo {
         };
         this.refresh(cx);
         this
+    }
+
+    /// Focus the raw-INFO filter input (`⌘F`).
+    pub(super) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_input_state.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    #[cfg(test)]
+    pub(super) fn search_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.filter_input_state.focus_handle(cx)
     }
 
     /// Whether the session holds a comparison snapshot (kept on the

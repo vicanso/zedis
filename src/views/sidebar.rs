@@ -27,7 +27,7 @@ use crate::{
     },
     states::{
         ConnectionHealth, GlobalEvent, Route, ServerEvent, ZedisGlobalStore, ZedisServerState, i18n_servers,
-        i18n_sidebar, i18n_status_bar, update_app_state_and_save,
+        i18n_sidebar, i18n_status_bar, update_session_and_save,
     },
 };
 use gpui::{
@@ -905,7 +905,7 @@ fn navigate_server(server_id: &SharedString, is_current: bool, mods: Modifiers, 
 }
 
 fn toggle_sidebar_collapsed(cx: &mut App) {
-    update_app_state_and_save(cx, "toggle_sidebar_collapsed", |state, _| {
+    update_session_and_save(cx, "toggle_sidebar_collapsed", |state, _| {
         state.toggle_sidebar_collapsed();
     });
 }
@@ -1038,7 +1038,7 @@ fn group_header(
         })
         .on_click(move |_, _window, cx| {
             let key = toggle_key.clone();
-            update_app_state_and_save(cx, "toggle_server_group_collapsed", move |state, _| {
+            update_session_and_save(cx, "toggle_server_group_collapsed", move |state, _| {
                 state.toggle_server_group_collapsed(&key);
             });
         })
@@ -1847,7 +1847,7 @@ mod tests {
         .expect("the window is open");
 
         cx.update(|cx| {
-            update_app_state_and_save(cx, "collapse_for_active_group_rail_test", |state, _| {
+            update_session_and_save(cx, "collapse_for_active_group_rail_test", |state, _| {
                 if !state.sidebar_collapsed() {
                     state.toggle_sidebar_collapsed();
                 }

@@ -17,6 +17,7 @@
 //! cannot do without.
 
 use super::*;
+use crate::connection::ServerCommand;
 
 /// Top-level navigation target — the runtime single source of truth for
 /// "where am I", including the active connection: a connection-scoped page is

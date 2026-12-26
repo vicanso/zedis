@@ -34,6 +34,8 @@ use crate::states::{
 use crate::views::{KillFilterSupport, ZedisClientKillFilterDialog, ZedisClientPauseDialog, unavailable_chip};
 use aggregate::build_agg_table;
 use gpui::{App, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px, rems};
+#[cfg(test)]
+use gpui::{FocusHandle, Focusable};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IndexPath, Selectable, Sizable, StyledExt, WindowExt,
@@ -197,6 +199,16 @@ impl ZedisClientsManager {
 
         this.fetch_clients(cx);
         this
+    }
+
+    /// Focus the client keyword filter input (`⌘F`).
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        self.keyword_state.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_search_focus(&self, cx: &App) -> FocusHandle {
+        self.keyword_state.focus_handle(cx)
     }
 
     fn drill_down_callback(weak_self: gpui::WeakEntity<Self>) -> DrillDownCallback {

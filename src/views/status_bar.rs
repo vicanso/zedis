@@ -13,23 +13,21 @@
 // limitations under the License.
 
 use super::key_tree::db_select::should_show_db_switcher;
-use crate::states::{command_status_label, i18n_features, i18n_trash, i18n_troubleshoot};
+use crate::states::command_status_label;
 use crate::{
     connection::{
-        CommandStatus, DangerKind, KillTarget, RedisClientDescription, ServerCommand, ServerFeatures, ServerFlavor,
-        WRITE_UNLOCK_SECS, get_server,
+        DangerKind, KillTarget, RedisClientDescription, ServerCommand, ServerFeatures, ServerFlavor, WRITE_UNLOCK_SECS,
+        floors, get_server,
     },
     constants::status_bar_height,
     helpers::{
         DEFAULT_UI_FONT_SIZE, format_lag_bytes, get_mono_font_family, group_thousands, healthy_color,
-        kills_runaway_scripts, pacing, resolve_tag_chip, saves_files, with_hot_key,
+        kills_runaway_scripts, pacing, resolve_tag_chip, with_hot_key,
     },
     states::{
-        ConnectionErrorKind, ConnectionHealth, ErrorMessage, GlobalEvent, ReplicaInfo, ServerEvent, ServerToolsAction,
-        ServerView, ZedisGlobalStore, ZedisServerState, content_area_width, i18n_acl, i18n_clients_manager,
-        i18n_common, i18n_config_editor, i18n_functions, i18n_hotkeys, i18n_key_tree, i18n_keyspace_notifications,
-        i18n_lua_scripts, i18n_memory_analysis, i18n_metrics, i18n_monitor, i18n_persistence, i18n_search,
-        i18n_sidebar, i18n_slowlog_editor, i18n_status_bar, i18n_timeseries, i18n_topology, i18n_value_search,
+        ConnectionErrorKind, ConnectionHealth, ErrorMessage, GlobalEvent, ReplicaInfo, ServerEvent, ServerView,
+        ToolCatalog, ToolGateSnapshot, ZedisGlobalStore, ZedisServerState, content_area_width, i18n_common,
+        i18n_sidebar, i18n_status_bar,
     },
     views::{confirm_dangerous_command, open_connection_diagnostics},
 };
@@ -61,7 +59,6 @@ mod tools_menu;
 pub(crate) use server_status::product_line;
 use server_status::{format_nodes, format_nodes_description};
 use telemetry::format_latency;
-use tools_menu::ToolsMenuGates;
 
 /// The key count, "listed/total": the keys the tree lists of the ones the
 /// database holds.
@@ -170,6 +167,8 @@ struct StatusBarServerState {
     /// True when the server carries a high-risk tag (e.g. `Prod`), whose pill
     /// is already elevated into the title bar.
     is_high_risk: bool,
+    /// True after `ZedisServerState` has populated `version` from a live connect.
+    facts_loaded: bool,
     /// Mirrors `ZedisServerState::supports_search()` — gates the Search
     /// item in the Tools dropdown so servers without the RediSearch
     /// module don't get a dead-end menu entry.
@@ -184,6 +183,10 @@ struct StatusBarServerState {
     /// Mirrors `ZedisServerState::supports_topology()` — the Topology panel
     /// is hidden only while the server type is still unknown.
     supports_topology: bool,
+    /// Mirrors `ZedisServerState::supports(floors::HOTKEYS)` — Redis 8.6+.
+    supports_hotkeys: bool,
+    /// Mirrors `ZedisServerState::supports_timeseries()`.
+    supports_timeseries: bool,
     /// True when `INFO` reports `role:slave` — the connection points at a
     /// replica, so writes will bounce with `-READONLY`. Drives the quiet
     /// "Replica" badge next to the environment tag.
@@ -242,9 +245,20 @@ impl ZedisStatusBar {
                     this.databases = s.databases();
                     this.databases_known = s.databases_known();
                     this.is_cluster = s.is_cluster();
+                    this.state.server_state.facts_loaded = !s.version().is_empty();
+                    this.state.server_state.supports_search = s.supports_search();
+                    this.state.server_state.supports_acl = s.supports_acl();
+                    this.state.server_state.supports_functions = s.supports_functions();
+                    this.state.server_state.supports_topology = s.supports_topology();
+                    this.state.server_state.supports_hotkeys = s.supports(floors::HOTKEYS);
+                    this.state.server_state.supports_timeseries = s.supports_timeseries();
+                    this.state.server_state.features = s.features();
                     server_state.update(cx, |state, cx| {
                         state.refresh_redis_info(cx);
                     });
+                }
+                ServerEvent::FeaturesProbed => {
+                    this.state.server_state.features = server_state.read(cx).features();
                 }
                 ServerEvent::KeyScanStarted => {
                     this.state.server_state.scan_finished = false;
@@ -366,10 +380,13 @@ impl ZedisStatusBar {
         let tag = self.state.server_state.tag.clone();
         let tag_color_key = self.state.server_state.tag_color_key.clone();
         let is_high_risk = self.state.server_state.is_high_risk;
+        let facts_loaded = !state.version().is_empty();
         let supports_search = state.supports_search();
         let supports_acl = state.supports_acl();
         let supports_functions = state.supports_functions();
         let supports_topology = state.supports_topology();
+        let supports_hotkeys = state.supports(floors::HOTKEYS);
+        let supports_timeseries = state.supports_timeseries();
         self.state.server_state = StatusBarServerState {
             server_id: state.server_id().to_string().into(),
             size: format_size(state.dbsize(), state.listed_count()),
@@ -416,10 +433,13 @@ impl ZedisStatusBar {
             tag,
             tag_color_key,
             is_high_risk,
+            facts_loaded,
             supports_search,
             supports_acl,
             supports_functions,
             supports_topology,
+            supports_hotkeys,
+            supports_timeseries,
             is_replica: redis_info.meta.role == "slave",
             features: state.features(),
             active_alert_count: state.active_alerts().len(),

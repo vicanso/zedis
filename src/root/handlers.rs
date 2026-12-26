@@ -106,23 +106,15 @@ pub(super) fn on_diagnostics(this: &mut Zedis, _: &DiagnosticsAction, window: &m
 /// A server tool from the status bar or the palette: a view of the active
 /// tab's connection, or a dialog or window over it.
 pub(super) fn on_server_tool(this: &mut Zedis, e: &ServerToolsAction, window: &mut Window, cx: &mut Context<Zedis>) {
-    let target = match e {
-        ServerToolsAction::Metrics => ServerView::Metrics,
-        ServerToolsAction::MemoryAnalysis => ServerView::MemoryAnalysis,
-        ServerToolsAction::Clients => ServerView::Clients,
-        ServerToolsAction::Slowlog => ServerView::Slowlog,
-        ServerToolsAction::Monitor => ServerView::Monitor,
-        ServerToolsAction::Config => ServerView::Config,
-        ServerToolsAction::Acl => ServerView::Acl,
-        ServerToolsAction::Search => ServerView::Search,
-        ServerToolsAction::Functions => ServerView::Functions,
-        ServerToolsAction::LuaScripts => ServerView::LuaScripts,
-        ServerToolsAction::Persistence => ServerView::Persistence,
-        ServerToolsAction::KeyspaceNotifications => ServerView::KeyspaceNotifications,
-        ServerToolsAction::Topology => ServerView::Topology,
-        ServerToolsAction::Hotkeys => ServerView::Hotkeys,
-        ServerToolsAction::TimeSeriesExplorer => ServerView::TimeSeriesExplorer,
-        ServerToolsAction::ValueSearch => ServerView::ValueSearch,
+    if let Some(target) = e.server_view() {
+        cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
+            store.update(cx, |state, cx| {
+                state.toggle_view(target, cx);
+            });
+        });
+        return;
+    }
+    match e {
         // FLUSHDB / FLUSHALL: a confirm dialog over whatever view
         // is active, never a route. The menu entry is already
         // disabled on a read-only connection and
@@ -145,27 +137,23 @@ pub(super) fn on_server_tool(this: &mut Zedis, e: &ServerToolsAction, window: &m
                     state.flush_database(all, cx);
                 });
             });
-            return;
         }
         // A dialog, not a sub-route: keeps whatever view is
         // active underneath.
         ServerToolsAction::Trash => {
             let server_state = this.active_content().read(cx).server_state();
             open_trash_dialog(server_state, window, cx);
-            return;
         }
         // The probed command matrix of the active tab's connection.
         ServerToolsAction::Capabilities => {
             let server_state = this.active_content().read(cx).server_state();
             open_features_dialog(server_state, window, cx);
-            return;
         }
         // What the server says about itself, with what this
         // session's panels found, to paste or send.
         ServerToolsAction::TroubleshootingReport => {
             let server_state = this.active_content().read(cx).server_state();
             open_troubleshoot_report(server_state, window, cx);
-            return;
         }
         // Import keys into the active server / db (not a
         // key-tree prefix).
@@ -178,7 +166,6 @@ pub(super) fn on_server_tool(this: &mut Zedis, e: &ServerToolsAction, window: &m
                 .unwrap_or_else(|_| server_id.clone().into());
             this.keep_focus_in_page(window, cx);
             open_key_import(server_id.into(), server_name, db, window, cx);
-            return;
         }
         // Pub/Sub lives inside the editor suite (channel mode),
         // not on a tool route — flip the mode, then land on the
@@ -189,7 +176,6 @@ pub(super) fn on_server_tool(this: &mut Zedis, e: &ServerToolsAction, window: &m
             cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
                 store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
             });
-            return;
         }
         // Compare a prefix of the active server / db with another
         // server / db, in its own window.
@@ -202,7 +188,6 @@ pub(super) fn on_server_tool(this: &mut Zedis, e: &ServerToolsAction, window: &m
                 .unwrap_or_else(|_| server_id.clone().into());
             this.keep_focus_in_page(window, cx);
             open_compare(server_id.into(), server_name, db, window, cx);
-            return;
         }
         // Export every key loaded in the active tab's tree (a
         // SCAN-limited subset, same coverage as the tree itself).
@@ -236,14 +221,10 @@ pub(super) fn on_server_tool(this: &mut Zedis, e: &ServerToolsAction, window: &m
                 window,
                 cx,
             );
-            return;
         }
-    };
-    cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-        store.update(cx, |state, cx| {
-            state.toggle_view(target, cx);
-        });
-    });
+        // View variants returned early via `e.server_view()`.
+        _ => {}
+    }
 }
 
 /// A tab's own menu: close it, the others, those to its right.
@@ -452,10 +433,20 @@ pub(super) fn on_global_event(this: &mut Zedis, event: &GlobalEvent, cx: &mut Co
             } else {
                 // Creating a `ZedisContent` needs a `Window`; stash the
                 // request and let `render` build the tab.
-                this.pending_new_tab = Some((server_id.to_string(), *db));
+                this.pending_new_tab = Some((server_id.to_string(), *db, *force));
             }
         }
-        GlobalEvent::ServerListUpdated => this.close_tabs_of_removed_servers(cx),
+        GlobalEvent::ServerListUpdated => {
+            let restored = cx
+                .global::<ZedisGlobalStore>()
+                .clone()
+                .update(cx, |state, _| state.take_ready_session_restore());
+            if let Some(plan) = restored {
+                this.pending_session_restore = Some(plan);
+            } else {
+                this.close_tabs_of_removed_servers(cx);
+            }
+        }
         _ => {}
     }
     cx.notify();

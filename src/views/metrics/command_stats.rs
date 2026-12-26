@@ -32,6 +32,8 @@ use crate::views::{focus_button, unavailable_chip};
 use gpui::{
     App, ClipboardItem, Context, Entity, ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px,
 };
+#[cfg(test)]
+use gpui::{FocusHandle, Focusable};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, StyledExt, WindowExt,
@@ -169,6 +171,16 @@ impl ZedisServerLoad {
         };
         this.start_polling(cx);
         this
+    }
+
+    /// Focus the command-stats filter input (`⌘F`).
+    pub(super) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    #[cfg(test)]
+    pub(super) fn search_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.filter.focus_handle(cx)
     }
 
     fn start_polling(&mut self, cx: &mut Context<Self>) {

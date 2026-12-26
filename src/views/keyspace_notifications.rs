@@ -209,6 +209,11 @@ impl ZedisKeyspaceNotifications {
         self.start_subscribe(cx);
     }
 
+    /// Focus the keyspace pattern filter input (`⌘F`).
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.key_filter_input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
     fn is_subscribed(&self) -> bool {
         self.subscribe_task.is_some()
     }

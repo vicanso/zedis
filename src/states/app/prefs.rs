@@ -152,17 +152,17 @@ pub(super) fn record_server_view_open(prev_view: Option<ServerView>, route: &Rou
 
 impl ZedisAppState {
     pub fn row_density(&self) -> RowDensity {
-        self.row_density.unwrap_or_default()
+        self.prefs.row_density.unwrap_or_default()
     }
 
     pub fn set_row_density(&mut self, density: RowDensity) {
-        self.row_density = Some(density);
+        self.prefs.row_density = Some(density);
     }
 
     /// Update row density and notify subscribers when the effective value changes.
     pub fn apply_row_density(&mut self, density: RowDensity, cx: &mut Context<Self>) {
         let changed = self.row_density() != density;
-        self.row_density = Some(density);
+        self.prefs.row_density = Some(density);
         if changed {
             cx.emit(GlobalEvent::RowDensityChanged(density));
             cx.notify();
@@ -170,16 +170,16 @@ impl ZedisAppState {
     }
 
     pub fn slowlog_show_own_commands(&self) -> bool {
-        self.slowlog_show_own_commands.unwrap_or(false)
+        self.prefs.slowlog_show_own_commands.unwrap_or(false)
     }
 
     pub fn set_slowlog_show_own_commands(&mut self, enabled: bool) {
-        self.slowlog_show_own_commands = Some(enabled);
+        self.prefs.slowlog_show_own_commands = Some(enabled);
     }
 
     pub fn apply_slowlog_show_own_commands(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let changed = self.slowlog_show_own_commands() != enabled;
-        self.slowlog_show_own_commands = Some(enabled);
+        self.prefs.slowlog_show_own_commands = Some(enabled);
         if changed {
             cx.emit(GlobalEvent::SlowlogShowOwnChanged(enabled));
             cx.notify();
@@ -187,16 +187,16 @@ impl ZedisAppState {
     }
 
     pub fn clients_show_own(&self) -> bool {
-        self.clients_show_own.unwrap_or(false)
+        self.prefs.clients_show_own.unwrap_or(false)
     }
 
     pub fn set_clients_show_own(&mut self, enabled: bool) {
-        self.clients_show_own = Some(enabled);
+        self.prefs.clients_show_own = Some(enabled);
     }
 
     /// Effective pinned sidebar shortcuts, falling back to the default 6 when unset or empty.
     pub fn sidebar_shortcuts(&self) -> Vec<SidebarShortcut> {
-        match &self.sidebar_shortcuts {
+        match &self.prefs.sidebar_shortcuts {
             Some(list) if !list.is_empty() => list.clone(),
             _ => SidebarShortcut::DEFAULT_SHORTCUTS.to_vec(),
         }
@@ -204,7 +204,8 @@ impl ZedisAppState {
 
     /// Whether the user has customized the sidebar shortcuts away from defaults.
     pub fn has_custom_sidebar_shortcuts(&self) -> bool {
-        self.sidebar_shortcuts
+        self.prefs
+            .sidebar_shortcuts
             .as_ref()
             .is_some_and(|list| !list.is_empty() && list.as_slice() != SidebarShortcut::DEFAULT_SHORTCUTS)
     }
@@ -215,9 +216,9 @@ impl ZedisAppState {
 
     fn set_normalized_sidebar_shortcuts(&mut self, list: Vec<SidebarShortcut>) {
         if list.as_slice() == SidebarShortcut::DEFAULT_SHORTCUTS {
-            self.sidebar_shortcuts = None;
+            self.prefs.sidebar_shortcuts = None;
         } else {
-            self.sidebar_shortcuts = Some(list);
+            self.prefs.sidebar_shortcuts = Some(list);
         }
     }
 
@@ -296,10 +297,10 @@ impl ZedisAppState {
     }
 
     pub fn reset_sidebar_shortcuts(&mut self) -> bool {
-        if self.sidebar_shortcuts.is_none() {
+        if self.prefs.sidebar_shortcuts.is_none() {
             return false;
         }
-        self.sidebar_shortcuts = None;
+        self.prefs.sidebar_shortcuts = None;
         true
     }
 }

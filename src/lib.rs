@@ -620,6 +620,10 @@ pub fn launch(cx: &mut App, app_state: ZedisAppState) {
                 store.update(cx, |state, cx| {
                     let cli_server = cli_server_override();
                     let cli_db = cli_db_override();
+                    if cli_server.is_none() && cli_route_override().is_none() && state.has_pending_server_restore() {
+                        state.activate_deferred_boot(cx);
+                        return;
+                    }
                     // Target connection: the CLI server wins; else the
                     // remembered one, validated (it may have been
                     // deleted since the last run).

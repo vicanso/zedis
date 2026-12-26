@@ -287,7 +287,7 @@ fn follow_server_list(transport: Arc<HttpBridgeTransport>, mut requests: Unbound
         let _ = cx.update(|cx| match servers {
             Ok(list) => {
                 info!(count = list.len(), "server list from the bridge");
-                apply_server_list(list, cx);
+                apply_initial_server_list(list, cx);
                 apply_initial_web_deep_link(cx);
             }
             Err(e) => error!(error = %e, "the server list could not be fetched"),
@@ -351,6 +351,15 @@ fn follow_page_data(transport: Arc<HttpBridgeTransport>, mut requests: Unbounded
         }
     })
     .detach();
+}
+
+/// Install the initial server list from the bridge and reconcile any deferred
+/// session restoration (even when the server list is empty `[]`).
+#[cfg(target_family = "wasm")]
+fn apply_initial_server_list(list: Vec<RedisServer>, cx: &mut gpui::App) {
+    set_servers_cache(list);
+    let store = cx.global::<ZedisGlobalStore>().clone();
+    store.update(cx, |state, cx| state.on_initial_server_list_loaded(cx));
 }
 
 /// Take a server list from the bridge, and tell the views only if it differs
