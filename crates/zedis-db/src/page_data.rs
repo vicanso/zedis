@@ -34,12 +34,13 @@ use std::collections::{BTreeSet, HashMap};
 /// the bridge does. Favorites keep the desktop's spelling on disk. A proto
 /// viewer is the account's own, as it is the desktop user's: one row each,
 /// its JSON as the row's text.
-const ROW_TABLES: [(&str, &str); 5] = [
+const ROW_TABLES: [(&str, &str); 6] = [
     ("favority", "favorites"),
     ("recent_keys", "recent_keys"),
     ("search_history", "search_history"),
     ("proto", "protos"),
     ("alert_rules", "alert_rules"),
+    ("view_as_rules", "view_as_rules"),
 ];
 const KEY_METADATA: &str = "key_metadata";
 const LUA_SCRIPTS: &str = "lua_script";
@@ -158,7 +159,7 @@ pub fn seed_page_data(seed: PageSeed) -> crate::Result<()> {
     use crate::key_metadata_manager::entries_document;
     use crate::{
         ALERT_RULES_TABLE, FAVORITES_TABLE, KEY_METADATA_TABLE, LUA_SCRIPT_TABLE, PROTO_TABLE, RECENT_KEYS_TABLE,
-        SEARCH_HISTORY_TABLE,
+        SEARCH_HISTORY_TABLE, VIEW_AS_RULES_TABLE,
     };
     use std::collections::HashMap;
 
@@ -179,6 +180,12 @@ pub fn seed_page_data(seed: PageSeed) -> crate::Result<()> {
                 "alert_rules" => {
                     write_txn
                         .open_table(ALERT_RULES_TABLE)?
+                        .insert(key.as_str(), value.as_bytes())?;
+                    continue;
+                }
+                "view_as_rules" => {
+                    write_txn
+                        .open_table(VIEW_AS_RULES_TABLE)?
                         .insert(key.as_str(), value.as_bytes())?;
                     continue;
                 }
@@ -214,12 +221,14 @@ pub struct PageRefreshed {
     pub scripts: bool,
     /// The account's proto viewers.
     pub protos: bool,
+    /// The account's persisted view-as pattern rules.
+    pub view_as_rules: bool,
 }
 
 #[cfg(target_family = "wasm")]
 impl PageRefreshed {
     pub fn is_empty(&self) -> bool {
-        !self.rows && self.key_notes_of.is_empty() && !self.scripts && !self.protos
+        !self.rows && self.key_notes_of.is_empty() && !self.scripts && !self.protos && !self.view_as_rules
     }
 }
 
@@ -234,8 +243,9 @@ pub fn refresh_page_data(seed: PageSeed) -> crate::Result<PageRefreshed> {
     use crate::mem_store::ReadableTable;
     use crate::{
         ALERT_RULES_TABLE, FAVORITES_TABLE, KEY_METADATA_TABLE, LUA_SCRIPT_TABLE, LuaScriptManager, PROTO_TABLE,
-        ProtoManager, RECENT_KEYS_TABLE, SEARCH_HISTORY_TABLE, get_alert_rules_manager, get_favorites_manager,
-        get_key_metadata_manager, get_recent_keys_manager, get_search_history_manager,
+        ProtoManager, RECENT_KEYS_TABLE, SEARCH_HISTORY_TABLE, VIEW_AS_RULES_TABLE, ViewAsRuleManager,
+        get_alert_rules_manager, get_favorites_manager, get_key_metadata_manager, get_recent_keys_manager,
+        get_search_history_manager,
     };
     use std::collections::BTreeMap;
 
@@ -323,6 +333,31 @@ pub fn refresh_page_data(seed: PageSeed) -> crate::Result<PageRefreshed> {
                     refreshed.rows = true;
                 }
             }
+
+            let wanted_rules: BTreeMap<&str, &[u8]> = rows
+                .iter()
+                .filter(|(table, _, _)| table == "view_as_rules")
+                .map(|(_, key, value)| (key.as_str(), value.as_bytes()))
+                .collect();
+            let mut rules_table = write_txn.open_table(VIEW_AS_RULES_TABLE)?;
+            let mut current_rules = BTreeMap::new();
+            for row in rules_table.iter()? {
+                let (key, value) = row?;
+                current_rules.insert(key.value().to_string(), value.value().to_vec());
+            }
+            for key in current_rules
+                .keys()
+                .filter(|key| !wanted_rules.contains_key(key.as_str()))
+            {
+                rules_table.remove(key.as_str())?;
+                refreshed.view_as_rules = true;
+            }
+            for (key, value) in &wanted_rules {
+                if current_rules.get(*key).map(Vec::as_slice) != Some(*value) {
+                    rules_table.insert(*key, *value)?;
+                    refreshed.view_as_rules = true;
+                }
+            }
         }
 
         let mut wanted: HashMap<String, HashMap<String, KeyMetadata>> = HashMap::new();
@@ -391,6 +426,9 @@ pub fn refresh_page_data(seed: PageSeed) -> crate::Result<PageRefreshed> {
     if refreshed.protos {
         ProtoManager::reload()?;
     }
+    if refreshed.view_as_rules {
+        ViewAsRuleManager::reload()?;
+    }
     Ok(refreshed)
 }
 
@@ -422,6 +460,7 @@ mod tests {
         assert_eq!(crate::SEARCH_HISTORY_TABLE.name(), ROW_TABLES[2].0);
         assert_eq!(crate::PROTO_TABLE.name(), ROW_TABLES[3].0);
         assert_eq!(crate::ALERT_RULES_TABLE.name(), ROW_TABLES[4].0);
+        assert_eq!(crate::VIEW_AS_RULES_TABLE.name(), ROW_TABLES[5].0);
         assert_eq!(crate::KEY_METADATA_TABLE.name(), KEY_METADATA);
         assert_eq!(crate::LUA_SCRIPT_TABLE.name(), LUA_SCRIPTS);
     }
@@ -452,6 +491,14 @@ mod tests {
                 table: "alert_rules",
                 key: "srv".to_string(),
                 value: Some(r#"{"v":1,"enabled":true}"#.to_string()),
+            }]
+        );
+        assert_eq!(
+            page_changes("view_as_rules", b"r1", None, Some(br#"{"server_id":"srv"}"#)),
+            vec![PageChange::Row {
+                table: "view_as_rules",
+                key: "r1".to_string(),
+                value: Some(r#"{"server_id":"srv"}"#.to_string()),
             }]
         );
     }

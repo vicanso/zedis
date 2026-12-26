@@ -51,7 +51,7 @@ static PROTO_POOL_CACHE: LazyLock<DashMap<String, (DescriptorPool, String)>> = L
 /// was the cost of it.
 static REGEX_CACHE: LazyLock<DashMap<String, Option<Regex>>> = LazyLock::new(DashMap::new);
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum MatchMode {
     #[default]
     Prefix,

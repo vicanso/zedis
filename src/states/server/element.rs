@@ -17,6 +17,7 @@
 
 use super::string::{ConfiguredViewer, into_decoded_view};
 use super::value::{DataFormat, DecodedView};
+use crate::db::ViewAsRuleManager;
 use bytes::Bytes;
 use gpui::SharedString;
 use zedis_core::codec::{DecodeFormat, decode_summary, decode_value};
@@ -93,18 +94,24 @@ impl KvElement {
         }
     }
 
-    /// Decodes this element for the collection detail panel using either manual
-    /// `view_as` or configured `.proto` / desktop script viewers + full native
-    /// wrapper peeling (never called per table cell).
+    /// Decodes this element for the collection detail panel using manual
+    /// `view_as_override`, matched [`ViewAsRuleManager`] binding, `.proto` /
+    /// desktop script viewers, or full native wrapper peeling (never called per table cell).
     pub(crate) fn decode_detail(
         &self,
         server_id: &str,
         key: &str,
-        view_as: DecodeFormat,
+        view_as_override: Option<DecodeFormat>,
         allow_script: bool,
         max_truncate_length: usize,
     ) -> DecodedView {
-        if view_as != DecodeFormat::Auto && self.raw.is_empty() {
+        let rule_format = if view_as_override.is_none() {
+            ViewAsRuleManager::match_format(server_id, key)
+        } else {
+            None
+        };
+        let effective_view_as = view_as_override.or(rule_format).unwrap_or(DecodeFormat::Auto);
+        if effective_view_as != DecodeFormat::Auto && self.raw.is_empty() {
             return DecodedView {
                 format: DataFormat::Bytes,
                 view_as_error: Some("empty input".into()),
@@ -116,7 +123,13 @@ impl KvElement {
             key,
             allow_script,
         };
-        into_decoded_view(decode_value(&self.raw, view_as, max_truncate_length, true, &viewer))
+        into_decoded_view(decode_value(
+            &self.raw,
+            effective_view_as,
+            max_truncate_length,
+            true,
+            &viewer,
+        ))
     }
 }
 
@@ -196,10 +209,50 @@ mod tests {
         assert_eq!(el.format(), DataFormat::Gzip);
 
         // Detail panel applies configured Protobuf schema even inside gzip.
-        let detail = el.decode_detail("srv-elem-proto", "hash:proto:1", DecodeFormat::Auto, true, 1000);
+        let detail = el.decode_detail("srv-elem-proto", "hash:proto:1", None, true, 1000);
         assert_eq!(detail.mime.as_deref(), Some("gzip → protobuf"));
         assert!(detail.is_json);
         assert!(detail.text.as_deref().unwrap_or("").contains("\"msg\": \"pong\""));
+    }
+
+    #[test]
+    fn detail_panel_honors_persisted_rule_and_manual_override_precedence() {
+        use super::super::value::init_test_db;
+        use crate::db::{MatchMode, ProtoConfig, ProtoManager, ViewAsRuleManager};
+
+        init_test_db();
+        let srv = "srv-elem-rule";
+        let key = "hash:rule:1";
+        ProtoManager::upsert_proto(
+            "elem-rule-proto",
+            ProtoConfig {
+                server_id: srv.to_string(),
+                name: "elem-rule".to_string(),
+                match_pattern: "hash:rule:".to_string(),
+                mode: MatchMode::Prefix,
+                includes: None,
+                content: Some("syntax = \"proto3\"; message ElemRule { string msg = 1; }".to_string()),
+                target_message: Some("ElemRule".to_string()),
+            },
+        )
+        .expect("proto");
+        let rule_id =
+            ViewAsRuleManager::upsert_rule(srv, MatchMode::Prefix, "hash:rule:", DecodeFormat::Base64).expect("rule");
+
+        let el = KvElement::from_raw(Bytes::from_static(b"eyJrIjoxfQ=="));
+        // Table cell remains undecoded plain text (`from_raw` does no per-cell rule lookup).
+        assert_eq!(el.format(), DataFormat::Text);
+
+        // With no override, persisted ViewAsRule beats proto & auto-detect.
+        let by_rule = el.decode_detail(srv, key, None, true, 1000);
+        assert_eq!(by_rule.mime.as_deref(), Some("base64 → json"));
+        assert!(by_rule.text.as_deref().unwrap_or("").contains("\"k\": 1"));
+
+        // Manual session override beats persisted ViewAsRule.
+        let overridden = el.decode_detail(srv, key, Some(DecodeFormat::Json), true, 1000);
+        assert!(overridden.view_as_error.is_some());
+
+        ViewAsRuleManager::delete(&rule_id).expect("delete rule");
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -224,7 +277,7 @@ mod tests {
         assert_eq!(el.format(), DataFormat::Text);
         assert_eq!(el.text().as_ref(), "hello");
 
-        let detail = el.decode_detail("srv-elem-script", "hash:custom:1", DecodeFormat::Auto, true, 1000);
+        let detail = el.decode_detail("srv-elem-script", "hash:custom:1", None, true, 1000);
         assert_eq!(detail.format, DataFormat::Script);
         assert_eq!(detail.text.as_deref().map(str::trim), Some("script:hello"));
 

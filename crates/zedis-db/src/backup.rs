@@ -26,7 +26,8 @@
 use crate::error::Error;
 use crate::{
     KeyMetadata, LuaScript, LuaScriptManager, ProtoConfig, ProtoManager, ScriptConfig, ScriptManager,
-    ServerAlertConfig, get_alert_rules_manager, get_favorites_manager, get_key_metadata_manager,
+    ServerAlertConfig, ViewAsRule, ViewAsRuleManager, get_alert_rules_manager, get_favorites_manager,
+    get_key_metadata_manager,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -51,6 +52,7 @@ pub struct LocalDataBackup {
     pub lua_scripts: Vec<Stored<LuaScript>>,
     pub protos: Vec<Stored<ProtoConfig>>,
     pub alert_rules: Vec<Stored<ServerAlertConfig>>,
+    pub view_as_rules: Vec<Stored<ViewAsRule>>,
 }
 
 /// One server's tags and notes, keyed by Redis key.
@@ -87,6 +89,7 @@ pub struct ImportSummary {
     pub lua_scripts: usize,
     pub protos: usize,
     pub alert_rules: usize,
+    pub view_as_rules: usize,
     /// Rows the store rejected (a proto that no longer compiles, …); logged
     /// individually.
     pub skipped: usize,
@@ -94,7 +97,13 @@ pub struct ImportSummary {
 
 impl ImportSummary {
     pub fn total(&self) -> usize {
-        self.key_metadata + self.favorites + self.script_viewers + self.lua_scripts + self.protos + self.alert_rules
+        self.key_metadata
+            + self.favorites
+            + self.script_viewers
+            + self.lua_scripts
+            + self.protos
+            + self.alert_rules
+            + self.view_as_rules
     }
 }
 
@@ -136,6 +145,11 @@ pub fn export_local_data(app_version: &str, exported_at: i64) -> Result<LocalDat
         .into_iter()
         .map(|(id, value)| Stored { id, value })
         .collect();
+    let mut view_as_rules: Vec<Stored<ViewAsRule>> = ViewAsRuleManager::list_with_id()
+        .into_iter()
+        .map(|(id, value)| Stored { id, value })
+        .collect();
+    view_as_rules.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(LocalDataBackup {
         format: BACKUP_FORMAT,
         exported_at,
@@ -146,6 +160,7 @@ pub fn export_local_data(app_version: &str, exported_at: i64) -> Result<LocalDat
         lua_scripts,
         protos,
         alert_rules,
+        view_as_rules,
     })
 }
 
@@ -216,13 +231,23 @@ pub fn import_local_data(backup: &LocalDataBackup) -> Result<ImportSummary> {
         alert_manager.upsert_config(&item.id, item.value.clone())?;
         summary.alert_rules += 1;
     }
+    for item in &backup.view_as_rules {
+        match ViewAsRuleManager::upsert(&item.id, item.value.clone()) {
+            Ok(()) => summary.view_as_rules += 1,
+            Err(e) => {
+                warn!(id = %item.id, pattern = %item.value.match_pattern, error = %e, "view-as rule skipped");
+                summary.skipped += 1;
+            }
+        }
+    }
     Ok(summary)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{TagColor, init_database_for_tests};
+    use crate::{MatchMode, TagColor, init_database_for_tests};
+    use zedis_core::codec::DecodeFormat;
     use zedis_core::fs::override_config_dir;
 
     fn setup() {
@@ -291,6 +316,8 @@ mod tests {
                 Some("https://hooks.example.com/backup".to_string()),
             )
             .expect("alert rules");
+        let rule_id = ViewAsRuleManager::upsert_rule(server, MatchMode::Prefix, "vec:", DecodeFormat::Float32Le)
+            .expect("view-as rule");
 
         let backup = export_local_data("0.0.0-test", 42).expect("export");
         assert_eq!(backup.format, BACKUP_FORMAT);
@@ -329,14 +356,21 @@ mod tests {
         parsed.lua_scripts.retain(|item| item.id == "backup-lua");
         parsed.protos.retain(|item| item.value.server_id == server);
         parsed.alert_rules.retain(|item| item.id == server);
+        parsed.view_as_rules.retain(|item| item.value.server_id == server);
         get_alert_rules_manager().set_enabled(server, false).expect("disable");
+        ViewAsRuleManager::delete(&rule_id).expect("delete rule");
         let summary = import_local_data(&parsed).expect("import");
         assert_eq!(summary.key_metadata, 1);
         assert_eq!(summary.favorites, 2);
         assert_eq!(summary.script_viewers, 1);
         assert_eq!(summary.lua_scripts, 1);
         assert_eq!(summary.alert_rules, 1);
+        assert_eq!(summary.view_as_rules, 1);
         assert_eq!(summary.skipped, 0);
+        assert_eq!(
+            ViewAsRuleManager::match_format(server, "vec:1"),
+            Some(DecodeFormat::Float32Le)
+        );
         assert!(get_alert_rules_manager().is_enabled(server, None));
         assert!((get_alert_rules_manager().rules_for(server)[0].threshold - 88.5).abs() < f64::EPSILON);
         assert_eq!(

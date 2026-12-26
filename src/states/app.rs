@@ -301,12 +301,15 @@ pub enum GlobalEvent {
     UpdateDownloadProgress,
     /// Active server alert counts changed.
     AlertsUpdated,
+    /// Persisted "View as" key-pattern rules changed (created/updated/deleted).
+    ViewAsRulesChanged,
     /// In the browser: page data refreshed from the bridge (ADR 17).
     PageDataRefreshed {
         key_notes_of: Vec<String>,
         rows: bool,
         scripts: bool,
         protos: bool,
+        view_as_rules: bool,
     },
 }
 

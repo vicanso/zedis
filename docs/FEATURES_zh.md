@@ -55,20 +55,20 @@ Zedis 会自动识别值的格式，并实时格式化显示。本页是详尽�
 配置含占位符（`{KEY}`、`{VALUE}`、`{HEX}`、`{HEX_FILE}`、`{RAW_FILE}`）的命令模板，Zedis 用 `sh -c` / `cmd /c` 执行并将 stdout 作为格式化结果，按服务器精确 / 前缀 / 后缀 / 正则匹配键名。桌面端不仅支持 **String** 键，也会在 Hash / List / Set / ZSet **元素详情面板** 中运行匹配的脚本查看器（仅在检查单个元素时触发，不在表格每个单元格批量启动子进程；Web 版不提供外部脚本执行）。为 String 键配置可选的**编码命令**（`encode_command`）即可在值编辑器中直接编辑解码后的文本并保存：保存时会将修改后的文本通过 `{RAW_FILE}` / `{VALUE}` 传入编码命令，并将标准输出的原始字节写回 Redis（若命令非零退出则弹出错误提示并取消写入）。**起步模板 chip** 可一键填入常见工具的可用命令（需该工具已在 `PATH` 中），并支持将脚本视图规则**导入 / 导出**为 JSON 以便团队共享。键名与值以环境变量传入，绝不拼接进命令行，因此恶意键名无法变成 shell 命令。占位符、示例与运行限制详见 [自定义解码器使用指南](./CUSTOM_DECODER_zh.md)。
 
 ### 解码管线与手动 “View as” 选择器
-**顺序明确且可预期——自动识别跳过时，还可通过按会话生效的 “View as” 手动指定解码器。**
+**顺序明确且可预期——支持按键模式持久化规则与按会话生效的 “View as” 手动解码。**
 
 每个字符串值都会经过同一条管线，按受限深度先剥离最多两层外层包装（`Base64` ⇄ `gzip` / `zlib` / `zstd` / `Snappy` / `LZ4`），并保持优先级从高到低：
 
 1. **Protobuf 查看器**——匹配该键的已注册 `.proto` schema（同时支持原始字节与压缩/Base64 包装后的 Protobuf）
 2. **自定义脚本查看器**——匹配该键的已配置脚本（桌面端）
-3. **原生格式检测**——MessagePack · **CBOR**（严格按 RFC 8949 解析并标注格式链路如 `gzip → messagepack`、`zstd → cbor`）· gzip · zlib · zstd · Snappy（framed 与 xerial）· LZ4（frame `04 22 4D 18` 与长度前缀）· Unix 时间戳 · 图片(`PNG/JPG/WEBP/SVG/GIF`)· **Java 序列化**(`AC ED 00 05`,`HashMap` / `ArrayList` / 装箱类型直接读成普通 JSON)· **Python pickle**(协议 2 及以上自动；协议 0–1 可经 **View as** 手动选择)· **BSON**(ObjectId、日期、二进制按扩展 JSON 写法)
+3. **原生格式检测**——MessagePack · **CBOR**（严格按 RFC 8949 解析并标注格式链路如 `gzip → messagepack`、`zstd → cbor`）· gzip · zlib · zstd · Snappy（framed 与 xerial）· LZ4（frame `04 22 4D 18` 与长度前缀）· Unix 时间戳 · 图片(`PNG/JPG/WEBP/SVG/GIF`)· **Java 序列化**(`AC ED 00 05`,`HashMap` / `ArrayList` / 装箱类型直接读成普通 JSON)· **Hessian2**（Dubbo/Hessian 2.0 序列化对象，安全自动识别以 `'C'` 开头带包名类定义或非 UTF-8 容器载荷）· **Python pickle**(协议 2 及以上自动；协议 0–1 可经 **View as** 手动选择)· **BSON**(ObjectId、日期、二进制按扩展 JSON 写法)
 4. **Protobuf 原始线格式**（`protobuf (raw)`）——在未命中 `.proto` 绑定且非 UTF-8、长度 > 10 字节并 100% 消耗字节时的严格线格式解析
 5. **文本编码**——对不是 JSON 的 UTF-8 值依次尝试 **JWT**(头部、载荷,`exp` / `iat` / `nbf` 显示为日期;签名只展示不校验)· **PHP `serialize()`** · **URL / 表单编码**(表单键值对显示为对象)· **Base64**(仅当解出来是可读文本、JSON 或第 3 步/剥离后的格式时才算;解出噪声的 token 仍按文本显示)
 6. **文本 / 美化 JSON** 兜底
 
 每个解码器同时也是检测器：必须完整读完整个值并恰好在格式规定的位置结束，所以只是长得像的字符串（落在 Base64 字母表里的十六进制摘要、`i:1;` 或仅前缀匹配 CBOR 的随机字节）不会被误判。所有解码视图（包括多层包装剥离与 CBOR 展示）始终遵循只读原则，改字节请用 hex 视图。查看器匹配但解码失败时会回退到原生处理，坏脚本不会让值显示空白。
 
-**手动切换（`Auto | Plain | Hex` + “View as”）：** 值编辑栏的 `Auto | Plain | Hex` 旁（以及集合元素详情面板内）新增按当前键会话生效的 **View as** 下拉选择器，可对原始字节强制指定解码器（含 `Auto` 共 29 项，即 `Auto` 加 28 种格式：`JSON`、`XML`、`YAML`、`MessagePack` 含标量、`CBOR`、`BSON`、`Java`、`Pickle` 0–5、`PHP`、`Protobuf (raw)`、`JWT`、`URL`、`Base64`、`gzip`、`zlib`、`raw deflate`、`Brotli`、`zstd`、`Snappy` framed/raw/xerial、`LZ4` block/frame、`float32 LE` / `float64 LE` / `float16 LE` / `bfloat16 LE` 向量、`Unix 时间戳`）。选择压缩格式会在大小上限内解压后再运行内层自动解码管线；手动解码失败时会在界面内联展示原因并保持 hex 视图可见。内容不可读的小字符串还提供 **bitmap** 视图开关。
+**手动与持久化切换（`Auto | Plain | Hex` + “View as”）：** 值编辑栏的 `Auto | Plain | Hex` 旁（以及集合元素详情面板内）提供 **View as** 下拉选择器，可对原始字节强制指定解码器（含 `Auto` 共 30 项，即 `Auto` 加 29 种格式：`JSON`、`XML`、`YAML`、`MessagePack` 含标量、`CBOR`、`BSON`、`Java`、`Hessian2`、`Pickle` 0–5、`PHP`、`Protobuf (raw)`、`JWT`、`URL`、`Base64`、`gzip`、`zlib`、`raw deflate`、`Brotli`、`zstd`、`Snappy` framed/raw/xerial、`LZ4` block/frame、`float32 LE` / `float64 LE` / `float16 LE` / `bfloat16 LE` 向量、`Unix 时间戳`）。选择后即按当前键会话生效，还可通过旁的规则菜单（**记住此键模式…** / **清除模式规则**）按服务器保存精确 / 前缀 / 后缀 / 正则绑定并随本地持久化同步，遵循优先级 `会话手动选择 > 持久化键模式规则 > Proto/脚本查看器 > 自动检测`（解码结果保持只读）。选择压缩格式会在大小上限内解压后再运行内层自动解码管线；手动解码失败时会在界面内联展示原因并保持 hex 视图可见。内容不可读的小字符串还提供 **bitmap** 视图开关。
 
 ---
 

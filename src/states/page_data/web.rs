@@ -178,6 +178,7 @@ pub fn refresh_page_data(seed: BridgePageSeed, generation: u64, cx: &mut App) ->
             key_notes = refreshed.key_notes_of.len(),
             scripts = refreshed.scripts,
             protos = refreshed.protos,
+            view_as_rules = refreshed.view_as_rules,
             "page data refreshed from the bridge"
         );
         let state = cx.global::<ZedisGlobalStore>().clone().state();
@@ -187,6 +188,7 @@ pub fn refresh_page_data(seed: BridgePageSeed, generation: u64, cx: &mut App) ->
                 rows: refreshed.rows,
                 scripts: refreshed.scripts,
                 protos: refreshed.protos,
+                view_as_rules: refreshed.view_as_rules,
             })
         });
     }

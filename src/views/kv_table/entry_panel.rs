@@ -103,11 +103,7 @@ pub(super) fn tree_editable(format: DataFormat, adding: bool, readonly: bool, re
 pub(super) fn element_json_document(element: &KvElement, max_truncate_length: usize) -> Option<Value> {
     match element.format() {
         DataFormat::Json => serde_json::from_str(element.edit_text().as_ref()).ok(),
-        _ if element.is_decoded() => {
-            element
-                .decode_detail("", "", DecodeFormat::Auto, false, max_truncate_length)
-                .json_doc
-        }
+        _ if element.is_decoded() => element.decode_detail("", "", None, false, max_truncate_length).json_doc,
         _ => None,
     }
 }
@@ -143,6 +139,7 @@ impl ZedisKvTable {
         self.edit_element = None;
         self.edit_element_detail = None;
         self.edit_element_id = None;
+        self.edit_element_view_as_override = None;
         self.edit_element_view_as = DecodeFormat::Auto;
         self.element_view_as_dirty = true;
     }
@@ -217,7 +214,7 @@ impl ZedisKvTable {
             let state = self.server_state.read(cx);
             (state.server_id().to_string(), state.db(), state.key())
         };
-        let view_as = match (key_opt.as_ref(), self.edit_element_id.as_ref()) {
+        let saved = match (key_opt.as_ref(), self.edit_element_id.as_ref()) {
             (Some(key), Some(el_id)) => session_element_view_as(
                 cx,
                 self.server_state.entity_id(),
@@ -226,8 +223,13 @@ impl ZedisKvTable {
                 key.as_str(),
                 el_id.as_ref(),
             ),
-            _ => DecodeFormat::Auto,
+            _ => None,
         };
+        let rule_fmt = key_opt
+            .as_deref()
+            .and_then(|key| ViewAsRuleManager::match_format(&server_id, key));
+        let view_as = saved.or(rule_fmt).unwrap_or(DecodeFormat::Auto);
+        self.edit_element_view_as_override = saved;
         self.edit_element_view_as = view_as;
         self.element_view_as_dirty = self.element_view_as_select.read(cx).selected_value().copied() != Some(view_as);
 
@@ -236,7 +238,7 @@ impl ZedisKvTable {
         self.values_modified = false;
     }
 
-    fn refresh_element_detail(
+    pub(super) fn refresh_element_detail(
         &mut self,
         server_id: &str,
         key: &str,
@@ -263,11 +265,12 @@ impl ZedisKvTable {
             KeyType::Hash | KeyType::List | KeyType::Set | KeyType::Zset
         );
         let view_as = self.edit_element_view_as;
+        let view_as_override = self.edit_element_view_as_override;
         let use_background = (view_as == DecodeFormat::Auto && allow_script && has_script_viewer(server_id, key))
             || element.raw().len() > PREVIEW_BINARY_MAX_BYTES;
 
         if !use_background {
-            let detail = element.decode_detail(server_id, key, view_as, allow_script, max_truncate_length);
+            let detail = element.decode_detail(server_id, key, view_as_override, allow_script, max_truncate_length);
             self.apply_decoded_detail(&element, detail, from_view_as_change, json_view);
             return;
         }
@@ -290,7 +293,7 @@ impl ZedisKvTable {
         self.edit_decode_task = Some(cx.spawn(async move |this, cx| {
             let detail = cx
                 .background_spawn(async move {
-                    element.decode_detail(&server_id, &key, view_as, allow_script, max_truncate_length)
+                    element.decode_detail(&server_id, &key, view_as_override, allow_script, max_truncate_length)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -343,13 +346,22 @@ impl ZedisKvTable {
         if self.edit_element_view_as == format {
             return;
         }
-        self.edit_element_view_as = format;
-        self.element_view_as_dirty = self.element_view_as_select.read(cx).selected_value().copied() != Some(format);
-
         let (server_id, db, key_opt) = {
             let state = self.server_state.read(cx);
             (state.server_id().to_string(), state.db(), state.key())
         };
+        let rule_fmt = key_opt
+            .as_deref()
+            .and_then(|key| ViewAsRuleManager::match_format(&server_id, key));
+        let override_opt = if rule_fmt == Some(format) || (rule_fmt.is_none() && format == DecodeFormat::Auto) {
+            None
+        } else {
+            Some(format)
+        };
+        self.edit_element_view_as_override = override_opt;
+        self.edit_element_view_as = format;
+        self.element_view_as_dirty = self.element_view_as_select.read(cx).selected_value().copied() != Some(format);
+
         if let (Some(key), Some(el_id)) = (key_opt.as_ref(), self.edit_element_id.as_ref()) {
             set_session_element_view_as(
                 cx,
@@ -358,7 +370,7 @@ impl ZedisKvTable {
                 db,
                 key.as_str(),
                 el_id.as_ref(),
-                format,
+                override_opt,
             );
         }
 
@@ -584,7 +596,21 @@ impl ZedisKvTable {
             } else {
                 0.0
             };
-        let view_as_picker = render_view_as_picker("kv-view-as-select", &self.element_view_as_select, true, cx);
+        let rule_ctx = build_view_as_rule_context(
+            &self.server_state,
+            self.edit_element_id.clone(),
+            self.edit_element_view_as,
+            Some(detail.format),
+            cx,
+        );
+        let view_as_picker = render_view_as_controls(
+            "kv-view-as-select",
+            "kv-view-as-rules",
+            &self.element_view_as_select,
+            rule_ctx,
+            true,
+            cx,
+        );
         let container = v_flex().w_full().mb_2().gap_1();
         let container = if body.is_some() {
             container.h(px(PREVIEW_HEIGHT + extra_height))
@@ -654,6 +680,13 @@ impl ZedisKvTable {
         )
         .to_string()
         .into();
+        let rule_ctx = build_view_as_rule_context(
+            &self.server_state,
+            self.edit_element_id.clone(),
+            self.edit_element_view_as,
+            Some(element.format()),
+            cx,
+        );
         h_flex()
             .w_full()
             .mb_2()
@@ -663,9 +696,11 @@ impl ZedisKvTable {
             .child(Label::new(format_label).text_xs().text_color(muted))
             .child(copy_inspector_button(element.edit_text(), cx))
             .child(div().flex_1())
-            .child(render_view_as_picker(
+            .child(render_view_as_controls(
                 "kv-view-as-select",
+                "kv-view-as-rules",
                 &self.element_view_as_select,
+                rule_ctx,
                 true,
                 cx,
             ))

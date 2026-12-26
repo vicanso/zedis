@@ -16,9 +16,9 @@
 //! [`ProtoManager`], desktop [`ScriptManager`], and configured display timezones.
 
 use super::value::{DataFormat, DecodedView, RedisBytesValue, ViewMode, ViewerFailure, ViewerKind};
-use crate::db::ProtoManager;
 #[cfg(not(target_family = "wasm"))]
 use crate::db::ScriptManager;
+use crate::db::{ProtoManager, ViewAsRuleManager};
 use crate::helpers::{configured_time_zone, format_datetime_in, format_datetime_other_zone};
 use crate::{
     connection::{ServerDb, string_get, string_range},
@@ -151,28 +151,40 @@ pub fn detect_and_decode(data: &[u8], max_truncate_length: usize) -> (DataFormat
 }
 
 impl RedisBytesValue {
-    /// Runs full auto-detection (with configured Proto/script viewers) on [`Self::bytes`].
+    /// Runs full auto-detection (with persisted `ViewAsRule` and Proto/script viewers)
+    /// on [`Self::bytes`].
     pub fn detect_and_update(&mut self, server_id: &str, key: &str, max_truncate_length: usize) {
-        self.apply_decoded_value(server_id, key, DecodeFormat::Auto, max_truncate_length);
+        self.apply_view_as_override(server_id, key, None, max_truncate_length);
     }
 
     /// Re-decodes [`Self::bytes`] using an explicit `"View as"` format (`Auto`
-    /// runs the full pipeline; any other format forces a strict read-only decode).
+    /// clears session override and re-evaluates rule + auto pipeline).
     pub fn apply_view_as(&mut self, server_id: &str, key: &str, format: DecodeFormat, max_truncate_length: usize) {
-        if format == DecodeFormat::Auto {
-            self.text = None;
-            self.detect_and_update(server_id, key, max_truncate_length);
-            return;
-        }
-        if self.view_mode == ViewMode::Hex {
-            self.view_mode = ViewMode::Auto;
-        }
-        self.apply_decoded_value(server_id, key, format, max_truncate_length);
+        let override_opt = (format != DecodeFormat::Auto).then_some(format);
+        self.apply_view_as_override(server_id, key, override_opt, max_truncate_length);
     }
 
-    fn apply_decoded_value(&mut self, server_id: &str, key: &str, view_as: DecodeFormat, max_truncate_length: usize) {
-        self.view_as = view_as;
-        if self.bytes.is_empty() && view_as == DecodeFormat::Auto {
+    /// Re-decodes [`Self::bytes`] with an explicit session override (`Some(...)`
+    /// wins over persisted [`ViewAsRuleManager`] bindings; `None` falls back to rule
+    /// -> proto/script -> auto-detect).
+    pub fn apply_view_as_override(
+        &mut self,
+        server_id: &str,
+        key: &str,
+        session_override: Option<DecodeFormat>,
+        max_truncate_length: usize,
+    ) {
+        let rule_format = ViewAsRuleManager::match_format(server_id, key);
+        let effective = session_override.or(rule_format).unwrap_or(DecodeFormat::Auto);
+        if effective == DecodeFormat::Auto {
+            self.text = None;
+        } else if session_override.is_some() && self.view_mode == ViewMode::Hex {
+            self.view_mode = ViewMode::Auto;
+        }
+        self.view_as_override = session_override;
+        self.view_as_rule = rule_format;
+        self.view_as = effective;
+        if self.bytes.is_empty() && effective == DecodeFormat::Auto {
             self.view_as_error = None;
             self.vector_stats = None;
             self.decoded_bytes = None;
@@ -188,7 +200,7 @@ impl RedisBytesValue {
         };
         let view = into_decoded_view(decode_value(
             self.bytes.as_ref(),
-            view_as,
+            effective,
             max_truncate_length,
             true,
             &viewer,
@@ -200,7 +212,7 @@ impl RedisBytesValue {
         self.vector_stats = view.vector_stats;
         self.view_as_error = view.view_as_error;
         self.viewer_failure = view.viewer_failure;
-        self.script_editable = view_as == DecodeFormat::Auto
+        self.script_editable = effective == DecodeFormat::Auto
             && self.format == DataFormat::Script
             && script_viewer_has_encoder(server_id, key);
     }
@@ -408,5 +420,61 @@ mod tests {
         bad_val.apply_view_as("srv-none", "item:raw", DecodeFormat::Auto, 1000);
         assert!(bad_val.view_as_error.is_none());
         assert_eq!(bad_val.format, DataFormat::ProtobufRaw);
+    }
+
+    #[test]
+    fn precedence_prefers_session_override_over_rule_over_proto_over_auto() {
+        use super::super::value::init_test_db;
+        use crate::db::{MatchMode, ProtoConfig, ViewAsRuleManager};
+
+        init_test_db();
+        let srv = "srv-precedence";
+        let key = "pb:prec:1";
+        ProtoManager::upsert_proto(
+            "prec-proto",
+            ProtoConfig {
+                server_id: srv.to_string(),
+                name: "prec".to_string(),
+                match_pattern: "pb:prec:".to_string(),
+                mode: MatchMode::Prefix,
+                includes: None,
+                content: Some("syntax = \"proto3\"; message Prec { string msg = 1; }".to_string()),
+                target_message: Some("Prec".to_string()),
+            },
+        )
+        .expect("proto");
+        // Base64-encoded JSON {"v":1} -> proto cannot parse valid base64 JSON text as `msg`,
+        // while manual rule `Base64` decodes `{"v": 1}` cleanly and manual session `Json` tries JSON.
+        let mut val = RedisBytesValue {
+            bytes: Bytes::from_static(b"eyJ2IjoxfQ=="),
+            ..Default::default()
+        };
+        let rule_id =
+            ViewAsRuleManager::upsert_rule(srv, MatchMode::Prefix, "pb:prec:", DecodeFormat::Base64).expect("rule");
+
+        // 1) Matched persisted ViewAsRule beats proto viewer and auto-detect (stays read-only).
+        val.detect_and_update(srv, key, 1000);
+        assert_eq!(val.view_as, DecodeFormat::Base64);
+        assert_eq!(val.view_as_rule, Some(DecodeFormat::Base64));
+        assert!(val.view_as_override.is_none());
+        assert!(!val.is_text_editable());
+        assert!(val.text.as_deref().unwrap_or("").contains("\"v\": 1"));
+
+        // 2) Manual session override beats persisted ViewAsRule.
+        val.apply_view_as_override(srv, key, Some(DecodeFormat::ProtobufRaw), 1000);
+        assert_eq!(val.view_as, DecodeFormat::ProtobufRaw);
+        assert_eq!(val.view_as_override, Some(DecodeFormat::ProtobufRaw));
+        assert!(val.view_as_error.is_some());
+
+        // 3) Manual session override `Some(Auto)` bypasses persisted rule to run proto > auto-detect.
+        val.apply_view_as_override(srv, key, Some(DecodeFormat::Auto), 1000);
+        assert_eq!(val.view_as, DecodeFormat::Auto);
+        assert!(val.viewer_failure.is_some());
+
+        // 4) Deleting persisted rule + clearing override returns cleanly to proto > auto-detect.
+        ViewAsRuleManager::delete(&rule_id).expect("delete rule");
+        val.detect_and_update(srv, key, 1000);
+        assert_eq!(val.view_as, DecodeFormat::Auto);
+        assert_eq!(val.view_as_rule, None);
     }
 }

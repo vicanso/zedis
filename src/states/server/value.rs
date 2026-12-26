@@ -24,6 +24,7 @@ use super::element::KvElement;
 use super::string::encode_with_script_viewer;
 use super::{Result, ServerEvent, ServerTask, ZedisServerState};
 use crate::connection::{HeatMetric, StringWrite, json_merge, json_set, string_set};
+use crate::db::ViewAsRuleManager;
 use crate::states::ZedisGlobalStore;
 use bytes::Bytes;
 use gpui::{Hsla, SharedString, prelude::*, rgb};
@@ -1305,20 +1306,27 @@ impl ZedisServerState {
             return;
         };
         let state_id = cx.entity_id();
-        set_session_view_as(cx, state_id, &server_id, db, key.as_str(), format);
-        if self.apply_view_as_in_place(&server_id, key.as_str(), format, cx) {
+        let rule_format = ViewAsRuleManager::match_format(&server_id, key.as_str());
+        let override_opt = if rule_format == Some(format) || (rule_format.is_none() && format == DecodeFormat::Auto) {
+            None
+        } else {
+            Some(format)
+        };
+        set_session_view_as(cx, state_id, &server_id, db, key.as_str(), override_opt);
+        if self.apply_view_as_in_place(&server_id, key.as_str(), override_opt, cx) {
             cx.emit(ServerEvent::ValueModeViewUpdated);
             cx.notify();
         }
     }
 
-    /// Reapplies a session-remembered `"View as"` format onto a freshly loaded value.
-    pub(crate) fn restore_bytes_value_view_as(&mut self, format: DecodeFormat, cx: &mut Context<Self>) {
+    /// Reapplies a session-remembered `"View as"` override (and any persisted rule)
+    /// onto a freshly loaded or rule-changed value.
+    pub(crate) fn restore_bytes_value_view_as(&mut self, override_opt: Option<DecodeFormat>, cx: &mut Context<Self>) {
         let server_id = self.server_id().to_string();
         let Some(key) = self.key() else {
             return;
         };
-        if self.apply_view_as_in_place(&server_id, key.as_str(), format, cx) {
+        if self.apply_view_as_in_place(&server_id, key.as_str(), override_opt, cx) {
             cx.notify();
         }
     }
@@ -1327,7 +1335,7 @@ impl ZedisServerState {
         &mut self,
         server_id: &str,
         key: &str,
-        format: DecodeFormat,
+        override_opt: Option<DecodeFormat>,
         cx: &mut Context<Self>,
     ) -> bool {
         let max_truncate_length = cx
@@ -1340,7 +1348,7 @@ impl ZedisServerState {
             return false;
         };
         let bytes_value = Arc::make_mut(bytes_value);
-        bytes_value.apply_view_as(server_id, key, format, max_truncate_length);
+        bytes_value.apply_view_as_override(server_id, key, override_opt, max_truncate_length);
         true
     }
 }

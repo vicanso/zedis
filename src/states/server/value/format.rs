@@ -86,7 +86,11 @@ pub struct RedisBytesValue {
     /// Set by [`Self::detect_and_update`] when a configured viewer matched the
     /// key and failed.
     pub viewer_failure: Option<ViewerFailure>,
-    /// Session-scoped manual decoder override (`Auto` by default).
+    /// Session-scoped manual decoder override (`None` = use persisted rule or auto-detect).
+    pub view_as_override: Option<DecodeFormat>,
+    /// Format bound by a persisted [`crate::db::ViewAsRule`] for `(server_id, key)`.
+    pub view_as_rule: Option<DecodeFormat>,
+    /// Effective `"View as"` decoder (`view_as_override.or(view_as_rule).unwrap_or(Auto)`).
     pub view_as: DecodeFormat,
     /// Non-empty failure reason when manual [`Self::view_as`] failed to decode `bytes`.
     pub view_as_error: Option<SharedString>,
@@ -176,8 +180,14 @@ impl ViewAsSessionCache {
     }
 }
 
-/// Looks up the remembered `"View as"` format for a String key in this session.
-pub fn session_view_as(cx: &mut App, state_id: EntityId, server_id: &str, db: usize, key: &str) -> DecodeFormat {
+/// Looks up the remembered manual `"View as"` override for a String key in this session.
+pub fn session_view_as(
+    cx: &mut App,
+    state_id: EntityId,
+    server_id: &str,
+    db: usize,
+    key: &str,
+) -> Option<DecodeFormat> {
     if cx.try_global::<ViewAsSessionCache>().is_none() {
         cx.set_global(ViewAsSessionCache::default());
     }
@@ -187,18 +197,17 @@ pub fn session_view_as(cx: &mut App, state_id: EntityId, server_id: &str, db: us
             .string_keys
             .get(&(state_id, SharedString::from(key.to_string())))
             .copied()
-            .unwrap_or_default()
     })
 }
 
-/// Saves (or resets to `Auto`) the session-scoped `"View as"` format for a String key.
+/// Saves (or clears with `None`) the session-scoped `"View as"` override for a String key.
 pub fn set_session_view_as(
     cx: &mut App,
     state_id: EntityId,
     server_id: &str,
     db: usize,
     key: &str,
-    format: DecodeFormat,
+    format: Option<DecodeFormat>,
 ) {
     if cx.try_global::<ViewAsSessionCache>().is_none() {
         cx.set_global(ViewAsSessionCache::default());
@@ -206,15 +215,18 @@ pub fn set_session_view_as(
     cx.update_global::<ViewAsSessionCache, _>(|cache, _| {
         cache.sync_target(state_id, server_id, db);
         let cache_key = (state_id, SharedString::from(key.to_string()));
-        if format == DecodeFormat::Auto {
-            cache.string_keys.remove(&cache_key);
-        } else {
-            cache.string_keys.insert(cache_key, format);
+        match format {
+            None => {
+                cache.string_keys.remove(&cache_key);
+            }
+            Some(fmt) => {
+                cache.string_keys.insert(cache_key, fmt);
+            }
         }
     });
 }
 
-/// Looks up the remembered `"View as"` format for a collection element in this session.
+/// Looks up the remembered manual `"View as"` override for a collection element in this session.
 pub fn session_element_view_as(
     cx: &mut App,
     state_id: EntityId,
@@ -222,7 +234,7 @@ pub fn session_element_view_as(
     db: usize,
     key: &str,
     element_id: &str,
-) -> DecodeFormat {
+) -> Option<DecodeFormat> {
     if cx.try_global::<ViewAsSessionCache>().is_none() {
         cx.set_global(ViewAsSessionCache::default());
     }
@@ -236,11 +248,10 @@ pub fn session_element_view_as(
                 SharedString::from(element_id.to_string()),
             ))
             .copied()
-            .unwrap_or_default()
     })
 }
 
-/// Saves (or resets to `Auto`) the session-scoped `"View as"` format for a collection element.
+/// Saves (or clears with `None`) the session-scoped `"View as"` override for a collection element.
 pub fn set_session_element_view_as(
     cx: &mut App,
     state_id: EntityId,
@@ -248,7 +259,7 @@ pub fn set_session_element_view_as(
     db: usize,
     key: &str,
     element_id: &str,
-    format: DecodeFormat,
+    format: Option<DecodeFormat>,
 ) {
     if cx.try_global::<ViewAsSessionCache>().is_none() {
         cx.set_global(ViewAsSessionCache::default());
@@ -260,10 +271,13 @@ pub fn set_session_element_view_as(
             SharedString::from(key.to_string()),
             SharedString::from(element_id.to_string()),
         );
-        if format == DecodeFormat::Auto {
-            cache.element_keys.remove(&cache_key);
-        } else {
-            cache.element_keys.insert(cache_key, format);
+        match format {
+            None => {
+                cache.element_keys.remove(&cache_key);
+            }
+            Some(fmt) => {
+                cache.element_keys.insert(cache_key, fmt);
+            }
         }
     });
 }

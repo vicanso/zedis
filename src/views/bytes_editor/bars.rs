@@ -19,7 +19,7 @@
 use super::*;
 use gpui::relative;
 use gpui_kit::{TestSupportExt, component::Icon};
-use view_as::render_view_as_picker;
+use view_as_rules::{build_view_as_rule_context, render_view_as_controls};
 
 const VIEWER_MODES: [ViewMode; 3] = [ViewMode::Auto, ViewMode::Plain, ViewMode::Hex];
 
@@ -75,9 +75,18 @@ impl ZedisBytesEditor {
                 }));
             left = left.child(viewer_switch);
         }
-        left = left.child(render_view_as_picker(
+        let bytes_format = self
+            .server_state
+            .read(cx)
+            .value()
+            .and_then(|v| v.bytes_value())
+            .map(|b| b.format);
+        let rule_ctx = build_view_as_rule_context(&self.server_state, None, self.view_as, bytes_format, cx);
+        left = left.child(render_view_as_controls(
             "bytes-view-as-select",
+            "bytes-view-as-rules",
             &self.view_as_select,
+            rule_ctx,
             false,
             cx,
         ));

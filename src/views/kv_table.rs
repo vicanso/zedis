@@ -13,9 +13,11 @@
 // limitations under the License.
 
 use super::bytes_editor::view_as::{
-    ViewAsOption, new_view_as_select, render_view_as_picker, sync_view_as_select, vector_stats_text, view_as_error_text,
+    ViewAsOption, new_view_as_select, sync_view_as_select, vector_stats_text, view_as_error_text,
 };
+use super::bytes_editor::view_as_rules::{build_view_as_rule_context, render_view_as_controls};
 use crate::connection::Capability;
+use crate::db::ViewAsRuleManager;
 use crate::helpers::saves_files;
 use crate::helpers::{bytes_to_hex_dump, bytes_to_readable_preview, clearing_an_applied_filter, get_mono_font_family};
 use crate::{
@@ -115,6 +117,7 @@ pub struct ZedisKvTable {
     edit_decode_seq: u64,
     edit_decode_task: Option<Task<()>>,
     edit_element_id: Option<SharedString>,
+    edit_element_view_as_override: Option<DecodeFormat>,
     edit_element_view_as: DecodeFormat,
     element_view_as_select: Entity<SelectState<Vec<ViewAsOption>>>,
     element_view_as_dirty: bool,
@@ -270,8 +273,8 @@ impl ZedisKvTable {
         );
 
         let global_state = cx.global::<ZedisGlobalStore>().state();
-        subscriptions.push(cx.subscribe(&global_state, |this, _, event, cx| {
-            if let GlobalEvent::RowDensityChanged(density) = event {
+        subscriptions.push(cx.subscribe(&global_state, |this, _, event, cx| match event {
+            GlobalEvent::RowDensityChanged(density) => {
                 let density = *density;
                 this.table_state.update(cx, |state, cx| {
                     state.delegate_mut().set_row_density(density);
@@ -279,6 +282,38 @@ impl ZedisKvTable {
                 });
                 cx.notify();
             }
+            GlobalEvent::ViewAsRulesChanged
+            | GlobalEvent::PageDataRefreshed {
+                view_as_rules: true, ..
+            } => {
+                let (server_id, db, key_opt) = {
+                    let state = this.server_state.read(cx);
+                    (state.server_id().to_string(), state.db(), state.key())
+                };
+                if let Some(key) = key_opt {
+                    let saved = this.edit_element_id.as_ref().and_then(|el_id| {
+                        session_element_view_as(
+                            cx,
+                            this.server_state.entity_id(),
+                            &server_id,
+                            db,
+                            key.as_str(),
+                            el_id.as_ref(),
+                        )
+                    });
+                    let rule_fmt = ViewAsRuleManager::match_format(&server_id, key.as_str());
+                    let effective = saved.or(rule_fmt).unwrap_or(DecodeFormat::Auto);
+                    this.edit_element_view_as_override = saved;
+                    this.edit_element_view_as = effective;
+                    this.element_view_as_dirty =
+                        this.element_view_as_select.read(cx).selected_value().copied() != Some(effective);
+                    if this.edit_element.is_some() {
+                        this.refresh_element_detail(&server_id, key.as_str(), true, cx);
+                    }
+                    cx.notify();
+                }
+            }
+            _ => {}
         }));
 
         let keyword_state = cx.new(|cx| InputState::new(window, cx).clean_on_escape());
@@ -398,6 +433,7 @@ impl ZedisKvTable {
             edit_decode_seq: 0,
             edit_decode_task: None,
             edit_element_id: None,
+            edit_element_view_as_override: None,
             edit_element_view_as: DecodeFormat::Auto,
             element_view_as_select,
             element_view_as_dirty: false,

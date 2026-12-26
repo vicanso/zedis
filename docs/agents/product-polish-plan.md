@@ -144,7 +144,7 @@ Code map:
   - The choice is **session-scoped per key** for v1. "Auto" returns to detection.
   - New code goes in `src/views/bytes_editor/view_as.rs`, with the dispatch logic in `zedis-core` (`codec/mod.rs`, a `decode_as(format, bytes)` function), so it is unit-testable and the web build gets it for free.
 - **Constraints:** read-only output (ADR 8). The `Auto` / `Plain` / `Hex` labels are hard-coded English today (`bars.rs:60`, `ViewMode::as_str()`); localize them in the same change.
-- **Follow-up (separate item, only after v1 ships):** persist a "View as" rule by key pattern (exact / prefix / suffix / regex), reusing the matcher of the proto bindings in `crates/zedis-db/src/protos.rs:352`. A new `zedis-db` store must follow the store rules (`#[serde(default)]`, `ensure_schema`, `move_local_records`).
+- **Follow-up (shipped in v2):** Persist a `"View as"` rule by key pattern (exact / prefix / suffix / regex) per server in `crates/zedis-db/src/view_as_rules.rs`, reusing `MatchMode` from `protos.rs` (`ensure_schema`, `move_local_records` for `Exact`, `backup`, and `page_data`), with precedence `manual session override > matched persisted rule > proto/script viewer > auto-detect`.
 
 ### P1.2 zlib auto-detect + raw deflate (manual)
 - zlib: 2-byte header with `CMF & 0x0F == 8` and `(CMF*256+FLG) % 31 == 0` (common first bytes `78 01/5E/9C/DA`). Peel it as a wrapper like gzip, so the payload goes through the normal pipeline. Raw deflate has no magic, so it is manual only (P1.1).
@@ -176,7 +176,7 @@ Code map:
 - Raw Snappy block, manual (`snap::raw`, already a dependency).
 - Pickle protocols 0/1, manual.
 - MessagePack scalar values, manual.
-- Hessian2 (Dubbo): research spike only. Write findings into this file before implementing anything; detection is heuristic.
+- Hessian2 (Dubbo): pure-Rust decoder implemented in `crates/zedis-core/src/codec/hessian2.rs` (0 new deps), wired into `DataFormat::Hessian2` / `DecodeFormat::Hessian2`, auto-detected strictly on leading `'C'` dotted Java class-defs or non-UTF-8 structured containers (`len > 8`, 100% consumed).
   - **Hessian2 spike findings (2026-12-13):**
     - *Wire tags:* Hessian 2.0 (`hessian-lite` in Apache Dubbo) uses single-byte opcodes: `N` (`0x4e`), `T`/`F` (`0x54`/`0x46`), ints (`0x49`, compact `0x80..=0xd7`), longs (`0x4c`, compact `0xd8..=0xff`), doubles (`0x44`, `0x67..=0x6b`), dates (`0x4a` 8B ms / `0x4b` 4B min), UTF-8 strings (`0x00..=0x1f`, `0x30..=0x33`, non-final `R` `0x52`, final `S` `0x53`), binary (`0x20..=0x2f`, `0x34..=0x37`, `A` `0x41`, `B` `0x42`), class defs `C` (`0x43`) `type_name field_count fields*`, instances `O` (`0x4f`) / `0x60..=0x6f`, typed/untyped maps `M`/`H` (`0x4d`/`0x48` … `Z` `0x5a`), typed/untyped lists (`0x55..=0x58`, `0x70..=0x7f`), and back-references `Q` (`0x51`).
     - *Detection heuristics:* Cached Redis values lack RPC packet headers (`H 0x02 0x00`), and short ASCII tokens (`N`, `T`, `F`, `H...Z`, `0x03abc`) collide with valid Hessian2 scalars. Safe auto-detect must require non-UTF-8 or leading `'C'` (`0x43`) with a dotted Java class name plus full 100%-consumed parse (`len > 8`), never auto-detecting bare scalars.
@@ -274,14 +274,14 @@ Code map:
 | P0.4 | First run | Optional name, save-and-open, quick-connect input | Done |
 | P0.5 | First run | Default database on the General tab | Done |
 | P0.6 | First run | ⌘↩ / Ctrl+↩ confirm in danger dialogs | Done |
-| P1.1 | Decoders | Manual "View as" picker (session-scoped) | Done |
+| P1.1 | Decoders | Manual "View as" picker + persisted key-pattern bindings (v2) | Done |
 | P1.2 | Decoders | zlib auto + raw deflate manual | Done |
 | P1.3 | Decoders | LZ4 frame | Done |
 | P1.4 | Decoders | Brotli (manual) | Done |
 | P1.5 | Decoders | Protobuf raw wire decode | Done |
 | P1.6 | Decoders | float32/64 vector view | Done |
 | P1.7 | Decoders | Custom decoder on collection elements | Done |
-| P1.8 | Decoders | xerial / raw Snappy, pickle 0/1, msgpack scalars, Hessian2 spike | Done |
+| P1.8 | Decoders | xerial / raw Snappy, pickle 0/1, msgpack scalars, pure-Rust Hessian2 decoder | Done |
 | P2.1 | Discoverability | Panel shortcuts under the active connection in the sidebar | Done |
 | P2.2 | Discoverability | "What's new" after update | Done |
 | P2.3 | Discoverability | Localize hard-coded labels | Done |

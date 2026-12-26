@@ -60,6 +60,7 @@ mod protos;
 #[cfg(not(target_family = "wasm"))]
 mod scripts;
 mod trash;
+mod view_as_rules;
 
 pub use alerts::*;
 #[cfg(not(target_family = "wasm"))]
@@ -80,6 +81,7 @@ pub use protos::*;
 #[cfg(not(target_family = "wasm"))]
 pub use scripts::*;
 pub use trash::*;
+pub use view_as_rules::*;
 
 const SEARCH_HISTORY_TABLE: TableDefinition<&str, &str> = TableDefinition::new("search_history");
 const PROTO_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("proto");
@@ -117,6 +119,8 @@ const KEY_TIMELINE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("k
 const TRASH_TABLE: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("key_trash");
 // Local-only `ServerView` panel open counts and last-opened timestamps.
 const PANEL_USAGE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("panel_usage");
+// Per-server persisted "View as" key-pattern decoder rules.
+const VIEW_AS_RULES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("view_as_rules");
 /// Database-level bookkeeping; today just the schema version.
 const META_TABLE: TableDefinition<&str, u32> = TableDefinition::new("meta");
 const SCHEMA_VERSION_KEY: &str = "schema_version";
@@ -204,6 +208,7 @@ fn ensure_schema(db: &Database) -> Result<()> {
         write_txn.open_table(KEY_TIMELINE_TABLE)?;
         write_txn.open_table(TRASH_TABLE)?;
         write_txn.open_table(PANEL_USAGE_TABLE)?;
+        write_txn.open_table(VIEW_AS_RULES_TABLE)?;
         write_txn
             .open_table(META_TABLE)?
             .insert(SCHEMA_VERSION_KEY, SCHEMA_VERSION)?;
@@ -329,6 +334,9 @@ pub fn move_local_records(server_id: &str, db: usize, old: &str, new: &str) {
     if let Err(e) = KeyTimelineManager::rename(server_id, db, old, new) {
         warn!(error = %e, "the key timeline snapshots did not follow the rename");
     }
+    if let Err(e) = ViewAsRuleManager::rename_exact_key(server_id, old, new) {
+        warn!(error = %e, "the view-as rule did not follow the rename");
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -417,6 +425,7 @@ mod schema_tests {
                 "recent_keys",
                 "script_viewer",
                 "search_history",
+                "view_as_rules",
             ]
         );
     }

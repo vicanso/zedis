@@ -1202,3 +1202,77 @@ fn writable_json_entry_panel_avoids_duplicate_preview_and_preserves_tree_and_edi
         assert_eq!(table.preview, PreviewMode::Decoded);
     });
 }
+
+#[gpui::test]
+fn kv_table_detail_panel_applies_and_updates_persisted_view_as_rules(cx: &mut TestAppContext) {
+    use crate::db::{MatchMode, ViewAsRuleManager};
+    use crate::states::GlobalEvent;
+    use std::sync::Arc;
+
+    init_ui(cx);
+    let srv = "srv-kv-rule-ui";
+    let key = "hash:vec:1";
+    let mut f32_bytes = Vec::new();
+    f32_bytes.extend_from_slice(&3.0_f32.to_le_bytes());
+    f32_bytes.extend_from_slice(&4.0_f32.to_le_bytes());
+
+    let server_state = cx.new(|_| ZedisServerState::new_for_test(srv));
+    let rows = vec![(KvElement::from_text("f1"), KvElement::from_raw(f32_bytes))];
+    server_state.update(cx, |state, cx| state.select_key(key.into(), cx));
+    cx.run_until_parked();
+    server_state.update(cx, |state, _| {
+        state.show_value_for_test(RedisValue {
+            key_type: KeyType::Hash,
+            data: Some(RedisValueData::Hash(Arc::new(RedisHashValue::from_loaded(
+                rows, 1, true,
+            )))),
+            ..Default::default()
+        });
+    });
+
+    let mut table_slot = None;
+    let handle = cx.open_window(size(px(960.), px(640.)), |window, cx| {
+        let cols = vec![
+            KvTableColumn::new("Field", Some(160.)),
+            KvTableColumn::new_flex("Value"),
+        ];
+        let table = cx.new(|cx| ZedisKvTable::new(cols, server_state.clone(), window, cx));
+        table_slot = Some(table.clone());
+        Root::new(table, window, cx)
+    });
+    let table = table_slot.expect("open table");
+    table.update(cx, |table, cx| table.handle_select_row(0, cx));
+    cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+        .expect("render initial row");
+    table.read_with(cx, |table, _| {
+        assert_eq!(table.edit_element_view_as, DecodeFormat::Auto);
+    });
+
+    let rule_id = ViewAsRuleManager::upsert_rule(srv, MatchMode::Prefix, "hash:vec:", DecodeFormat::Float32Le)
+        .expect("save rule");
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |_, cx| cx.emit(GlobalEvent::ViewAsRulesChanged));
+    });
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+        .expect("render ruled detail");
+
+    table.read_with(cx, |table, _| {
+        assert_eq!(table.edit_element_view_as, DecodeFormat::Float32Le);
+        let editor = table.preview_editor.as_ref().expect("preview editor");
+        assert_eq!(editor.text().as_ref(), "[3, 4]");
+    });
+
+    ViewAsRuleManager::delete(&rule_id).expect("delete rule");
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |_, cx| cx.emit(GlobalEvent::ViewAsRulesChanged));
+    });
+    cx.run_until_parked();
+    table.read_with(cx, |table, _| {
+        assert_eq!(table.edit_element_view_as, DecodeFormat::Auto);
+    });
+}

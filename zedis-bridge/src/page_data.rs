@@ -53,13 +53,14 @@ use zedis_connection::bridge_wire::{
 use zedis_connection::{BridgeKeyNote, BridgePageRow, get_servers};
 
 /// The tables an account keeps rows in, as the page names them.
-pub const ROW_TABLES: [&str; 6] = [
+pub const ROW_TABLES: [&str; 7] = [
     "favorites",
     "recent_keys",
     "search_history",
     "preferences",
     "protos",
     "alert_rules",
+    "view_as_rules",
 ];
 /// One row: a list of key names, the preferences file, a proto viewer.
 pub const MAX_ROW_BYTES: usize = 256 * 1024;

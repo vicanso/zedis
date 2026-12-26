@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::db::ViewAsRuleManager;
 use crate::helpers::{
     EditorAction, JsonPathAction, JsonPathOutcome, ValueEditorAction, bytes_to_hex_text, bytes_to_readable_text,
     is_json_container, parse_hex_text, run_jsonpath, run_jsonpath_value, value_write_limit,
@@ -19,7 +20,7 @@ use crate::helpers::{
 #[cfg(not(target_family = "wasm"))]
 use crate::states::MAX_INLINE_VALUE_SIZE;
 use crate::states::{
-    DataFormat, JsonView, RedisBytesValue, SOFT_WRAP_MAX_BYTES, ServerEvent, ViewMode, ZedisGlobalStore,
+    DataFormat, GlobalEvent, JsonView, RedisBytesValue, SOFT_WRAP_MAX_BYTES, ServerEvent, ViewMode, ZedisGlobalStore,
     ZedisServerState, dialog_button_props, get_session_option, i18n_common, i18n_editor, i18n_status_bar,
     save_session_option, session_view_as, soft_wrap_fits,
 };
@@ -52,6 +53,7 @@ use crate::helpers::get_mono_font_family;
 mod bars;
 mod hex_dump;
 pub(crate) mod view_as;
+pub(crate) mod view_as_rules;
 #[cfg(test)]
 use hex_dump::{HEX_ASCII_ID_PREFIX, HEX_HSCROLL_ID};
 use hex_dump::{HexViewerListDelegate, hex_bytes_per_row, hex_dump_data};
@@ -380,6 +382,22 @@ impl ZedisBytesEditor {
             },
         ));
 
+        let global_state = cx.global::<ZedisGlobalStore>().state();
+        subscriptions.push(cx.subscribe(&global_state, |this, _, event, cx| {
+            if matches!(
+                event,
+                GlobalEvent::ViewAsRulesChanged
+                    | GlobalEvent::PageDataRefreshed {
+                        view_as_rules: true,
+                        ..
+                    }
+            ) {
+                this.update_editor_data(cx);
+                this.should_update_editor = true;
+                cx.notify();
+            }
+        }));
+
         let soft_wrap = server_state.read(cx).soft_wrap();
 
         // Configure code editor with JSON syntax highlighting
@@ -630,14 +648,16 @@ impl ZedisBytesEditor {
                     server_state.server_id().to_string(),
                     server_state.db(),
                     key,
-                    bytes_value.view_as,
+                    bytes_value.view_as_override,
+                    bytes_value.view_as_rule,
                 )),
                 _ => None,
             }
         };
-        if let Some((server_id, db, key, current_view_as)) = restore_format {
+        if let Some((server_id, db, key, current_override, current_rule)) = restore_format {
             let saved = session_view_as(cx, self.server_state.entity_id(), &server_id, db, key.as_str());
-            if saved != current_view_as {
+            let matched_rule = ViewAsRuleManager::match_format(&server_id, key.as_str());
+            if saved != current_override || matched_rule != current_rule {
                 self.server_state
                     .update(cx, |state, cx| state.restore_bytes_value_view_as(saved, cx));
             }

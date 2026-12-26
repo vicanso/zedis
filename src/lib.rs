@@ -28,7 +28,7 @@ compile_error!("`gpui-fast` is a desktop build: zedis-web names the default engi
 use crate::connection::get_server;
 #[cfg(not(target_family = "wasm"))]
 use crate::connection::get_servers;
-use crate::db::{LuaScriptManager, ProtoManager};
+use crate::db::{LuaScriptManager, ProtoManager, ViewAsRuleManager};
 #[cfg(not(target_family = "wasm"))]
 use crate::db::{ScriptManager, init_database, open_failure_kind};
 #[cfg(not(target_family = "wasm"))]
@@ -354,6 +354,9 @@ pub fn init_caches() {
     }
     if let Err(e) = LuaScriptManager::init() {
         error!(error = %e, "init lua scripts fail");
+    }
+    if let Err(e) = ViewAsRuleManager::init() {
+        error!(error = %e, "init view-as rules fail");
     }
 }
 
