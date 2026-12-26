@@ -135,37 +135,55 @@ pub(crate) fn past_write_limit(len: usize) -> bool {
     value_write_limit().is_some_and(|max| len > max)
 }
 
+struct ViewAsTarget {
+    server_id: String,
+    db: usize,
+    key: SharedString,
+    current_override: Option<DecodeFormat>,
+    current_rule: Option<DecodeFormat>,
+}
+
+impl ViewAsTarget {
+    fn pending_override(&self, state_id: gpui::EntityId, cx: &mut App) -> Option<Option<DecodeFormat>> {
+        let saved = session_view_as(cx, state_id, &self.server_id, self.db, self.key.as_str());
+        let matched_rule = ViewAsRuleManager::match_format(&self.server_id, self.key.as_str());
+        (saved != self.current_override || matched_rule != self.current_rule).then_some(saved)
+    }
+}
+
 impl ZedisBytesEditor {
+    fn current_view_as_target(&self, cx: &App) -> Option<ViewAsTarget> {
+        let server_state = self.server_state.read(cx);
+        let value = server_state.value()?;
+        if !value.supports_view_as_rules() {
+            return None;
+        }
+        let key = server_state.key()?;
+        let bytes_value = value.bytes_value()?;
+        Some(ViewAsTarget {
+            server_id: server_state.server_id().to_string(),
+            db: server_state.db(),
+            key,
+            current_override: bytes_value.view_as_override,
+            current_rule: bytes_value.view_as_rule,
+        })
+    }
+
     /// Update editor data when server state changes.
     ///
     /// Skips update if value is currently loading to prevent flickering.
     /// Resets the modification flag after updating to the new value.
     pub(super) fn update_editor_data(&mut self, cx: &mut Context<Self>) {
         // Prevent editor flickering by skipping value updates while loading
-        let restore_format = {
-            let server_state = self.server_state.read(cx);
-            let value = server_state.value();
-            if value.map(|value| value.is_loading()).unwrap_or(false) {
-                return;
-            }
-            match (server_state.key(), value.and_then(|v| v.bytes_value())) {
-                (Some(key), Some(bytes_value)) => Some((
-                    server_state.server_id().to_string(),
-                    server_state.db(),
-                    key,
-                    bytes_value.view_as_override,
-                    bytes_value.view_as_rule,
-                )),
-                _ => None,
-            }
-        };
-        if let Some((server_id, db, key, current_override, current_rule)) = restore_format {
-            let saved = session_view_as(cx, self.server_state.entity_id(), &server_id, db, key.as_str());
-            let matched_rule = ViewAsRuleManager::match_format(&server_id, key.as_str());
-            if saved != current_override || matched_rule != current_rule {
-                self.server_state
-                    .update(cx, |state, cx| state.restore_bytes_value_view_as(saved, cx));
-            }
+        if self.server_state.read(cx).value().is_some_and(|v| v.is_loading()) {
+            return;
+        }
+        if let Some(saved) = self
+            .current_view_as_target(cx)
+            .and_then(|target| target.pending_override(self.server_state.entity_id(), cx))
+        {
+            self.server_state
+                .update(cx, |state, cx| state.restore_bytes_value_view_as(saved, cx));
         }
 
         let server_state = self.server_state.read(cx);
@@ -297,6 +315,24 @@ impl ZedisBytesEditor {
         self.json_tree
             .update(cx, |tree, cx| tree.set_document(None, JsonTreeTarget::Local, false, cx));
         self.json_tree_stale = true;
+    }
+
+    /// Refreshes editor data after `ViewAsRulesChanged` / `PageDataRefreshed`
+    /// only when no unsaved edits exist and the loaded full-String key's
+    /// effective `(session_override, matched_rule)` actually changed.
+    pub(super) fn refresh_for_view_as_rules_change(&mut self, cx: &mut Context<Self>) {
+        if self.value_modified || self.server_state.read(cx).value().is_some_and(|v| v.is_loading()) {
+            return;
+        }
+        let changed = self
+            .current_view_as_target(cx)
+            .and_then(|target| target.pending_override(self.server_state.entity_id(), cx))
+            .is_some();
+        if changed {
+            self.update_editor_data(cx);
+            self.should_update_editor = true;
+            cx.notify();
+        }
     }
 
     pub(super) fn clear_hidden_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {

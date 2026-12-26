@@ -75,21 +75,28 @@ impl ZedisBytesEditor {
                 }));
             left = left.child(viewer_switch);
         }
-        let bytes_format = self
+        let supports_view_as = self
             .server_state
             .read(cx)
             .value()
-            .and_then(|v| v.bytes_value())
-            .map(|b| b.format);
-        let rule_ctx = build_view_as_rule_context(&self.server_state, None, self.view_as, bytes_format, cx);
-        left = left.child(render_view_as_controls(
-            "bytes-view-as-select",
-            "bytes-view-as-rules",
-            &self.view_as_select,
-            rule_ctx,
-            false,
-            cx,
-        ));
+            .is_some_and(|v| v.supports_view_as_rules());
+        if supports_view_as {
+            let bytes_format = self
+                .server_state
+                .read(cx)
+                .value()
+                .and_then(|v| v.bytes_value())
+                .map(|b| b.format);
+            let rule_ctx = build_view_as_rule_context(&self.server_state, None, self.view_as, bytes_format, cx);
+            left = left.child(render_view_as_controls(
+                "bytes-view-as-select",
+                "bytes-view-as-rules",
+                &self.view_as_select,
+                rule_ctx,
+                false,
+                cx,
+            ));
+        }
 
         if show_wrap {
             let wrap_tip = if self.wrap_fits {

@@ -794,6 +794,13 @@ impl RedisValue {
         matches!(self.key_type, KeyType::Json)
     }
 
+    /// Whether this value is a full `KeyType::String` payload (excluding
+    /// `KeyType::Json`, `KeyType::Module(_)` `DUMP` views, and partial
+    /// `GETRANGE` previews) eligible for `"View as"` selection and rule bindings.
+    pub fn supports_view_as_rules(&self) -> bool {
+        self.key_type == KeyType::String && self.preview_of.is_none()
+    }
+
     /// Returns the bytes value if the data is a Bytes type
     pub fn bytes_value(&self) -> Option<Arc<RedisBytesValue>> {
         if let Some(RedisValueData::Bytes(value)) = self.data.as_ref() {
@@ -1300,6 +1307,9 @@ impl ZedisServerState {
     /// Updates the manual `"View as"` decoder for the active string key and
     /// persists it in the session cache for this tab/server.
     pub fn update_bytes_value_view_as(&mut self, format: DecodeFormat, cx: &mut Context<Self>) {
+        if self.value().is_none_or(|v| !v.supports_view_as_rules()) {
+            return;
+        }
         let server_id = self.server_id().to_string();
         let db = self.db();
         let Some(key) = self.key() else {
@@ -1322,6 +1332,9 @@ impl ZedisServerState {
     /// Reapplies a session-remembered `"View as"` override (and any persisted rule)
     /// onto a freshly loaded or rule-changed value.
     pub(crate) fn restore_bytes_value_view_as(&mut self, override_opt: Option<DecodeFormat>, cx: &mut Context<Self>) {
+        if self.value().is_none_or(|v| !v.supports_view_as_rules()) {
+            return;
+        }
         let server_id = self.server_id().to_string();
         let Some(key) = self.key() else {
             return;
@@ -1344,6 +1357,9 @@ impl ZedisServerState {
         let Some(value) = self.open.value.as_mut() else {
             return false;
         };
+        if !value.supports_view_as_rules() {
+            return false;
+        }
         let Some(RedisValueData::Bytes(bytes_value)) = &mut value.data else {
             return false;
         };
@@ -1493,6 +1509,105 @@ mod tests {
         // Non-digit content.
         assert_ne!(fmt("170000000a"), DataFormat::Timestamp);
         assert_ne!(fmt("hello world"), DataFormat::Timestamp);
+    }
+
+    #[gpui::test]
+    fn view_as_in_place_ignores_json_partial_preview_and_module_dump_values(cx: &mut TestAppContext) {
+        use crate::db::{MatchMode, ViewAsRuleManager};
+
+        init_ui(cx);
+        let srv = "srv-value-view-as-gate";
+        let rule_id = ViewAsRuleManager::upsert_rule(srv, MatchMode::Prefix, "gate:", DecodeFormat::Float32Le)
+            .expect("save rule");
+
+        let mut f32_bytes = Vec::new();
+        f32_bytes.extend_from_slice(&3.0_f32.to_le_bytes());
+        f32_bytes.extend_from_slice(&4.0_f32.to_le_bytes());
+        let bytes = Bytes::from(f32_bytes);
+
+        let state = cx.new(|_| ZedisServerState::new_for_test(srv));
+        state.update(cx, |state, cx| {
+            state.select_key("gate:item".into(), cx);
+        });
+        cx.run_until_parked();
+
+        for (label, value) in [
+            (
+                "json",
+                RedisValue {
+                    key_type: KeyType::Json,
+                    data: Some(RedisValueData::Bytes(Arc::new(RedisBytesValue {
+                        format: DataFormat::Json,
+                        bytes: Bytes::from_static(br#"{"a":1}"#),
+                        text: Some(SharedString::from(r#"{"a":1}"#)),
+                        ..Default::default()
+                    }))),
+                    ..Default::default()
+                },
+            ),
+            (
+                "preview",
+                RedisValue {
+                    key_type: KeyType::String,
+                    preview_of: Some(1_000_000),
+                    data: Some(RedisValueData::Bytes(Arc::new(RedisBytesValue {
+                        format: DataFormat::Bytes,
+                        bytes: bytes.clone(),
+                        ..Default::default()
+                    }))),
+                    ..Default::default()
+                },
+            ),
+            (
+                "module",
+                RedisValue {
+                    key_type: KeyType::from("TairHash"),
+                    data: Some(RedisValueData::Bytes(Arc::new(RedisBytesValue {
+                        format: DataFormat::Bytes,
+                        bytes: bytes.clone(),
+                        ..Default::default()
+                    }))),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            state.update(cx, |state, cx| {
+                state.show_value_for_test(value);
+                assert!(
+                    !state.value().expect("value present").supports_view_as_rules(),
+                    "{label} must not support ViewAs rules"
+                );
+                state.restore_bytes_value_view_as(Some(DecodeFormat::Base64), cx);
+                state.update_bytes_value_view_as(DecodeFormat::Float32Le, cx);
+                let after = state
+                    .value()
+                    .and_then(|v| v.bytes_value())
+                    .expect("bytes value remains intact");
+                assert_eq!(after.view_as, DecodeFormat::Auto, "{label}: view_as untouched");
+                assert_eq!(after.view_as_rule, None, "{label}: view_as_rule untouched");
+                assert_eq!(after.view_as_override, None, "{label}: view_as_override untouched");
+            });
+        }
+
+        // Full String key applies the rule and manual override cleanly.
+        state.update(cx, |state, cx| {
+            state.show_value_for_test(RedisValue {
+                key_type: KeyType::String,
+                data: Some(RedisValueData::Bytes(Arc::new(RedisBytesValue {
+                    format: DataFormat::Bytes,
+                    bytes: bytes.clone(),
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            });
+            assert!(state.value().expect("value present").supports_view_as_rules());
+            state.restore_bytes_value_view_as(None, cx);
+            let after = state.value().and_then(|v| v.bytes_value()).expect("bytes value");
+            assert_eq!(after.view_as, DecodeFormat::Float32Le);
+            assert_eq!(after.view_as_rule, Some(DecodeFormat::Float32Le));
+        });
+
+        let _ = ViewAsRuleManager::delete(&rule_id);
     }
 }
 

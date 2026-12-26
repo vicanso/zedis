@@ -262,9 +262,7 @@ impl ZedisBytesEditor {
                         ..
                     }
             ) {
-                this.update_editor_data(cx);
-                this.should_update_editor = true;
-                cx.notify();
+                this.refresh_for_view_as_rules_change(cx);
             }
         }));
 
@@ -1472,5 +1470,231 @@ mod tests {
             should_use_plain_highlighter(&huge_broken, false, false),
             "large non-JSON text past 64 KiB drops to plain highlighting"
         );
+    }
+
+    #[gpui::test]
+    fn view_as_controls_only_appear_on_full_strings_and_rule_updates_preserve_unsaved_drafts(cx: &mut TestAppContext) {
+        use crate::db::{MatchMode, ViewAsRuleManager};
+
+        init_ui(cx);
+        let srv = "srv-bytes-editor-view-as-guard";
+        let mut f32_bytes = Vec::new();
+        f32_bytes.extend_from_slice(&3.0_f32.to_le_bytes());
+        f32_bytes.extend_from_slice(&4.0_f32.to_le_bytes());
+        let vec_bytes = Bytes::from(f32_bytes);
+
+        let server_state = cx.new(|_| ZedisServerState::new_for_test(srv));
+        server_state.update(cx, |state, cx| state.select_key("doc:item".into(), cx));
+        cx.run_until_parked();
+
+        let mut view = None;
+        let handle = cx.open_window(size(px(1080.), px(640.)), |window, cx| {
+            let editor = cx.new(|cx| ZedisBytesEditor::new(server_state.clone(), window, cx));
+            view = Some(editor.clone());
+            Root::new(editor, window, cx)
+        });
+        let handle: AnyWindowHandle = handle.into();
+        let editor = view.expect("open editor");
+
+        // 1) KeyType::Json, 256 kB GETRANGE preview, and KeyType::Module(_) hide ViewAs controls
+        //    and stay untouched even when a matching ViewAsRule is added.
+        let rule_id =
+            ViewAsRuleManager::upsert_rule(srv, MatchMode::Prefix, "doc:", DecodeFormat::Float32Le).expect("save rule");
+
+        for (label, val) in [
+            ("json", json_value(r#"{"a":1}"#)),
+            (
+                "preview",
+                RedisValue {
+                    key_type: KeyType::String,
+                    preview_of: Some(1_000_000),
+                    data: Some(RedisValueData::Bytes(Arc::new(RedisBytesValue {
+                        format: DataFormat::Bytes,
+                        bytes: vec_bytes.clone(),
+                        ..Default::default()
+                    }))),
+                    ..Default::default()
+                },
+            ),
+            (
+                "module",
+                RedisValue {
+                    key_type: KeyType::from("TairHash"),
+                    data: Some(RedisValueData::Bytes(Arc::new(RedisBytesValue {
+                        format: DataFormat::Bytes,
+                        bytes: vec_bytes.clone(),
+                        ..Default::default()
+                    }))),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            server_state.update(cx, |state, cx| {
+                state.show_value_for_test(val);
+                cx.emit(ServerEvent::ValueLoaded);
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                cx.global::<ZedisGlobalStore>()
+                    .state()
+                    .update(cx, |_, cx| cx.emit(GlobalEvent::ViewAsRulesChanged));
+            });
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(
+                    window.try_find("bytes-view-as-select").is_none(),
+                    "{label}: ViewAs select must stay hidden"
+                );
+                assert!(
+                    window.try_find("bytes-view-as-rules").is_none(),
+                    "{label}: ViewAs rule button must stay hidden"
+                );
+            })
+            .expect("render non-full-string");
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(editor.view_as, DecodeFormat::Auto, "{label}: view_as stays Auto");
+            });
+        }
+        let _ = ViewAsRuleManager::delete(&rule_id);
+
+        // 2) Full String key shows controls, and ViewAsRulesChanged / PageDataRefreshed
+        //    preserves unsaved drafts and ignores unaffected keys.
+        server_state.update(cx, |state, cx| state.select_key("draft:1".into(), cx));
+        cx.run_until_parked();
+        server_state.update(cx, |state, cx| {
+            state.show_value_for_test(RedisValue {
+                key_type: KeyType::String,
+                data: Some(RedisValueData::Bytes(Arc::new(RedisBytesValue {
+                    format: DataFormat::Text,
+                    bytes: Bytes::from_static(b"original"),
+                    text: Some(SharedString::from("original")),
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            });
+            cx.emit(ServerEvent::ValueLoaded);
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("bytes-view-as-select").is_some());
+            assert!(window.try_find("bytes-view-as-rules").is_some());
+            let ed = editor.read(cx).editor.clone();
+            ed.update(cx, |state, cx| state.focus(window, cx));
+            window.render_frame(cx);
+            window.input("unsaved-", cx);
+            window.render_frame(cx);
+        })
+        .expect("edit draft");
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.is_value_modified());
+        });
+
+        // Even adding a matching rule + emitting both global events preserves the unsaved draft.
+        let draft_rule_id = ViewAsRuleManager::upsert_rule(srv, MatchMode::Prefix, "draft:", DecodeFormat::Base64)
+            .expect("save draft rule");
+        cx.update(|cx| {
+            let store = cx.global::<ZedisGlobalStore>().state();
+            store.update(cx, |_, cx| {
+                cx.emit(GlobalEvent::ViewAsRulesChanged);
+                cx.emit(GlobalEvent::PageDataRefreshed {
+                    key_notes_of: Vec::new(),
+                    rows: false,
+                    scripts: false,
+                    protos: false,
+                    view_as_rules: true,
+                });
+            });
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render after rule events");
+
+        editor.read_with(cx, |editor, cx| {
+            assert!(editor.is_value_modified(), "unsaved flag preserved");
+            assert_eq!(editor.editor.read(cx).value().as_ref(), "unsaved-original");
+        });
+
+        // With no unsaved edits, an unrelated rule leaves editor untouched (no pending reset),
+        // while a matching rule refreshes a clean full-String key live.
+        let _ = ViewAsRuleManager::delete(&draft_rule_id);
+        server_state.update(cx, |state, cx| state.select_key("text:clean".into(), cx));
+        cx.run_until_parked();
+        server_state.update(cx, |state, cx| {
+            state.show_value_for_test(RedisValue {
+                key_type: KeyType::String,
+                data: Some(RedisValueData::Bytes(Arc::new(RedisBytesValue {
+                    format: DataFormat::Text,
+                    bytes: Bytes::from_static(b"hello"),
+                    text: Some(SharedString::from("hello")),
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            });
+            cx.emit(ServerEvent::ValueLoaded);
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render clean text key");
+        editor.read_with(cx, |editor, _| {
+            assert!(!editor.should_update_editor, "text editor flushed initial load");
+        });
+
+        let unrelated_rule_id =
+            ViewAsRuleManager::upsert_rule(srv, MatchMode::Prefix, "other:", DecodeFormat::Json).expect("unrelated");
+        cx.update(|cx| {
+            cx.global::<ZedisGlobalStore>()
+                .state()
+                .update(cx, |_, cx| cx.emit(GlobalEvent::ViewAsRulesChanged));
+        });
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, _| {
+            assert!(!editor.should_update_editor, "unrelated rule must not reload editor");
+            assert_eq!(editor.view_as, DecodeFormat::Auto);
+        });
+
+        server_state.update(cx, |state, cx| state.select_key("vec:clean".into(), cx));
+        cx.run_until_parked();
+        server_state.update(cx, |state, cx| {
+            state.show_value_for_test(RedisValue {
+                key_type: KeyType::String,
+                data: Some(RedisValueData::Bytes(Arc::new(RedisBytesValue {
+                    format: DataFormat::Bytes,
+                    bytes: vec_bytes.clone(),
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            });
+            cx.emit(ServerEvent::ValueLoaded);
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render clean bytes key");
+
+        let matching_rule_id =
+            ViewAsRuleManager::upsert_rule(srv, MatchMode::Prefix, "vec:", DecodeFormat::Float32Le).expect("matching");
+        cx.update(|cx| {
+            cx.global::<ZedisGlobalStore>().state().update(cx, |_, cx| {
+                cx.emit(GlobalEvent::PageDataRefreshed {
+                    key_notes_of: Vec::new(),
+                    rows: false,
+                    scripts: false,
+                    protos: false,
+                    view_as_rules: true,
+                });
+            });
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render matching rule");
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(editor.view_as, DecodeFormat::Float32Le);
+            assert_eq!(editor.data_text().as_deref(), Some("[3, 4]"));
+        });
+
+        let _ = ViewAsRuleManager::delete(&unrelated_rule_id);
+        let _ = ViewAsRuleManager::delete(&matching_rule_id);
     }
 }
