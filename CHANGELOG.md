@@ -1,5 +1,68 @@
 # Changelog
 
+## [0.21.0](https://github.com/vicanso/zedis/compare/v0.20.1..v0.21.0) - 2026-12-27
+
+### ⛰️  Features
+
+- *(alerts,tray)* Add alert webhook delivery and system tray alert indicator - ([1d1f99c](https://github.com/vicanso/zedis/commit/1d1f99c3ec9498dadac9c9072476ba99aef6a677))
+- *(codec)* Add pure-Rust Hessian2 decoder with safe auto-detection - ([f740854](https://github.com/vicanso/zedis/commit/f74085450975babc014c4dc41cdd15388b77310c))
+- *(editor,db)* Persist key-pattern view-as format bindings - ([734e655](https://github.com/vicanso/zedis/commit/734e655287d94b825511b6b4e59933fbeb3c9b39))
+- *(redis)* Support Redis 8.4-8.8 features, bump deps, and surface connect DENIED errors - ([295b4e6](https://github.com/vicanso/zedis/commit/295b4e6b6c7eb90e7c1f1658aa0597a69a810dcb))
+- *(ui)* Use single-row Select dropdown for add-key category picker - ([6385f5d](https://github.com/vicanso/zedis/commit/6385f5d0e335eb62695e45985de7419f9cbbb971))
+- Optimize cluster/bridge batching and key-tree state, sync alert rules and MCP previews, and polish forms, cards, and navigation - ([b32653a](https://github.com/vicanso/zedis/commit/b32653ad7453f7aefe9cea9b32f80b29e354d6ef))
+
+### 🐛 Bug Fixes
+
+- *(alerts)* Hide desktop-only alert webhook configuration in browser builds - ([0a15527](https://github.com/vicanso/zedis/commit/0a155274cd510b314f00dfcef16473579b46e862))
+- *(alerts)* Drain full HTTP request in webhook test servers to avoid Windows TCP RST - ([56a349a](https://github.com/vicanso/zedis/commit/56a349a420fc7ca25ee7c3eb6028c73b0c7ffb52))
+- *(bridge)* Purge deleted account rows on handover error, chunk audit pruning, and reset group sort_order - ([b8de08f](https://github.com/vicanso/zedis/commit/b8de08ff7635e0a8bad9129fb1d6d08bd4244fec))
+- *(bridge)* Run page_data local row test cross-platform to fix windows lint - ([7dcc2f3](https://github.com/vicanso/zedis/commit/7dcc2f337beb82d1595fa819eb4843427550c415))
+- *(bridge,connection)* Fix inspect_key partial flag and exact-boundary stream sampling - ([ab54e56](https://github.com/vicanso/zedis/commit/ab54e56837d77bf1c0c9b472f4d17b09eba6de49))
+- *(codec)* Preserve wrapped protobuf previews, scalar json flags, and multi-member gzip - ([3c61843](https://github.com/vicanso/zedis/commit/3c61843b8316bb9bd643912d6b037adb69c28245))
+- *(collection)* Fix filtered stream auto-paging, hash expiring filter, zset offset, and offline loading state - ([7b037db](https://github.com/vicanso/zedis/commit/7b037dbefae65103c1b5929d2901cd0fe8fb26bc))
+- *(editor)* Update edited ViewAsRule in place and expose per-server rule deletion - ([3f08bcf](https://github.com/vicanso/zedis/commit/3f08bcfad45a002267fd5662aabca631231ec3af))
+- *(editor)* Restrict persisted ViewAsRule bindings to full String keys and preserve unsaved drafts - ([0c9dfe0](https://github.com/vicanso/zedis/commit/0c9dfe025525e2810238c365e8df6023da16e20d))
+- *(key-tree)* Isolate folder scan state from root scan and preserve prefix folders on refresh - ([9b90453](https://github.com/vicanso/zedis/commit/9b904537877cc55a56d5cce1c76c58b0ff1eb4b3))
+- *(key-tree)* Expose load-more action when filtered root scan pauses with zero matches - ([240e62e](https://github.com/vicanso/zedis/commit/240e62e5753f35103a0e4a1213c38ea7ef40fdf5))
+- *(kv-table)* Keep entry panel open when row update validation fails - ([8072797](https://github.com/vicanso/zedis/commit/8072797067dd3e88748d4e233286204cc94f8f1d))
+- *(release)* Point git-cliff issue links to zedis repo and recover wrapped commit headers - ([b10f1c2](https://github.com/vicanso/zedis/commit/b10f1c287acabac247b72b40e75346fa49222c27))
+- *(timeseries)* Gate NaN samples on Redis 8.6 floor and add inline dialog validation - ([159b0c5](https://github.com/vicanso/zedis/commit/159b0c52bf06a6654cd21aa7bddcc9d1e27176bb))
+- *(transfer)* Support lossless export file resume, advance finished pattern cursors, and avoid double serialization - ([77ed8a1](https://github.com/vicanso/zedis/commit/77ed8a17788d1017ddaf7465b6334c22025cc9b2))
+- *(tray)* Focus existing alerting tab and database when opening server alerts - ([60ee07b](https://github.com/vicanso/zedis/commit/60ee07ba8761ac4db8297af0735bd0b814b5fa8c))
+- *(ui)* Preserve keyboard focus on section nav buttons and localize memory report heat - ([28458ed](https://github.com/vicanso/zedis/commit/28458ed86a37d99c98048516304593a80af19aef))
+- *(ui)* Expose form validation alert errors to accessibility tree ([#312](https://github.com/vicanso/zedis/issues/312)) - ([565ff13](https://github.com/vicanso/zedis/commit/565ff13b8bfd952a52273e4dd40dc9fe6580d4fa))
+- *(web)* Recover deferred session restore after initial fetch retry and pre-load navigation - ([f88ee4c](https://github.com/vicanso/zedis/commit/f88ee4c1fabe1bedfd9840a532b07dae91b08178))
+
+### 🚜 Refactor
+
+- *(bridge)* Lift store invariants into deep domain modules - ([a56f924](https://github.com/vicanso/zedis/commit/a56f9245b149fb06df6ca8ddbba8c88ec80ffd38))
+- *(codec,preview)* Unify decode pipeline and bounded key sampling - ([f9f2cc8](https://github.com/vicanso/zedis/commit/f9f2cc870742e3b658e39e8ca75187936914469f))
+- *(connection)* Share bridge wire contracts and add RespCarrier state tests - ([36baeca](https://github.com/vicanso/zedis/commit/36baeca12594446b5616b844ab22f1cb7b8deb6b))
+- *(key-tree)* Encapsulate KeyScan state machine and reconcile query state - ([a496196](https://github.com/vicanso/zedis/commit/a4961965819574259667006989b763d47ba1cf97))
+- *(state,ui)* Centralize server tool catalog and split app state persistence - ([848b148](https://github.com/vicanso/zedis/commit/848b1480da8aa38cb19bd0d24e3d2eb6f90382b8))
+- *(state,ui)* Unify paged collection engines and collapse kv table fetchers - ([ca5c552](https://github.com/vicanso/zedis/commit/ca5c55231df4bd5b9b02562b06657ecf885139bd))
+- *(state,views)* Split server state, bytes editor, and monitor below line-count targets - ([69b67f3](https://github.com/vicanso/zedis/commit/69b67f303c19f051214896488f37f3a55f0a2883))
+- *(transfer)* Extract headless key transfer and cross-key scan runners - ([96b35cf](https://github.com/vicanso/zedis/commit/96b35cfd3a1cbee7d21f45118bef75da9d91b8f4))
+- *(ui)* Migrate remaining clickable rows and fixed px columns to accessible rem layouts - ([514ccbd](https://github.com/vicanso/zedis/commit/514ccbdb407d389cc96fd9d9382471d1bffd5398))
+- *(ui,i18n)* Centralize view timer pacing, localize duration labels, and scale dialogs in rems - ([fadec93](https://github.com/vicanso/zedis/commit/fadec93fd776499406eae40624f1e343d7afa94e))
+
+### 📚 Documentation
+
+- *(changelog)* Recover omitted wrapped-header commits in released sections - ([c7d03ef](https://github.com/vicanso/zedis/commit/c7d03ef18796436b4e43b7c72d2eb4a5120cac8b))
+
+### ⚡ Performance
+
+- *(db,codec)* Index deterministic key-pattern rules and prefilter hessian2 auto-detect - ([f90abb4](https://github.com/vicanso/zedis/commit/f90abb464da218f913f3b209c0c9f07bff7eef5f))
+
+### 🧪 Testing
+
+- *(connection)* Keep object_meta test key within Valkey 9.0 64-byte embstr budget - ([a7492a7](https://github.com/vicanso/zedis/commit/a7492a7644a061e14be99c404e1328f6d4c12ae8))
+
+### ⚙️ Miscellaneous Tasks
+
+- *(ci,deps)* Resolve git2 advisory and stop audit workflow issue spam - ([6715207](https://github.com/vicanso/zedis/commit/67152078312a1a04236aac1cffe19b5b7b1847ca))
+- *(release,security)* Redact webhook secrets, slim crate package, and sync privacy and web docs - ([96ac3ee](https://github.com/vicanso/zedis/commit/96ac3ee862a96aa931c3c3ef29abc9e384310984))
+
 ## [0.20.1](https://github.com/vicanso/zedis/compare/v0.20.0..v0.20.1) - 2026-12-21
 
 ### ⛰️  Features

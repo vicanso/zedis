@@ -7,8 +7,8 @@ Security fixes are applied to the latest release line only.
 
 | Version | Supported |
 | --- | --- |
-| 0.20.x (latest) | ✅ |
-| < 0.20 | ❌ |
+| 0.21.x (latest) | ✅ |
+| < 0.21 | ❌ |
 
 ### Reporting a vulnerability
 **Please do not report security vulnerabilities through public GitHub issues.**
@@ -54,8 +54,8 @@ exactly the kind we want.
 
 | 版本 | 是否支持 |
 | --- | --- |
-| 0.20.x(最新) | ✅ |
-| < 0.20 | ❌ |
+| 0.21.x(最新) | ✅ |
+| < 0.21 | ❌ |
 
 ### 报告漏洞
 **请勿通过公开的 GitHub issue 报告安全漏洞。**
