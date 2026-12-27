@@ -5,6 +5,13 @@ on:
     pull_request:
       branches: [ "**" ]
 
+# A rapid push series on the same branch or PR only needs the newest commit
+# linted; grouping by event_name + ref avoids a same-repo PR run cancelling
+# its branch push run (or vice versa).
+concurrency:
+  group: lint-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: 1.100.1
@@ -40,9 +47,14 @@ jobs:
   # still said 1.88). This job builds with exactly the promised compiler.
   msrv:
     name: msrv
-    runs-on: macos-latest
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+      - name: Install Linux Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libssl-dev
       - name: read published MSRV
         id: msrv
         run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_OUTPUT"
@@ -52,7 +64,7 @@ jobs:
       - name: rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: macos-msrv
+          key: linux-msrv
       - name: check with the published MSRV
         # `+<msrv>` overrides the rust-toolchain.toml pin; `--locked`
         # matches how the README tells users to install.
