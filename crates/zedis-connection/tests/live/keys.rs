@@ -651,12 +651,15 @@ fn standalone_object_meta_reports_encoding_and_the_policy_s_heat() {
 
         // A short string is `embstr`; a small hash is a listpack (`ziplist`
         // on the oldest servers in the matrix) — the exact word is the
-        // server's business, so assert the shape, not a spelling.
-        let key = unique("object-meta");
+        // server's business, so assert the shape, not a spelling. Valkey 9.0
+        // embeds `robj` + key + value in one 64-byte allocation
+        // (`createStringObjectWithKeyAndExpire`), spilling keys >= 39 bytes to
+        // `raw`, so keep the prefix short (`"om"`) to stay within budget.
+        let key = unique("om");
         let _: () = cmd("SET").arg(&key).arg("v").query_async(&mut c).await.expect("set");
         let heat = get_server_heat_probe(&id);
         let (encoding, metric) = client.object_meta(&key, true, heat).await;
-        assert_eq!(encoding, "embstr", "string encoding");
+        assert_eq!(encoding, "embstr", "string encoding for {key}");
 
         // Whether FREQ or IDLETIME comes back is the policy's decision, and
         // the one the probe made must be the one that answers.
