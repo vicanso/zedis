@@ -39,8 +39,12 @@ echo "Uploading $file_path to $repo@$tag"
 # would look missing and every platform job would race-create another.
 release_ids="$(
     gh api --paginate "repos/${repo}/releases" \
-        -q ".[] | select(.tag_name == \"${tag}\") | .id" 2>/dev/null || true
+        -q ".[] | select(.tag_name == \"${tag}\") | .id"
 )"
+if [ -n "${release_ids}" ] && printf '%s\n' "${release_ids}" | grep -Eqv '^[0-9]+$'; then
+    echo "Error: Unexpected release lookup output: ${release_ids}" >&2
+    exit 1
+fi
 if [ -z "${release_ids}" ]; then
     echo "No release for $tag; creating draft..."
     # Ignore failure if a peer job won the race or a published release

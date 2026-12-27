@@ -53,8 +53,10 @@ env:
 jobs:
   prepare_vars:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
-      GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+      GITHUB_TOKEN: ${{ github.token }}
     outputs:
       build_date: ${{ steps.date.outputs.date }}
       should_build: ${{ steps.gate.outputs.should_build }}
@@ -157,12 +159,17 @@ jobs:
         # on 2026-09-18/19 took the desktop nightly offline that way.
         if: github.ref == 'refs/heads/main' && steps.gate.outputs.should_build == 'true' && github.event.inputs.targets != 'docker'
         run: |
+          set -euo pipefail
           ids="$(
             gh api --paginate "repos/${{ github.repository }}/releases" \
-              -q '.[] | select(.tag_name == "nightly") | .id' 2>/dev/null || true
+              -q '.[] | select(.tag_name == "nightly") | .id'
           )"
+          if [ -n "$ids" ] && printf '%s\n' "$ids" | grep -Eqv '^[0-9]+$'; then
+            echo "::error::unexpected release lookup output: $ids" >&2
+            exit 1
+          fi
           for id in $ids; do
-            gh api -X DELETE "repos/${{ github.repository }}/releases/$id" || true
+            gh api -X DELETE "repos/${{ github.repository }}/releases/$id"
           done
           gh api -X DELETE "repos/${{ github.repository }}/git/refs/tags/nightly" 2>/dev/null || true
       - name: Pre-create nightly release
@@ -173,7 +180,7 @@ jobs:
         if: github.ref == 'refs/heads/main' && steps.gate.outputs.should_build == 'true' && github.event.inputs.targets != 'docker'
         run: |
           gh release create nightly --prerelease --title "Development Build (Nightly)" \
-            --notes "Rolling build from the latest main branch — assets uploading…" || true
+            --notes "Rolling build from the latest main branch — assets uploading…"
       - name: Pre-create draft release for tag
         # upload_asset.sh creates a draft when it finds none for the tag —
         # with six platform jobs uploading in parallel, two jobs racing that
@@ -190,13 +197,18 @@ jobs:
         # left empty untagged drafts beside the real release.
         if: startsWith(github.ref, 'refs/tags/')
         run: |
+          set -euo pipefail
           tag="$GITHUB_REF_NAME"
           ids="$(
             gh api --paginate "repos/${{ github.repository }}/releases" \
-              -q ".[] | select(.tag_name == \"${tag}\") | .id" 2>/dev/null || true
+              -q ".[] | select(.tag_name == \"${tag}\") | .id"
           )"
+          if [ -n "$ids" ] && printf '%s\n' "$ids" | grep -Eqv '^[0-9]+$'; then
+            echo "::error::unexpected release lookup output: $ids" >&2
+            exit 1
+          fi
           if [ -n "$ids" ]; then
-            echo "release for $tag already exists; skipping"
+            echo "release for $tag already exists (id(s): $(echo "$ids" | tr '\n' ' ')); skipping"
           else
             gh release create "$tag" --draft --title "$tag" --notes ""
           fi
@@ -205,6 +217,8 @@ jobs:
     if: needs.prepare_vars.outputs.should_build == 'true' && github.event.inputs.targets != 'docker'
     name: macos-${{ matrix.dmg_suffix }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     # The GPUI Fast images are a second form of the same app, and a new
     # one: a leg that fails to build, sign or notarize must not take the
     # release with it (the windows and linux jobs do the same). `checksums`
@@ -399,7 +413,7 @@ jobs:
       - name: upload asset
         if: startsWith(github.ref, 'refs/tags/')
         env:
-          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           DMG_NAME="release/${{ env.APP_NAME }}-${{ matrix.dmg_suffix }}.dmg"
           ./.github/workflows/upload_asset.sh "$DMG_NAME" "$GITHUB_TOKEN"
@@ -425,7 +439,7 @@ jobs:
           files: |
             ./release/*.dmg
         env:
-          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
 
   windows:
     needs: prepare_vars
@@ -443,9 +457,9 @@ jobs:
     # `env: GITHUB_TOKEN` is never consulted and the nightly release is updated
     # with the default token. Dropping it to `read` is what broke the nightly
     # with "Resource not accessible by integration" on an otherwise-working
-    # step (macos / linux declare no block and inherit the repo default).
-    # `actions: read` is for the SignPath action, which reads this run's job
-    # details and artifact.
+    # step (every release-writing job in this workflow declares contents: write
+    # explicitly). `actions: read` is for the SignPath action, which reads this
+    # run's job details and artifact.
     permissions:
       actions: read
       contents: write
@@ -591,7 +605,7 @@ jobs:
         if: needs.prepare_vars.outputs.signpath_policy == '' && startsWith(github.ref, 'refs/tags/')
         shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           ./.github/workflows/upload_asset.sh "./${{ env.ZIP_NAME }}" "$GITHUB_TOKEN"
           ./.github/workflows/upload_asset.sh "./${{ env.MSI_NAME }}" "$GITHUB_TOKEN"
@@ -622,7 +636,7 @@ jobs:
             ${{ env.MSI_NAME }}
             ${{ env.MSI_ZIP_NAME }}
         env:
-          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
 
   sign-windows:
     # Dedicated signing job so manual SignPath approval (up to 6 hours) does
@@ -809,7 +823,7 @@ jobs:
         if: steps.unsigned.outputs.found == 'true' && startsWith(github.ref, 'refs/tags/')
         shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           ./.github/workflows/upload_asset.sh "./${{ env.ZIP_NAME }}" "$GITHUB_TOKEN"
           ./.github/workflows/upload_asset.sh "./${{ env.MSI_NAME }}" "$GITHUB_TOKEN"
@@ -835,12 +849,14 @@ jobs:
             ${{ env.MSI_NAME }}
             ${{ env.MSI_ZIP_NAME }}
         env:
-          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
   linux:
     needs: prepare_vars
     if: needs.prepare_vars.outputs.should_build == 'true' && github.event.inputs.targets != 'docker'
     name: linux-${{ matrix.suffix }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     # The GPUI Fast build, as on macOS: a leg that fails must not take the
     # release with it, and `checksums` then has no `appimage-fast` row for
     # that arch, so a Fast install is shown the release page instead.
@@ -988,7 +1004,7 @@ jobs:
       - name: upload asset
         if: startsWith(github.ref, 'refs/tags/')
         env:
-          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           ./.github/workflows/upload_asset.sh "./zedis-linux-${{ matrix.suffix }}.tar.gz" "$GITHUB_TOKEN"
           ./.github/workflows/upload_asset.sh "./zedis-${{ matrix.suffix }}.AppImage.tar.gz" "$GITHUB_TOKEN"
@@ -1018,7 +1034,7 @@ jobs:
             ./*.deb
             ./*.rpm
         env:
-          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
 
   # Aggregate every platform's per-asset hashes into a single SHA256SUMS plus a
   # latest.json update manifest, and attach both to the tagged release. The
@@ -1035,6 +1051,8 @@ jobs:
       && needs.linux.result == 'success'
       && (needs.sign-windows.result == 'success' || needs.sign-windows.result == 'skipped')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
       - name: download checksum meta
@@ -1071,7 +1089,7 @@ jobs:
           echo "--- latest.json ---"; cat latest.json
       - name: upload checksum assets
         env:
-          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           ./.github/workflows/upload_asset.sh ./SHA256SUMS "$GITHUB_TOKEN"
           ./.github/workflows/upload_asset.sh ./latest.json "$GITHUB_TOKEN"
@@ -1106,8 +1124,10 @@ jobs:
         || inputs.mirror_tag != ''
       )
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
-      GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+      GITHUB_TOKEN: ${{ github.token }}
       GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
       # owner/repo on Gitee.
       GITEE_REPO: vicanso/zedis
