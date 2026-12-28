@@ -77,7 +77,7 @@ pub fn update_prompt(trigger: Button, cx: &App) -> Popover {
                     .update(cx, |state, cx| state.set_update_prompt_open(false, cx));
             }
         })
-        .w(rems(27.5))
+        .w(rems(30.))
         .content(|_, _, cx| prompt_content(cx))
 }
 
@@ -173,21 +173,25 @@ fn release_notes_style() -> TextViewStyle {
 }
 
 fn actions_row(cx: &App) -> impl IntoElement {
+    let muted = cx.theme().muted_foreground;
     h_flex()
         .w_full()
-        .justify_end()
+        .items_center()
+        .justify_between()
         .gap_2()
         .child(
             Button::new(UPDATE_SKIP_ID)
-                .outline()
-                .small()
+                .ghost()
+                .px_3()
+                .text_color(muted)
                 .label(i18n_update(cx, "skip_version"))
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(UpdateAction::Skip), cx)),
         )
         .child(
             Button::new(UPDATE_INSTALL_ID)
                 .primary()
-                .small()
+                .px_3()
+                .icon(IconName::Download)
                 .label(i18n_update(cx, "update_and_restart"))
                 // The row turns into the progress bar on the click itself
                 // (`start_download` publishes 0% before it awaits anything),
@@ -239,12 +243,12 @@ mod tests {
     use super::super::title_bar::TITLE_SERVER_IDENTITY_ID;
     use super::{UPDATE_CHIP_ID, UPDATE_INSTALL_ID, UPDATE_PROGRESS_ID, UPDATE_RELEASE_LINK_ID, UPDATE_SKIP_ID};
     use crate::connection::{RedisServer, get_servers, set_servers_cache};
-    use crate::helpers::{UpdateAction, UpdateInfo};
+    use crate::helpers::{DEFAULT_UI_FONT_SIZE, UpdateAction, UpdateInfo, contrast_ratio};
     use crate::states::{Route, ZedisGlobalStore};
     use crate::test_support::{hold_the_server_list, init_ui};
     use crate::views::ZedisTitleBar;
     use gpui::{AnyWindowHandle, AppContext, TestAppContext, px, size};
-    use gpui_kit::component::Root;
+    use gpui_kit::component::{ActiveTheme, Root, Theme, ThemeMode};
     use gpui_kit::test::TestWindowExt;
     use std::{cell::Cell, rc::Rc};
 
@@ -301,6 +305,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.find(UPDATE_CHIP_ID).description().is_some());
+            assert_eq!(window.find(UPDATE_CHIP_ID).expanded(), Some(false));
             window.click(UPDATE_CHIP_ID, cx);
         })
         .expect("the window is open");
@@ -320,6 +325,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.find(UPDATE_CHIP_ID).description().is_none());
+            assert_eq!(window.find(UPDATE_CHIP_ID).expanded(), Some(true));
             assert!(window.find(UPDATE_RELEASE_LINK_ID).visible());
             assert!(window.find(UPDATE_SKIP_ID).visible());
             assert!(window.find(UPDATE_INSTALL_ID).visible());
@@ -449,5 +455,148 @@ mod tests {
             assert!(window.try_find(UPDATE_SKIP_ID).is_none());
         })
         .expect("the window is open");
+    }
+
+    #[gpui::test]
+    fn action_buttons_dispatch_actions_via_click_and_keyboard(cx: &mut TestAppContext) {
+        let window = title_bar_with_an_update(cx);
+        let skip_count = Rc::new(Cell::new(0));
+        let install_count = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let skip_count = skip_count.clone();
+            let install_count = install_count.clone();
+            cx.on_action(move |action: &UpdateAction, _| match action {
+                UpdateAction::Skip => skip_count.set(skip_count.get() + 1),
+                UpdateAction::Install => install_count.set(install_count.get() + 1),
+                _ => {}
+            });
+        });
+
+        set_prompt_open(true, cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(UPDATE_SKIP_ID, cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        assert_eq!((skip_count.get(), install_count.get()), (1, 0));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(UPDATE_INSTALL_ID, cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        assert_eq!((skip_count.get(), install_count.get()), (1, 1));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            for _ in 0..16 {
+                if window.find(UPDATE_SKIP_ID).focused() == Some(true) {
+                    break;
+                }
+                window.press("tab", cx);
+            }
+            assert_eq!(window.find(UPDATE_SKIP_ID).focused(), Some(true));
+            window.press("enter", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        assert_eq!((skip_count.get(), install_count.get()), (2, 1));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            for _ in 0..16 {
+                if window.find(UPDATE_INSTALL_ID).focused() == Some(true) {
+                    break;
+                }
+                window.press("tab", cx);
+            }
+            assert_eq!(window.find(UPDATE_INSTALL_ID).focused(), Some(true));
+            window.press("enter", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        assert_eq!((skip_count.get(), install_count.get()), (2, 2));
+    }
+
+    #[gpui::test]
+    fn action_buttons_fit_all_locales_and_scale_with_rem_size(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| {
+            Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE));
+            let store = cx.global::<ZedisGlobalStore>().clone();
+            store.update(cx, |state, cx| {
+                state.set_available_update(Some(release()), cx);
+                state.set_update_prompt_open(true, cx);
+            });
+        });
+        let handle = cx.open_window(size(px(960.), px(600.)), |window, cx| {
+            let view = cx.new(|cx| ZedisTitleBar::new(window, cx));
+            Root::new(view, window, cx)
+        });
+        let window: AnyWindowHandle = handle.into();
+        cx.run_until_parked();
+
+        for locale in ["en", "zh", "de", "es", "fr", "ja", "pt", "ru"] {
+            cx.update(|cx| {
+                cx.global::<ZedisGlobalStore>()
+                    .clone()
+                    .update(cx, |state, _| state.set_locale(locale.to_string()));
+            });
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let expected_h = window.rem_size() * 2.0;
+                let skip = window.find(UPDATE_SKIP_ID).bounds();
+                let install = window.find(UPDATE_INSTALL_ID).bounds();
+                assert!(
+                    skip.right() < install.left(),
+                    "locale `{locale}` buttons should sit apart: skip={skip:?}, install={install:?}"
+                );
+                assert_eq!(skip.size.height, expected_h, "locale `{locale}` skip height");
+                assert_eq!(install.size.height, expected_h, "locale `{locale}` install height");
+            })
+            .expect("the window is open");
+        }
+
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(18.)));
+        for locale in ["en", "de"] {
+            cx.update(|cx| {
+                cx.global::<ZedisGlobalStore>()
+                    .clone()
+                    .update(cx, |state, _| state.set_locale(locale.to_string()));
+            });
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(window.rem_size(), px(18.));
+                let skip = window.find(UPDATE_SKIP_ID).bounds();
+                let install = window.find(UPDATE_INSTALL_ID).bounds();
+                assert_eq!(skip.size.height, px(36.));
+                assert_eq!(install.size.height, px(36.));
+                assert!(
+                    skip.right() < install.left(),
+                    "enlarged locale `{locale}` buttons should sit apart: skip={skip:?}, install={install:?}"
+                );
+            })
+            .expect("the window is open");
+        }
+    }
+
+    #[gpui::test]
+    fn skip_button_muted_foreground_meets_wcag_aa_on_popover_surface(cx: &mut TestAppContext) {
+        init_ui(cx);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            cx.update(|cx| Theme::change(mode, None, cx));
+            cx.read(|cx| {
+                let theme = cx.theme();
+                let ratio = contrast_ratio(theme.muted_foreground, theme.popover);
+                assert!(
+                    ratio >= 4.5,
+                    "skip button muted_foreground contrast on popover in {mode:?} must be >= 4.5:1, got {ratio:.2}"
+                );
+            });
+        }
     }
 }

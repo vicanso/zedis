@@ -641,6 +641,7 @@ impl Render for ZedisTitleBar {
                     .outline()
                     .small()
                     .selected(prompt_open)
+                    .aria_expanded(prompt_open)
                     .icon(IconName::Download)
                     .label(label)
                     // Spinner while the click re-checks; the answer opens
