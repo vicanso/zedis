@@ -24,8 +24,8 @@ use redb::{ReadableDatabase, ReadableTable};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use tracing::{info, warn};
 use zedis_core::codec::DecodeFormat;
 
@@ -53,6 +53,11 @@ type ViewAsSpec = RuleSpec<ViewAsRule, CompiledViewAs>;
 static VIEW_AS_INDEX: LazyLock<RuleIndex<ViewAsRule, CompiledViewAs>> = LazyLock::new(RuleIndex::new);
 static CACHE_LOADED: AtomicBool = AtomicBool::new(false);
 static NEXT_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+static STORE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_store() -> MutexGuard<'static, ()> {
+    STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn to_spec(id: String, rule: ViewAsRule) -> ViewAsSpec {
     let payload = if rule.server_id.is_empty() || rule.match_pattern.is_empty() {
@@ -130,9 +135,29 @@ pub struct ViewAsRuleManager;
 
 impl ViewAsRuleManager {
     fn ensure_loaded() {
-        if !CACHE_LOADED.load(Ordering::Acquire) && get_database().is_ok() {
-            let _ = Self::init();
+        if CACHE_LOADED.load(Ordering::Acquire) || get_database().is_err() {
+            return;
         }
+        let guard = lock_store();
+        Self::ensure_loaded_locked(&guard);
+    }
+
+    fn ensure_loaded_locked(guard: &MutexGuard<'_, ()>) {
+        if !CACHE_LOADED.load(Ordering::Acquire) && get_database().is_ok() {
+            let _ = Self::reload_locked(guard);
+        }
+    }
+
+    fn reload_locked(_guard: &MutexGuard<'_, ()>) -> Result<()> {
+        let mut skipped = 0usize;
+        VIEW_AS_INDEX.replace_with_loader::<Error>(|| {
+            let (specs, row_skipped) = Self::read_specs_from_db()?;
+            skipped = row_skipped;
+            Ok(specs)
+        })?;
+        CACHE_LOADED.store(true, Ordering::Release);
+        info!(count = VIEW_AS_INDEX.len(), skipped, "load view-as rules success");
+        Ok(())
     }
 
     fn read_specs_from_db() -> Result<(Vec<ViewAsSpec>, usize)> {
@@ -166,31 +191,13 @@ impl ViewAsRuleManager {
     }
 
     pub fn init() -> Result<()> {
-        let (specs, skipped) = Self::read_specs_from_db()?;
-        VIEW_AS_INDEX.upsert_batch(specs);
-        CACHE_LOADED.store(true, Ordering::Release);
-        info!(count = VIEW_AS_INDEX.len(), skipped, "load view-as rules success");
-        Ok(())
+        let guard = lock_store();
+        Self::reload_locked(&guard)
     }
 
     pub fn reload() -> Result<()> {
-        let mut skipped = 0usize;
-        if let Err(err) = VIEW_AS_INDEX.replace_with_loader(|| {
-            let (specs, row_skipped) = Self::read_specs_from_db()?;
-            skipped = row_skipped;
-            Ok(specs)
-        }) {
-            Self::forget_cached();
-            return Err(err);
-        }
-        CACHE_LOADED.store(true, Ordering::Release);
-        info!(count = VIEW_AS_INDEX.len(), skipped, "load view-as rules success");
-        Ok(())
-    }
-
-    pub fn forget_cached() {
-        CACHE_LOADED.store(false, Ordering::Release);
-        VIEW_AS_INDEX.clear();
+        let guard = lock_store();
+        Self::reload_locked(&guard)
     }
 
     pub fn list_with_id() -> Vec<(String, ViewAsRule)> {
@@ -274,7 +281,8 @@ impl ViewAsRuleManager {
 
     pub fn upsert(id: &str, rule: ViewAsRule) -> Result<()> {
         let format = validate_rule(id, &rule)?;
-        Self::ensure_loaded();
+        let guard = lock_store();
+        Self::ensure_loaded_locked(&guard);
         let db = get_database()?;
         let payload = serde_json::to_vec(&rule)?;
         let write_txn = db.begin_write()?;
@@ -315,7 +323,8 @@ impl ViewAsRuleManager {
         match_pattern: &str,
         format: DecodeFormat,
     ) -> Result<String> {
-        Self::ensure_loaded();
+        let guard = lock_store();
+        Self::ensure_loaded_locked(&guard);
         let rule = ViewAsRule {
             server_id: server_id.to_string(),
             match_pattern: match_pattern.to_string(),
@@ -358,7 +367,8 @@ impl ViewAsRuleManager {
     }
 
     pub fn delete(id: &str) -> Result<()> {
-        Self::ensure_loaded();
+        let guard = lock_store();
+        Self::ensure_loaded_locked(&guard);
         let db = get_database()?;
         let write_txn = db.begin_write()?;
         {
@@ -375,7 +385,8 @@ impl ViewAsRuleManager {
         if server_id.is_empty() || old_key.is_empty() || new_key.is_empty() || old_key == new_key {
             return Ok(());
         }
-        Self::ensure_loaded();
+        let guard = lock_store();
+        Self::ensure_loaded_locked(&guard);
         let mut source_rules = VIEW_AS_INDEX
             .filter_raw(|_, r| r.server_id == server_id && r.mode == MatchMode::Exact && r.match_pattern == old_key);
         if source_rules.is_empty() {
@@ -445,9 +456,10 @@ mod tests {
         assert_eq!(parsed.decode_format(), Some(DecodeFormat::Json));
 
         write_raw("vr-1-broken", b"{not valid json");
-        ViewAsRuleManager::upsert_rule("vr-srv-init", MatchMode::Prefix, "user:", DecodeFormat::MessagePack)
-            .expect("upsert");
-        ViewAsRuleManager::forget_cached();
+        let good_id =
+            ViewAsRuleManager::upsert_rule("vr-srv-init", MatchMode::Prefix, "user:", DecodeFormat::MessagePack)
+                .expect("upsert");
+        VIEW_AS_INDEX.remove(&good_id);
         ViewAsRuleManager::init().expect("init");
 
         assert_eq!(
@@ -594,13 +606,18 @@ mod tests {
             Some(DecodeFormat::Float32Le)
         );
 
-        // Reload and forget_cached keep index synchronized.
+        // Reload and re-init keep index synchronized.
         ViewAsRuleManager::reload().expect("reload");
         assert_eq!(
             ViewAsRuleManager::match_format(srv, "user:profile:42"),
             Some(DecodeFormat::Hessian2)
         );
-        ViewAsRuleManager::forget_cached();
+        VIEW_AS_INDEX.remove("vr-tie-exact");
+        assert_eq!(
+            ViewAsRuleManager::match_format(srv, "user:admin"),
+            Some(DecodeFormat::Json)
+        );
+        ViewAsRuleManager::init().expect("re-init");
         assert_eq!(
             ViewAsRuleManager::match_format(srv, "user:admin"),
             Some(DecodeFormat::Float32Le)
@@ -711,5 +728,72 @@ mod tests {
 
         let _ = ViewAsRuleManager::delete(&exact_id);
         let _ = ViewAsRuleManager::delete(&broad_id);
+    }
+
+    #[test]
+    fn concurrent_reloads_never_resurrect_deleted_rules_or_drop_matches() {
+        use std::sync::Barrier;
+
+        struct FinishOnDrop<'a>(&'a AtomicBool);
+        impl Drop for FinishOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        setup();
+        let srv = "vr-concurrent-race-srv";
+        let base_id =
+            ViewAsRuleManager::upsert_rule(srv, MatchMode::Prefix, "user:", DecodeFormat::Json).expect("base prefix");
+        let done = AtomicBool::new(false);
+        let barrier = Barrier::new(6);
+
+        std::thread::scope(|s| {
+            let mut workers = Vec::with_capacity(5);
+            for _ in 0..4 {
+                workers.push(s.spawn(|| {
+                    barrier.wait();
+                    while !done.load(Ordering::Acquire) {
+                        ViewAsRuleManager::init().expect("init");
+                        std::thread::yield_now();
+                    }
+                }));
+            }
+            workers.push(s.spawn(|| {
+                barrier.wait();
+                while !done.load(Ordering::Acquire) {
+                    assert_eq!(
+                        ViewAsRuleManager::match_format(srv, "user:std:1"),
+                        Some(DecodeFormat::Json)
+                    );
+                    ViewAsRuleManager::reload().expect("reload");
+                }
+            }));
+
+            let writer = s.spawn(|| {
+                let _finish = FinishOnDrop(&done);
+                barrier.wait();
+                for _ in 0..50 {
+                    let id = ViewAsRuleManager::upsert_rule(srv, MatchMode::Prefix, "user:vip:", DecodeFormat::Cbor)
+                        .expect("upsert");
+                    assert_eq!(
+                        ViewAsRuleManager::match_format(srv, "user:vip:2"),
+                        Some(DecodeFormat::Cbor)
+                    );
+                    ViewAsRuleManager::delete(&id).expect("delete");
+                    assert_eq!(
+                        ViewAsRuleManager::match_format(srv, "user:vip:2"),
+                        Some(DecodeFormat::Json)
+                    );
+                }
+            });
+
+            writer.join().expect("writer thread");
+            for worker in workers {
+                worker.join().expect("worker thread");
+            }
+        });
+
+        let _ = ViewAsRuleManager::delete(&base_id);
     }
 }

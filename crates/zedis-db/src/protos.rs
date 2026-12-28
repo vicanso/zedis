@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(not(target_family = "wasm"))]
 use std::fs;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, MutexGuard};
 #[cfg(not(target_family = "wasm"))]
 use tempfile::TempDir;
 use tracing::{info, warn};
@@ -39,6 +39,11 @@ pub use super::pattern_match::MatchMode;
 type Result<T, E = Error> = std::result::Result<T, E>;
 
 static PROTO_INDEX: LazyLock<RuleIndex<ProtoConfig, ()>> = LazyLock::new(RuleIndex::new);
+static STORE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_store() -> MutexGuard<'static, ()> {
+    STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Compiled descriptor pools of viewers whose schema is inline text, with the
 /// message to decode, by viewer id — dropped when the viewer is saved or
@@ -237,28 +242,28 @@ impl ProtoManager {
         Ok((specs, skipped))
     }
 
-    pub fn init() -> Result<()> {
-        let (specs, skipped) = Self::read_specs_from_db()?;
-        PROTO_INDEX.upsert_batch(specs);
+    fn reload_locked(_guard: &MutexGuard<'_, ()>) -> Result<()> {
+        let mut skipped = 0usize;
+        PROTO_INDEX.replace_with_loader::<Error>(|| {
+            let (specs, row_skipped) = Self::read_specs_from_db()?;
+            skipped = row_skipped;
+            Ok(specs)
+        })?;
         info!(count = PROTO_INDEX.len(), skipped, "load protos success");
         Ok(())
+    }
+
+    pub fn init() -> Result<()> {
+        let guard = lock_store();
+        Self::reload_locked(&guard)
     }
     /// Read the viewers again from the table, forgetting every compiled
     /// schema: the rows were written under the caches (a page's data,
     /// refreshed from the bridge).
     pub fn reload() -> Result<()> {
+        let guard = lock_store();
         PROTO_POOL_CACHE.clear();
-        let mut skipped = 0usize;
-        if let Err(err) = PROTO_INDEX.replace_with_loader(|| {
-            let (specs, row_skipped) = Self::read_specs_from_db()?;
-            skipped = row_skipped;
-            Ok(specs)
-        }) {
-            PROTO_INDEX.clear();
-            return Err(err);
-        }
-        info!(count = PROTO_INDEX.len(), skipped, "load protos success");
-        Ok(())
+        Self::reload_locked(&guard)
     }
     pub fn list_protos_with_id() -> Vec<(String, ProtoConfig)> {
         PROTO_INDEX.list_raw()
@@ -279,6 +284,7 @@ impl ProtoManager {
         Ok(proto)
     }
     pub fn delete_proto(id: &str) -> Result<()> {
+        let _guard = lock_store();
         let db = get_database()?;
         let write_txn = db.begin_write()?;
         {
@@ -299,6 +305,7 @@ impl ProtoManager {
                 message: "proto name is empty".to_string(),
             });
         }
+        let _guard = lock_store();
         let db = get_database()?;
         let write_txn = db.begin_write()?;
         {

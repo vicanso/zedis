@@ -85,8 +85,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::LazyLock;
-use std::sync::mpsc;
+use std::sync::{LazyLock, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
@@ -125,6 +124,11 @@ const KEY_ENV: &str = "ZEDIS_KEY";
 const VALUE_ENV: &str = "ZEDIS_VALUE";
 
 static SCRIPT_INDEX: LazyLock<RuleIndex<ScriptConfig, bool>> = LazyLock::new(RuleIndex::new);
+static STORE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_store() -> MutexGuard<'static, ()> {
+    STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// One saved script viewer.
 ///
@@ -177,6 +181,7 @@ impl ScriptManager {
     }
 
     pub fn init() -> Result<()> {
+        let _guard = lock_store();
         let db = get_database()?;
         let read_txn = db.begin_read()?;
         let table = read_txn.open_table(SCRIPT_VIEWER_TABLE)?;
@@ -251,6 +256,7 @@ impl ScriptManager {
                 message: "script viewer shell command is empty".to_string(),
             });
         }
+        let _guard = lock_store();
         let db = get_database()?;
         let write_txn = db.begin_write()?;
         {
@@ -264,6 +270,7 @@ impl ScriptManager {
     }
 
     pub fn delete(id: &str) -> Result<()> {
+        let _guard = lock_store();
         let db = get_database()?;
         let write_txn = db.begin_write()?;
         {

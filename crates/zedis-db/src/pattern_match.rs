@@ -179,12 +179,6 @@ impl<R, T> RuleIndex<R, T> {
         rules.iter().find(|rule| rule.matches(key)).map(map)
     }
 
-    pub(crate) fn clear(&self) {
-        let mut entries = self.lock_entries();
-        entries.clear();
-        self.by_server.clear();
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.lock_entries().len()
     }
@@ -259,6 +253,7 @@ impl<R, T: Clone> RuleIndex<R, T> {
         rebuild_servers(&entries, &self.by_server, affected);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn upsert_batch(&self, upserts: Vec<RuleSpec<R, T>>) {
         self.apply_mutations(&[], upserts);
     }
@@ -439,7 +434,9 @@ mod tests {
             Some("r3")
         );
 
-        index.clear();
+        index
+            .replace_with_loader(|| Ok::<_, ()>(Vec::new()))
+            .expect("replace empty");
         assert_eq!(index.len(), 0);
         assert_eq!(index.match_with("srv-c", "exact:k", |r| r.id.clone()), None);
     }
