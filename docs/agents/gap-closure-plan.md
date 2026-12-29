@@ -366,7 +366,7 @@ The Lua debugger is not a web gap: it was removed from the product in `0c12c68c`
 | G4.1 | Refactor | Move inline tests out into `<module>/tests.rs` | Done |
 | G4.2 | Refactor | Split `src/states/server/value.rs` (`data.rs`, `key_type.rs`, `save.rs`, `tests.rs`) | Done |
 | G4.3 | Refactor | Split non-wiring logic out of `src/root.rs` | Pending |
-| G4.4 | Refactor | Split `src/views/kv_table/entry_panel.rs` (`form.rs`, `detail.rs`) | Pending |
+| G4.4 | Refactor | Split `src/views/kv_table/entry_panel.rs` (`form.rs`, `detail.rs`) | Done |
 | G4.5 | Refactor | Split remaining long functions (≤ 120 lines each) | Pending |
 | G4.6 | Refactor | Split remaining large modules | Pending |
 | G5 | Locales | zh-TW and ko | Pending |
