@@ -915,6 +915,9 @@ impl Render for ZedisEditor {
         if let Some((key, draft)) = self.pending_save_conflict.take() {
             self.open_save_conflict_dialog(key, draft, window, cx);
         }
+        if let Some(key) = self.pending_delete_conflict.take() {
+            self.push_delete_conflict_notification(key, window, cx);
+        }
 
         let viewer_notice = viewer_failure.map(|failure| {
             let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();

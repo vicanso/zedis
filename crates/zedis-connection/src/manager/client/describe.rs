@@ -395,6 +395,11 @@ impl RedisClient {
         self.supports(floors::SET_IFDEQ)
     }
 
+    /// `DELEX key IFDEQ <digest>` conditional delete — see [`floors::DELEX`].
+    pub fn supports_delex(&self) -> bool {
+        self.supports(floors::DELEX)
+    }
+
     /// `DIGEST key` — see [`floors::DIGEST`].
     pub fn supports_digest(&self) -> bool {
         self.supports(floors::DIGEST)

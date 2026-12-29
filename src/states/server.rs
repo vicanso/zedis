@@ -546,6 +546,12 @@ impl ZedisServerState {
         self.supports(floors::SET_IFDEQ)
     }
 
+    /// `DELEX key IFDEQ <digest>` conditional delete of an open string key —
+    /// Redis 8.4+, never Valkey; see [`floors::DELEX`].
+    pub fn supports_delex(&self) -> bool {
+        self.supports(floors::DELEX)
+    }
+
     /// Whether `view` is available in this build and supported by the
     /// connected server's probed command set, module flags, topology, and version floor.
     pub fn supports_view(&self, view: ServerView) -> bool {

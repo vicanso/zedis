@@ -55,6 +55,7 @@ const WRITES: &[&str] = &[
     "BITFIELD",
     "BITOP",
     "DEL",
+    "DELEX",
     "EXPIRE",
     "EXPIREAT",
     "GEOADD",

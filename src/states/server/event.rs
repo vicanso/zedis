@@ -375,6 +375,11 @@ pub enum ServerEvent {
     /// exact bytes the refused save tried to write, so the retry doesn't
     /// depend on an input field that the reload may have re-synced.
     ValueSaveConflict { key: SharedString, draft: Bytes },
+    /// An open string key delete was refused by `DELEX … IFDEQ`: the value on
+    /// the server changed after it was loaded (and the key still exists). The
+    /// latest value is being reloaded; the editor shows a notification with an
+    /// explicit "Delete anyway" action triggering a plain `DEL` confirmation.
+    ValueDeleteConflict { key: SharedString },
     /// A key's value view mode has been updated
     ValueModeViewUpdated,
     /// Load more value

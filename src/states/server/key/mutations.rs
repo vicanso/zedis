@@ -17,15 +17,53 @@
 
 use super::*;
 use crate::connection::{
-    ExpireCondition, TtlTarget, create_key, delete_key, delete_keys, delete_keys_matching, expire_key, expire_key_at,
-    floors, flush_all, flush_db, key_types, persist_key, rename_key, set_hash_fields_ttl, set_keys_ttl_target,
-    set_ttl_matching_target,
+    ExpireCondition, TtlTarget, create_key, delete_key, delete_key_if_digest_eq, delete_keys, delete_keys_matching,
+    expire_key, expire_key_at, floors, flush_all, flush_db, key_type_and_ttl, key_types, persist_key, rename_key,
+    set_hash_fields_ttl, set_keys_ttl_target, set_ttl_matching_target,
 };
 use crate::db::move_local_records;
+use crate::error::{Error, ServerReplyErrorKind};
 use crate::helpers::{escape_glob, parse_duration, parse_human_duration};
 use crate::states::{i18n_key_tree, i18n_status_bar};
 use rust_i18n::t;
 use std::time::Duration;
+use zedis_core::value_digest;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeleteKeyOutcome {
+    Deleted,
+    ChangedOnServer,
+}
+
+async fn delete_guarded_string_key(
+    at: &ServerDb,
+    key: &str,
+    digest: &str,
+    soft_delete: bool,
+) -> std::result::Result<DeleteKeyOutcome, Error> {
+    let snapshot = if soft_delete {
+        capture_trash_snapshot(at, key).await
+    } else {
+        None
+    };
+    let deleted = match delete_key_if_digest_eq(at, key, digest).await {
+        Ok(deleted) => deleted,
+        Err(err) if err.server_reply_kind() == Some(ServerReplyErrorKind::WrongType) => false,
+        Err(err) => return Err(err.into()),
+    };
+    if deleted {
+        if let Some(snapshot) = snapshot {
+            save_trash_snapshot(at, key, snapshot).await;
+        }
+        return Ok(DeleteKeyOutcome::Deleted);
+    }
+    let (key_type, ttl) = key_type_and_ttl(at, key).await?;
+    if ttl == -2 || key_type == "none" {
+        Ok(DeleteKeyOutcome::Deleted)
+    } else {
+        Ok(DeleteKeyOutcome::ChangedOnServer)
+    }
+}
 
 impl ZedisServerState {
     pub fn delete_key(&mut self, key: SharedString, cx: &mut Context<Self>) {
@@ -204,14 +242,75 @@ impl ZedisServerState {
         );
     }
 
-    /// Deletes a specified key.
+    fn guarded_delete_digest(&self, key: &str) -> Option<String> {
+        if !self.supports_delex() || self.open.key.as_deref() != Some(key) {
+            return None;
+        }
+        let value = self.open.value.as_ref()?;
+        if value.key_type() != KeyType::String
+            || value.is_expired()
+            || value.preview_of().is_some()
+            || value.is_redis_json()
+        {
+            return None;
+        }
+        value.bytes_value().map(|bv| value_digest(bv.bytes.as_ref()))
+    }
+
+    /// Deletes the currently selected key in the editor.
+    ///
+    /// On Redis 8.4+ (`DELEX`), an open fully-loaded String key deletes
+    /// conditionally via `DELEX … IFDEQ <digest>` so concurrent server edits
+    /// reload the fresh value instead of silently deleting it. Tree deletes,
+    /// non-string keys, previews, and older/Valkey servers keep plain `DEL`.
     pub fn delete_select_key(&mut self, key: SharedString, cx: &mut Context<Self>) {
+        let digest = self.guarded_delete_digest(key.as_str());
+        let epoch = self.open.value_epoch;
         let Some(value) = self.open.value.as_mut() else {
             return;
         };
         value.status = RedisValueStatus::Updating;
         cx.notify();
-        self.delete_key(key, cx);
+        let Some(digest) = digest else {
+            self.delete_key(key, cx);
+            return;
+        };
+        let at = self.at();
+        let soft_delete = cx.global::<ZedisGlobalStore>().read(cx).soft_delete();
+        let remove_key = key.clone();
+        self.spawn_with_arg(
+            ServerTask::DeleteKey,
+            key.clone(),
+            move || async move { delete_guarded_string_key(&at, key.as_str(), &digest, soft_delete).await },
+            move |this, result, cx| {
+                match result {
+                    Ok(DeleteKeyOutcome::Deleted) => {
+                        this.forget_deleted_keys(DeletedKeys::Named(AHashSet::from_iter([remove_key])), cx);
+                        cx.emit(ServerEvent::KeyTreeUpdated);
+                    }
+                    Ok(DeleteKeyOutcome::ChangedOnServer) => {
+                        if this.open.key.as_ref() == Some(&remove_key) {
+                            if this.open.value_epoch == epoch
+                                && let Some(value) = this.open.value.as_mut()
+                            {
+                                value.status = RedisValueStatus::Idle;
+                            }
+                            this.reload_value(remove_key.clone(), cx);
+                            cx.emit(ServerEvent::ValueDeleteConflict { key: remove_key });
+                        }
+                    }
+                    Err(_) => {
+                        if this.open.value_epoch == epoch
+                            && let Some(value) = this.open.value.as_mut()
+                        {
+                            value.status = RedisValueStatus::Idle;
+                        }
+                    }
+                }
+                cx.notify();
+            },
+            cx,
+        );
     }
 
     /// Renames a key. With `overwrite == false` it issues `RENAMENX` and,

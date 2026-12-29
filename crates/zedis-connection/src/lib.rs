@@ -195,10 +195,10 @@ pub use key_ops::{FromEnd, KeyOp, KeyOpOutcome, run_key_op};
 pub use key_sample::{KeySample, KeySampleLimits, SampledPayload, format_key_sample_text, sample_key_value};
 pub use keyspace::{
     KeySnapshot, KeyTimelineProbe, PrefixImpact, ScanPage, TtlTarget, capture_key_timeline_snapshot,
-    count_keys_matching, create_key, delete_key, delete_keys, delete_keys_matching, dump_key, expire_key,
-    expire_key_at, key_memory_usage, key_object_meta, key_type_and_ttl, key_types, persist_key, probe_pattern_fields,
-    publish, rename_key, scan_page, set_keys_ttl, set_keys_ttl_target, set_ttl_matching, set_ttl_matching_target,
-    snapshot_key,
+    count_keys_matching, create_key, delete_key, delete_key_if_digest_eq, delete_keys, delete_keys_matching, dump_key,
+    expire_key, expire_key_at, key_memory_usage, key_object_meta, key_type_and_ttl, key_types, persist_key,
+    probe_pattern_fields, publish, rename_key, scan_page, set_keys_ttl, set_keys_ttl_target, set_ttl_matching,
+    set_ttl_matching_target, snapshot_key,
 };
 pub use latency::{
     LatencyEvent, LatencySample, latency_history, latency_latest, latency_monitor_threshold, latency_reset,

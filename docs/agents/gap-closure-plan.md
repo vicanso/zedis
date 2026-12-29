@@ -362,7 +362,7 @@ The Lua debugger is not a web gap: it was removed from the product in `0c12c68c`
 | G3.2 | Commands | `SET … IFDEQ` for large-string CAS | Done |
 | G3.3 | Commands | Logical copy keeps hash-field TTLs | Pending |
 | G3.4 | Commands | `XDELEX` reference policy on entry delete | Pending |
-| G3.5 | Commands | `DELEX … IFDEQ` guarded delete of the open key | Pending |
+| G3.5 | Commands | `DELEX … IFDEQ` guarded delete of the open key | Done |
 | G4.1 | Refactor | Move inline tests out into `<module>/tests.rs` | Done |
 | G4.2 | Refactor | Split `src/states/server/value.rs` (`data.rs`, `key_type.rs`, `save.rs`, `tests.rs`) | Done |
 | G4.3 | Refactor | Split non-wiring logic out of `src/root.rs` | Pending |

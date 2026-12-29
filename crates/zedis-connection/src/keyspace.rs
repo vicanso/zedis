@@ -215,6 +215,27 @@ pub async fn delete_key(at: &ServerDb, key: &str) -> Result<()> {
     Ok(cmd("DEL").arg(key).query_async(&mut at.connection().await?).await?)
 }
 
+/// `DELEX key IFDEQ <digest>` — conditionally deletes a string key only when
+/// its server-side XXH3-64 hex digest matches `digest` (Redis 8.4+, see
+/// [`floors::DELEX`]). Returns `true` when deleted (`1`), `false` when the key
+/// was absent or its value changed (`0`).
+pub async fn delete_key_if_digest_eq(at: &ServerDb, key: &str, digest: &str) -> Result<bool> {
+    let client = at.client().await?;
+    if !client.supports_delex() {
+        return Err(Error::Invalid {
+            message: "DELEX requires Redis 8.4+".to_string(),
+        });
+    }
+    let mut conn = client.connection();
+    let deleted: i64 = cmd("DELEX")
+        .arg(key)
+        .arg("IFDEQ")
+        .arg(digest)
+        .query_async(&mut conn)
+        .await?;
+    Ok(deleted > 0)
+}
+
 /// Delete the given keys, wherever in a cluster each one lives (`UNLINK`
 /// where the server has it).
 pub async fn delete_keys(at: &ServerDb, keys: Vec<String>) -> Result<()> {

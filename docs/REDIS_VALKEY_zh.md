@@ -2,7 +2,7 @@
 
 # Redis 与 Valkey
 
-Zedis 如实对待这两者：协议是同一套，版本线却有两条，从 7.2.4 分叉之后各自加了不同的功能。Valkey 在这里不是"兼容模式"：每个依赖服务器版本的功能，能不能用都按 Redis 和 Valkey 各自的版本分别判断（`crates/zedis-connection/src/floors.rs`），所以 Valkey 不会收到它那个版本没有的命令，Valkey 在比 Redis 更低的版本号上就有的功能也从那个版本起启用，而 Valkey 提供的功能只要适合放进图形界面，都有对应的面板或操作 —— 下表就是两者的全部差异，2026-09-26 对照 Redis 7.4 / 8.0 / 8.10 与 Valkey 8.0 / 8.1 / 9.0 / 9.1 的 `COMMAND LIST` 和 `COMMAND DOCS` 逐条核对过。剩下的只有 GUI 用不上的命令（Valkey 那边的 `CLIENT CAPA`、`CLIENT IMPORT-SOURCE`、`DELIFEQ`、`CLUSTERSCAN`，Redis 那边的 `DELEX`、`HIMPORT`、`BACKUP`，以及 Redis 8.4 和 Valkey 9.1 都有的 `MSETEX` 之类），两边都不会发。集成测试在每次改动时跑 Redis 6.2 / 7.2 / 8.0、Valkey 8.0 / 9.0、`redis-stack` 和 `valkey-bundle`（Valkey 9.1 带全部模块）—— Valkey 固定用每条版本线的*首个*版本，因为版本判断如果写错，错就出在这里。
+Zedis 如实对待这两者：协议是同一套，版本线却有两条，从 7.2.4 分叉之后各自加了不同的功能。Valkey 在这里不是"兼容模式"：每个依赖服务器版本的功能，能不能用都按 Redis 和 Valkey 各自的版本分别判断（`crates/zedis-connection/src/floors.rs`），所以 Valkey 不会收到它那个版本没有的命令，Valkey 在比 Redis 更低的版本号上就有的功能也从那个版本起启用，而 Valkey 提供的功能只要适合放进图形界面，都有对应的面板或操作 —— 下表就是两者的全部差异，2026-09-26 对照 Redis 7.4 / 8.0 / 8.10 与 Valkey 8.0 / 8.1 / 9.0 / 9.1 的 `COMMAND LIST` 和 `COMMAND DOCS` 逐条核对过。剩下的只有 GUI 用不上的命令（Valkey 那边的 `CLIENT CAPA`、`CLIENT IMPORT-SOURCE`、`DELIFEQ`、`CLUSTERSCAN`，Redis 那边的 `HIMPORT`、`BACKUP`，以及 Redis 8.4 和 Valkey 9.1 都有的 `MSETEX` 之类），两边都不会发。集成测试在每次改动时跑 Redis 6.2 / 7.2 / 8.0、Valkey 8.0 / 9.0、`redis-stack` 和 `valkey-bundle`（Valkey 9.1 带全部模块）—— Valkey 固定用每条版本线的*首个*版本，因为版本判断如果写错，错就出在这里。
 
 | 功能 | Redis | Valkey |
 |---|---|---|
@@ -13,6 +13,7 @@ Zedis 如实对待这两者：协议是同一套，版本线却有两条，从 7
 | Hash 字段 TTL（`HEXPIRE`、`HSETEX`、`HTTL`…） | 7.4 | 9.0 |
 | `SET … IFEQ` | 8.4 | 8.1 |
 | `SET … IFDEQ`（≥ 64 KiB 大字符串的摘要先比较再写入） | 8.4 | — |
+| `DELEX … IFDEQ`（编辑器删除当前 String 键的并发校验） | 8.4 | —（`DELIFEQ` / `DELEX` 不支持 `IFDEQ`） |
 | `CLIENT KILL … MAXAGE` | 7.4 | 8.0 |
 | `SCRIPT SHOW` —— 慢日志里 `EVALSHA` 背后的脚本源码 | — | 8.0 |
 | 每个节点的可用区（`availability-zone`，拓扑页显示） | — | 8.1 |

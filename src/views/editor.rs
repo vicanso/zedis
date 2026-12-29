@@ -19,8 +19,8 @@ use crate::{
     components::KeyTypeBadge,
     connection::HeatMetric,
     connection::{
-        Capability, ConflictMode, CopyLoss, CopyPreflight, RestoreStatus, ServerDb, copy_key, copy_preflight, floors,
-        get_server, get_servers, key_bytes, zset_looks_geo,
+        Capability, ConflictMode, CopyLoss, CopyPreflight, DangerKind, RestoreStatus, ServerDb, copy_key,
+        copy_preflight, floors, get_server, get_servers, key_bytes, zset_looks_geo,
     },
     constants::editor_key_bar_height,
     db::get_favorites_manager,
@@ -31,7 +31,7 @@ use crate::{
     },
     states::{
         ConnectionErrorKind, DataFormat, HINT_EDITOR_GUIDE, KeyType, LinkProblem, MAX_INLINE_VALUE_SIZE, ServerEvent,
-        VALUE_PREVIEW_BYTES, ViewMode, ViewerKind, ZedisGlobalStore, ZedisServerState, dialog_button_props,
+        VALUE_PREVIEW_BYTES, ViewMode, ViewerKind, WriteGate, ZedisGlobalStore, ZedisServerState, dialog_button_props,
         i18n_bitmap, i18n_common, i18n_copy, i18n_editor, i18n_expire_at, i18n_key_ops, i18n_key_tree, i18n_shortcuts,
         i18n_status_bar, update_app_state_and_save_quiet,
     },
@@ -39,10 +39,10 @@ use crate::{
         BitmapEvent, BytesEditorEvent, CopyDialogPurpose, DiffCloseCallback, GeoMapEvent, ZedisArrayEditor,
         ZedisBitmapEditor, ZedisBytesEditor, ZedisCopyKeyDialog, ZedisExpireAtDialog, ZedisGeoMap, ZedisHllEditor,
         ZedisKvTable, ZedisProbabilisticEditor, ZedisStreamEditor, ZedisTimeSeriesEditor, ZedisValueDiff,
-        ZedisVectorSetEditor, confirm_delete_key, export_to_file, geo_view_switch, is_bitmap_candidate,
-        key_op_title_key, looks_like_bitmap, looks_like_hll, new_hash_kv_table, new_list_kv_table, new_set_kv_table,
-        new_zset_kv_table, open_change_log_dialog, open_file, open_key_op_dialog, open_key_timeline_dialog,
-        open_lcs_dialog,
+        ZedisVectorSetEditor, confirm_dangerous_command, confirm_delete_key, export_to_file, geo_view_switch,
+        is_bitmap_candidate, key_op_title_key, looks_like_bitmap, looks_like_hll, new_hash_kv_table, new_list_kv_table,
+        new_set_kv_table, new_zset_kv_table, open_change_log_dialog, open_file, open_key_op_dialog,
+        open_key_timeline_dialog, open_lcs_dialog,
     },
 };
 use crate::{
@@ -198,6 +198,10 @@ pub struct ZedisEditor {
     /// was refused. Consumed on the next render to open the overwrite
     /// dialog; `draft` is the exact byte payload the refused save carried.
     pending_save_conflict: Option<(SharedString, Bytes)>,
+    /// Pending guarded delete conflict: `Some(key)` after `DELEX … IFDEQ`
+    /// returned 0 because the key changed on the server. Consumed on the next
+    /// render to push a warning notification with a "Delete anyway" action.
+    pending_delete_conflict: Option<SharedString>,
     /// Set by the key tree's right-click "Rename" (the event subscription has
     /// no `Window`); the next render opens the rename dialog and clears it.
     pending_rename_dialog: bool,
@@ -465,6 +469,10 @@ impl ZedisEditor {
                     this.pending_save_conflict = Some((key.clone(), draft.clone()));
                     cx.notify();
                 }
+                ServerEvent::ValueDeleteConflict { key } => {
+                    this.pending_delete_conflict = Some(key.clone());
+                    cx.notify();
+                }
                 // The link went down or came back: the empty state and the
                 // link panel trade places.
                 ServerEvent::ConnectionHealthChanged => cx.notify(),
@@ -543,6 +551,7 @@ impl ZedisEditor {
             array_editor: None,
             readonly,
             pending_save_conflict: None,
+            pending_delete_conflict: None,
             ttl_edit_mode: false,
             ttl_input_state,
             focus_handle: cx.focus_handle(),

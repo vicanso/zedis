@@ -2,7 +2,7 @@
 
 # Redis and Valkey
 
-Zedis treats the two as what they are: one wire protocol, two release lines that diverged at 7.2.4 and have shipped different things since. Valkey is not a compatibility mode here: every feature that depends on the server version has its minimum version recorded separately for Redis and for Valkey (`crates/zedis-connection/src/floors.rs`), so a Valkey server is never sent a command its version does not have, a feature Valkey shipped at a lower version number than Redis is enabled from that version, and whatever Valkey ships that a GUI can show has its panel or action — the table below is the whole list of divergences, checked against `COMMAND LIST` and `COMMAND DOCS` of Redis 7.4 / 8.0 / 8.10 and Valkey 8.0 / 8.1 / 9.0 / 9.1 on 2026-09-26. What is left over is what a GUI has no use for (`CLIENT CAPA`, `CLIENT IMPORT-SOURCE`, `DELIFEQ`, `CLUSTERSCAN` on the Valkey side; `DELEX`, `HIMPORT`, `BACKUP` on the Redis side; `MSETEX` in both Redis 8.4 and Valkey 9.1, and the like), which is sent to neither. The live integration suite runs on Redis 6.2 / 7.2 / 8.0, Valkey 8.0 / 9.0, `redis-stack` and `valkey-bundle` (Valkey 9.1 with its modules) on every change — the Valkey versions are pinned to the *first* release of each line, which is where a wrong minimum version would show up.
+Zedis treats the two as what they are: one wire protocol, two release lines that diverged at 7.2.4 and have shipped different things since. Valkey is not a compatibility mode here: every feature that depends on the server version has its minimum version recorded separately for Redis and for Valkey (`crates/zedis-connection/src/floors.rs`), so a Valkey server is never sent a command its version does not have, a feature Valkey shipped at a lower version number than Redis is enabled from that version, and whatever Valkey ships that a GUI can show has its panel or action — the table below is the whole list of divergences, checked against `COMMAND LIST` and `COMMAND DOCS` of Redis 7.4 / 8.0 / 8.10 and Valkey 8.0 / 8.1 / 9.0 / 9.1 on 2026-09-26. What is left over is what a GUI has no use for (`CLIENT CAPA`, `CLIENT IMPORT-SOURCE`, `DELIFEQ`, `CLUSTERSCAN` on the Valkey side; `HIMPORT`, `BACKUP` on the Redis side; `MSETEX` in both Redis 8.4 and Valkey 9.1, and the like), which is sent to neither. The live integration suite runs on Redis 6.2 / 7.2 / 8.0, Valkey 8.0 / 9.0, `redis-stack` and `valkey-bundle` (Valkey 9.1 with its modules) on every change — the Valkey versions are pinned to the *first* release of each line, which is where a wrong minimum version would show up.
 
 | Feature | Redis | Valkey |
 |---|---|---|
@@ -13,6 +13,7 @@ Zedis treats the two as what they are: one wire protocol, two release lines that
 | Hash field TTL (`HEXPIRE`, `HSETEX`, `HTTL`…) | 7.4 | 9.0 |
 | `SET … IFEQ` | 8.4 | 8.1 |
 | `SET … IFDEQ` (digest compare-and-set for strings ≥ 64 KiB) | 8.4 | — |
+| `DELEX … IFDEQ` (guarded delete of open string key) | 8.4 | — (`DELIFEQ` / `DELEX` lack `IFDEQ`) |
 | `CLIENT KILL … MAXAGE` | 7.4 | 8.0 |
 | `SCRIPT SHOW` — the source behind an `EVALSHA` in the slow log | — | 8.0 |
 | Availability zone per node (`availability-zone`, on the topology page) | — | 8.1 |

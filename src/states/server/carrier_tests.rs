@@ -1098,3 +1098,108 @@ fn offline_collection_ops_do_not_wedge_loading_or_wipe_data(cx: &mut TestAppCont
         "offline calls must not emit pagination events"
     );
 }
+
+#[gpui::test]
+fn guarded_delex_protects_open_string_key_and_leaves_tree_and_other_types_plain_del(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+
+    let carrier = ScriptedRespCarrier::standalone("8.6.1");
+    carrier.on_command(&["DBSIZE"], b":4\r\n".to_vec());
+    carrier.on_command(
+        &["SCAN"],
+        resp_array(&[
+            &resp_bulk(b"0"),
+            &resp_array(&[
+                &resp_bulk(b"str:match"),
+                &resp_bulk(b"str:gone"),
+                &resp_bulk(b"str:tree"),
+                &resp_bulk(b"hash:1"),
+            ]),
+        ]),
+    );
+    for key in ["str:match", "str:gone", "str:tree"] {
+        carrier.on_command(&["TYPE", key], b"+string\r\n".to_vec());
+        carrier.on_command(&["TTL", key], b":-1\r\n".to_vec());
+        carrier.on_command(&["STRLEN", key], b":5\r\n".to_vec());
+    }
+    carrier.on_command(&["TYPE", "hash:1"], b"+hash\r\n".to_vec());
+    carrier.on_command(&["TTL", "hash:1"], b":-1\r\n".to_vec());
+    carrier.on_command(&["HLEN", "hash:1"], b":1\r\n".to_vec());
+    carrier.on_command(
+        &["HSCAN", "hash:1"],
+        resp_array(&[&resp_bulk(b"0"), &resp_array(&[&resp_bulk(b"f"), &resp_bulk(b"v")])]),
+    );
+    carrier.on_command(&["GET", "str:match"], resp_bulk(b"hello"));
+    carrier.on_command(&["GET", "str:gone"], resp_bulk(b"vanish"));
+    let guard = register_test_server(test_server_config(None), carrier.clone());
+
+    let state = cx.new(|_| ZedisServerState::default());
+    let server_id: SharedString = guard.server_id().to_string().into();
+    state.update(cx, |state, cx| state.select(server_id, 0, cx));
+    wait_until(cx, |cx| {
+        state.read_with(cx, |s, _| {
+            s.link.server_status == RedisServerStatus::Idle && !s.scanning() && s.features().probed
+        })
+    });
+
+    // 1. Open string match -> sends DELEX <key> IFDEQ <digest>, removes key.
+    state.update(cx, |s, cx| s.select_key("str:match".into(), cx));
+    wait_until(cx, |cx| {
+        state.read_with(cx, |s, _| {
+            s.value()
+                .and_then(|v| v.bytes_value())
+                .is_some_and(|b| b.bytes.as_ref() == b"hello")
+        })
+    });
+    carrier.on_command(
+        &["DELEX", "str:match", "IFDEQ", &zedis_core::value_digest(b"hello")],
+        b":1\r\n".to_vec(),
+    );
+    state.update(cx, |s, cx| s.delete_select_key("str:match".into(), cx));
+    wait_until(cx, |cx| state.read_with(cx, |s, _| s.keys().get("str:match").is_none()));
+    assert_eq!(count_commands(&carrier, "DELEX"), 1);
+
+    // 2. Open string already missing/expired when DELEX returns 0 -> removes cleanly without ValueDeleteConflict.
+    let log = record_events(cx, &state);
+    state.update(cx, |s, cx| s.select_key("str:gone".into(), cx));
+    wait_until(cx, |cx| {
+        state.read_with(cx, |s, _| {
+            s.value()
+                .and_then(|v| v.bytes_value())
+                .is_some_and(|b| b.bytes.as_ref() == b"vanish")
+        })
+    });
+    let _ = take_events(&log);
+    carrier.on_command(
+        &["DELEX", "str:gone", "IFDEQ", &zedis_core::value_digest(b"vanish")],
+        b":0\r\n".to_vec(),
+    );
+    carrier.on_command(&["TYPE", "str:gone"], b"+none\r\n".to_vec());
+    carrier.on_command(&["TTL", "str:gone"], b":-2\r\n".to_vec());
+    state.update(cx, |s, cx| s.delete_select_key("str:gone".into(), cx));
+    wait_until(cx, |cx| state.read_with(cx, |s, _| s.keys().get("str:gone").is_none()));
+    let events = take_events(&log);
+    assert!(
+        !events.iter().any(|e| e.contains("ValueDeleteConflict")),
+        "missing key must not trigger conflict: {events:?}"
+    );
+
+    // 3. Tree delete (delete_key) on string key uses plain DEL, never DELEX.
+    let delex_before = count_commands(&carrier, "DELEX");
+    carrier.on_command(&["DEL", "str:tree"], b":1\r\n".to_vec());
+    state.update(cx, |s, cx| s.delete_key("str:tree".into(), cx));
+    wait_until(cx, |cx| state.read_with(cx, |s, _| s.keys().get("str:tree").is_none()));
+    assert_eq!(count_commands(&carrier, "DELEX"), delex_before);
+    assert!(count_commands(&carrier, "DEL") >= 1);
+
+    // 4. Open hash key delete_select_key uses plain DEL, never DELEX.
+    state.update(cx, |s, cx| s.select_key("hash:1".into(), cx));
+    wait_until(cx, |cx| {
+        state.read_with(cx, |s, _| s.value().and_then(|v| v.hash_value()).is_some())
+    });
+    carrier.on_command(&["DEL", "hash:1"], b":1\r\n".to_vec());
+    state.update(cx, |s, cx| s.delete_select_key("hash:1".into(), cx));
+    wait_until(cx, |cx| state.read_with(cx, |s, _| s.keys().get("hash:1").is_none()));
+    assert_eq!(count_commands(&carrier, "DELEX"), delex_before);
+}

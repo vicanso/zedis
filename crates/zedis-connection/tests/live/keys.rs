@@ -1026,6 +1026,51 @@ fn standalone_set_ifeq_guards_concurrent_writes() {
     });
 }
 
+/// `DELEX key IFDEQ <digest>` (Redis 8.4+): deletes when the current XXH3-64
+/// digest matches (`true`), leaves the key untouched when another writer
+/// modified it (`false`), and returns `false` on a missing key.
+#[test]
+#[ignore]
+fn standalone_delex_ifdeq_deletes_matching_digest_and_skips_changed_or_missing() {
+    smol::block_on(async {
+        let id = register(server("it-delex", standalone())).await;
+        if !supports(&id, floors::DELEX).await {
+            eprintln!("skipped: DELEX requires Redis 8.4+");
+            return;
+        }
+        let at = ServerDb::new(&id, 0);
+        let mut c = conn(&id, 0).await;
+        let key = unique("delex");
+        let missing = unique("delex-missing");
+
+        cmd("SET").arg(&key).arg("v1").exec_async(&mut c).await.expect("set v1");
+        let d1 = zedis_core::value_digest(b"v1");
+        let d2 = zedis_core::value_digest(b"v2");
+
+        // Mismatch leaves the key intact and returns false.
+        assert!(
+            !delete_key_if_digest_eq(&at, &key, &d2).await.expect("mismatch"),
+            "wrong digest must not delete"
+        );
+        let current: Option<String> = cmd("GET").arg(&key).query_async(&mut c).await.expect("get");
+        assert_eq!(current.as_deref(), Some("v1"));
+
+        // Matching digest deletes the key and returns true.
+        assert!(
+            delete_key_if_digest_eq(&at, &key, &d1).await.expect("match"),
+            "matching digest must delete"
+        );
+        let after: Option<String> = cmd("GET").arg(&key).query_async(&mut c).await.expect("get after");
+        assert_eq!(after, None);
+
+        // Missing key returns false cleanly.
+        assert!(
+            !delete_key_if_digest_eq(&at, &missing, &d1).await.expect("missing"),
+            "missing key must return false"
+        );
+    });
+}
+
 /// `EXPIRE … NX | XX | GT | LT` (7.0): the batch helper reports, per key,
 /// whether the server honoured the condition — a key without a TTL counts
 /// as infinite, so GT skips it and LT catches it.

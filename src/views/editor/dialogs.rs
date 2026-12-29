@@ -17,9 +17,18 @@
 //! Split out of `editor.rs`.
 
 use super::*;
+use gpui::App;
 
 /// The rename dialog's field, by which a UI test finds it.
 const RENAME_INPUT_ID: &str = "rename-key-input";
+/// Notification action button offering plain `DEL` confirmation after a
+/// guarded `DELEX … IFDEQ` delete detects concurrent modification.
+#[cfg(test)]
+pub(super) const DELETE_CONFLICT_ANYWAY_BUTTON_ID: &str = "editor-delete-conflict-anyway";
+#[cfg(not(test))]
+const DELETE_CONFLICT_ANYWAY_BUTTON_ID: &str = "editor-delete-conflict-anyway";
+
+struct DeleteConflictNotification;
 
 struct RenameKeyForm {
     input: Entity<InputState>,
@@ -148,6 +157,34 @@ impl ZedisEditor {
                 true
             })
             .open(window, cx);
+    }
+
+    /// Push a non-auto-hiding warning notification after `DELEX … IFDEQ` sees
+    /// concurrent changes on the server, offering `"Delete anyway"` through the
+    /// normal delete confirmation (`danger_confirm.rs`).
+    pub(super) fn push_delete_conflict_notification(&self, key: SharedString, window: &mut Window, cx: &mut App) {
+        let server_state = self.server_state.clone();
+        let message = i18n_editor(cx, "delete_conflict_notice");
+        let action_label = i18n_editor(cx, "delete_conflict_anyway");
+        let notification = Notification::warning(message)
+            .id1::<DeleteConflictNotification>(key.clone())
+            .action(move |_notification, _window, cx| {
+                let server_state = server_state.clone();
+                let key = key.clone();
+                Button::new(DELETE_CONFLICT_ANYWAY_BUTTON_ID)
+                    .outline()
+                    .xsmall()
+                    .label(action_label.clone())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.dismiss(window, cx);
+                        let server_state = server_state.clone();
+                        let key = key.clone();
+                        window.defer(cx, move |window, cx| {
+                            open_delete_anyway_flow(server_state, key, window, cx);
+                        });
+                    }))
+            });
+        window.push_notification(notification, cx);
     }
 
     /// Open the cross-server "copy to…" dialog for the selected key. On OK
@@ -545,14 +582,70 @@ fn loss_line(loss: &CopyLoss, locale: &str) -> String {
     .to_string()
 }
 
+/// Route `"Delete anyway"` through the normal single-key confirmation (`danger_confirm.rs`),
+/// re-prompting the write-lock typed confirmation first if a locked write window closed.
+fn open_delete_anyway_flow(
+    server_state: Entity<ZedisServerState>,
+    key: SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (can_delete, gate, server_id, db) = server_state.read_with(cx, |state, _| {
+        (
+            state.can(Capability::DeleteKey),
+            state.write_gate(),
+            state.server_id().to_string(),
+            state.db(),
+        )
+    });
+    if can_delete {
+        let state_for_ok = server_state.clone();
+        let key_for_ok = key.clone();
+        confirm_delete_key(&server_id, &key, window, cx, move |_window, cx| {
+            let key = key_for_ok.clone();
+            state_for_ok.update(cx, |state, cx| {
+                state.delete_key(key, cx);
+            });
+        });
+        return;
+    }
+    if gate == WriteGate::Locked
+        && let Ok(server) = get_server(&server_id)
+    {
+        let state_for_unlock = server_state.clone();
+        confirm_dangerous_command(
+            &server,
+            db,
+            &DangerKind::WriteLocked,
+            None,
+            window,
+            cx,
+            move |window, cx| {
+                state_for_unlock.update(cx, |state, cx| state.unlock_writes(cx));
+                let state_after = state_for_unlock.clone();
+                let key = key.clone();
+                window.defer(cx, move |window, cx| {
+                    open_delete_anyway_flow(state_after, key, window, cx);
+                });
+            },
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{RENAME_INPUT_ID, ZedisEditor};
-    use crate::states::ZedisServerState;
-    use crate::test_support::init_ui;
+    use super::{DELETE_CONFLICT_ANYWAY_BUTTON_ID, RENAME_INPUT_ID, ZedisEditor};
+    use crate::connection::{RedisServer, ScriptedRespCarrier, register_test_server, resp_array, resp_bulk};
+    use crate::states::{ServerEvent, ZedisServerState, i18n_editor};
+    use crate::test_support::{hold_the_server_list, init_ui};
     use gpui::{AppContext, TestAppContext, px, size};
-    use gpui_kit::component::Root;
+    use gpui_kit::component::{Root, WindowExt};
     use gpui_kit::test::TestWindowExt;
+    use std::cell::Cell;
+    use std::net::TcpListener;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant as WallInstant};
+    use zedis_core::value_digest;
 
     /// The rename dialog opens ready to type over the name: the field holds
     /// the key's name and the focus. It used to be focused *before* the
@@ -595,5 +688,150 @@ mod tests {
             assert_eq!(window.find(RENAME_INPUT_ID).value(), Some("user:10"));
         })
         .expect("the window is open");
+    }
+
+    #[gpui::test]
+    fn guarded_delete_conflict_reloads_notifies_and_delete_anyway_confirms_plain_del(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.executor().allow_parking();
+        let _lock = hold_the_server_list();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("bind")
+            .port();
+        let carrier = ScriptedRespCarrier::standalone("8.6.1");
+        carrier.on_command(&["DBSIZE"], b":1\r\n".to_vec());
+        carrier.on_command(
+            &["SCAN"],
+            resp_array(&[&resp_bulk(b"0"), &resp_array(&[&resp_bulk(b"doc:1")])]),
+        );
+        carrier.on_command(&["TYPE", "doc:1"], b"+string\r\n".to_vec());
+        carrier.on_command(&["TTL", "doc:1"], b":-1\r\n".to_vec());
+        carrier.on_command(&["STRLEN", "doc:1"], b":6\r\n".to_vec());
+        carrier.on_command(&["GET", "doc:1"], resp_bulk(b"v1-old"));
+        // Guarded DELEX fails because another writer updated doc:1.
+        carrier.on_command(
+            &["DELEX", "doc:1", "IFDEQ", &value_digest(b"v1-old")],
+            b":0\r\n".to_vec(),
+        );
+        carrier.on_command(&["DEL", "doc:1"], b":1\r\n".to_vec());
+        let guard = register_test_server(
+            RedisServer {
+                port,
+                ..Default::default()
+            },
+            carrier.clone(),
+        );
+        let server_id = guard.server_id().to_string();
+
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| state.select(server_id.into(), 0, cx));
+        let deadline = WallInstant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            if server_state.read_with(cx, |s, _| !s.version().is_empty() && !s.is_busy() && !s.scanning())
+                || WallInstant::now() >= deadline
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let conflict_seen = Rc::new(Cell::new(false));
+        let flag = conflict_seen.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&server_state, move |_, event: &ServerEvent, _| {
+                if matches!(event, ServerEvent::ValueDeleteConflict { .. }) {
+                    flag.set(true);
+                }
+            })
+        });
+
+        let mut view = None;
+        let handle = cx.open_window(size(px(960.), px(640.)), |window, cx| {
+            let editor = cx.new(|cx| ZedisEditor::new(server_state.clone(), window, cx));
+            view = Some(editor.clone());
+            Root::new(editor, window, cx)
+        });
+        let _editor = view.expect("editor built");
+
+        server_state.update(cx, |state, cx| state.select_key("doc:1".into(), cx));
+        let load_deadline = WallInstant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let loaded = server_state.read_with(cx, |s, _| {
+                s.value()
+                    .and_then(|v| v.bytes_value())
+                    .is_some_and(|b| b.bytes.as_ref() == b"v1-old")
+            });
+            if loaded || WallInstant::now() >= load_deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Now server moves to v2-new and editor tries guarded delete -> DELEX returns 0.
+        carrier.on_command(&["GET", "doc:1"], resp_bulk(b"v2-new"));
+        server_state.update(cx, |state, cx| state.delete_select_key("doc:1".into(), cx));
+        let conflict_deadline = WallInstant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let reloaded = server_state.read_with(cx, |s, _| {
+                s.value()
+                    .and_then(|v| v.bytes_value())
+                    .is_some_and(|b| b.bytes.as_ref() == b"v2-new")
+            });
+            if reloaded || WallInstant::now() >= conflict_deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(conflict_seen.get(), "ValueDeleteConflict event must be emitted");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let notices = window.notifications(cx);
+            assert!(!notices.is_empty(), "delete conflict notification should be shown");
+            assert!(window.find(DELETE_CONFLICT_ANYWAY_BUTTON_ID).visible());
+            assert_eq!(
+                window.find(DELETE_CONFLICT_ANYWAY_BUTTON_ID).label(),
+                Some(i18n_editor(cx, "delete_conflict_anyway").as_ref())
+            );
+            window.click(DELETE_CONFLICT_ANYWAY_BUTTON_ID, cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+
+        // Clicking "Delete anyway" opens the normal delete confirm dialog; confirming sends plain DEL.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx), "delete confirm dialog must open");
+            window.click("zedis-dialog-ok", cx);
+        })
+        .expect("window open");
+        let del_deadline = WallInstant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let deleted = carrier
+                .recorded_commands()
+                .iter()
+                .any(|args| args.first().map(String::as_str) == Some("DEL"));
+            if deleted || WallInstant::now() >= del_deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let cmds = carrier.recorded_commands();
+        assert!(
+            cmds.iter().any(|a| a.first().map(String::as_str) == Some("DELEX")),
+            "expected initial guarded DELEX: {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|a| a.first().map(String::as_str) == Some("DEL")),
+            "expected plain DEL after Delete anyway confirm: {cmds:?}"
+        );
+        server_state.read_with(cx, |s, _| {
+            assert!(s.keys().get("doc:1").is_none(), "doc:1 removed after plain DEL");
+        });
     }
 }

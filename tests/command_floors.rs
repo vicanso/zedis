@@ -79,6 +79,10 @@ const GATED: &[(&str, &str)] = &[
         "floors::ATOMIC_SLOT_MIGRATION (the Redis dialect; Valkey's MIGRATESLOTS is not in commands.json)",
     ),
     (
+        "DELEX",
+        "floors::DELEX — Redis 8.4+ conditional string delete (DELEX … IFDEQ)",
+    ),
+    (
         "DIGEST",
         "floors::DIGEST — Redis 8.4+ string digest in compare_prefix and verify_copied_keys",
     ),

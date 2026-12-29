@@ -22,7 +22,7 @@ use super::{
 };
 #[cfg(test)]
 use crate::connection::HeatMetric;
-use crate::connection::{Capability, ServerCommand, ServerDb, key_types, scan_page, snapshot_key};
+use crate::connection::{Capability, KeySnapshot, ServerCommand, ServerDb, key_types, scan_page, snapshot_key};
 use crate::db::{
     TRASH_MAX_BULK_KEYS, TRASH_MAX_PAYLOAD, TRASH_MAX_VALUE_MEMORY, TrashEntry, get_recent_keys_manager,
     recent_keys_scope,
@@ -78,9 +78,17 @@ impl RestoredKey {
 /// Oversized payloads (> [`TRASH_MAX_PAYLOAD`]) are skipped: the bin is a
 /// safety net for fat-finger deletes, not a big-key backup store.
 async fn stash_key_to_trash(at: &ServerDb, key: &str) {
-    let Some(snapshot) = snapshot_key(at, key, TRASH_MAX_VALUE_MEMORY, TRASH_MAX_PAYLOAD).await else {
+    let Some(snapshot) = capture_trash_snapshot(at, key).await else {
         return;
     };
+    save_trash_snapshot(at, key, snapshot).await;
+}
+
+pub(super) async fn capture_trash_snapshot(at: &ServerDb, key: &str) -> Option<KeySnapshot> {
+    snapshot_key(at, key, TRASH_MAX_VALUE_MEMORY, TRASH_MAX_PAYLOAD).await
+}
+
+pub(super) async fn save_trash_snapshot(at: &ServerDb, key: &str, snapshot: KeySnapshot) {
     let entry = TrashEntry {
         key: key.to_string(),
         db: at.db(),
