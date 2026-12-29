@@ -32,7 +32,7 @@
 | --- | --- | --- | --- | --- |
 | **单机 / Sentinel / Cluster** | 支持（Sentinel 多种子地址 + 独立哨兵认证；Cluster 副本读 + Valkey 9 集群多库） | 支持（`NewConnectionDialog.vue`） | 支持（`backend/types/connection.go`，支持独立哨兵认证） | 支持（`database.entity.ts`，支持独立哨兵认证） |
 | **TLS / mTLS 与 SNI 覆盖** | 支持（CA、客户端证书/私钥、PKCS#8 口令、SNI） | 支持 TLS/SSL（`NewConnectionDialog.vue`）；SNI 覆盖 `unverified` | 支持（`ConnectionSSL`：CA、证书/私钥、SNI、跳过校验） | 支持（`caCert`、`clientCert`、`tlsServername`） |
-| **SSH 隧道** | 密码、私钥 + 口令、SSH Agent、`~/.ssh/config`、一跳跳板机 | 密码、私钥 + 口令、SSH Agent（`NewConnectionDialog.vue`） | 密码、私钥 + 口令、SSH Agent（`ConnectionSSH`） | 密码、私钥（`ssh-options.entity.ts`）；Agent `unverified` |
+| **SSH 隧道** | 密码、私钥 + 口令、SSH Agent、`~/.ssh/config`、多跳 `ProxyJump` 链（最多 4 跳） | 密码、私钥 + 口令、SSH Agent（`NewConnectionDialog.vue`） | 密码、私钥 + 口令、SSH Agent（`ConnectionSSH`） | 密码、私钥（`ssh-options.entity.ts`）；Agent `unverified` |
 | **Unix Socket 与应用代理** | Unix Socket（`host` 栏）；应用自身出站请求支持 HTTP / SOCKS5 代理 | `unverified` | Unix Socket（`Sock`）、HTTP / SOCKS5 代理（`ConnectionProxy`） | `unverified` |
 | **分阶段链路诊断** | `DNS → TCP → SSH → TLS → AUTH → PING` 瀑布排查 | 仅测试连接（`README.md`） | 测试连接（`connection_service.go`） | 连接测试 |
 | **服务端能力探测** | 连接后探测命令支持（`ServerFeatures`），菜单隐藏服务端不支持项、对 ACL 禁用项置灰并说明原因 | `unverified` | `unverified` | `HostingProvider` 识别（`database.entity.ts`） |

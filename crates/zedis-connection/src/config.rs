@@ -60,7 +60,12 @@ mod form;
 mod store;
 mod transfer;
 
-pub use form::{TAG_ENV_LABELS, form_fields_from_pasted_host, tag_color_index, writes_index};
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use form::parse_ssh_jump_spec;
+pub use form::{
+    MAX_SSH_HOPS, SshJumpValidationError, TAG_ENV_LABELS, form_fields_from_pasted_host, tag_color_index,
+    validate_ssh_jump, writes_index,
+};
 pub use store::{get_server, get_server_groups, get_servers, save_servers, set_servers_cache};
 #[cfg(not(target_family = "wasm"))]
 pub use store::{open_server_secrets, read_servers_file, seal_server_secrets, servers_toml_redacted};
@@ -276,9 +281,10 @@ pub struct RedisServer {
     /// (login-password auth) so the two never share a field's semantics.
     /// Encrypted at rest like the other secrets.
     pub ssh_key_passphrase: Option<String>,
-    /// Jump host between this machine and `ssh_addr`, as `[user@]host[:port]`
-    /// (OpenSSH `ProxyJump`, one hop). Authenticates with the same key /
-    /// password / agent as the tunnel host; user defaults to `ssh_username`.
+    /// Jump host chain between this machine and `ssh_addr`, as OpenSSH `-J`
+    /// syntax `[user@]host[:port][,...]` (up to `MAX_SSH_HOPS`, or `none`).
+    /// Credentials default to `ssh_username` / `ssh_key` / `ssh_password`
+    /// after per-hop `~/.ssh/config` resolution.
     pub ssh_jump: Option<String>,
     /// Cluster only: let reads (not scans, which fan out to masters) be
     /// served by replicas, round-robin. Off keeps every command on masters.

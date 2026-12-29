@@ -25,30 +25,30 @@ use super::async_connection::{open_multiplexed_connection, resolve_connection_ti
 use super::config::{RedisServer, SERVER_TYPE_SENTINEL};
 use super::diagnosis::{DiagHint, DiagOutcome, DiagStage, DiagStatus, diag_stages};
 use super::ssh_tunnel::{
-    SshSession, new_ssh_session, open_forward_channel, resolve_ssh_target, resolve_ssh_target_with, run_in_tokio,
-    user_ssh_config,
+    SshChainFailure, SshHopPhase, SshHopReport, SshSession, SshTarget, connect_ssh_chain, open_forward_channel,
+    resolve_ssh_target, resolve_ssh_target_with, run_in_tokio, user_ssh_config,
 };
 use crate::error::Error;
 use redis::{ErrorKind, cmd};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-/// The endpoint we actually dial from this machine: the jump host, else
-/// the SSH server, when a tunnel is configured (the Redis host is then
-/// resolved remotely by the SSH server), otherwise the Redis host itself —
-/// the first seed of a multi-address Sentinel entry.
-pub fn dial_endpoint(server: &RedisServer) -> (String, u16) {
+/// The endpoint we actually dial from this machine: the outermost jump host
+/// (hop 1), else the SSH server, when a tunnel is configured (the Redis host
+/// is then resolved remotely by the final SSH server), otherwise the Redis
+/// host itself — the first seed of a multi-address Sentinel entry.
+pub fn dial_endpoint(server: &RedisServer) -> Result<(String, u16), Error> {
     dial_endpoint_with(server, user_ssh_config().as_deref())
 }
 
 /// [`dial_endpoint`] against a given ssh config text (`None` = no file).
-pub(crate) fn dial_endpoint_with(server: &RedisServer, ssh_config: Option<&str>) -> (String, u16) {
+pub(crate) fn dial_endpoint_with(server: &RedisServer, ssh_config: Option<&str>) -> Result<(String, u16), Error> {
     if server.is_ssh_tunnel() {
-        let target = resolve_ssh_target_with(server, ssh_config);
-        let hop = target.jump.as_deref().unwrap_or(&target);
-        return (hop.host.clone(), hop.port);
+        let target = resolve_ssh_target_with(server, ssh_config)?;
+        let hop = target.jumps.first().unwrap_or(&target);
+        return Ok((hop.host.clone(), hop.port));
     }
-    server.primary_endpoint()
+    Ok(server.primary_endpoint())
 }
 
 async fn with_timeout<T>(fut: impl Future<Output = T>, timeout: Duration) -> Option<T> {
@@ -136,39 +136,112 @@ pub async fn probe_tcp(addrs: &[SocketAddr], timeout: Duration) -> DiagOutcome {
     }
 }
 
+fn collect_ssh_config_notes(target: &SshTarget) -> Option<String> {
+    let mut notes = target.from_config.clone();
+    let total_jumps = target.jumps.len();
+    for (idx, jump) in target.jumps.iter().enumerate() {
+        let hop_label = if total_jumps > 1 {
+            format!("hop {}/{} ", idx + 1, total_jumps + 1)
+        } else {
+            "jump ".to_string()
+        };
+        notes.push(format!("{hop_label}via {}@{}:{}", jump.user, jump.host, jump.port));
+        notes.extend(jump.from_config.iter().map(|n| format!("{hop_label}{n}")));
+    }
+    (!notes.is_empty()).then(|| format!("~/.ssh/config: {}", notes.join(", ")))
+}
+
+fn format_hop_report_line(report: &SshHopReport) -> String {
+    let ms = report
+        .tunnel_elapsed
+        .map_or(report.auth_elapsed, |t| t + report.auth_elapsed)
+        .as_millis();
+    let status = if report.tunnel_elapsed.is_some() {
+        "tunnel+auth ok"
+    } else {
+        "auth ok"
+    };
+    format!("SSH hop {}/{} ({}): {status} ({ms}ms)", report.index, report.total, report.label)
+}
+
+fn format_ssh_success_detail(target: &SshTarget, reports: &[SshHopReport]) -> Option<String> {
+    let mut lines = Vec::new();
+    if reports.len() > 1 {
+        lines.extend(reports.iter().map(format_hop_report_line));
+    }
+    if let Some(config_note) = collect_ssh_config_notes(target) {
+        lines.push(config_note);
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn format_ssh_chain_failure(failure: &SshChainFailure) -> (String, DiagHint) {
+    let hint = match failure.phase {
+        SshHopPhase::Tunnel => DiagHint::SshTunnel,
+        SshHopPhase::Connect | SshHopPhase::Handshake | SshHopPhase::Auth => DiagHint::SshAuth,
+    };
+    if failure.total <= 1 {
+        return (failure.error.to_string(), hint);
+    }
+    let phase_label = match failure.phase {
+        SshHopPhase::Connect => "connect failed",
+        SshHopPhase::Tunnel => "tunnel open failed",
+        SshHopPhase::Handshake => "handshake failed",
+        SshHopPhase::Auth => "auth failed",
+    };
+    let mut lines: Vec<String> = failure.completed.iter().map(format_hop_report_line).collect();
+    lines.push(format!(
+        "SSH hop {}/{} ({}): {phase_label}: {}",
+        failure.failed_index, failure.total, failure.failed_label, failure.error
+    ));
+    (lines.join("\n"), hint)
+}
+
 /// Establish a fresh (uncached) SSH session with the configured
 /// credentials. A fresh session is deliberate: the shared session cache is
 /// keyed only by `user@addr`, so a live session created with *old*
 /// credentials would mask an auth problem in the values being edited.
 ///
-/// The success detail lists what `~/.ssh/config` contributed (and the
-/// jump host), so a value the form never showed is visible here.
+/// The success detail lists per-hop progress when `ProxyJump` is used and
+/// what `~/.ssh/config` contributed, so hidden config or failing hops are
+/// immediately visible.
 pub async fn probe_ssh_auth(server: &RedisServer) -> (DiagOutcome, Option<SshSession>) {
-    let target = resolve_ssh_target(server);
-    let mut notes = target.from_config.clone();
-    if let Some(jump) = &target.jump {
-        notes.push(format!("via {}@{}:{}", jump.user, jump.host, jump.port));
-        notes.extend(jump.from_config.iter().map(|n| format!("jump {n}")));
-    }
-    let detail = (!notes.is_empty()).then(|| format!("~/.ssh/config: {}", notes.join(", ")));
+    let target = match resolve_ssh_target(server) {
+        Ok(target) => target,
+        Err(e) => return (DiagOutcome::failed(e.to_string(), DiagHint::SshAuth, Duration::ZERO), None),
+    };
+    let target_for_run = target.clone();
     let start = Instant::now();
-    let result = run_in_tokio(async move { new_ssh_session(&target).await }).await;
+    let result = run_in_tokio(async move { connect_ssh_chain(&target_for_run).await }).await;
     let elapsed = start.elapsed();
     match result {
-        Ok(session) => (DiagOutcome::success(detail, elapsed), Some(session)),
-        Err(e) => (DiagOutcome::failed(e.to_string(), DiagHint::SshAuth, elapsed), None),
+        Ok((session, reports)) => (
+            DiagOutcome::success(format_ssh_success_detail(&target, &reports), elapsed),
+            Some(session),
+        ),
+        Err(failure) => {
+            let (message, hint) = format_ssh_chain_failure(&failure);
+            (DiagOutcome::failed(message, hint, elapsed), None)
+        }
     }
 }
 
-/// Ask the SSH server to open a direct-tcpip channel to the Redis
+/// Ask the final SSH server to open a direct-tcpip channel to the Redis
 /// host:port — this verifies the Redis endpoint is reachable *from the
-/// SSH server*, which is the leg a local TCP probe cannot see.
+/// final SSH hop*, which is the leg a local TCP probe cannot see.
 pub async fn probe_ssh_tunnel(session: SshSession, server: &RedisServer) -> DiagOutcome {
+    let target = match resolve_ssh_target(server) {
+        Ok(target) => target,
+        Err(e) => return DiagOutcome::failed(e.to_string(), DiagHint::SshTunnel, Duration::ZERO),
+    };
     let (host, port) = server.primary_endpoint();
-    let via = resolve_ssh_target(server).cache_id();
+    let via = target.cache_id();
+    let total_hops = target.jumps.len() + 1;
+    let detail = (total_hops > 1).then(|| format!("SSH hop {total_hops}/{total_hops} -> {host}:{port}"));
+    let forward_host = host.clone();
     let start = Instant::now();
     let result = run_in_tokio(async move {
-        let channel = open_forward_channel(&session.handle, &via, &host, port).await?;
+        let channel = open_forward_channel(&session.handle, &via, &forward_host, port).await?;
         let _ = channel.close().await;
         // The session is dropped here, closing the probe connection.
         Ok::<(), Error>(())
@@ -176,7 +249,7 @@ pub async fn probe_ssh_tunnel(session: SshSession, server: &RedisServer) -> Diag
     .await;
     let elapsed = start.elapsed();
     match result {
-        Ok(()) => DiagOutcome::success(None, elapsed),
+        Ok(()) => DiagOutcome::success(detail, elapsed),
         Err(e) => DiagOutcome::failed(e.to_string(), DiagHint::SshTunnel, elapsed),
     }
 }
@@ -373,7 +446,18 @@ impl<F: FnMut(DiagStage, Option<DiagOutcome>) -> bool> Run<'_, F> {
         // DNS + TCP — not for a Unix socket, which has neither (the stage
         // list already omits them).
         if !server.is_unix_socket() {
-            let (dial_host, dial_port) = dial_endpoint(server);
+            let (dial_host, dial_port) = match dial_endpoint(server) {
+                Ok(endpoint) => endpoint,
+                Err(e) => {
+                    self.end(DiagStage::Dns, DiagOutcome::skipped(None, None))?;
+                    self.end(DiagStage::Tcp, DiagOutcome::skipped(None, None))?;
+                    self.end(
+                        DiagStage::SshAuth,
+                        DiagOutcome::failed(e.to_string(), DiagHint::SshAuth, Duration::ZERO),
+                    )?;
+                    return None;
+                }
+            };
             self.start(DiagStage::Dns)?;
             let (dns, addrs) = probe_dns(&dial_host, dial_port, timeout).await;
             self.end(DiagStage::Dns, dns)?;
@@ -423,36 +507,152 @@ mod tests {
     #[test]
     fn test_dial_endpoint() {
         let s = server("redis.internal", 6379);
-        assert_eq!(dial_endpoint_with(&s, None), ("redis.internal".to_string(), 6379));
+        assert_eq!(
+            dial_endpoint_with(&s, None).expect("plain"),
+            ("redis.internal".to_string(), 6379)
+        );
         // A multi-address Sentinel entry dials its first seed.
         let seeds = server("s1.internal:26379, s2.internal:26380", 26379);
-        assert_eq!(dial_endpoint_with(&seeds, None), ("s1.internal".to_string(), 26379));
+        assert_eq!(
+            dial_endpoint_with(&seeds, None).expect("sentinel"),
+            ("s1.internal".to_string(), 26379)
+        );
 
         let mut tunneled = server("10.0.0.5", 6380);
         tunneled.ssh_tunnel = Some(true);
         tunneled.ssh_addr = Some("bastion.example.com:2222".to_string());
         assert_eq!(
-            dial_endpoint_with(&tunneled, None),
+            dial_endpoint_with(&tunneled, None).expect("ssh explicit"),
             ("bastion.example.com".to_string(), 2222)
         );
 
         tunneled.ssh_addr = Some("bastion.example.com".to_string());
         assert_eq!(
-            dial_endpoint_with(&tunneled, None),
+            dial_endpoint_with(&tunneled, None).expect("ssh default port"),
             ("bastion.example.com".to_string(), 22)
         );
 
-        // ssh config: the alias resolves, and a ProxyJump is what gets dialed.
-        let config = "Host bastion\n  HostName 10.9.9.9\n  Port 2200\nHost prod\n  ProxyJump bastion\n";
+        // ssh config: the alias resolves, and the outermost ProxyJump hop is dialed.
+        let config = "Host bastion\n  HostName 10.9.9.9\n  Port 2200\nHost hop2\n  HostName 10.8.8.8\nHost prod\n  ProxyJump bastion,hop2\nHost direct\n  HostName 10.7.7.7\n  ProxyJump none\n";
         tunneled.ssh_addr = Some("bastion".to_string());
         assert_eq!(
-            dial_endpoint_with(&tunneled, Some(config)),
+            dial_endpoint_with(&tunneled, Some(config)).expect("ssh alias"),
             ("10.9.9.9".to_string(), 2200)
         );
         tunneled.ssh_addr = Some("prod".to_string());
         assert_eq!(
-            dial_endpoint_with(&tunneled, Some(config)),
+            dial_endpoint_with(&tunneled, Some(config)).expect("multi-hop proxy jump"),
             ("10.9.9.9".to_string(), 2200)
+        );
+        tunneled.ssh_addr = Some("direct".to_string());
+        assert_eq!(
+            dial_endpoint_with(&tunneled, Some(config)).expect("proxy jump none"),
+            ("10.7.7.7".to_string(), 22)
+        );
+
+        tunneled.ssh_jump = Some("j1,j2,j3,j4,j5".to_string());
+        assert!(dial_endpoint_with(&tunneled, None).is_err(), "> 4 hops rejected");
+    }
+
+    #[test]
+    fn multi_hop_diagnostics_formats_per_hop_stages_and_failures() {
+        let mut s = server("10.0.0.5", 6379);
+        s.ssh_tunnel = Some(true);
+        s.ssh_addr = Some("prod".into());
+        s.ssh_username = Some("ops".into());
+        s.ssh_jump = Some("u1@b1:2201,u2@b2:2202".into());
+        let cfg = "Host b1\n  HostName 192.0.2.1\n";
+        let target = resolve_ssh_target_with(&s, Some(cfg)).expect("target");
+
+        let reports = vec![
+            SshHopReport {
+                index: 1,
+                total: 3,
+                label: "u1@b1:2201".into(),
+                tunnel_elapsed: None,
+                auth_elapsed: Duration::from_millis(11),
+            },
+            SshHopReport {
+                index: 2,
+                total: 3,
+                label: "u2@b2:2202".into(),
+                tunnel_elapsed: Some(Duration::from_millis(5)),
+                auth_elapsed: Duration::from_millis(7),
+            },
+            SshHopReport {
+                index: 3,
+                total: 3,
+                label: "ops@prod".into(),
+                tunnel_elapsed: Some(Duration::from_millis(4)),
+                auth_elapsed: Duration::from_millis(6),
+            },
+        ];
+        let detail = format_ssh_success_detail(&target, &reports).expect("multi-hop detail");
+        assert!(detail.contains("SSH hop 1/3 (u1@b1:2201): auth ok (11ms)"), "{detail}");
+        assert!(
+            detail.contains("SSH hop 2/3 (u2@b2:2202): tunnel+auth ok (12ms)"),
+            "{detail}"
+        );
+        assert!(detail.contains("SSH hop 3/3 (ops@prod): tunnel+auth ok (10ms)"), "{detail}");
+        assert!(detail.contains("~/.ssh/config:"), "{detail}");
+
+        let tunnel_fail = SshChainFailure {
+            completed: reports[..1].to_vec(),
+            failed_index: 2,
+            total: 3,
+            failed_label: "u2@b2:2202".into(),
+            phase: SshHopPhase::Tunnel,
+            error: Error::Invalid {
+                message: "channel refused".into(),
+            },
+        };
+        let (msg, hint) = format_ssh_chain_failure(&tunnel_fail);
+        assert_eq!(hint, DiagHint::SshTunnel);
+        assert!(msg.contains("SSH hop 1/3 (u1@b1:2201): auth ok (11ms)"), "{msg}");
+        assert!(
+            msg.contains("SSH hop 2/3 (u2@b2:2202): tunnel open failed: Invalid: channel refused"),
+            "{msg}"
+        );
+
+        let auth_fail = SshChainFailure {
+            completed: reports[..2].to_vec(),
+            failed_index: 3,
+            total: 3,
+            failed_label: "ops@prod".into(),
+            phase: SshHopPhase::Auth,
+            error: Error::Invalid {
+                message: "rejected".into(),
+            },
+        };
+        let (msg, hint) = format_ssh_chain_failure(&auth_fail);
+        assert_eq!(hint, DiagHint::SshAuth);
+        assert!(msg.contains("SSH hop 3/3 (ops@prod): auth failed:"), "{msg}");
+    }
+
+    #[test]
+    fn run_diagnostics_fails_early_when_ssh_jump_exceeds_max_hops() {
+        let mut s = server("127.0.0.1", 6379);
+        s.ssh_tunnel = Some(true);
+        s.ssh_addr = Some("bastion:22".into());
+        s.ssh_jump = Some("j1,j2,j3,j4,j5".into());
+
+        let mut heard: Vec<(DiagStage, Option<DiagStatus>, Option<DiagHint>)> = Vec::new();
+        smol::block_on(run_diagnostics(&s, |stage, outcome| {
+            let status = outcome.as_ref().map(|o| o.status);
+            let hint = outcome.and_then(|o| o.hint);
+            heard.push((stage, status, hint));
+            true
+        }));
+        assert_eq!(
+            heard,
+            [
+                (DiagStage::Dns, Some(DiagStatus::Skipped), None),
+                (DiagStage::Tcp, Some(DiagStatus::Skipped), None),
+                (DiagStage::SshAuth, Some(DiagStatus::Failed), Some(DiagHint::SshAuth)),
+                (DiagStage::SshTunnel, Some(DiagStatus::Skipped), None),
+                (DiagStage::Auth, Some(DiagStatus::Skipped), None),
+                (DiagStage::Ping, Some(DiagStatus::Skipped), None),
+            ]
         );
     }
 

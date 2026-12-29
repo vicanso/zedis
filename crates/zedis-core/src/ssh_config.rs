@@ -53,6 +53,9 @@ pub fn lookup(text: &str, alias: &str) -> SshHostConfig {
     let mut found = SshHostConfig::default();
     // Options before any `Host` / `Match` line are global.
     let mut applies = true;
+    // Track `ProxyJump` separately so `ProxyJump none` stops inheritance
+    // from later wildcard blocks while leaving `found.proxy_jump` as `None`.
+    let mut proxy_jump_seen = false;
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -86,7 +89,12 @@ pub fn lookup(text: &str, alias: &str) -> SshHostConfig {
                 }
             }
             "identityfile" => set_first(&mut found.identity_file, value),
-            "proxyjump" => set_first(&mut found.proxy_jump, value),
+            "proxyjump" if !proxy_jump_seen => {
+                proxy_jump_seen = true;
+                if !value.eq_ignore_ascii_case("none") {
+                    found.proxy_jump = Some(value);
+                }
+            }
             _ => {}
         }
     }
@@ -285,5 +293,46 @@ Host *
         assert!(!glob_match("prod", "production"));
         assert!(glob_match("a*b*c", "a-b-c"));
         assert!(!glob_match("a*b*c", "a-c-b"));
+    }
+
+    #[test]
+    fn proxy_jump_preserves_chains_and_none_stops_inheritance() {
+        let cfg = r#"
+Host direct
+    HostName 10.0.0.9
+    ProxyJump none
+
+Host direct-upper
+    ProxyJump NONE
+
+Host chained
+    HostName 10.0.0.10
+    ProxyJump ops@bastion1,bastion2:2222,bastion3
+
+Host override-first
+    ProxyJump first-jump
+
+Host *
+    ProxyJump default-bastion
+"#;
+        let direct = lookup(cfg, "direct");
+        assert_eq!(direct.host_name.as_deref(), Some("10.0.0.9"));
+        assert_eq!(direct.proxy_jump, None, "ProxyJump none must stop Host * inheritance");
+
+        let direct_upper = lookup(cfg, "direct-upper");
+        assert_eq!(direct_upper.proxy_jump, None, "ProxyJump NONE is case-insensitive");
+
+        let chained = lookup(cfg, "chained");
+        assert_eq!(
+            chained.proxy_jump.as_deref(),
+            Some("ops@bastion1,bastion2:2222,bastion3"),
+            "full ProxyJump chain must be preserved"
+        );
+
+        let override_first = lookup(cfg, "override-first");
+        assert_eq!(override_first.proxy_jump.as_deref(), Some("first-jump"));
+
+        let fallback = lookup(cfg, "other");
+        assert_eq!(fallback.proxy_jump.as_deref(), Some("default-bastion"));
     }
 }

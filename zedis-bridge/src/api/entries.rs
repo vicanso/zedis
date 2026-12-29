@@ -289,7 +289,14 @@ fn merge_update(stored: &RedisServer, mut incoming: RedisServer, keep: &[String]
     // handed the stored password to whoever answers there: anyone who could
     // write a shared entry could read its credentials. Moving an entry is
     // fine; its secrets are typed again for the new address.
-    let ssh_route = |s: &RedisServer| (s.is_ssh_tunnel(), s.ssh_addr.clone(), s.ssh_username.clone());
+    let ssh_route = |s: &RedisServer| {
+        (
+            s.is_ssh_tunnel(),
+            s.ssh_addr.clone(),
+            s.ssh_jump.clone(),
+            s.ssh_username.clone(),
+        )
+    };
     let ssh_moved = ssh_route(&incoming) != ssh_route(stored);
     let redis_moved = ssh_moved || incoming.host != stored.host || incoming.port != stored.port;
     for name in keep {
@@ -799,6 +806,17 @@ mod server_tests {
         assert!(
             moved(tunnelled, "ssh_key").is_err(),
             "the SSH key follows the SSH route"
+        );
+        // Changing `ssh_jump` on an existing tunnelled entry also counts as a new SSH route.
+        let mut jumped = stored();
+        jumped.ssh_tunnel = Some(true);
+        jumped.ssh_addr = Some("bastion:22".to_string());
+        jumped.ssh_jump = Some("jump1:22".to_string());
+        let mut re_jumped = jumped.clone();
+        re_jumped.ssh_jump = Some("attacker.example:22".to_string());
+        assert!(
+            merge_update(&jumped, re_jumped, &["ssh_key".to_string()]).is_err(),
+            "changing ssh_jump must not carry over stored ssh secrets"
         );
         // A secret typed again is simply the new one.
         let retyped = RedisServer {

@@ -15,6 +15,7 @@
 //! What the connection travels over: TLS, mutual TLS and SSH tunnels.
 
 use super::*;
+use zedis_connection::{DiagHint, DiagOutcome, DiagStage, DiagStatus, run_diagnostics};
 
 #[test]
 #[ignore]
@@ -433,5 +434,125 @@ fn ssh_tunnel_carries_a_tls_connection() {
             message.contains(&format!("127.0.0.1:{closed_port}")),
             "the refused forward does not name its destination: {message}"
         );
+    });
+}
+
+/// Multi-hop `ProxyJump` forwarding through real sshd listeners:
+/// hop 1 (`ZEDIS_IT_SSH_RSA`) -> hop 2 (`ZEDIS_IT_SSH_RSA`) -> target (`ZEDIS_IT_SSH`) -> Redis standalone.
+/// Exercises real 2-jump / 3-hop SSH channel chaining, distinct chain `cache_id`,
+/// per-hop diagnostics reporting (`SSH hop 1/3`, `2/3`, `3/3`), and hop-level
+/// forward failure reporting.
+#[test]
+#[ignore]
+fn ssh_jump_chain_forwards_through_multiple_hops_to_standalone() {
+    smol::block_on(async {
+        let (ssh_host, ssh_port) = skip_unless!("ZEDIS_IT_SSH");
+        let Ok(ssh_rsa) = env::var("ZEDIS_IT_SSH_RSA") else {
+            eprintln!("skipped: ZEDIS_IT_SSH_RSA not set");
+            return;
+        };
+        let user = env::var("ZEDIS_IT_SSH_USER").expect("ZEDIS_IT_SSH_USER");
+        let key = env::var("ZEDIS_IT_SSH_KEY").expect("ZEDIS_IT_SSH_KEY");
+        let ssh_addr = format!("{ssh_host}:{ssh_port}");
+
+        let mut chained = server("it-ssh-chain", standalone());
+        chained.ssh_tunnel = Some(true);
+        chained.ssh_addr = Some(ssh_addr.clone());
+        chained.ssh_jump = Some(format!("{ssh_rsa},{ssh_rsa}"));
+        chained.ssh_username = Some(user.clone());
+        chained.ssh_key = Some(key.clone());
+
+        let id = register(chained.clone()).await;
+        let client = get_connection_manager()
+            .get_client(&id, 0)
+            .await
+            .expect("2-hop jumped ssh client");
+        client.ping().await.expect("ping through 2-hop ssh chain");
+
+        let key_name = unique("ssh-chain");
+        let mut tunnel_conn = conn(&id, 0).await;
+        cmd("SET")
+            .arg(&key_name)
+            .arg("multi-hop-ok")
+            .exec_async(&mut tunnel_conn)
+            .await
+            .expect("set through 2-hop tunnel");
+
+        let direct = register(server("it-ssh-chain-direct", standalone())).await;
+        let mut direct_conn = conn(&direct, 0).await;
+        let value: String = cmd("GET")
+            .arg(&key_name)
+            .query_async(&mut direct_conn)
+            .await
+            .expect("get directly");
+        assert_eq!(value, "multi-hop-ok", "2-hop tunnel reached standalone Redis");
+        cmd("DEL")
+            .arg(&key_name)
+            .exec_async(&mut direct_conn)
+            .await
+            .expect("cleanup");
+
+        // Staged diagnostics reports per-hop SSH auth/tunnel progress across all 3 hops.
+        let mut stages: Vec<(DiagStage, DiagOutcome)> = Vec::new();
+        run_diagnostics(&chained, |stage, outcome| {
+            if let Some(outcome) = outcome {
+                stages.push((stage, outcome));
+            }
+            true
+        })
+        .await;
+        let ssh_auth = stages
+            .iter()
+            .find(|(s, _)| *s == DiagStage::SshAuth)
+            .map(|(_, o)| o)
+            .expect("SshAuth stage");
+        assert_eq!(ssh_auth.status, DiagStatus::Success);
+        let auth_detail = ssh_auth.detail.as_deref().unwrap_or_default();
+        assert!(auth_detail.contains("SSH hop 1/3"), "{auth_detail}");
+        assert!(auth_detail.contains("SSH hop 2/3"), "{auth_detail}");
+        assert!(auth_detail.contains("SSH hop 3/3"), "{auth_detail}");
+
+        let ssh_tunnel = stages
+            .iter()
+            .find(|(s, _)| *s == DiagStage::SshTunnel)
+            .map(|(_, o)| o)
+            .expect("SshTunnel stage");
+        assert_eq!(ssh_tunnel.status, DiagStatus::Success);
+        let tunnel_detail = ssh_tunnel.detail.as_deref().unwrap_or_default();
+        assert!(tunnel_detail.contains("SSH hop 3/3"), "{tunnel_detail}");
+
+        let ping = stages
+            .iter()
+            .find(|(s, _)| *s == DiagStage::Ping)
+            .map(|(_, o)| o)
+            .expect("Ping stage");
+        assert_eq!(ping.status, DiagStatus::Success);
+
+        // An unreachable hop 2 fails at hop 2/3 with `DiagHint::SshTunnel`.
+        let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("a free port")
+            .port();
+        let mut broken = chained;
+        broken.id = "it-ssh-chain-broken".to_string();
+        broken.ssh_jump = Some(format!("{ssh_rsa},127.0.0.1:{closed_port}"));
+        let mut broken_stages: Vec<(DiagStage, DiagOutcome)> = Vec::new();
+        run_diagnostics(&broken, |stage, outcome| {
+            if let Some(outcome) = outcome {
+                broken_stages.push((stage, outcome));
+            }
+            true
+        })
+        .await;
+        let failed_ssh = broken_stages
+            .iter()
+            .find(|(s, _)| *s == DiagStage::SshAuth)
+            .map(|(_, o)| o)
+            .expect("SshAuth stage");
+        assert_eq!(failed_ssh.status, DiagStatus::Failed);
+        assert_eq!(failed_ssh.hint, Some(DiagHint::SshTunnel));
+        let err = failed_ssh.error.as_deref().unwrap_or_default();
+        assert!(err.contains("SSH hop 1/3"), "{err}");
+        assert!(err.contains("SSH hop 2/3"), "{err}");
     });
 }

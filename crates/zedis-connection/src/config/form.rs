@@ -16,6 +16,168 @@
 //! `RedisServer`, and the indexes its radios and selects are drawn at.
 
 use super::*;
+use std::fmt;
+use std::net::Ipv6Addr;
+
+/// Maximum number of `ProxyJump` hops permitted in an SSH jump chain.
+pub const MAX_SSH_HOPS: usize = 4;
+
+/// A single parsed `[user@]host[:port]` hop from an OpenSSH `-J` / `ProxyJump` list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSshJumpHop {
+    pub user: Option<String>,
+    pub host: String,
+    pub port: Option<u16>,
+    /// Original `host[:port]` portion without `user@`, used for session cache IDs.
+    pub addr: String,
+}
+
+/// Validation failure for an `ssh_jump` / `ProxyJump` specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshJumpValidationError {
+    EmptyHop,
+    TooManyHops { count: usize, max: usize },
+    InvalidHop(String),
+}
+
+impl fmt::Display for SshJumpValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyHop => write!(f, "SSH jump host list cannot contain empty hops"),
+            Self::TooManyHops { count, max } => {
+                write!(f, "SSH jump chain has {count} hops; at most {max} are supported")
+            }
+            Self::InvalidHop(hop) => {
+                write!(f, "Invalid SSH jump hop \"{hop}\"; expected [user@]host[:port]")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SshJumpValidationError {}
+
+fn is_valid_ipv6_literal(host: &str) -> bool {
+    let ip_part = match host.split_once('%') {
+        Some((ip, zone)) => {
+            if zone.is_empty() || zone.contains(['[', ']', '%']) {
+                return false;
+            }
+            ip
+        }
+        None => host,
+    };
+    ip_part.parse::<Ipv6Addr>().is_ok()
+}
+
+fn parse_single_ssh_hop(hop: &str) -> std::result::Result<ParsedSshJumpHop, SshJumpValidationError> {
+    if hop.is_empty() {
+        return Err(SshJumpValidationError::EmptyHop);
+    }
+    if hop.chars().any(|c| c.is_whitespace() || c.is_control()) || hop.eq_ignore_ascii_case("none") {
+        return Err(SshJumpValidationError::InvalidHop(hop.to_string()));
+    }
+    let (user, addr) = match hop.split_once('@') {
+        Some((u, a)) => {
+            if u.is_empty() || a.is_empty() || a.contains('@') || u.contains([':', '[', ']', '/']) {
+                return Err(SshJumpValidationError::InvalidHop(hop.to_string()));
+            }
+            (Some(u.to_string()), a)
+        }
+        None => (None, hop),
+    };
+    if addr.contains(['/', '?', '#']) {
+        return Err(SshJumpValidationError::InvalidHop(hop.to_string()));
+    }
+
+    let (host, port) = if let Some(rest) = addr.strip_prefix('[') {
+        let Some((inner, tail)) = rest.split_once(']') else {
+            return Err(SshJumpValidationError::InvalidHop(hop.to_string()));
+        };
+        if inner.is_empty() || !is_valid_ipv6_literal(inner) {
+            return Err(SshJumpValidationError::InvalidHop(hop.to_string()));
+        }
+        let port = if tail.is_empty() {
+            None
+        } else {
+            let Some(port_str) = tail.strip_prefix(':') else {
+                return Err(SshJumpValidationError::InvalidHop(hop.to_string()));
+            };
+            let parsed = port_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| SshJumpValidationError::InvalidHop(hop.to_string()))?;
+            Some(parsed)
+        };
+        (inner.to_string(), port)
+    } else {
+        if addr.contains(['[', ']']) {
+            return Err(SshJumpValidationError::InvalidHop(hop.to_string()));
+        }
+        match addr.matches(':').count() {
+            0 => (addr.to_string(), None),
+            1 => {
+                let Some((h, port_str)) = addr.split_once(':') else {
+                    return Err(SshJumpValidationError::InvalidHop(hop.to_string()));
+                };
+                if h.is_empty() {
+                    return Err(SshJumpValidationError::InvalidHop(hop.to_string()));
+                }
+                let parsed = port_str
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .ok_or_else(|| SshJumpValidationError::InvalidHop(hop.to_string()))?;
+                (h.to_string(), Some(parsed))
+            }
+            _ => {
+                if !is_valid_ipv6_literal(addr) {
+                    return Err(SshJumpValidationError::InvalidHop(hop.to_string()));
+                }
+                (addr.to_string(), None)
+            }
+        }
+    };
+
+    Ok(ParsedSshJumpHop {
+        user,
+        host,
+        port,
+        addr: addr.to_string(),
+    })
+}
+
+/// Parse and validate an OpenSSH `-J` / `ProxyJump` specification
+/// (`[user@]host[:port][,...]`, or `none` case-insensitive).
+///
+/// Returns an empty `Vec` when `spec` is blank or `none`.
+pub fn parse_ssh_jump_spec(spec: &str) -> std::result::Result<Vec<ParsedSshJumpHop>, SshJumpValidationError> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+    let raw_hops: Vec<&str> = trimmed.split(',').collect();
+    let mut hops = Vec::with_capacity(raw_hops.len());
+    for raw in &raw_hops {
+        let hop = raw.trim();
+        if hop.is_empty() {
+            return Err(SshJumpValidationError::EmptyHop);
+        }
+        hops.push(parse_single_ssh_hop(hop)?);
+    }
+    if hops.len() > MAX_SSH_HOPS {
+        return Err(SshJumpValidationError::TooManyHops {
+            count: hops.len(),
+            max: MAX_SSH_HOPS,
+        });
+    }
+    Ok(hops)
+}
+
+/// Validate an `ssh_jump` field value (blank and `none` are valid).
+pub fn validate_ssh_jump(spec: &str) -> std::result::Result<(), SshJumpValidationError> {
+    parse_ssh_jump_spec(spec).map(|_| ())
+}
 
 /// Preset tag color keys, ordered to match the RadioGroup option list.
 /// Index 0 = "none" (no chip rendered).
@@ -292,4 +454,99 @@ pub fn form_fields_from_pasted_host(text: &str) -> Option<Vec<(&'static str, Str
         ("host", host.to_string()),
         ("port", port.to_string()),
     ])
+}
+
+#[cfg(test)]
+mod ssh_jump_tests {
+    use super::{MAX_SSH_HOPS, ParsedSshJumpHop, SshJumpValidationError, parse_ssh_jump_spec, validate_ssh_jump};
+
+    #[test]
+    fn accepts_blank_none_and_valid_multi_hop_specs() {
+        assert_eq!(parse_ssh_jump_spec(""), Ok(Vec::new()));
+        assert_eq!(parse_ssh_jump_spec("   "), Ok(Vec::new()));
+        assert_eq!(parse_ssh_jump_spec("none"), Ok(Vec::new()));
+        assert_eq!(parse_ssh_jump_spec(" NONE "), Ok(Vec::new()));
+
+        let hops = parse_ssh_jump_spec("user@bastion1, bastion2:2222, [::1]:2200, 2001:db8::1").expect("4 valid hops");
+        assert_eq!(hops.len(), MAX_SSH_HOPS);
+        assert_eq!(
+            hops[0],
+            ParsedSshJumpHop {
+                user: Some("user".into()),
+                host: "bastion1".into(),
+                port: None,
+                addr: "bastion1".into(),
+            }
+        );
+        assert_eq!(
+            hops[1],
+            ParsedSshJumpHop {
+                user: None,
+                host: "bastion2".into(),
+                port: Some(2222),
+                addr: "bastion2:2222".into(),
+            }
+        );
+        assert_eq!(
+            hops[2],
+            ParsedSshJumpHop {
+                user: None,
+                host: "::1".into(),
+                port: Some(2200),
+                addr: "[::1]:2200".into(),
+            }
+        );
+        assert_eq!(
+            hops[3],
+            ParsedSshJumpHop {
+                user: None,
+                host: "2001:db8::1".into(),
+                port: None,
+                addr: "2001:db8::1".into(),
+            }
+        );
+        assert!(validate_ssh_jump("ops@[fe80::1%en0]:22").is_ok());
+    }
+
+    #[test]
+    fn rejects_empty_hops_excess_hops_and_invalid_syntax() {
+        for empty in ["a,,b", ",a", "a,", "a, ,b", ","] {
+            assert_eq!(
+                validate_ssh_jump(empty),
+                Err(SshJumpValidationError::EmptyHop),
+                "expected EmptyHop for {empty:?}"
+            );
+        }
+
+        assert_eq!(
+            validate_ssh_jump("a,b,c,d,e"),
+            Err(SshJumpValidationError::TooManyHops { count: 5, max: 4 })
+        );
+
+        for bad in [
+            "@bastion",
+            "user@",
+            "a@b@c",
+            "user:22@bastion",
+            "bastion:",
+            "bastion:0",
+            "bastion:65536",
+            "bastion:abc",
+            ":22",
+            "[::1",
+            "[::1]:0",
+            "[::1]foo",
+            "[not-ipv6]",
+            "a:b:c",
+            "bad host",
+            "ssh://bastion",
+            "a,none",
+            "none,a",
+        ] {
+            assert!(
+                matches!(validate_ssh_jump(bad), Err(SshJumpValidationError::InvalidHop(_))),
+                "expected InvalidHop for {bad:?}"
+            );
+        }
+    }
 }

@@ -43,10 +43,12 @@ enum RowState {
 }
 
 /// The render pieces of one stage row: the status slot, the muted text on
-/// the right, and the optional error / hint sub-lines.
+/// the right, an optional wrapped detail sub-line (for multi-hop SSH chains
+/// or `~/.ssh/config` notes), and the optional error / hint sub-lines.
 struct RowParts {
     slot: Div,
     right: Option<SharedString>,
+    detail_line: Option<SharedString>,
     error: Option<SharedString>,
     /// `(text, warn)` — warn renders yellow, otherwise muted (informational).
     hint: Option<(SharedString, bool)>,
@@ -173,31 +175,42 @@ impl Render for ZedisConnectionDiagnostics {
                 RowState::Pending => RowParts {
                     slot: slot.text_color(muted).child("○"),
                     right: None,
+                    detail_line: None,
                     error: None,
                     hint: None,
                 },
                 RowState::Running => RowParts {
                     slot: slot.child(Spinner::new().small().color(muted)),
                     right: None,
+                    detail_line: None,
                     error: None,
                     hint: None,
                 },
                 RowState::Done(outcome) => match outcome.status {
                     DiagStatus::Success => {
-                        let mut right: Vec<String> = vec![];
-                        if let Some(detail) = &outcome.detail {
-                            right.push(detail.clone());
-                        }
-                        if outcome.elapsed > Duration::ZERO {
-                            right.push(format!("{}ms", outcome.elapsed.as_millis()));
-                        }
+                        let elapsed_text =
+                            (outcome.elapsed > Duration::ZERO).then(|| format!("{}ms", outcome.elapsed.as_millis()));
+                        let long_detail = outcome
+                            .detail
+                            .as_ref()
+                            .is_some_and(|d| d.contains('\n') || d.len() > 48);
+                        let (right, detail_line) = if long_detail {
+                            (elapsed_text.map(Into::into), outcome.detail.clone().map(Into::into))
+                        } else {
+                            let mut right: Vec<String> = vec![];
+                            if let Some(detail) = &outcome.detail {
+                                right.push(detail.clone());
+                            }
+                            if let Some(ms) = elapsed_text {
+                                right.push(ms);
+                            }
+                            let right = (!right.is_empty()).then(|| right.join(" · ").into());
+                            (right, None)
+                        };
                         RowParts {
                             slot: slot.text_color(green).child(Icon::new(IconName::Check).small()),
-                            right: if right.is_empty() {
-                                None
-                            } else {
-                                Some(right.join(" · ").into())
-                            },
+                            right,
+                            detail_line,
                             error: None,
                             hint: None,
                         }
@@ -205,6 +218,7 @@ impl Render for ZedisConnectionDiagnostics {
                     DiagStatus::Failed => RowParts {
                         slot: slot.text_color(red).child(Icon::new(IconName::CircleX).small()),
                         right: None,
+                        detail_line: None,
                         error: outcome.error.clone().map(Into::into),
                         hint: outcome.hint.map(|hint| (i18n_servers(cx, hint_key(hint)), true)),
                     },
@@ -217,6 +231,7 @@ impl Render for ZedisConnectionDiagnostics {
                                 .map(Into::into)
                                 .unwrap_or_else(|| i18n_servers(cx, "diag_status_skipped")),
                         ),
+                        detail_line: None,
                         error: None,
                         // Informational note (e.g. "no password configured"),
                         // rendered muted rather than as a warning.
@@ -236,6 +251,15 @@ impl Render for ZedisConnectionDiagnostics {
                         this.child(Label::new(text).text_xs().text_color(muted))
                     }),
             );
+            if let Some(detail_line) = parts.detail_line {
+                row = row.child(
+                    Label::new(detail_line)
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(muted)
+                        .ml_6(),
+                );
+            }
             if let Some(error) = parts.error {
                 row = row.child(
                     h_flex()
@@ -298,4 +322,49 @@ pub fn open_connection_diagnostics(server: RedisServer, window: &mut Window, cx:
         .ok_text(i18n_common(cx, "close"))
         .child(move || view_child.clone())
         .open(window, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::init_ui;
+    use gpui::{TestAppContext, size};
+    use gpui_kit::component::Root;
+    use gpui_kit::test::TestWindowExt;
+
+    #[gpui::test]
+    fn renders_multi_hop_ssh_detail_and_failure_without_panicking(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let mut server = RedisServer {
+            host: "127.0.0.1".into(),
+            port: 6379,
+            ssh_tunnel: Some(true),
+            ssh_addr: Some("prod".into()),
+            ssh_jump: Some("b1,b2".into()),
+            ..Default::default()
+        };
+        // Avoid dialing real hosts by overriding row states directly after construction.
+        let mut view_entity = None;
+        let handle = cx.open_window(size(px(700.), px(600.)), |window, cx| {
+            server.ssh_jump = Some("j1,j2,j3,j4,j5".into());
+            let view = cx.new(|cx| ZedisConnectionDiagnostics::new(server, cx));
+            view_entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = view_entity.expect("diagnostics view");
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |diag, cx| {
+                if let Some(row) = diag.rows.iter_mut().find(|(s, _)| *s == DiagStage::SshAuth) {
+                    row.1 = RowState::Done(DiagOutcome::success(
+                        Some("SSH hop 1/3 (u1@b1): auth ok (10ms)\nSSH hop 2/3 (u2@b2): tunnel+auth ok (12ms)\nSSH hop 3/3 (ops@prod): tunnel+auth ok (8ms)".into()),
+                        Duration::from_millis(30),
+                    ));
+                }
+                cx.notify();
+            });
+            window.render_frame(cx);
+        })
+        .expect("window is open");
+    }
 }

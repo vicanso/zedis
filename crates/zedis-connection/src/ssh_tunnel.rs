@@ -36,8 +36,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::{LazyLock, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, error, info, warn};
@@ -112,12 +113,61 @@ where
 
 pub(crate) type SshHandle = Handle<ClientHandler>;
 
-/// An authenticated session to the tunnel host, plus the jump-host session
-/// it rides on when `ProxyJump` is in play: dropping the jump handle would
-/// close the channel the inner session lives in, so it is kept beside it.
+/// An authenticated session to the tunnel host, plus every intermediate
+/// jump-host session it rides on when `ProxyJump` is in play: dropping any
+/// jump handle would close the channel carrying the next hop, so all of
+/// them stay alive until this session drops.
 pub struct SshSession {
     pub handle: SshHandle,
-    _jump: Option<SshHandle>,
+    _jumps: Vec<SshHandle>,
+}
+
+/// Which stage of connecting a single SSH hop failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SshHopPhase {
+    Connect,
+    Tunnel,
+    Handshake,
+    Auth,
+}
+
+/// Outcome summary for one completed hop in an SSH `ProxyJump` chain.
+#[derive(Debug, Clone)]
+pub(crate) struct SshHopReport {
+    pub index: usize,
+    pub total: usize,
+    pub label: String,
+    pub tunnel_elapsed: Option<Duration>,
+    pub auth_elapsed: Duration,
+}
+
+/// Failure detail from [`connect_ssh_chain`], preserving completed hops and
+/// pinning the exact hop and phase that failed.
+pub(crate) struct SshChainFailure {
+    pub completed: Vec<SshHopReport>,
+    pub failed_index: usize,
+    pub total: usize,
+    pub failed_label: String,
+    pub phase: SshHopPhase,
+    pub error: Error,
+}
+
+impl SshChainFailure {
+    fn into_connection_error(self) -> Error {
+        if self.total <= 1 {
+            return self.error;
+        }
+        let prefix = format!("SSH hop {}/{} ({})", self.failed_index, self.total, self.failed_label);
+        match self.error {
+            Error::SshForward { route, source } => Error::SshForward {
+                route: format!("{prefix}: {route}").into(),
+                source,
+            },
+            other => Error::Invalid {
+                message: format!("{prefix}: {other}"),
+            },
+        }
+    }
 }
 
 /// Global cache of SSH sessions keyed by [`SshTarget::cache_id`] —
@@ -181,8 +231,8 @@ pub(crate) async fn get_or_init_ssh_session(target: &SshTarget) -> Result<Arc<Ss
     Ok(session)
 }
 
-/// Creates a new SSH session for `target` — through its jump host first
-/// when one is configured — and authenticates it.
+/// Creates a new SSH session for `target` — chaining through every configured
+/// jump host first — and authenticates each hop.
 ///
 /// # Authentication Methods
 ///
@@ -197,6 +247,13 @@ pub(crate) async fn get_or_init_ssh_session(target: &SshTarget) -> Result<Arc<Ss
 /// 2. Password: If only `password` is set, uses password authentication
 /// 3. Agent: with neither, every agent identity is tried
 pub(crate) async fn new_ssh_session(target: &SshTarget) -> Result<SshSession> {
+    connect_ssh_chain(target)
+        .await
+        .map(|(session, _)| session)
+        .map_err(|failure| failure.into_connection_error())
+}
+
+fn ssh_client_config() -> Arc<russh::client::Config> {
     // Keepalive every 30s: bastions and NAT gateways commonly drop idle TCP
     // sessions after 60–120s, and a dead session is only noticed (and
     // rebuilt by `get_or_init_ssh_session`) on the next use — the old
@@ -204,50 +261,121 @@ pub(crate) async fn new_ssh_session(target: &SshTarget) -> Result<SshSession> {
     let mut config = russh::client::Config::default();
     config.keepalive_interval = Some(Duration::from_secs(30));
     config.keepalive_max = 3;
-    let config = Arc::new(config);
+    Arc::new(config)
+}
+
+async fn connect_first_hop(config: Arc<russh::client::Config>, hop: &SshTarget) -> Result<SshHandle, (SshHopPhase, Error)> {
+    let stream = TcpStream::connect((hop.host.as_str(), hop.port))
+        .await
+        .map_err(|e| (SshHopPhase::Connect, e.into()))?;
+    let _ = stream.set_nodelay(true);
     let handler = ClientHandler {
-        host: target.host.clone(),
-        port: target.port,
+        host: hop.host.clone(),
+        port: hop.port,
+    };
+    russh::client::connect_stream(config, stream, handler)
+        .await
+        .map_err(|e| (SshHopPhase::Handshake, host_key_error(e)))
+}
+
+async fn connect_next_hop(
+    config: Arc<russh::client::Config>,
+    prev_session: &SshHandle,
+    prev_via: &str,
+    hop: &SshTarget,
+) -> Result<(SshHandle, Duration), (SshHopPhase, Error)> {
+    let tunnel_start = Instant::now();
+    let channel = open_forward_channel(prev_session, prev_via, &hop.host, hop.port)
+        .await
+        .map_err(|e| (SshHopPhase::Tunnel, e))?;
+    let tunnel_elapsed = tunnel_start.elapsed();
+    debug!(
+        via = prev_via,
+        host = hop.host,
+        port = hop.port,
+        "jump host channel open"
+    );
+    let handler = ClientHandler {
+        host: hop.host.clone(),
+        port: hop.port,
+    };
+    let session = russh::client::connect_stream(config, channel.into_stream(), handler)
+        .await
+        .map_err(|e| (SshHopPhase::Handshake, host_key_error(e)))?;
+    Ok((session, tunnel_elapsed))
+}
+
+/// Connects and authenticates an entire SSH `ProxyJump` chain (`jumps[0] -> ... -> target`),
+/// returning the live [`SshSession`] and per-hop diagnostic timings, or a
+/// [`SshChainFailure`] naming the exact hop and phase that failed.
+pub(crate) async fn connect_ssh_chain(
+    target: &SshTarget,
+) -> std::result::Result<(SshSession, Vec<SshHopReport>), Box<SshChainFailure>> {
+    let config = ssh_client_config();
+    let mut chain: Vec<&SshTarget> = target.jumps.iter().collect();
+    chain.push(target);
+    let total = chain.len();
+
+    let mut completed = Vec::with_capacity(total);
+    let mut jump_handles = Vec::with_capacity(total.saturating_sub(1));
+    let mut current_session: Option<SshHandle> = None;
+
+    let fail = |completed, failed_index, failed_label, phase, error| {
+        Box::new(SshChainFailure {
+            completed,
+            failed_index,
+            total,
+            failed_label,
+            phase,
+            error,
+        })
     };
 
-    let (mut session, jump) = match &target.jump {
-        None => {
-            let session = russh::client::connect(config, (target.host.as_str(), target.port), handler)
-                .await
-                .map_err(host_key_error)?;
-            (session, None)
+    for (idx, hop) in chain.iter().enumerate() {
+        let hop_num = idx + 1;
+        let label = format!("{}@{}", hop.user, hop.addr);
+        let (mut next_session, tunnel_elapsed) = match current_session.take() {
+            None => match connect_first_hop(config.clone(), hop).await {
+                Ok(session) => (session, None),
+                Err((phase, error)) => {
+                    return Err(fail(completed, hop_num, label, phase, error));
+                }
+            },
+            Some(prev_session) => {
+                let prev_hop = chain[idx - 1];
+                let prev_via = format!("{}@{}", prev_hop.user, prev_hop.addr);
+                let result = connect_next_hop(config.clone(), &prev_session, &prev_via, hop).await;
+                jump_handles.push(prev_session);
+                match result {
+                    Ok((session, elapsed)) => (session, Some(elapsed)),
+                    Err((phase, error)) => {
+                        return Err(fail(completed, hop_num, label, phase, error));
+                    }
+                }
+            }
+        };
+
+        let auth_start = Instant::now();
+        if let Err(error) = authenticate(&mut next_session, hop).await {
+            return Err(fail(completed, hop_num, label, SshHopPhase::Auth, error));
         }
-        Some(jump) => {
-            // The jump host is a full session of its own; the target's SSH
-            // handshake then runs inside a direct-tcpip channel of it —
-            // OpenSSH's ProxyJump, one hop.
-            let jump_handler = ClientHandler {
-                host: jump.host.clone(),
-                port: jump.port,
-            };
-            let mut jump_session =
-                russh::client::connect(config.clone(), (jump.host.as_str(), jump.port), jump_handler)
-                    .await
-                    .map_err(host_key_error)?;
-            authenticate(&mut jump_session, jump).await?;
-            let channel = open_forward_channel(&jump_session, &jump.cache_id(), &target.host, target.port).await?;
-            debug!(
-                jump = jump.addr,
-                host = target.host,
-                port = target.port,
-                "jump host channel open"
-            );
-            let session = russh::client::connect_stream(config, channel.into_stream(), handler)
-                .await
-                .map_err(host_key_error)?;
-            (session, Some(jump_session))
-        }
-    };
-    authenticate(&mut session, target).await?;
-    Ok(SshSession {
-        handle: session,
-        _jump: jump,
-    })
+        completed.push(SshHopReport {
+            index: hop_num,
+            total,
+            label,
+            tunnel_elapsed,
+            auth_elapsed: auth_start.elapsed(),
+        });
+        current_session = Some(next_session);
+    }
+
+    Ok((
+        SshSession {
+            handle: current_session.expect("SSH chain always contains the target hop"),
+            _jumps: jump_handles,
+        },
+        completed,
+    ))
 }
 
 /// A `direct-tcpip` channel from `handle`'s server to `host:port`. A refusal
@@ -331,7 +459,7 @@ impl TunnelDial {
     fn new(config: &RedisServer) -> Result<Self> {
         let (host, port) = config.primary_endpoint();
         Ok(Self {
-            target: resolve_ssh_target(config),
+            target: resolve_ssh_target(config)?,
             server_name: tls_server_name(config).unwrap_or_else(|| host.clone()),
             host,
             port,
@@ -587,19 +715,20 @@ Host *
     fn ssh_config_fills_only_the_blanks() {
         // Everything blank: the alias resolves to HostName, and the block's
         // user, port, key and jump apply — the jump's own block too.
-        let target = resolve_ssh_target_with(&tunnel("prod"), Some(SSH_CONFIG));
+        let target = resolve_ssh_target_with(&tunnel("prod"), Some(SSH_CONFIG)).expect("resolve prod");
         assert_eq!(
             (target.host.as_str(), target.port, target.user.as_str()),
             ("10.0.0.5", 2222, "ops")
         );
         assert_eq!(target.key, "/keys/prod");
         assert!(target.key_from_config);
-        let jump = target.jump.as_deref().expect("ProxyJump from config");
+        assert_eq!(target.jumps.len(), 1);
+        let jump = &target.jumps[0];
         assert_eq!(
             (jump.host.as_str(), jump.port, jump.user.as_str()),
             ("bastion.example.com", 22, "jump")
         );
-        assert!(jump.jump.is_none(), "one hop only");
+        assert!(jump.jumps.is_empty(), "one hop only");
         assert_eq!(target.cache_id(), "ops@prod via jump@bastion");
         assert!(target.from_config.iter().any(|n| n == "ProxyJump=bastion"));
 
@@ -608,7 +737,7 @@ Host *
         server.ssh_username = Some("me".into());
         server.ssh_password = Some("pw".into());
         server.ssh_jump = Some("relay@relay.example.com:2200".into());
-        let target = resolve_ssh_target_with(&server, Some(SSH_CONFIG));
+        let target = resolve_ssh_target_with(&server, Some(SSH_CONFIG)).expect("resolve prod override");
         assert_eq!(
             (target.host.as_str(), target.port, target.user.as_str()),
             ("10.0.0.5", 22, "me")
@@ -617,7 +746,8 @@ Host *
             target.key.is_empty() && !target.key_from_config,
             "a password rules out IdentityFile"
         );
-        let jump = target.jump.as_deref().expect("ProxyJump from the form");
+        assert_eq!(target.jumps.len(), 1);
+        let jump = &target.jumps[0];
         assert_eq!(
             (jump.host.as_str(), jump.port, jump.user.as_str()),
             ("relay.example.com", 2200, "relay")
@@ -629,15 +759,15 @@ Host *
     fn ssh_config_absent_leaves_the_form_alone() {
         let mut server = tunnel("[2001:db8::1]:2200");
         server.ssh_username = Some("root".into());
-        let target = resolve_ssh_target_with(&server, None);
+        let target = resolve_ssh_target_with(&server, None).expect("resolve ipv6");
         assert_eq!(
             (target.host.as_str(), target.port, target.user.as_str()),
             ("2001:db8::1", 2200, "root")
         );
-        assert!(target.jump.is_none() && target.from_config.is_empty());
+        assert!(target.jumps.is_empty() && target.from_config.is_empty());
         assert_eq!(target.cache_id(), "root@[2001:db8::1]:2200");
         // An alias no block names still gets `Host *`.
-        let target = resolve_ssh_target_with(&tunnel("db.internal"), Some(SSH_CONFIG));
+        let target = resolve_ssh_target_with(&tunnel("db.internal"), Some(SSH_CONFIG)).expect("resolve fallback");
         assert_eq!(target.user, "fallback");
         assert_eq!(target.key, "/keys/default");
         assert_eq!(target.port, 22);

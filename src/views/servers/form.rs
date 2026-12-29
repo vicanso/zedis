@@ -18,7 +18,10 @@
 //! Split out of `servers.rs`; the methods are `ZedisServers`'s as before.
 
 use super::*;
-use crate::connection::{SERVER_TYPE_AUTO, SERVER_TYPE_SENTINEL, form_fields_from_pasted_host};
+use crate::connection::{
+    SERVER_TYPE_AUTO, SERVER_TYPE_SENTINEL, SshJumpValidationError, form_fields_from_pasted_host, validate_ssh_jump,
+};
+use rust_i18n::t;
 use zedis_db::get_alert_rules_manager;
 
 /// The server types a Sentinel's settings apply to: named outright, or Auto,
@@ -331,6 +334,26 @@ fn tls_fields(redis_server: &RedisServer, cx: &App) -> Vec<ZedisFormField> {
 
 /// The SSH tunnel tab.
 fn ssh_fields(redis_server: &RedisServer, cx: &App) -> Vec<ZedisFormField> {
+    let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+    let validate_jump = move |s: &str| {
+        let Err(err) = validate_ssh_jump(s) else {
+            return None;
+        };
+        let msg = match err {
+            SshJumpValidationError::EmptyHop => t!("servers.ssh_jump_empty_hop", locale = &locale).to_string(),
+            SshJumpValidationError::TooManyHops { count, max } => t!(
+                "servers.ssh_jump_too_many_hops",
+                count = count,
+                max = max,
+                locale = &locale
+            )
+            .to_string(),
+            SshJumpValidationError::InvalidHop(hop) => {
+                t!("servers.ssh_jump_invalid_hop", hop = hop, locale = &locale).to_string()
+            }
+        };
+        Some(msg.into())
+    };
     vec![
         // tab ssh tunnel
         ZedisFormField::new("ssh_tunnel", i18n_servers(cx, "ssh_tunnel"))
@@ -345,6 +368,7 @@ fn ssh_fields(redis_server: &RedisServer, cx: &App) -> Vec<ZedisFormField> {
         ZedisFormField::new("ssh_jump", i18n_servers(cx, "ssh_jump"))
             .default_value(redis_server.ssh_jump.clone().unwrap_or_default())
             .placeholder(i18n_servers(cx, "ssh_jump_placeholder"))
+            .validate(validate_jump)
             .tab_index(2),
         ZedisFormField::new("ssh_username", i18n_servers(cx, "ssh_username"))
             .default_value(redis_server.ssh_username.clone().unwrap_or_default())
@@ -720,7 +744,7 @@ mod tests {
             root_cert: Some("ROOT".into()),
             ssh_tunnel: Some(true),
             ssh_addr: Some("bastion:22".into()),
-            ssh_jump: Some("jump:22".into()),
+            ssh_jump: Some("user@bastion1,bastion2:2222".into()),
             ssh_username: Some("ops".into()),
             ssh_password: Some("ssh-password".into()),
             ssh_key: Some("SSHKEY".into()),
@@ -964,5 +988,62 @@ mod tests {
                 }
             );
         });
+    }
+
+    #[gpui::test]
+    fn ssh_jump_field_validates_multi_hop_syntax_and_hop_cap(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let _list = hold_the_server_list();
+        crate::connection::set_servers_cache(Vec::new());
+        let mut servers = None;
+        let handle = cx.open_window(size(px(1000.), px(900.)), |window, cx| {
+            let view = cx.new(|cx| ZedisServers::new(window, cx));
+            servers = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let servers = servers.expect("the window built the list");
+        let existing = RedisServer {
+            id: "ssh-jump-validate".into(),
+            name: "ssh-jump".into(),
+            host: "10.0.0.5".into(),
+            port: DEFAULT_REDIS_PORT,
+            ssh_tunnel: Some(true),
+            ssh_addr: Some("prod".into()),
+            ssh_jump: Some("a,,b".into()),
+            ..Default::default()
+        };
+        cx.update_window(handle.into(), |_, window, cx| {
+            servers.update(cx, |servers, cx| {
+                servers.add_or_update_server_dialog(&existing, window, cx)
+            });
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        // Submitting on the General tab rejects the malformed `ssh_jump` and
+        // activates the SSH tunnel tab showing the field.
+        let field = |name: &str| ElementId::NamedChild(Arc::new("dialog-form".into()), format!("field-{name}").into());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(
+                ElementId::NamedChild(Arc::new("dialog-form".into()), "confirm".into()),
+                cx,
+            );
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.find(field("ssh_jump")).visible(),
+                "validation error switches focus to the SSH tunnel tab"
+            );
+        })
+        .expect("the window is open");
+        assert!(
+            get_server(&existing.id).is_err(),
+            "invalid ssh_jump must prevent saving the server"
+        );
     }
 }
