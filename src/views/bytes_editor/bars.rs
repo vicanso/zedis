@@ -18,10 +18,11 @@
 
 use super::*;
 use gpui::relative;
-use gpui_kit::{TestSupportExt, component::Icon};
+use gpui_kit::{TestSupportExt, component::Icon, component::v_flex};
 use view_as_rules::{build_view_as_rule_context, render_view_as_controls};
 
 const VIEWER_MODES: [ViewMode; 3] = [ViewMode::Auto, ViewMode::Plain, ViewMode::Hex];
+pub(super) const WRAPPER_EDIT_NOTICE_ID: &str = "bytes-wrapper-edit-notice";
 
 impl ZedisBytesEditor {
     /// Unified single-row value controls shown above every bytes/string value.
@@ -275,6 +276,29 @@ impl ZedisBytesEditor {
             .border_color(cx.theme().border)
             .child(left)
             .child(right)
+    }
+
+    /// Quiet single-line notice shown while editing an auto-detected wrapped
+    /// value, informing the user that re-encoded bytes in Redis will differ.
+    pub(super) fn render_wrapper_save_notice(&self, chain: &str, cx: &Context<Self>) -> impl IntoElement {
+        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
+        let message: SharedString = t!("editor.wrapper_save_notice", chain = chain, locale = locale)
+            .to_string()
+            .into();
+        v_flex()
+            .id(WRAPPER_EDIT_NOTICE_ID)
+            .test_support()
+            .w_full()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                Label::new(message)
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .whitespace_normal(),
+            )
     }
 
     pub(super) fn render_json_view_switch(&self, cx: &Context<Self>) -> impl IntoElement {

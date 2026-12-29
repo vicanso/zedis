@@ -19,7 +19,7 @@
 
 use std::io::{self, Read};
 
-use super::format::DataFormat;
+use super::format::{DataFormat, WrapperLayer};
 use brotli_decompressor::Decompressor as BrotliDecompressor;
 use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use lz4_flex::block::decompress_size_prepended;
@@ -185,10 +185,14 @@ pub fn try_peel_wrapper(bytes: &[u8], max_decompressed: usize) -> Option<(Compre
 
 /// Reads up to `max_bytes` from `reader`, trimming any truncated trailing UTF-8
 /// codepoint so head previews of huge compressed streams stay valid text.
-pub fn inflate_head_capped<R: Read>(reader: R, max_bytes: usize) -> Option<Vec<u8>> {
+/// Returns `(bytes, truncated)` where `truncated` is `true` when at least one
+/// byte exists beyond `max_bytes`.
+pub fn inflate_head_capped<R: Read>(reader: R, max_bytes: usize) -> Option<(Vec<u8>, bool)> {
     let mut out = Vec::new();
-    reader.take(max_bytes as u64 + 1).read_to_end(&mut out).ok()?;
-    if out.len() > max_bytes {
+    let probe_limit = (max_bytes as u64).saturating_add(1);
+    reader.take(probe_limit).read_to_end(&mut out).ok()?;
+    let truncated = out.len() > max_bytes;
+    if truncated {
         out.truncate(max_bytes);
         if let Err(e) = std::str::from_utf8(&out)
             && e.error_len().is_none()
@@ -196,7 +200,7 @@ pub fn inflate_head_capped<R: Read>(reader: R, max_bytes: usize) -> Option<Vec<u
             out.truncate(e.valid_up_to());
         }
     }
-    Some(out)
+    Some((out, truncated))
 }
 
 /// Decompresses a size-prepended LZ4 block only when its 4-byte prefix falls
@@ -212,29 +216,31 @@ pub fn try_peel_lz4_block_auto(data: &[u8], max_bytes: usize) -> Option<Vec<u8>>
 }
 
 /// Peels one compression wrapper identified by `fmt`, capping head previews
-/// at `max_bytes`.
-pub fn peel_auto_compression(fmt: DataFormat, data: &[u8], max_bytes: usize) -> Option<(&'static str, Vec<u8>)> {
+/// at `max_bytes` and returning `(layer, bytes, truncated)`.
+pub fn peel_auto_compression(fmt: DataFormat, data: &[u8], max_bytes: usize) -> Option<(WrapperLayer, Vec<u8>, bool)> {
     match fmt {
-        DataFormat::Gzip => inflate_head_capped(MultiGzDecoder::new(data), max_bytes).map(|b| ("gzip", b)),
+        DataFormat::Gzip => inflate_head_capped(MultiGzDecoder::new(data), max_bytes)
+            .map(|(b, truncated)| (WrapperLayer::Gzip, b, truncated)),
         DataFormat::Zlib => decompress(CompressionKind::Zlib, data, max_bytes)
             .ok()
-            .map(|b| ("zlib", b)),
+            .map(|b| (WrapperLayer::Zlib, b, false)),
         DataFormat::Zstd => StreamingDecoder::new(data)
             .ok()
             .and_then(|dec| inflate_head_capped(dec, max_bytes))
-            .map(|b| ("zstd", b)),
+            .map(|(b, truncated)| (WrapperLayer::Zstd, b, truncated)),
         DataFormat::Snappy => {
             if looks_like_xerial_snappy(data) {
                 decompress(CompressionKind::SnappyXerial, data, max_bytes)
                     .ok()
-                    .map(|b| ("snappy", b))
+                    .map(|b| (WrapperLayer::SnappyXerial, b, false))
             } else {
-                inflate_head_capped(SnappyFrameDecoder::new(data), max_bytes).map(|b| ("snappy", b))
+                inflate_head_capped(SnappyFrameDecoder::new(data), max_bytes)
+                    .map(|(b, truncated)| (WrapperLayer::SnappyFramed, b, truncated))
             }
         }
         DataFormat::Lz4 => decompress(CompressionKind::Lz4Frame, data, max_bytes)
             .ok()
-            .map(|b| ("lz4", b)),
+            .map(|b| (WrapperLayer::Lz4Frame, b, false)),
         _ => None,
     }
 }
@@ -536,8 +542,17 @@ mod tests {
         payload.extend_from_slice("é".repeat(8).as_bytes());
         big.write_all(&payload).expect("write split");
         let big_gz = big.finish().expect("finish split");
-        let head = inflate_head_capped(MultiGzDecoder::new(big_gz.as_slice()), 64).expect("head");
+        let (head, truncated) = inflate_head_capped(MultiGzDecoder::new(big_gz.as_slice()), 64).expect("head");
+        assert!(truncated);
         assert_eq!(head.len(), 63);
+
+        let mut exact_gz = GzEncoder::new(Vec::new(), Compression::fast());
+        exact_gz.write_all(&[b'x'; 64]).expect("write exact");
+        let exact_gz = exact_gz.finish().expect("finish exact");
+        let (exact_head, exact_truncated) =
+            inflate_head_capped(MultiGzDecoder::new(exact_gz.as_slice()), 64).expect("exact");
+        assert!(!exact_truncated);
+        assert_eq!(exact_head.len(), 64);
 
         // Multi-member gzip concatenation decompresses every member in Auto mode.
         let mut m1 = GzEncoder::new(Vec::new(), Compression::fast());
@@ -546,9 +561,10 @@ mod tests {
         let mut m2 = GzEncoder::new(Vec::new(), Compression::fast());
         m2.write_all(b"second").expect("m2");
         multi_gz.extend_from_slice(&m2.finish().expect("finish m2"));
-        let (label, inflated) =
+        let (layer, inflated, multi_truncated) =
             peel_auto_compression(DataFormat::Gzip, &multi_gz, MAX_DECOMPRESSED_BYTES).expect("peel multi-member gzip");
-        assert_eq!(label, "gzip");
+        assert_eq!(layer, WrapperLayer::Gzip);
+        assert!(!multi_truncated);
         assert_eq!(inflated, b"first-second");
     }
 }

@@ -570,6 +570,9 @@ lcs_result_summary = "最長共通部分列: %{bytes} バイト"
 value_preview_range_banner = "%{size} 中 %{start}–%{end} バイトを表示中（読み取り専用チャンクプレビュー）"
 preview_prev_chunk = "前の 256 KB チャンク"
 preview_next_chunk = "次の 256 KB チャンク"
+wrapper_save_notice = "%{chain} として保存されます（保存されるバイト列は異なります）"
+wrapper_verify_failed = "再エンコードされた値が往復検証に失敗したため、書き込みを中止しました"
+wrapper_history_mismatch = "履歴バージョンが現在のラッパー形式と一致しません。復元または比較するには Hex に切り替えてください"
 
 [key_tree]
 copy_key_tooltip = "キー名をコピー"

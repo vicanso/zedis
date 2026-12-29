@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use gpui::{App, BorrowAppContext, EntityId, Global, SharedString};
 use serde_json::Value;
-pub use zedis_core::codec::{CoreViewerFailure, DataFormat, ViewerKind, detect_format};
+pub use zedis_core::codec::{CoreViewerFailure, DataFormat, ViewerKind, WrapperLayer, detect_format};
 use zedis_core::codec::{DecodeFormat, VectorStats};
 
 use super::soft_wrap_fits;
@@ -83,6 +83,13 @@ pub struct RedisBytesValue {
     /// True when `format == DataFormat::Script` and the matched script viewer
     /// defines a non-empty `encode_command` for write-back.
     pub script_editable: bool,
+    /// Exact wrapper chain detected around the payload (outermost first).
+    pub wrapper_layers: Vec<WrapperLayer>,
+    /// Underlying leaf format inside [`Self::wrapper_layers`] (or equal to [`Self::format`]).
+    pub inner_format: DataFormat,
+    /// True when auto-detected wrappers are all exact-inverse encodable, untruncated,
+    /// and wrap UTF-8 text (ADR 8 amendment).
+    pub wrapper_editable: bool,
     /// Set by [`Self::detect_and_update`] when a configured viewer matched the
     /// key and failed.
     pub viewer_failure: Option<ViewerFailure>,
@@ -115,6 +122,9 @@ pub struct DecodedView {
     pub view_as_error: Option<SharedString>,
     pub viewer_failure: Option<ViewerFailure>,
     pub viewer_hit: Option<ViewerKind>,
+    pub layers: Vec<WrapperLayer>,
+    pub inner_format: DataFormat,
+    pub truncated: bool,
 }
 
 impl DecodedView {
@@ -149,12 +159,14 @@ impl RedisBytesValue {
     }
 
     /// Whether the text view can be edited and saved back to Redis.
-    /// Manual `"View as"` overrides stay strictly read-only (ADR 8).
+    /// Manual `"View as"` overrides and truncated previews stay strictly read-only (ADR 8).
     pub fn is_text_editable(&self) -> bool {
         if self.view_as != DecodeFormat::Auto || self.view_as_error.is_some() {
             return false;
         }
-        self.is_utf8_text() || (self.format == DataFormat::Script && self.script_editable)
+        self.is_utf8_text()
+            || (self.view_mode == ViewMode::Auto
+                && (self.wrapper_editable || (self.format == DataFormat::Script && self.script_editable)))
     }
 }
 

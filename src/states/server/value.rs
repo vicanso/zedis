@@ -34,7 +34,7 @@ pub use data::{
     StreamSummary,
 };
 pub use format::{
-    DataFormat, DecodedView, RedisBytesValue, ViewMode, ViewerFailure, ViewerKind, detect_format,
+    DataFormat, DecodedView, RedisBytesValue, ViewMode, ViewerFailure, ViewerKind, WrapperLayer, detect_format,
     session_element_view_as, session_view_as, set_session_element_view_as, set_session_view_as,
 };
 use gpui::SharedString;

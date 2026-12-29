@@ -16,17 +16,21 @@
 //! `finish_string_save`), RFC 7396 merge-patch diffing, and `"View as"` /
 //! view-mode state transitions on [`ZedisServerState`].
 
-use super::super::string::encode_with_script_viewer;
+use super::super::string::{ConfiguredViewer, encode_with_script_viewer};
 use super::super::{Result, ServerEvent, ServerTask, ZedisServerState};
-use super::{DataFormat, RedisBytesValue, RedisValueData, RedisValueStatus, ViewMode, set_session_view_as};
+use super::{
+    DataFormat, RedisBytesValue, RedisValueData, RedisValueStatus, ViewMode, WrapperLayer, set_session_view_as,
+};
 use crate::connection::{StringWrite, json_merge, json_set, string_set};
 use crate::db::ViewAsRuleManager;
-use crate::states::ZedisGlobalStore;
+use crate::states::{ZedisGlobalStore, i18n_editor};
 use bytes::Bytes;
-use gpui::{Context, SharedString};
+use gpui::{App, Context, SharedString};
 use serde_json::Value as JsonValue;
+use std::borrow::Cow;
 use std::sync::Arc;
-use zedis_core::codec::DecodeFormat;
+use zedis_core::codec::xml::decode as xml_decode;
+use zedis_core::codec::{DecodeFormat, DecodedValue, decode_value, encode_layers, layers_compatible, peel_inner_bytes};
 use zedis_core::json::keep_stored_layout;
 
 /// Compute a RFC 7396 JSON Merge Patch from `old` to `new`.
@@ -86,6 +90,160 @@ struct StringSave {
     original_bytes_value: Arc<RedisBytesValue>,
 }
 
+struct WrapperEncodeContext<'a> {
+    server_id: &'a str,
+    key: &'a str,
+    stored_bytes: &'a [u8],
+    layers: &'a [WrapperLayer],
+    inner_format: DataFormat,
+    max_truncate_length: usize,
+}
+
+struct WrapperSavePayload {
+    wire_bytes: Bytes,
+    display_text: SharedString,
+    inner_format: DataFormat,
+    mime: Option<SharedString>,
+}
+
+fn encode_and_verify_wrapper(
+    ctx: WrapperEncodeContext<'_>,
+    edited: &str,
+) -> std::result::Result<WrapperSavePayload, String> {
+    let payload_text: Cow<'_, str> = if ctx.inner_format == DataFormat::Json {
+        match peel_inner_bytes(ctx.stored_bytes, ctx.layers)
+            .as_deref()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        {
+            Some(stored) => keep_stored_layout(stored, edited),
+            None => Cow::Borrowed(edited),
+        }
+    } else {
+        Cow::Borrowed(edited)
+    };
+    let encoded = encode_layers(ctx.layers, payload_text.as_bytes()).map_err(|e| e.to_string())?;
+    let viewer = ConfiguredViewer {
+        server_id: ctx.server_id,
+        key: ctx.key,
+        allow_script: true,
+    };
+    let decoded = decode_value(&encoded, DecodeFormat::Auto, ctx.max_truncate_length, true, &viewer);
+    if decoded.truncated
+        || decoded.viewer_hit.is_some()
+        || !decoded.inner_format.is_utf8_text()
+        || !wrapper_layers_match(ctx.layers, &decoded.layers, payload_text.as_bytes(), &encoded)
+        || !wrapper_decoded_text_matches(payload_text.as_ref(), &decoded)
+    {
+        return Err("round-trip verification failed".to_string());
+    }
+    let display_text = SharedString::from(decoded.text.unwrap_or_else(|| payload_text.into_owned()));
+    Ok(WrapperSavePayload {
+        wire_bytes: Bytes::from(encoded),
+        display_text,
+        inner_format: decoded.inner_format,
+        mime: decoded.mime.map(SharedString::from),
+    })
+}
+
+fn wrapper_layers_match(expected: &[WrapperLayer], actual: &[WrapperLayer], payload: &[u8], encoded: &[u8]) -> bool {
+    if expected == actual {
+        return true;
+    }
+    layers_compatible(expected, actual) && encode_layers(actual, payload).ok().as_deref() == Some(encoded)
+}
+
+fn wrapper_decoded_text_matches(payload: &str, decoded: &DecodedValue) -> bool {
+    let Some(actual_text) = decoded.text.as_deref() else {
+        return false;
+    };
+    match decoded.inner_format {
+        DataFormat::Json => {
+            let expected = serde_json::from_str::<JsonValue>(payload).ok();
+            let actual = serde_json::from_str::<JsonValue>(actual_text).ok();
+            expected.is_some() && expected == actual
+        }
+        DataFormat::Xml => xml_decode(payload.trim()).as_deref() == Some(actual_text),
+        DataFormat::Text | DataFormat::Yaml => actual_text == payload,
+        _ => false,
+    }
+}
+
+struct PreparedStringSave {
+    wire_bytes: Bytes,
+    display_text: SharedString,
+    inner_format: DataFormat,
+    mime: Option<SharedString>,
+}
+
+fn compute_json_merge_patch(old_text: Option<&str>, new_value: &str) -> Option<Option<String>> {
+    let old_text = old_text?;
+    let old_json = serde_json::from_str::<JsonValue>(old_text).ok()?;
+    let new_json = serde_json::from_str::<JsonValue>(new_value).ok()?;
+    let patch = json_merge_diff(&old_json, &new_json);
+    if patch.as_ref().is_some_and(|p| !merge_patch_is_faithful(p, &new_json)) {
+        return None;
+    }
+    Some(patch.and_then(|p| serde_json::to_string(&p).ok()))
+}
+
+fn prepare_string_save_payload(
+    server_id: &str,
+    key: &str,
+    bv: &RedisBytesValue,
+    is_redis_json: bool,
+    new_value: &SharedString,
+    max_truncate_length: usize,
+    cx: &App,
+) -> std::result::Result<PreparedStringSave, SharedString> {
+    if bv.format == DataFormat::Script {
+        return match encode_with_script_viewer(server_id, key, new_value.as_ref()) {
+            Ok((encoded, redecoded)) => Ok(PreparedStringSave {
+                wire_bytes: Bytes::from(encoded),
+                display_text: redecoded.unwrap_or_else(|| new_value.clone()),
+                inner_format: bv.inner_format,
+                mime: bv.mime.clone(),
+            }),
+            Err(e) => Err(e.to_string().into()),
+        };
+    }
+    if !is_redis_json && bv.view_mode == ViewMode::Auto && bv.wrapper_editable {
+        let ctx = WrapperEncodeContext {
+            server_id,
+            key,
+            stored_bytes: bv.bytes.as_ref(),
+            layers: &bv.wrapper_layers,
+            inner_format: bv.inner_format,
+            max_truncate_length,
+        };
+        return encode_and_verify_wrapper(ctx, new_value.as_ref())
+            .map(|saved| PreparedStringSave {
+                wire_bytes: saved.wire_bytes,
+                display_text: saved.display_text,
+                inner_format: saved.inner_format,
+                mime: saved.mime.or_else(|| bv.mime.clone()),
+            })
+            .map_err(|_| i18n_editor(cx, "wrapper_verify_failed"));
+    }
+    if !is_redis_json && bv.format == DataFormat::Json {
+        let wire_text: SharedString = match std::str::from_utf8(&bv.bytes) {
+            Ok(stored) => keep_stored_layout(stored, new_value).into_owned().into(),
+            Err(_) => new_value.clone(),
+        };
+        return Ok(PreparedStringSave {
+            wire_bytes: Bytes::from(wire_text.to_string().into_bytes()),
+            display_text: new_value.clone(),
+            inner_format: bv.inner_format,
+            mime: bv.mime.clone(),
+        });
+    }
+    Ok(PreparedStringSave {
+        wire_bytes: Bytes::from(new_value.to_string().into_bytes()),
+        display_text: new_value.clone(),
+        inner_format: bv.inner_format,
+        mime: bv.mime.clone(),
+    })
+}
+
 impl ZedisServerState {
     /// Updates a new value for a Redis string key
     ///
@@ -101,78 +259,50 @@ impl ZedisServerState {
     pub fn update_value(&mut self, key: SharedString, new_value: SharedString, cx: &mut Context<Self>) {
         let at = self.at();
         let epoch = self.open.value_epoch;
+        let max_truncate_length = cx
+            .try_global::<ZedisGlobalStore>()
+            .map_or(1000, |store| store.read(cx).max_truncate_length());
 
-        // Inspection phase: pull everything we need out of `self.value`
-        // before mutating any state, so we can also call
-        // `push_value_history` (which needs &mut self) without
-        // overlapping borrows.
-        let (format, original_size, original_bytes_value, is_redis_json, ttl) = {
+        let (original_size, original_bytes_value, is_redis_json, ttl) = {
             let Some(value) = self.open.value.as_ref() else { return };
             let Some(bv) = value.bytes_value() else { return };
             let ttl = value.ttl().map(|t| t.as_millis() as i64).unwrap_or_default();
-            (bv.format, value.size, bv, value.is_redis_json(), ttl)
+            (value.size, bv, value.is_redis_json(), ttl)
         };
 
-        // Snapshot the pre-overwrite bytes for the rollback history.
-        // Captured optimistically — if the SET later fails we leave the
-        // entry in place (it still reflects what the user saw on
-        // screen), and `push_history` collapses identical retries.
-        self.push_value_history(key.clone(), original_bytes_value.bytes.clone());
+        let json_merge_patch = is_redis_json
+            .then(|| compute_json_merge_patch(original_bytes_value.text.as_deref(), new_value.as_ref()))
+            .flatten();
 
-        // For JSON type, compute a merge patch (RFC 7396) between old and new values.
-        // Three possible outcomes:
-        // - Some(Some(patch)): fields changed, use JSON.MERGE with the diff
-        // - Some(None): no changes, skip the write entirely
-        // - None: parse failed or non-JSON, fall back to JSON.SET
-        let json_merge_patch: Option<Option<String>> = if is_redis_json {
-            original_bytes_value.text.as_deref().and_then(|old_text| {
-                let old_json = serde_json::from_str::<JsonValue>(old_text).ok()?;
-                let new_json = serde_json::from_str::<JsonValue>(new_value.as_ref()).ok()?;
-                let patch = json_merge_diff(&old_json, &new_json);
-                // A null the user wrote reads as "delete this member" to
-                // JSON.MERGE, so a document that keeps one is written whole.
-                if patch.as_ref().is_some_and(|p| !merge_patch_is_faithful(p, &new_json)) {
-                    return None;
-                }
-                Some(patch.and_then(|p| serde_json::to_string(&p).ok()))
-            })
-        } else {
-            None
-        };
-
-        // A plain string holding JSON is shown indented but keeps the layout
-        // it was stored with: one that was on a single line goes back on a
-        // single line, so editing one field does not multiply its size.
-        // The editor keeps showing the indented text; only the bytes — the
-        // next save's compare-and-set baseline — are what the server holds.
-        // For bidirectional script viewers (`DataFormat::Script`), run the
-        // configured `encode_command` first: if it fails, surface an error
-        // notification and abort the save without writing to Redis.
-        let (wire_bytes, display_text): (Bytes, SharedString) = if format == DataFormat::Script {
-            match encode_with_script_viewer(&self.server_id, key.as_str(), new_value.as_ref()) {
-                Ok((encoded, redecoded)) => (Bytes::from(encoded), redecoded.unwrap_or_else(|| new_value.clone())),
-                Err(e) => {
-                    self.emit_error_notification(e.to_string().into(), cx);
-                    return;
-                }
+        let prepared = match prepare_string_save_payload(
+            &self.server_id,
+            key.as_str(),
+            original_bytes_value.as_ref(),
+            is_redis_json,
+            &new_value,
+            max_truncate_length,
+            cx,
+        ) {
+            Ok(prepared) => prepared,
+            Err(message) => {
+                self.emit_error_notification(message, cx);
+                return;
             }
-        } else if !is_redis_json && format == DataFormat::Json {
-            let wire_text: SharedString = match std::str::from_utf8(&original_bytes_value.bytes) {
-                Ok(stored) => keep_stored_layout(stored, &new_value).into_owned().into(),
-                Err(_) => new_value.clone(),
-            };
-            (Bytes::from(wire_text.to_string().into_bytes()), new_value.clone())
-        } else {
-            (Bytes::from(new_value.to_string().into_bytes()), new_value.clone())
         };
-        let redecoded_changed = display_text != new_value;
+        let redecoded_changed = prepared.display_text != new_value;
+
+        self.push_value_history(key.clone(), original_bytes_value.bytes.clone());
 
         let Some(value) = self.open.value.as_mut() else { return };
         value.status = RedisValueStatus::Updating;
         value.data = Some(RedisValueData::Bytes(Arc::new(RedisBytesValue {
-            bytes: wire_bytes.clone(),
-            text: Some(display_text),
-            format,
+            bytes: prepared.wire_bytes.clone(),
+            text: Some(prepared.display_text),
+            format: original_bytes_value.format,
+            inner_format: prepared.inner_format,
+            mime: prepared.mime,
+            wrapper_layers: original_bytes_value.wrapper_layers.clone(),
+            wrapper_editable: original_bytes_value.wrapper_editable,
             script_editable: original_bytes_value.script_editable,
             ..Default::default()
         })));
@@ -182,13 +312,14 @@ impl ZedisServerState {
 
         cx.notify();
         let cas_baseline = original_bytes_value.bytes.clone();
-        let draft = wire_bytes.clone();
+        let draft = prepared.wire_bytes.clone();
+        let wire_bytes = prepared.wire_bytes;
         let save = StringSave {
             epoch,
             key: key.clone(),
             draft,
             original_size,
-            original_bytes_value: original_bytes_value.clone(),
+            original_bytes_value,
         };
         self.spawn_with_arg(
             ServerTask::SaveValue,
@@ -196,11 +327,8 @@ impl ZedisServerState {
             move || async move {
                 if is_redis_json {
                     match json_merge_patch {
-                        // Partial update: only send the changed fields.
                         Some(Some(patch)) => json_merge(&at, key.as_str(), patch.as_str()).await?,
-                        // No changes, skip the write.
                         Some(None) => {}
-                        // Parse failed or the root type changed: full replace.
                         None => json_set(&at, key.as_str(), new_value.as_str()).await?,
                     }
                     return Ok(StringWrite::Saved(None));

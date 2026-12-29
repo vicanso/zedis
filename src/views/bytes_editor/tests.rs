@@ -15,7 +15,8 @@
 use super::*;
 use crate::helpers::{apply_default_ui_font_size, apply_editor_font_size, new_hot_keys};
 use crate::states::{JsonView, KeyType, RedisBytesValue, RedisValue, RedisValueData};
-use crate::test_support::init_ui;
+use crate::test_support::{init_ui, record_events, take_events};
+use bars::WRAPPER_EDIT_NOTICE_ID;
 use bytes::Bytes;
 use data::{BROKEN_JSON_HIGHLIGHT_MAX_BYTES, format_byte_editor_data, should_use_plain_highlighter};
 use gpui::{AnyWindowHandle, Keystroke, TestAppContext, px, size};
@@ -24,6 +25,7 @@ use gpui_kit::test::TestWindowExt;
 use hex_dump::{HEX_ASCII_ID_PREFIX, HEX_HSCROLL_ID};
 use render::small_image_scale;
 use std::sync::Arc;
+use zedis_core::codec::{DecodeFormat, NoopViewer, WrapperLayer, decode_value, encode_layers};
 
 fn json_value(text: &'static str) -> RedisValue {
     RedisValue {
@@ -1026,4 +1028,223 @@ fn view_as_controls_only_appear_on_full_strings_and_rule_updates_preserve_unsave
 
     let _ = ViewAsRuleManager::delete(&unrelated_rule_id);
     let _ = ViewAsRuleManager::delete(&matching_rule_id);
+}
+
+#[gpui::test]
+fn wrapper_edit_notice_shows_in_text_mode_and_hides_in_hex_and_readonly_views(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.update(|cx| cx.bind_keys(new_hot_keys(cx)));
+
+    let server_state = cx.new(|_| ZedisServerState::new_for_test("srv-wrapper-notice"));
+    let mut view = None;
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        let editor = cx.new(|cx| ZedisBytesEditor::new(server_state.clone(), window, cx));
+        view = Some(editor.clone());
+        Root::new(editor, window, cx)
+    });
+    let handle: AnyWindowHandle = handle.into();
+    let editor = view.expect("open editor");
+
+    // 1) Editable gzip -> JSON shows muted notice in text & tree modes, hides in Plain & Hex modes.
+    let gz_json = encode_layers(&[WrapperLayer::Gzip], br#"{"service":"zedis"}"#).expect("gz json");
+    let mut bv = RedisBytesValue {
+        bytes: Bytes::from(gz_json),
+        ..Default::default()
+    };
+    bv.detect_and_update("srv-wrapper-notice", "cfg:gz", 1000);
+    server_state.update(cx, |state, cx| state.select_key("cfg:gz".into(), cx));
+    cx.run_until_parked();
+    server_state.update(cx, |state, cx| {
+        state.show_value_for_test(RedisValue {
+            key_type: KeyType::String,
+            data: Some(RedisValueData::Bytes(Arc::new(bv))),
+            ..Default::default()
+        });
+        cx.emit(ServerEvent::ValueLoaded);
+    });
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(WRAPPER_EDIT_NOTICE_ID).is_some());
+    })
+    .expect("render auto gzip json");
+    editor.read_with(cx, |editor, _| {
+        assert!(!editor.readonly);
+        assert_eq!(editor.wrapper_save_chain.as_deref(), Some("gzip → JSON"));
+    });
+
+    editor.update(cx, |editor, cx| editor.set_json_tree_mode(true, cx));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(WRAPPER_EDIT_NOTICE_ID).is_some());
+    })
+    .expect("render tree gzip json");
+
+    editor.update(cx, |editor, cx| editor.set_json_tree_mode(false, cx));
+    editor.update(cx, |editor, cx| editor.set_view_mode(ViewMode::Plain, cx));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(WRAPPER_EDIT_NOTICE_ID).is_none());
+    })
+    .expect("render plain mode");
+    editor.read_with(cx, |editor, _| {
+        assert!(editor.readonly);
+    });
+
+    editor.update(cx, |editor, cx| editor.set_view_mode(ViewMode::Hex, cx));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(WRAPPER_EDIT_NOTICE_ID).is_none());
+    })
+    .expect("render hex mode");
+
+    // 2) Truncated gzip -> JSON stays read-only with no edit notice.
+    editor.update(cx, |editor, cx| editor.set_view_mode(ViewMode::Auto, cx));
+    let long_json = format!(r#"{{"payload":"{}"}}"#, "a".repeat(200));
+    let gz_clipped = encode_layers(&[WrapperLayer::Gzip], long_json.as_bytes()).expect("gz clipped");
+    let mut clipped_bv = RedisBytesValue {
+        bytes: Bytes::from(gz_clipped),
+        ..Default::default()
+    };
+    clipped_bv.detect_and_update("srv-wrapper-notice", "cfg:clipped", 64);
+    server_state.update(cx, |state, cx| {
+        state.show_value_for_test(RedisValue {
+            key_type: KeyType::String,
+            data: Some(RedisValueData::Bytes(Arc::new(clipped_bv))),
+            ..Default::default()
+        });
+        cx.emit(ServerEvent::ValueLoaded);
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(WRAPPER_EDIT_NOTICE_ID).is_none());
+    })
+    .expect("render truncated gzip json");
+    editor.read_with(cx, |editor, _| {
+        assert!(editor.is_readonly());
+        assert!(editor.wrapper_save_chain.is_none());
+    });
+
+    // 3) MessagePack inside gzip stays read-only with no edit notice.
+    let packed = rmp_serde::to_vec(&serde_json::json!({"ok": true})).expect("msgpack");
+    let gz_mp = encode_layers(&[WrapperLayer::Gzip], &packed).expect("gz mp");
+    let mut mp_bv = RedisBytesValue {
+        bytes: Bytes::from(gz_mp),
+        ..Default::default()
+    };
+    mp_bv.detect_and_update("srv-wrapper-notice", "cfg:mp", 1000);
+    server_state.update(cx, |state, cx| {
+        state.show_value_for_test(RedisValue {
+            key_type: KeyType::String,
+            data: Some(RedisValueData::Bytes(Arc::new(mp_bv))),
+            ..Default::default()
+        });
+        cx.emit(ServerEvent::ValueLoaded);
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(WRAPPER_EDIT_NOTICE_ID).is_none());
+    })
+    .expect("render gzip msgpack");
+    editor.read_with(cx, |editor, _| {
+        assert!(editor.is_readonly());
+        assert!(editor.wrapper_save_chain.is_none());
+    });
+}
+
+#[gpui::test]
+fn history_restore_on_wrapped_key_decodes_to_inner_text_and_rejects_incompatible_history(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.update(|cx| cx.bind_keys(new_hot_keys(cx)));
+
+    let layers = [
+        WrapperLayer::Base64 {
+            url_safe: false,
+            padded: true,
+        },
+        WrapperLayer::Gzip,
+    ];
+    let v1_encoded = Bytes::from(encode_layers(&layers, br#"{"step":1}"#).expect("v1 encoded"));
+    let v2_encoded = Bytes::from(encode_layers(&layers, br#"{"step":2}"#).expect("v2 encoded"));
+
+    let mut v2_bv = RedisBytesValue {
+        bytes: v2_encoded,
+        ..Default::default()
+    };
+    v2_bv.detect_and_update("srv-hist-wrap", "cfg:hist", 1000);
+
+    let server_state = cx.new(|_| ZedisServerState::new_for_test("srv-hist-wrap"));
+    server_state.update(cx, |state, cx| state.select_key("cfg:hist".into(), cx));
+    cx.run_until_parked();
+    server_state.update(cx, |state, cx| {
+        state.show_value_for_test(RedisValue {
+            key_type: KeyType::String,
+            data: Some(RedisValueData::Bytes(Arc::new(v2_bv))),
+            ..Default::default()
+        });
+        cx.emit(ServerEvent::ValueLoaded);
+    });
+
+    let mut view = None;
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        let editor = cx.new(|cx| ZedisBytesEditor::new(server_state.clone(), window, cx));
+        view = Some(editor.clone());
+        Root::new(editor, window, cx)
+    });
+    let handle: AnyWindowHandle = handle.into();
+    let editor = view.expect("open editor");
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("render initial");
+
+    // Restoring v1 historical bytes in Auto mode decodes to inner JSON instead of raw Base64.
+    cx.update_window(handle, |_, window, cx| {
+        editor.update(cx, |ed, cx| ed.load_bytes_into_editor(v1_encoded, window, cx));
+    })
+    .expect("restore v1");
+
+    let restored_text = editor.update(cx, |ed, cx| {
+        assert!(ed.is_value_modified());
+        ed.value(cx)
+    });
+    assert_eq!(restored_text.as_ref(), "{\n  \"step\": 1\n}");
+
+    // Saving the restored text preserves single-wrapped [Base64, Gzip] -> JSON (no double wrapping).
+    cx.update_window(handle, |_, window, cx| {
+        editor.update(cx, |ed, cx| assert!(ed.save(false, window, cx)));
+    })
+    .expect("save restored");
+    let saved_bytes = server_state.read_with(cx, |state, _| {
+        state
+            .value()
+            .and_then(|v| v.bytes_value())
+            .expect("optimistic saved value")
+            .bytes
+            .clone()
+    });
+    let redecoded = decode_value(saved_bytes.as_ref(), DecodeFormat::Auto, 1000, true, &NoopViewer);
+    assert_eq!(redecoded.layers, layers);
+    assert_eq!(redecoded.inner_format, DataFormat::Json);
+    assert_eq!(redecoded.text.as_deref(), Some("{\n  \"step\": 1\n}"));
+    cx.run_until_parked();
+
+    // Incompatible historical snapshot (e.g. unwrapped bytes) warns and leaves editor text untouched.
+    let log = record_events(cx, &server_state);
+    cx.update_window(handle, |_, window, cx| {
+        editor.update(cx, |ed, cx| {
+            ed.load_bytes_into_editor(Bytes::from_static(b"unwrapped-plain"), window, cx)
+        });
+    })
+    .expect("incompatible restore");
+    let events = take_events(&log);
+    assert!(
+        events.iter().any(|e| e.starts_with("notice Warning:")),
+        "expected warning notice for incompatible history in {events:?}"
+    );
+    let after_incompatible = editor.update(cx, |ed, cx| ed.value(cx));
+    assert_eq!(after_incompatible.as_ref(), "{\n  \"step\": 1\n}");
 }

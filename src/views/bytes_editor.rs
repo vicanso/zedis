@@ -46,7 +46,7 @@ pub(crate) mod view_as;
 pub(crate) mod view_as_rules;
 use data::ByteEditorData;
 use data::DEFAULT_LANGUAGE;
-pub(crate) use data::past_write_limit;
+pub(crate) use data::{HistoryTextPayload, past_write_limit};
 use hex_dump::HexViewerListDelegate;
 pub use json_mode::json_invalid_message;
 use json_mode::{DEFAULT_EDITOR_ROW_HEIGHT, JSONPATH_RESULT_MAX_ROWS, JSONPATH_RESULT_MIN_ROWS, opens_as_tree};
@@ -147,6 +147,8 @@ pub struct ZedisBytesEditor {
 
     /// Formatted data format badge (e.g. `json`, `bytes(png)`) for the value sub-bar.
     data_format: Option<SharedString>,
+    /// Wrapper + inner format chain shown as a muted edit notice when `wrapper_editable` is active.
+    pub(super) wrapper_save_chain: Option<SharedString>,
     /// Whether the current value is eligible for the `Raw | Bitmap` switcher.
     bitmap_candidate: bool,
     /// Active viewer mode (`Auto` / `Plain` / `Hex`) mirrored from the loaded bytes value.
@@ -442,6 +444,7 @@ impl ZedisBytesEditor {
             focus_handle: cx.focus_handle(),
             is_hex_text: false,
             data_format: None,
+            wrapper_save_chain: None,
             bitmap_candidate: false,
             view_mode: ViewMode::Auto,
             view_as: DecodeFormat::Auto,
@@ -505,9 +508,10 @@ impl ZedisBytesEditor {
             let (is_redis_json, is_json_string) = server_state
                 .value()
                 .map(|value| {
-                    let json_string = value
-                        .bytes_value()
-                        .is_some_and(|bytes| bytes.format == DataFormat::Json);
+                    let json_string = value.bytes_value().is_some_and(|bytes| {
+                        bytes.format == DataFormat::Json
+                            || (bytes.wrapper_editable && bytes.inner_format == DataFormat::Json)
+                    });
                     (value.is_redis_json(), json_string)
                 })
                 .unwrap_or((false, false));

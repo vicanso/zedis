@@ -570,6 +570,9 @@ lcs_result_summary = "最长公共子序列：%{bytes} 字节"
 value_preview_range_banner = "正在显示第 %{start}–%{end} 字节，共 %{size}（只读分块预览）"
 preview_prev_chunk = "上一块（256 KB）"
 preview_next_chunk = "下一块（256 KB）"
+wrapper_save_notice = "将按 %{chain} 保存；存储的字节将发生变化"
+wrapper_verify_failed = "重编码后的值未通过往返校验，未写入任何数据"
+wrapper_history_mismatch = "历史版本与当前包装格式不匹配；请切换到 Hex 视图恢复或对比"
 
 [key_tree]
 copy_key_tooltip = "复制键名"

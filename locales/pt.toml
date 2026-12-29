@@ -570,6 +570,9 @@ lcs_result_summary = "Maior subsequência comum: %{bytes} bytes"
 value_preview_range_banner = "Exibindo bytes %{start}–%{end} de %{size} (pré-visualização em blocos somente leitura)"
 preview_prev_chunk = "Bloco anterior de 256 KB"
 preview_next_chunk = "Próximo bloco de 256 KB"
+wrapper_save_notice = "Salva como %{chain}; os bytes armazenados serão diferentes"
+wrapper_verify_failed = "O valor codificado falhou na verificação de ida e volta; nada foi gravado"
+wrapper_history_mismatch = "A versão histórica não corresponde ao wrapper atual; mude para Hex para restaurá-la ou compará-la"
 
 [key_tree]
 copy_key_tooltip = "Copiar nome da chave"

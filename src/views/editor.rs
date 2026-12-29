@@ -45,7 +45,10 @@ use crate::{
         open_lcs_dialog,
     },
 };
-use crate::{states::i18n_servers, views::open_connection_diagnostics};
+use crate::{
+    states::i18n_servers,
+    views::{bytes_editor::HistoryTextPayload, open_connection_diagnostics},
+};
 use bytes::Bytes;
 use gpui::{
     ClipboardItem, Entity, FocusHandle, Focusable, Pixels, SharedString, Subscription, Task, Window, div, prelude::*,
@@ -565,7 +568,7 @@ impl ZedisEditor {
         let Some(bytes_editor) = self.bytes_editor.clone() else {
             return;
         };
-        let (reference_bytes, reference_at, is_redis_json) = {
+        let (raw_reference, reference_at, is_redis_json) = {
             let server_state = self.server_state.read(cx);
             let Some(key) = server_state.key() else { return };
             let entry = server_state
@@ -584,14 +587,26 @@ impl ZedisEditor {
         // Snapshot the current editor bytes — going through
         // `value_bytes_for_save` would also pull pending hex-edit
         // changes, which is what we want for the right pane.
-        let current_bytes: bytes::Bytes = bytes_editor.update(cx, |state, cx| {
-            match state.value_bytes_for_save(cx) {
+        let (reference_bytes, current_bytes) = bytes_editor.update(cx, |state, cx| {
+            let current = match state.value_bytes_for_save(cx) {
                 Some(Ok(b)) => bytes::Bytes::from(b),
                 // Fall back to the rendered text on hex-parse errors —
                 // the diff is still informative, just textually shaped.
                 Some(Err(_)) | None => bytes::Bytes::from(state.value(cx).to_string()),
-            }
+            };
+            let reference = match state.decode_wrapped_history(raw_reference.as_ref(), cx) {
+                HistoryTextPayload::Decoded(decoded) => Some(bytes::Bytes::from(decoded.to_string().into_bytes())),
+                HistoryTextPayload::Incompatible => None,
+                HistoryTextPayload::Raw => Some(raw_reference),
+            };
+            (reference, current)
         });
+        let Some(reference_bytes) = reference_bytes else {
+            self.server_state.update(cx, |state, cx| {
+                state.emit_warning_notification(i18n_editor(cx, "wrapper_history_mismatch"), cx);
+            });
+            return;
+        };
 
         let session = DiffSession {
             history_idx: idx,
@@ -1504,5 +1519,126 @@ mod tests {
             assert_eq!(window.find("bitmap-view-bitmap").checked(), Some(true));
         })
         .expect("window is open");
+    }
+
+    #[gpui::test]
+    fn diff_history_on_wrapped_key_decodes_reference_and_rejects_incompatible(cx: &mut TestAppContext) {
+        use crate::connection::{RedisServer, ScriptedRespCarrier, register_test_server};
+        use crate::states::{KeyType, RedisBytesValue, RedisValue, RedisValueData, ZedisServerState};
+        use crate::test_support::init_ui;
+        use bytes::Bytes;
+        use gpui::{SharedString, size};
+        use gpui_kit::component::Root;
+        use gpui_kit::test::TestWindowExt;
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant as WallInstant};
+        use zedis_core::codec::{WrapperLayer, encode_layers};
+
+        init_ui(cx);
+        cx.executor().allow_parking();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("bind port")
+            .port();
+        let carrier = ScriptedRespCarrier::standalone("7.2.4");
+        let _guard = register_test_server(
+            RedisServer {
+                port,
+                ..Default::default()
+            },
+            carrier.clone(),
+        );
+        let server_id: SharedString = _guard.server_id().to_string().into();
+
+        let layers = [
+            WrapperLayer::Base64 {
+                url_safe: false,
+                padded: true,
+            },
+            WrapperLayer::Gzip,
+        ];
+        let v1_bytes = Bytes::from(encode_layers(&layers, br#"{"step":1}"#).expect("v1"));
+
+        let mut v1_bv = RedisBytesValue {
+            bytes: v1_bytes,
+            ..Default::default()
+        };
+        v1_bv.detect_and_update(&server_id, "cfg:diff", 1000);
+
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| state.select(server_id, 0, cx));
+        let deadline = WallInstant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            if server_state.read_with(cx, |s, _| !s.version().is_empty() && !s.is_busy() && !s.scanning())
+                || WallInstant::now() >= deadline
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        server_state.update(cx, |state, cx| state.select_key("cfg:diff".into(), cx));
+        cx.run_until_parked();
+        server_state.update(cx, |state, cx| {
+            // Seed history[1] with unwrapped bytes via a real update, then seed
+            // history[0] with v1 wrapped bytes by saving v2.
+            state.show_value_for_test(RedisValue {
+                key_type: KeyType::String,
+                data: Some(RedisValueData::Bytes(std::sync::Arc::new(RedisBytesValue {
+                    format: DataFormat::Text,
+                    bytes: Bytes::from_static(b"unwrapped-raw"),
+                    text: Some(SharedString::from("unwrapped-raw")),
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            });
+            state.update_value("cfg:diff".into(), "temp".into(), cx);
+            state.show_value_for_test(RedisValue {
+                key_type: KeyType::String,
+                data: Some(RedisValueData::Bytes(std::sync::Arc::new(v1_bv))),
+                ..Default::default()
+            });
+            state.update_value("cfg:diff".into(), "{\n  \"step\": 2\n}".into(), cx);
+        });
+        let set_deadline = WallInstant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let sets = carrier
+                .recorded_commands()
+                .iter()
+                .filter(|args| args.first().map(String::as_str) == Some("SET"))
+                .count();
+            if sets >= 2 || WallInstant::now() >= set_deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let mut view = None;
+        let handle = cx.open_window(size(px(960.), px(640.)), |window, cx| {
+            let editor = cx.new(|cx| ZedisEditor::new(server_state.clone(), window, cx));
+            view = Some(editor.clone());
+            Root::new(editor, window, cx)
+        });
+        let editor = view.expect("open editor");
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .expect("render editor");
+
+        // History index 0 is compatible `base64 -> gzip -> json`: DiffSession gets decoded JSON on both panes.
+        editor.update(cx, |editor, cx| editor.open_diff_session(0, cx));
+        editor.read_with(cx, |editor, _| {
+            let session = editor.diff_session.as_ref().expect("diff session opened");
+            assert_eq!(session.reference_bytes.as_ref(), b"{\n  \"step\": 1\n}");
+            assert_eq!(session.current_bytes.as_ref(), b"{\n  \"step\": 2\n}");
+        });
+
+        editor.update(cx, |editor, cx| editor.close_diff_session(cx));
+
+        // History index 1 is incompatible unwrapped text: diff session must not open with mismatched raw bytes.
+        editor.update(cx, |editor, cx| editor.open_diff_session(1, cx));
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.diff_session.is_none(), "incompatible history must not open diff");
+        });
     }
 }

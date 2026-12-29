@@ -66,7 +66,7 @@ Zedis 会自动识别值的格式，并实时格式化显示。本页是详尽�
 5. **文本编码**——对不是 JSON 的 UTF-8 值依次尝试 **JWT**(头部、载荷,`exp` / `iat` / `nbf` 显示为日期;签名只展示不校验)· **PHP `serialize()`** · **URL / 表单编码**(表单键值对显示为对象)· **Base64**(仅当解出来是可读文本、JSON 或第 3 步/剥离后的格式时才算;解出噪声的 token 仍按文本显示)
 6. **文本 / 美化 JSON** 兜底
 
-每个解码器同时也是检测器：必须完整读完整个值并恰好在格式规定的位置结束，所以只是长得像的字符串（落在 Base64 字母表里的十六进制摘要、`i:1;` 或仅前缀匹配 CBOR 的随机字节）不会被误判。所有解码视图（包括多层包装剥离与 CBOR 展示）始终遵循只读原则，改字节请用 hex 视图。查看器匹配但解码失败时会回退到原生处理，坏脚本不会让值显示空白。
+每个解码器同时也是检测器：必须完整读完整个值并恰好在格式规定的位置结束，所以只是长得像的字符串（落在 Base64 字母表里的十六进制摘要、`i:1;` 或仅前缀匹配 CBOR 的随机字节）不会被误判。序列化预览（MessagePack、CBOR、BSON、Java、Hessian2、pickle、PHP、Protobuf）、截断预览、Brotli、xerial/raw Snappy、raw deflate 以及任何手动 **View as** 覆盖仍保持只读，修改原始字节请使用 hex 视图；对于由精确可逆包装（最多两层 `gzip` / `zlib` / `zstd` / `Snappy` framed / `LZ4` frame & block / 标准或 URL-safe `Base64`）包裹 UTF-8 文本（`Text` / `JSON` / `XML` / `YAML`）的 **String** 键，可直接编辑解码后文本——编辑器会以浅色提示条标明回写链路（提示存储字节会变化），并在写入前先在内存中校验往返解码一致后再执行 `SET`。查看器匹配但解码失败时会回退到原生处理，坏脚本不会让值显示空白。
 
 **手动与持久化切换（`Auto | Plain | Hex` + “View as”）：** 值编辑栏的 `Auto | Plain | Hex` 旁（以及集合元素详情面板内）提供 **View as** 下拉选择器，可对原始字节强制指定解码器（含 `Auto` 共 30 项，即 `Auto` 加 29 种格式：`JSON`、`XML`、`YAML`、`MessagePack` 含标量、`CBOR`、`BSON`、`Java`、`Hessian2`、`Pickle` 0–5、`PHP`、`Protobuf (raw)`、`JWT`、`URL`、`Base64`、`gzip`、`zlib`、`raw deflate`、`Brotli`、`zstd`、`Snappy` framed/raw/xerial、`LZ4` block/frame、`float32 LE` / `float64 LE` / `float16 LE` / `bfloat16 LE` 向量、`Unix 时间戳`）。选择后即按当前键会话生效，还可通过旁的规则菜单（**记住此键模式…** / **清除模式规则**）按服务器保存精确 / 前缀 / 后缀 / 正则绑定并随本地持久化同步，遵循优先级 `会话手动选择 > 持久化键模式规则 > Proto/脚本查看器 > 自动检测`（解码结果保持只读）。选择压缩格式会在大小上限内解压后再运行内层自动解码管线；手动解码失败时会在界面内联展示原因并保持 hex 视图可见。内容不可读的小字符串还提供 **bitmap** 视图开关。
 

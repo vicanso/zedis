@@ -23,50 +23,15 @@ use super::compression::{MAX_DECOMPRESSED_BYTES, peel_auto_compression, try_peel
 use super::dispatch::{
     DecodeFormat, DecodedKind, DecodedPayload, decode_as_capped, detect_image, parse_unix_timestamp,
 };
-use super::format::{CoreViewerFailure, CustomViewer, DataFormat, DecodedValue, ViewerKind, detect_format};
+use super::format::{
+    CoreViewerFailure, CustomViewer, DataFormat, DecodedValue, ViewerKind, WrapperLayer, detect_format,
+};
 use super::{base64_text, bson, cbor, hessian2, java, jwt, msgpack, php, pickle, protobuf_raw, url, xml, yaml};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WrapperKind {
-    Gzip,
-    Zlib,
-    Zstd,
-    Snappy,
-    Lz4,
-    Base64,
-}
-
-impl WrapperKind {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Gzip => "gzip",
-            Self::Zlib => "zlib",
-            Self::Zstd => "zstd",
-            Self::Snappy => "snappy",
-            Self::Lz4 => "lz4",
-            Self::Base64 => "base64",
-        }
-    }
-
-    fn from_chain_label(label: &str) -> Self {
-        match label {
-            "gzip" => Self::Gzip,
-            "zlib" => Self::Zlib,
-            "zstd" => Self::Zstd,
-            "snappy" => Self::Snappy,
-            "lz4" => Self::Lz4,
-            _ => Self::Base64,
-        }
-    }
-
-    fn is_compression(self) -> bool {
-        !matches!(self, Self::Base64)
-    }
-}
-
 struct PeeledLayer {
-    wrappers: Vec<WrapperKind>,
+    wrappers: Vec<WrapperLayer>,
     bytes: Vec<u8>,
+    truncated: bool,
 }
 
 /// Returns `true` when `text` looks like a JSON object or array after trimming.
@@ -202,12 +167,16 @@ fn map_decoded_payload(payload: DecodedPayload, max_truncate_length: usize) -> D
         }
     };
 
-    let mut out = DecodedValue::default();
+    let mut out = DecodedValue {
+        inner_format: leaf_format,
+        ..Default::default()
+    };
     match payload.kind {
         DecodedKind::Json(val) => {
             let is_structured = is_structured_json(&val);
-            if let Some((pretty, doc, _)) = pretty_json_value(val, max_truncate_length) {
+            if let Some((pretty, doc, truncated)) = pretty_json_value(val, max_truncate_length) {
                 out.text = Some(pretty);
+                out.truncated = truncated;
                 if is_structured {
                     out.json_doc = doc;
                     out.is_json = true;
@@ -270,6 +239,7 @@ fn try_custom_viewer(
             (
                 Some(DecodedValue {
                     format: DataFormat::Script,
+                    inner_format: DataFormat::Script,
                     text: Some(text),
                     json_doc,
                     is_json,
@@ -298,6 +268,7 @@ fn run_proto_viewer(
                 return (
                     Some(DecodedValue {
                         format: DataFormat::Protobuf,
+                        inner_format: DataFormat::Protobuf,
                         text: Some(text),
                         json_doc,
                         is_json,
@@ -315,7 +286,7 @@ fn run_proto_viewer(
         match viewer.decode_proto(&layer.bytes) {
             Ok(Some(text)) => {
                 let (is_json, json_doc) = parse_text_json(&text);
-                let format = if layer.wrappers[0] == WrapperKind::Base64 {
+                let format = if matches!(layer.wrappers[0], WrapperLayer::Base64 { .. }) {
                     DataFormat::Base64
                 } else {
                     DataFormat::Preview
@@ -323,6 +294,9 @@ fn run_proto_viewer(
                 return (
                     Some(DecodedValue {
                         format,
+                        inner_format: DataFormat::Protobuf,
+                        layers: layer.wrappers.clone(),
+                        truncated: layer.truncated,
                         mime: Some(format_wrapper_chain(&layer.wrappers, "protobuf")),
                         text: Some(text),
                         json_doc,
@@ -352,20 +326,50 @@ fn parse_text_json(text: &str) -> (bool, Option<Value>) {
     (true, doc)
 }
 
-fn format_wrapper_chain(wrappers: &[WrapperKind], inner: &str) -> String {
+fn format_wrapper_chain(wrappers: &[WrapperLayer], inner: &str) -> String {
     let mut parts: Vec<&str> = wrappers.iter().map(|w| w.label()).collect();
     parts.push(inner);
     parts.join(" → ")
 }
 
-fn peel_one_wrapper(data: &[u8], max_decompressed: usize) -> Option<(WrapperKind, Vec<u8>)> {
+/// Formats a display chain for editable wrapper notices (e.g. `"gzip → JSON"`).
+pub fn format_wrapper_save_chain(layers: &[WrapperLayer], inner: DataFormat) -> String {
+    let inner_label = match inner {
+        DataFormat::Json => "JSON",
+        DataFormat::Xml => "XML",
+        DataFormat::Yaml => "YAML",
+        other => other.as_str(),
+    };
+    format_wrapper_chain(layers, inner_label)
+}
+
+/// Peels `expected_layers` from `data`, returning the exact stored inner payload
+/// bytes when all layers decode without truncation.
+pub fn peel_inner_bytes(data: &[u8], expected_layers: &[WrapperLayer]) -> Option<Vec<u8>> {
+    peel_wrappers(data, MAX_DECOMPRESSED_BYTES)
+        .into_iter()
+        .find(|layer| !layer.truncated && layers_compatible(expected_layers, &layer.wrappers))
+        .map(|layer| layer.bytes)
+}
+
+/// Returns `true` when `actual` matches `expected` layer-for-layer (treating
+/// any two `Base64` alphabet/padding variants as compatible because their ASCII
+/// representation coincides on alphanumeric or 3-byte-aligned payloads).
+pub fn layers_compatible(expected: &[WrapperLayer], actual: &[WrapperLayer]) -> bool {
+    expected.len() == actual.len()
+        && expected.iter().zip(actual.iter()).all(|(a, b)| match (a, b) {
+            (WrapperLayer::Base64 { .. }, WrapperLayer::Base64 { .. }) => true,
+            _ => a == b,
+        })
+}
+
+fn peel_one_wrapper(data: &[u8], max_decompressed: usize) -> Option<(WrapperLayer, Vec<u8>, bool)> {
     if data.is_empty() {
         return None;
     }
     let (fmt, _) = detect_format(data);
     if fmt.is_compression() {
-        return peel_auto_compression(fmt, data, max_decompressed)
-            .map(|(label, out)| (WrapperKind::from_chain_label(label), out));
+        return peel_auto_compression(fmt, data, max_decompressed);
     }
     if matches!(
         fmt,
@@ -389,7 +393,7 @@ fn peel_one_wrapper(data: &[u8], max_decompressed: usize) -> Option<(WrapperKind
     let has_nul = data.contains(&0);
     let is_utf8 = !has_nul && simdutf8::basic::from_utf8(data).is_ok();
     if !is_utf8 {
-        return try_peel_lz4_block_auto(data, max_decompressed).map(|out| (WrapperKind::Lz4, out));
+        return try_peel_lz4_block_auto(data, max_decompressed).map(|out| (WrapperLayer::Lz4Block, out, false));
     }
     let text = std::str::from_utf8(data).ok()?;
     let trimmed = text.trim();
@@ -402,31 +406,36 @@ fn peel_one_wrapper(data: &[u8], max_decompressed: usize) -> Option<(WrapperKind
     {
         return None;
     }
-    base64_text::decode(trimmed).map(|b| (WrapperKind::Base64, b))
+    base64_text::decode_with_variant(trimmed)
+        .map(|(bytes, url_safe, padded)| (WrapperLayer::Base64 { url_safe, padded }, bytes, false))
 }
 
 fn peel_wrappers(data: &[u8], max_decompressed: usize) -> Vec<PeeledLayer> {
-    let Some((w1, b1)) = peel_one_wrapper(data, max_decompressed) else {
+    let Some((w1, b1, t1)) = peel_one_wrapper(data, max_decompressed) else {
         return Vec::new();
     };
-    if !b1.is_empty()
-        && let Some((w2, b2)) = peel_one_wrapper(&b1, max_decompressed)
+    if !t1
+        && !b1.is_empty()
+        && let Some((w2, b2, t2)) = peel_one_wrapper(&b1, max_decompressed)
         && (!b2.is_empty() || w2.is_compression())
     {
         return vec![
             PeeledLayer {
                 wrappers: vec![w1, w2],
                 bytes: b2,
+                truncated: t1 || t2,
             },
             PeeledLayer {
                 wrappers: vec![w1],
                 bytes: b1,
+                truncated: t1,
             },
         ];
     }
     vec![PeeledLayer {
         wrappers: vec![w1],
         bytes: b1,
+        truncated: t1,
     }]
 }
 
@@ -442,13 +451,16 @@ fn decode_peeled_layers(
             let img_format = DataFormat::from_detected_image(img);
             return Some(DecodedValue {
                 format: img_format,
+                inner_format: img_format,
+                layers: layer.wrappers.clone(),
+                truncated: layer.truncated,
                 mime: Some(format_wrapper_chain(&layer.wrappers, img_format.as_str())),
                 decoded_bytes: Some(layer.bytes.clone()),
                 ..Default::default()
             });
         }
 
-        let require_printable_utf8 = layer.wrappers.contains(&WrapperKind::Base64);
+        let require_printable_utf8 = layer.wrappers.iter().any(|w| matches!(w, WrapperLayer::Base64 { .. }));
         let allow_ts = allow_timestamp && layer.wrappers.iter().all(|w| w.is_compression());
         if let Some(mut inner) = decode_inner_payload(
             &layer.bytes,
@@ -457,18 +469,22 @@ fn decode_peeled_layers(
             require_printable_utf8,
             allow_raw_proto,
         ) {
-            let inner_label = inner.format.as_str();
+            let inner_format = inner.inner_format;
+            let inner_label = inner_format.as_str();
             let outer = layer.wrappers[0];
-            inner.mime = if layer.wrappers.len() > 1 || (outer.is_compression() && inner.format != DataFormat::Text) {
+            inner.mime = if layer.wrappers.len() > 1 || (outer.is_compression() && inner_format != DataFormat::Text) {
                 Some(format_wrapper_chain(&layer.wrappers, inner_label))
             } else {
                 initial_mime.map(str::to_string)
             };
-            inner.format = if outer == WrapperKind::Base64 {
+            inner.format = if matches!(outer, WrapperLayer::Base64 { .. }) {
                 DataFormat::Base64
             } else {
                 DataFormat::Preview
             };
+            inner.layers = layer.wrappers.clone();
+            inner.inner_format = inner_format;
+            inner.truncated |= layer.truncated;
             return Some(inner);
         }
     }
@@ -527,6 +543,7 @@ fn decode_unwrapped_raw(
 ) -> DecodedValue {
     let fallback = || DecodedValue {
         format: initial_format,
+        inner_format: initial_format,
         mime: initial_mime.map(str::to_string),
         ..Default::default()
     };
@@ -590,6 +607,7 @@ fn decode_auto_text(data: &[u8], max_truncate_length: usize) -> Option<DecodedVa
             return match value {
                 Value::String(decoded) => Some(DecodedValue {
                     format: DataFormat::UrlEncoded,
+                    inner_format: DataFormat::UrlEncoded,
                     text: Some(decoded),
                     ..Default::default()
                 }),
@@ -599,6 +617,7 @@ fn decode_auto_text(data: &[u8], max_truncate_length: usize) -> Option<DecodedVa
         if let Some(pretty) = xml::decode(trimmed) {
             return Some(DecodedValue {
                 format: DataFormat::Xml,
+                inner_format: DataFormat::Xml,
                 text: Some(pretty),
                 ..Default::default()
             });
@@ -606,6 +625,7 @@ fn decode_auto_text(data: &[u8], max_truncate_length: usize) -> Option<DecodedVa
         if yaml::decode(trimmed).is_some() {
             return Some(DecodedValue {
                 format: DataFormat::Yaml,
+                inner_format: DataFormat::Yaml,
                 text: Some(text.to_string()),
                 ..Default::default()
             });
@@ -625,6 +645,8 @@ fn format_utf8_json_or_text(text: &str, max_truncate_length: usize) -> Option<De
             } else {
                 DataFormat::Json
             },
+            inner_format: DataFormat::Json,
+            truncated,
             text: Some(pretty),
             json_doc: doc,
             is_json: true,
@@ -633,6 +655,7 @@ fn format_utf8_json_or_text(text: &str, max_truncate_length: usize) -> Option<De
     }
     Some(DecodedValue {
         format: DataFormat::Text,
+        inner_format: DataFormat::Text,
         text: Some(text.to_string()),
         ..Default::default()
     })
@@ -666,9 +689,11 @@ fn json_decoded(
     max_truncate_length: usize,
 ) -> Option<DecodedValue> {
     let is_json = is_structured_json(&value);
-    let (pretty, doc, _) = pretty_json_value(value, max_truncate_length)?;
+    let (pretty, doc, truncated) = pretty_json_value(value, max_truncate_length)?;
     Some(DecodedValue {
         format,
+        inner_format: format,
+        truncated,
         mime: mime.map(str::to_string),
         text: Some(pretty),
         json_doc: doc.filter(|_| is_json),
@@ -682,6 +707,7 @@ fn timestamp_decoded(data: &[u8], mime: Option<&'static str>) -> Option<DecodedV
     let text = format!("{} ({})\nUTC: {}", info.raw, info.unit.label(), info.utc_iso);
     Some(DecodedValue {
         format: DataFormat::Timestamp,
+        inner_format: DataFormat::Timestamp,
         mime: mime.map(str::to_string),
         text: Some(text),
         timestamp: Some(info),
@@ -1076,8 +1102,75 @@ mod tests {
         let raw = format!(r#"{{"big":"{huge}"}}"#);
         let res = decode_value(raw.as_bytes(), DecodeFormat::Auto, 64, true, &NoopViewer);
         assert_eq!(res.format, DataFormat::Preview);
+        assert_eq!(res.inner_format, DataFormat::Json);
+        assert!(res.truncated);
+        assert!(res.layers.is_empty());
         assert!(res.is_json);
         assert!(res.json_doc.is_none());
         assert!(res.text.as_deref().unwrap_or("").contains("...(Total 200 chars"));
+    }
+
+    #[test]
+    fn exposes_exact_wrapper_layers_and_propagates_truncation() {
+        // 1) Gzip wrapping clipped JSON -> truncated = true, layers = [Gzip], inner_format = Json
+        let huge = "a".repeat(200);
+        let raw_json = format!(r#"{{"big":"{huge}"}}"#);
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(raw_json.as_bytes()).expect("gz");
+        let gz = gz.finish().expect("finish gz");
+        let res = decode_value(&gz, DecodeFormat::Auto, 64, true, &NoopViewer);
+        assert_eq!(res.layers, vec![WrapperLayer::Gzip]);
+        assert_eq!(res.inner_format, DataFormat::Json);
+        assert!(res.truncated);
+
+        // 2) Compressed stream exceeding MAX_DECOMPRESSED_BYTES -> truncated = true
+        let mut big_gz = GzEncoder::new(Vec::new(), Compression::fast());
+        big_gz
+            .write_all(&vec![b'a'; MAX_DECOMPRESSED_BYTES + 128])
+            .expect("big gz");
+        let big_gz = big_gz.finish().expect("finish big gz");
+        let res = decode_value(&big_gz, DecodeFormat::Auto, 1000, true, &NoopViewer);
+        assert_eq!(res.layers, vec![WrapperLayer::Gzip]);
+        assert_eq!(res.inner_format, DataFormat::Text);
+        assert!(res.truncated);
+
+        // 3) Snappy framed vs xerial distinction
+        let mut sn_f = Vec::new();
+        {
+            let mut enc = SnapFrameEncoder::new(&mut sn_f);
+            enc.write_all(br#"{"ok":true}"#).expect("snappy framed");
+        }
+        let res = decode_value(&sn_f, DecodeFormat::Auto, 1000, true, &NoopViewer);
+        assert_eq!(res.layers, vec![WrapperLayer::SnappyFramed]);
+        assert_eq!(res.inner_format, DataFormat::Json);
+        assert!(!res.truncated);
+
+        let chunk = SnapRawEncoder::new().compress_vec(br#"{"x":3}"#).expect("chunk");
+        let mut xerial = Vec::new();
+        xerial.extend_from_slice(&XERIAL_SNAPPY_MAGIC);
+        xerial.extend_from_slice(&1u32.to_be_bytes());
+        xerial.extend_from_slice(&1u32.to_be_bytes());
+        xerial.extend_from_slice(&(chunk.len() as u32).to_be_bytes());
+        xerial.extend_from_slice(&chunk);
+        let res = decode_value(&xerial, DecodeFormat::Auto, 1000, true, &NoopViewer);
+        assert_eq!(res.layers, vec![WrapperLayer::SnappyXerial]);
+        assert_eq!(res.inner_format, DataFormat::Json);
+        assert!(!res.truncated);
+
+        // 4) LZ4 frame vs block distinction
+        let mut lz4_f = Vec::new();
+        {
+            let mut enc = Lz4FrameEncoder::new(&mut lz4_f);
+            enc.write_all(br#"{"lz4f":2}"#).expect("lz4f");
+            enc.finish().expect("finish lz4f");
+        }
+        let res = decode_value(&lz4_f, DecodeFormat::Auto, 1000, true, &NoopViewer);
+        assert_eq!(res.layers, vec![WrapperLayer::Lz4Frame]);
+        assert_eq!(res.inner_format, DataFormat::Json);
+
+        let lz4_b = compress_prepend_size(br#"{"lz4b":1}"#);
+        let res = decode_value(&lz4_b, DecodeFormat::Auto, 1000, true, &NoopViewer);
+        assert_eq!(res.layers, vec![WrapperLayer::Lz4Block]);
+        assert_eq!(res.inner_format, DataFormat::Json);
     }
 }

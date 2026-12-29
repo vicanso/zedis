@@ -59,7 +59,7 @@
 | **Java / Hessian2 / PHP / Pickle / MessagePack** | **A + M** Java（`AC ED 00 05`）、Hessian2（Dubbo `'C'` 类定义或非 UTF-8 容器安全自动检测，支持全量手动）、PHP `serialize()`、Pickle（2–5 自动，0–1 手动）、MessagePack（含标量手动） | **A + M** Java、PHP、Pickle、MessagePack | **A + M** PHP、Pickle、MessagePack；未见 Java | **M** Java、PHP、Pickle、MessagePack（含 LZ4 辅助） |
 | **CBOR / BSON / JWT / 时间戳 / 图片** | **A + M** CBOR（RFC 8949）、BSON、JWT、URL/表单、Base64、Unix 时间戳、PNG/JPG/WEBP/SVG/GIF | Binary / Hex / Text（`viewers/`）；未见 CBOR / BSON / JWT | Base64、Hex、Binary、BitSet（`view_type.go`）；未见 CBOR / BSON / JWT | DateTime、HEX、Binary（`keys.ts`）；未见 CBOR / BSON / JWT |
 | **集合元素自定义解码器** | 桌面端外部脚本解码器支持 String 键与 Hash/List/Set/ZSet 元素详情面板（非逐单元格触发）；String 支持可选 `encode_command` 回写 | Hash/List/Set/ZSet/Stream 编辑弹窗内嵌 `FormatViewer`（含 `ViewerCustom.vue`） | `GetHashValue` 等集合详情接口调用 `ConvertTo` 执行内置与 `CmdConvert` 自定义解码（`browser_service.go`） | UI 可视化插件系统（`PluginService`），非集合元素外部脚本解码 |
-| **解码结果写回** | 解码视图只读（ADR 8）；通过文本/JSON、Hex 或 String 的 `encode_command` 编辑写回 | 可在 `FormatViewer` / `ViewerCustom` 中直接编辑写回 | `SaveAs` 双向编解码写回（`convert.go`） | JSON/Unicode/ASCII/Msgpack/PHP/Markdown/DateTime 可写回；Protobuf/Java/Pickle/Vector/Hex 只读（`valueFormatters.tsx`） |
+| **解码结果写回** | String 键支持对自动检测的精确可逆 `<= 2` 层包装（`gzip`、`zlib`、`zstd`、`Snappy` framed、`LZ4` frame/block、`Base64`）包裹 UTF-8 文本（`Text`/`JSON`/`XML`/`YAML`）直接编辑写回，另支持 String 的 `encode_command`；序列化格式、Brotli、xerial/raw Snappy、raw deflate、截断预览及手动 **View as** 保持只读（ADR 8） | 可在 `FormatViewer` / `ViewerCustom` 中直接编辑写回 | `SaveAs` 双向编解码写回（`convert.go`） | JSON/Unicode/ASCII/Msgpack/PHP/Markdown/DateTime 可写回；Protobuf/Java/Pickle/Vector/Hex 只读（`valueFormatters.tsx`） |
 
 ---
 

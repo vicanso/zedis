@@ -356,7 +356,7 @@ The Lua debugger is not a web gap: it was removed from the product in `0c12c68c`
 | Step | Area | Summary | Status |
 |---|---|---|---|
 | G0 | Docs / gates | Stale plan rows, view-catalog, comment, gate blind spot, REDIS_VALKEY MSETEX | Done |
-| G1 | Decoders | Editable gzip / zlib / zstd / snappy / lz4 / base64 wrappers on Strings (ADR 8 amendment) | Pending |
+| G1 | Decoders | Editable gzip / zlib / zstd / snappy / lz4 / base64 wrappers on Strings (ADR 8 amendment) | Done |
 | G2 | Decoders | Decoded write-back in the element panel (wrappers + `encode_command`) | Pending |
 | G3.1 | Commands | `DIGEST` in compare / verify | Pending |
 | G3.2 | Commands | `SET … IFDEQ` for large-string CAS | Pending |

@@ -192,7 +192,38 @@ pub struct NoopViewer;
 
 impl CustomViewer for NoopViewer {}
 
-/// Unified read-only output produced by [`crate::codec::decode_value`].
+/// Exact outer wrapper layer peeled around a value's payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrapperLayer {
+    Gzip,
+    Zlib,
+    Zstd,
+    SnappyFramed,
+    SnappyXerial,
+    Lz4Frame,
+    Lz4Block,
+    Base64 { url_safe: bool, padded: bool },
+}
+
+impl WrapperLayer {
+    /// Short human-readable name used in wrapper chain breadcrumbs (e.g. `"gzip → json"`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gzip => "gzip",
+            Self::Zlib => "zlib",
+            Self::Zstd => "zstd",
+            Self::SnappyFramed | Self::SnappyXerial => "snappy",
+            Self::Lz4Frame | Self::Lz4Block => "lz4",
+            Self::Base64 { .. } => "base64",
+        }
+    }
+
+    pub fn is_compression(self) -> bool {
+        !matches!(self, Self::Base64 { .. })
+    }
+}
+
+/// Unified output produced by [`crate::codec::decode_value`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DecodedValue {
     pub format: DataFormat,
@@ -206,6 +237,12 @@ pub struct DecodedValue {
     pub view_as_error: Option<String>,
     pub viewer_failure: Option<CoreViewerFailure>,
     pub viewer_hit: Option<ViewerKind>,
+    /// Wrapper layers peeled around the inner payload, outermost first.
+    pub layers: Vec<WrapperLayer>,
+    /// Underlying leaf format inside [`Self::layers`], or equal to [`Self::format`] when unwrapped.
+    pub inner_format: DataFormat,
+    /// True when decompression capped at [`MAX_DECOMPRESSED_BYTES`] or JSON string clipping occurred.
+    pub truncated: bool,
 }
 
 /// Heuristic: a bare ASCII-digit string of exactly 10 (seconds) or 13

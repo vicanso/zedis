@@ -22,8 +22,8 @@ use crate::helpers::{bytes_to_hex_text, bytes_to_readable_text, is_json_containe
 #[cfg(not(target_family = "wasm"))]
 use crate::states::MAX_INLINE_VALUE_SIZE;
 use crate::states::{
-    DataFormat, KeyType, RedisBytesValue, ViewMode, get_session_option, i18n_common, i18n_editor, save_session_option,
-    session_view_as, soft_wrap_fits,
+    DataFormat, KeyType, RedisBytesValue, ViewMode, ZedisGlobalStore, get_session_option, i18n_common, i18n_editor,
+    save_session_option, session_view_as, soft_wrap_fits,
 };
 use crate::views::JsonTreeTarget;
 use crate::views::bitmap_editor::is_bitmap_candidate;
@@ -31,7 +31,7 @@ use crate::views::value_preview::image_format_for;
 use bytes::Bytes;
 use gpui::{App, Image, SharedString, Window, prelude::*};
 use std::sync::Arc;
-use zedis_core::codec::DecodeFormat;
+use zedis_core::codec::{DecodeFormat, format_wrapper_save_chain};
 
 /// Named as a string, not through `highlighter::Language`: without the
 /// tree-sitter feature (the browser build) that type is a stub whose every
@@ -248,6 +248,16 @@ impl ZedisBytesEditor {
                 || unsendable
                 || hex_dump
                 || (!hex_mode && !redis_bytes_value.is_text_editable());
+            self.wrapper_save_chain = (!self.readonly
+                && !hex_mode
+                && redis_bytes_value.view_mode == ViewMode::Auto
+                && redis_bytes_value.wrapper_editable)
+                .then(|| {
+                    SharedString::from(format_wrapper_save_chain(
+                        &redis_bytes_value.wrapper_layers,
+                        redis_bytes_value.inner_format,
+                    ))
+                });
             let display_offset = value.map_or(0, |v| v.preview_offset() as usize);
             self.data = if hex_dump {
                 hex_dump_data(redis_bytes_value.bytes.clone(), display_offset, cx)
@@ -265,6 +275,7 @@ impl ZedisBytesEditor {
             self.hex_editable = false;
             self.hex_disabled_reason = None;
             self.readonly = readonly;
+            self.wrapper_save_chain = None;
             self.data = ByteEditorData::Text(SharedString::default());
         }
 
@@ -465,16 +476,39 @@ impl ZedisBytesEditor {
         }
     }
 
+    /// Decodes `raw` historical bytes into editor text when the active key is
+    /// in `Auto` `wrapper_editable` text mode (not hex).
+    pub(crate) fn decode_wrapped_history(&self, raw: &[u8], cx: &App) -> HistoryTextPayload {
+        if self.is_hex_text || self.view_mode != ViewMode::Auto {
+            return HistoryTextPayload::Raw;
+        }
+        let server_state = self.server_state.read(cx);
+        let Some(bv) = server_state.value().and_then(|v| v.bytes_value()) else {
+            return HistoryTextPayload::Raw;
+        };
+        if !bv.wrapper_editable {
+            return HistoryTextPayload::Raw;
+        }
+        let key = server_state.key().unwrap_or_default();
+        let max_truncate_length = cx
+            .try_global::<ZedisGlobalStore>()
+            .map_or(1000, |store| store.read(cx).max_truncate_length());
+        match bv.decode_compatible_wrapped_bytes(server_state.server_id(), key.as_str(), raw, max_truncate_length) {
+            Some(decoded) => HistoryTextPayload::Decoded(decoded),
+            None => HistoryTextPayload::Incompatible,
+        }
+    }
+
     /// Replace the editor's current text with `bytes`, rendered according to
     /// the active view mode. Used by the value-history rollback UI: the user
     /// picks an old version, we surface it in the editor, and the existing
     /// Save flow takes over from there.
     ///
     /// In hex mode we round-trip through `bytes_to_hex_text` so non-UTF8
-    /// payloads stay losslessly editable. In plain/auto modes we use
-    /// `String::from_utf8_lossy` — this is safe because the history button
-    /// is only offered when the editor is writable, which already excludes
-    /// the binary-and-not-hex case (see `update_editor_data`).
+    /// payloads stay losslessly editable. For editable wrapped keys in `Auto`
+    /// mode we decode the historical bytes back to the inner text (refusing
+    /// incompatible snapshots rather than double-wrapping raw Base64 or
+    /// binary gzip bytes).
     ///
     /// Marks the editor as modified so the Save button enables itself.
     pub fn load_bytes_into_editor(&mut self, bytes: Bytes, window: &mut Window, cx: &mut Context<Self>) {
@@ -488,7 +522,16 @@ impl ZedisBytesEditor {
         let text: SharedString = if self.is_hex_text {
             bytes_to_hex_text(&bytes, hex_bytes_per_row(cx)).into()
         } else {
-            String::from_utf8_lossy(&bytes).to_string().into()
+            match self.decode_wrapped_history(bytes.as_ref(), cx) {
+                HistoryTextPayload::Decoded(decoded) => decoded,
+                HistoryTextPayload::Incompatible => {
+                    self.server_state.update(cx, |state, cx| {
+                        state.emit_warning_notification(i18n_editor(cx, "wrapper_history_mismatch"), cx);
+                    });
+                    return;
+                }
+                HistoryTextPayload::Raw => String::from_utf8_lossy(&bytes).to_string().into(),
+            }
         };
         self.editor.update(cx, |state, cx| {
             state.set_value(text, window, cx);
@@ -500,4 +543,15 @@ impl ZedisBytesEditor {
         self.json_tree_stale = true;
         cx.notify();
     }
+}
+
+/// Outcome of decoding a `ValueHistoryEntry` for text-mode history restore or diff.
+pub(crate) enum HistoryTextPayload {
+    /// Active key is not in `Auto` wrapper-editable mode; use raw/plain bytes.
+    Raw,
+    /// Decoded UTF-8 payload ready for the editor or diff view.
+    Decoded(SharedString),
+    /// Active key is an editable wrapped value, but the historical bytes do not
+    /// decode cleanly with a compatible, untruncated wrapper chain.
+    Incompatible,
 }

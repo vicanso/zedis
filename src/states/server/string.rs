@@ -30,6 +30,7 @@ use jiff::Timestamp;
 use tracing::warn;
 use zedis_core::codec::{
     CoreViewerFailure, CustomViewer, DecodeFormat, DecodedValue, NoopViewer, TimestampInfo, decode_value,
+    layer_is_encodable, layers_compatible,
 };
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -137,6 +138,9 @@ pub(crate) fn into_decoded_view(decoded: DecodedValue) -> DecodedView {
         view_as_error: decoded.view_as_error.map(SharedString::from),
         viewer_failure: decoded.viewer_failure.map(ViewerFailure::from),
         viewer_hit: decoded.viewer_hit,
+        layers: decoded.layers,
+        inner_format: decoded.inner_format,
+        truncated: decoded.truncated,
     }
 }
 
@@ -191,6 +195,9 @@ impl RedisBytesValue {
             self.decoded_bytes = None;
             self.viewer_failure = None;
             self.script_editable = false;
+            self.wrapper_layers.clear();
+            self.inner_format = DataFormat::Bytes;
+            self.wrapper_editable = false;
             return;
         }
 
@@ -213,9 +220,44 @@ impl RedisBytesValue {
         self.vector_stats = view.vector_stats;
         self.view_as_error = view.view_as_error;
         self.viewer_failure = view.viewer_failure;
+        self.wrapper_layers = view.layers;
+        self.inner_format = view.inner_format;
         self.script_editable = effective == DecodeFormat::Auto
             && self.format == DataFormat::Script
             && script_viewer_has_encoder(server_id, key);
+        self.wrapper_editable = effective == DecodeFormat::Auto
+            && self.view_as_error.is_none()
+            && !view.truncated
+            && !self.wrapper_layers.is_empty()
+            && self.wrapper_layers.iter().all(layer_is_encodable)
+            && self.inner_format.is_utf8_text();
+    }
+
+    /// Decodes a historical byte snapshot when `self` is in `Auto`
+    /// `wrapper_editable` mode, returning `Some(decoded_text)` only when the
+    /// snapshot decodes untruncated with a compatible wrapper chain and UTF-8
+    /// text inner format.
+    pub(crate) fn decode_compatible_wrapped_bytes(
+        &self,
+        server_id: &str,
+        key: &str,
+        raw: &[u8],
+        max_truncate_length: usize,
+    ) -> Option<SharedString> {
+        let viewer = ConfiguredViewer {
+            server_id,
+            key,
+            allow_script: true,
+        };
+        let decoded = decode_value(raw, DecodeFormat::Auto, max_truncate_length, true, &viewer);
+        if decoded.truncated
+            || decoded.viewer_hit.is_some()
+            || !decoded.inner_format.is_utf8_text()
+            || !layers_compatible(&self.wrapper_layers, &decoded.layers)
+        {
+            return None;
+        }
+        decoded.text.map(SharedString::from)
     }
 }
 
@@ -339,9 +381,14 @@ pub(crate) fn encode_with_script_viewer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::init_ui;
     use flate2::Compression;
     use flate2::write::GzEncoder;
+    use gpui::TestAppContext;
+    use snap::raw::Encoder as SnapRawEncoder;
     use std::io::Write;
+    use zedis_core::codec::compression::{MAX_DECOMPRESSED_BYTES, XERIAL_SNAPPY_MAGIC};
+    use zedis_core::codec::{WrapperLayer, encode_layers};
 
     #[test]
     fn script_value_is_editable_only_when_viewer_has_encoder() {
@@ -477,5 +524,106 @@ mod tests {
         val.detect_and_update(srv, key, 1000);
         assert_eq!(val.view_as, DecodeFormat::Auto);
         assert_eq!(val.view_as_rule, None);
+    }
+
+    #[gpui::test]
+    fn wrapper_editability_distinguishes_exact_inverse_from_readonly_formats(cx: &mut TestAppContext) {
+        init_ui(cx);
+
+        // 1) gzip + JSON -> editable
+        let gz_json = encode_layers(&[WrapperLayer::Gzip], br#"{"ok":true}"#).expect("encode gz json");
+        let mut val = RedisBytesValue {
+            bytes: Bytes::from(gz_json),
+            ..Default::default()
+        };
+        val.detect_and_update("srv-wrap", "k:gz:json", 1000);
+        assert!(val.wrapper_editable);
+        assert!(val.is_text_editable());
+        assert_eq!(val.wrapper_layers, vec![WrapperLayer::Gzip]);
+        assert_eq!(val.inner_format, DataFormat::Json);
+
+        // Switching to ViewMode::Plain keeps wrapper bytes safe from double-encoding.
+        val.view_mode = ViewMode::Plain;
+        assert!(!val.is_text_editable());
+        val.view_mode = ViewMode::Auto;
+        assert!(val.is_text_editable());
+
+        // 2) Truncated JSON string inside gzip -> NOT editable
+        let huge = "x".repeat(200);
+        let clipped_json = format!(r#"{{"big":"{huge}"}}"#);
+        let gz_clipped = encode_layers(&[WrapperLayer::Gzip], clipped_json.as_bytes()).expect("encode gz clipped");
+        let mut truncated_json_val = RedisBytesValue {
+            bytes: Bytes::from(gz_clipped),
+            ..Default::default()
+        };
+        truncated_json_val.detect_and_update("srv-wrap", "k:gz:clipped", 64);
+        assert!(!truncated_json_val.wrapper_editable);
+        assert!(!truncated_json_val.is_text_editable());
+
+        // 3) Stream exceeding MAX_DECOMPRESSED_BYTES -> NOT editable
+        let mut huge_gz = GzEncoder::new(Vec::new(), Compression::fast());
+        huge_gz
+            .write_all(&vec![b'a'; MAX_DECOMPRESSED_BYTES + 64])
+            .expect("write huge");
+        let mut truncated_stream_val = RedisBytesValue {
+            bytes: Bytes::from(huge_gz.finish().expect("finish huge")),
+            ..Default::default()
+        };
+        truncated_stream_val.detect_and_update("srv-wrap", "k:gz:stream_cap", 1000);
+        assert!(!truncated_stream_val.wrapper_editable);
+        assert!(!truncated_stream_val.is_text_editable());
+
+        // 4) MessagePack (raw & gzip-wrapped) -> NOT editable
+        let msgpack_bytes = rmp_serde::to_vec(&serde_json::json!({"user": "alice"})).expect("msgpack");
+        let mut mp_val = RedisBytesValue {
+            bytes: Bytes::from(msgpack_bytes.clone()),
+            ..Default::default()
+        };
+        mp_val.detect_and_update("srv-wrap", "k:mp", 1000);
+        assert!(!mp_val.wrapper_editable);
+        assert!(!mp_val.is_text_editable());
+
+        let gz_mp = encode_layers(&[WrapperLayer::Gzip], &msgpack_bytes).expect("encode gz mp");
+        let mut gz_mp_val = RedisBytesValue {
+            bytes: Bytes::from(gz_mp),
+            ..Default::default()
+        };
+        gz_mp_val.detect_and_update("srv-wrap", "k:gz:mp", 1000);
+        assert!(!gz_mp_val.wrapper_editable);
+        assert!(!gz_mp_val.is_text_editable());
+
+        // 5) Xerial Snappy -> NOT editable
+        let chunk = SnapRawEncoder::new().compress_vec(br#"{"x":3}"#).expect("xerial chunk");
+        let mut xerial = Vec::new();
+        xerial.extend_from_slice(&XERIAL_SNAPPY_MAGIC);
+        xerial.extend_from_slice(&1u32.to_be_bytes());
+        xerial.extend_from_slice(&1u32.to_be_bytes());
+        xerial.extend_from_slice(&(chunk.len() as u32).to_be_bytes());
+        xerial.extend_from_slice(&chunk);
+        let mut xerial_val = RedisBytesValue {
+            bytes: Bytes::from(xerial),
+            ..Default::default()
+        };
+        xerial_val.detect_and_update("srv-wrap", "k:xerial", 1000);
+        assert_eq!(xerial_val.wrapper_layers, vec![WrapperLayer::SnappyXerial]);
+        assert!(!xerial_val.wrapper_editable);
+        assert!(!xerial_val.is_text_editable());
+
+        // 6) Brotli via View as -> NOT editable
+        let valid_br: &[u8] = &[
+            0xD0, 0x00, 0x10, b'h', b'e', b'l', b'l', b'o', b' ', b'b', b'r', b'o', b't', b'l', b'i', b'!', b'\n', 0x03,
+        ];
+        let mut brotli_val = RedisBytesValue {
+            bytes: Bytes::from_static(valid_br),
+            ..Default::default()
+        };
+        brotli_val.apply_view_as("srv-wrap", "k:br", DecodeFormat::Brotli, 1000);
+        assert!(!brotli_val.wrapper_editable);
+        assert!(!brotli_val.is_text_editable());
+
+        // 7) Manual View as override on gzip+JSON -> NOT editable
+        val.apply_view_as("srv-wrap", "k:gz:json", DecodeFormat::Gzip, 1000);
+        assert!(!val.wrapper_editable);
+        assert!(!val.is_text_editable());
     }
 }

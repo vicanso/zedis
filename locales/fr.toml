@@ -570,6 +570,9 @@ lcs_result_summary = "Plus longue sous-séquence commune : %{bytes} octets"
 value_preview_range_banner = "Octets %{start}–%{end} sur %{size} (aperçu paginé en lecture seule)"
 preview_prev_chunk = "Bloc précédent de 256 Ko"
 preview_next_chunk = "Bloc suivant de 256 Ko"
+wrapper_save_notice = "Enregistre en %{chain} ; les octets stockés différeront"
+wrapper_verify_failed = "La valeur réencodée a échoué à la vérification aller-retour ; rien n'a été écrit"
+wrapper_history_mismatch = "La version historique ne correspond pas à l'enveloppe actuelle ; passez en vue Hex pour la restaurer ou la comparer"
 
 [key_tree]
 copy_key_tooltip = "Copier le nom de la clé"

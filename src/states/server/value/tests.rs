@@ -12,16 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::super::RedisServerStatus;
 use super::save::merge_patch_is_faithful;
 use super::*;
+use crate::connection::{RedisServer, ScriptedRespCarrier, register_test_server, resp_array, resp_bulk};
 use crate::helpers::contrast_ratio;
 use crate::states::ZedisServerState;
-use crate::test_support::init_ui;
+use crate::test_support::{init_ui, record_events, take_events};
 use bytes::Bytes;
 use gpui::{AppContext, Hsla, TestAppContext, rgb};
 use jiff::Timestamp;
-use serde_json::Value as JsonValue;
-use zedis_core::codec::DecodeFormat;
+use serde_json::{Value as JsonValue, json};
+use std::net::TcpListener;
+use std::time::{Duration, Instant as WallInstant};
+use zedis_core::codec::{DecodeFormat, NoopViewer, WrapperLayer, decode_value, encode_layers, peel_inner_bytes};
 
 #[test]
 fn unknown_type_names_are_interned_not_dropped() {
@@ -314,4 +318,192 @@ fn view_as_in_place_ignores_json_partial_preview_and_module_dump_values(cx: &mut
     });
 
     let _ = ViewAsRuleManager::delete(&rule_id);
+}
+
+fn unused_test_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("bind ephemeral port")
+        .port()
+}
+
+fn wait_for_condition(cx: &mut TestAppContext, mut predicate: impl FnMut(&mut TestAppContext) -> bool) {
+    let deadline = WallInstant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        if predicate(cx) || WallInstant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(predicate(cx), "timed out waiting for server state condition");
+}
+
+#[gpui::test]
+fn saving_edited_base64_gzip_json_writes_round_tripping_bytes_with_same_layers(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+
+    let layers = [
+        WrapperLayer::Base64 {
+            url_safe: false,
+            padded: true,
+        },
+        WrapperLayer::Gzip,
+    ];
+    let initial_bytes = encode_layers(&layers, br#"{"count":1,"note":"old"}"#).expect("encode initial");
+
+    let carrier = ScriptedRespCarrier::standalone("7.2.4");
+    carrier.on_command(&["DBSIZE"], b":1\r\n".to_vec());
+    carrier.on_command(
+        &["SCAN"],
+        resp_array(&[&resp_bulk(b"0"), &resp_array(&[&resp_bulk(b"cfg:wrapped")])]),
+    );
+    carrier.on_command(&["TYPE", "cfg:wrapped"], b"+string\r\n".to_vec());
+    carrier.on_command(&["TTL", "cfg:wrapped"], b":-1\r\n".to_vec());
+    carrier.on_command(&["GET", "cfg:wrapped"], resp_bulk(&initial_bytes));
+
+    let _guard = register_test_server(
+        RedisServer {
+            port: unused_test_port(),
+            ..Default::default()
+        },
+        carrier.clone(),
+    );
+    let server_id: SharedString = _guard.server_id().to_string().into();
+    let state = cx.new(|_| ZedisServerState::default());
+    state.update(cx, |state, cx| state.select(server_id, 0, cx));
+
+    wait_for_condition(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state.link.server_status == RedisServerStatus::Idle && !state.scanning()
+        })
+    });
+
+    state.update(cx, |state, cx| state.select_key("cfg:wrapped".into(), cx));
+    wait_for_condition(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state
+                .value()
+                .is_some_and(|v| v.status == RedisValueStatus::Idle && v.bytes_value().is_some())
+        })
+    });
+
+    state.read_with(cx, |state, _| {
+        let bv = state
+            .value()
+            .and_then(|v| v.bytes_value())
+            .expect("loaded wrapped bytes");
+        assert!(bv.wrapper_editable);
+        assert!(bv.is_text_editable());
+        assert_eq!(bv.wrapper_layers, layers);
+        assert_eq!(bv.inner_format, DataFormat::Json);
+    });
+
+    let edited_json = "{\n  \"count\": 42,\n  \"note\": \"updated\"\n}";
+    state.update(cx, |state, cx| {
+        state.update_value("cfg:wrapped".into(), edited_json.into(), cx);
+    });
+
+    wait_for_condition(cx, |cx| {
+        carrier
+            .recorded_commands()
+            .iter()
+            .any(|args| args.first().map(String::as_str) == Some("SET"))
+            && state.read_with(cx, |state, _| {
+                state.value().is_some_and(|v| v.status == RedisValueStatus::Idle)
+            })
+    });
+
+    let set_cmd = carrier
+        .recorded_commands()
+        .into_iter()
+        .find(|args| args.first().map(String::as_str) == Some("SET"))
+        .expect("SET command recorded");
+    assert_eq!(set_cmd.get(1).map(String::as_str), Some("cfg:wrapped"));
+    let written_payload = set_cmd.get(2).expect("SET payload").as_bytes();
+
+    let decoded = decode_value(written_payload, DecodeFormat::Auto, 1000, true, &NoopViewer);
+    assert!(!decoded.truncated);
+    assert_eq!(decoded.layers, layers);
+    assert_eq!(decoded.inner_format, DataFormat::Json);
+    assert_eq!(decoded.json_doc, Some(json!({"count": 42, "note": "updated"})));
+    // Compact single-line layout was preserved across the gzip+base64 round-trip.
+    assert_eq!(
+        peel_inner_bytes(written_payload, &layers).as_deref(),
+        Some(br#"{"count":42,"note":"updated"}"#.as_slice())
+    );
+}
+
+#[gpui::test]
+fn saving_wrapped_value_aborts_on_roundtrip_verification_mismatch(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+
+    let carrier = ScriptedRespCarrier::standalone("7.2.4");
+    carrier.on_command(&["DBSIZE"], b":1\r\n".to_vec());
+    carrier.on_command(
+        &["SCAN"],
+        resp_array(&[&resp_bulk(b"0"), &resp_array(&[&resp_bulk(b"cfg:lz4")])]),
+    );
+    carrier.on_command(&["TYPE", "cfg:lz4"], b"+string\r\n".to_vec());
+    carrier.on_command(&["TTL", "cfg:lz4"], b":-1\r\n".to_vec());
+    let initial_bytes = encode_layers(&[WrapperLayer::Lz4Block], b"hello world").expect("encode lz4");
+    carrier.on_command(&["GET", "cfg:lz4"], resp_bulk(&initial_bytes));
+
+    let _guard = register_test_server(
+        RedisServer {
+            port: unused_test_port(),
+            ..Default::default()
+        },
+        carrier.clone(),
+    );
+    let server_id: SharedString = _guard.server_id().to_string().into();
+    let state = cx.new(|_| ZedisServerState::default());
+    state.update(cx, |state, cx| state.select(server_id, 0, cx));
+
+    wait_for_condition(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state.link.server_status == RedisServerStatus::Idle && !state.scanning()
+        })
+    });
+
+    state.update(cx, |state, cx| state.select_key("cfg:lz4".into(), cx));
+    wait_for_condition(cx, |cx| {
+        state.read_with(cx, |state, _| {
+            state
+                .value()
+                .is_some_and(|v| v.status == RedisValueStatus::Idle && v.bytes_value().is_some())
+        })
+    });
+
+    let log = record_events(cx, &state);
+    // Empty text under Lz4Block fails auto-peel (size == 0 is rejected), so verification
+    // must abort before mutating state or sending SET.
+    state.update(cx, |state, cx| {
+        state.update_value("cfg:lz4".into(), "".into(), cx);
+    });
+    cx.run_until_parked();
+
+    let events = take_events(&log);
+    assert!(
+        events.iter().any(|e| matches!(e, s if s.starts_with("notice Error:")))
+            || events.iter().any(|e| matches!(e, s if s.contains("Error"))),
+        "expected error notification in {events:?}"
+    );
+    assert!(
+        !carrier
+            .recorded_commands()
+            .iter()
+            .any(|args| args.first().map(String::as_str) == Some("SET")),
+        "aborted save must not write to Redis"
+    );
+    state.read_with(cx, |state, _| {
+        let bv = state
+            .value()
+            .and_then(|v| v.bytes_value())
+            .expect("original value retained");
+        assert_eq!(bv.bytes.as_ref(), initial_bytes.as_slice());
+        assert_eq!(bv.text.as_deref(), Some("hello world"));
+    });
 }

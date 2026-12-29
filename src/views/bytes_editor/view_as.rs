@@ -186,7 +186,7 @@ mod tests {
     use gpui::{TestAppContext, prelude::*, px, size};
     use gpui_kit::component::Root;
     use gpui_kit::test::{TestAppContextExt, TestWindowExt};
-    use zedis_core::codec::DecodeFormat;
+    use zedis_core::codec::{DecodeFormat, WrapperLayer, encode_layers};
 
     use super::view_as_options;
     use crate::states::{
@@ -194,6 +194,7 @@ mod tests {
     };
     use crate::test_support::init_ui;
     use crate::views::bytes_editor::ZedisBytesEditor;
+    use crate::views::bytes_editor::bars::WRAPPER_EDIT_NOTICE_ID;
 
     fn raw_bytes_value(bytes: Vec<u8>) -> RedisValue {
         let mut inner = RedisBytesValue {
@@ -343,6 +344,59 @@ mod tests {
                     .any(|opt| opt.format == DecodeFormat::Hessian2)
             );
             assert!(editor.data_text().as_deref().unwrap_or("").contains("\"foo\": \"bar\""));
+        });
+
+        // Manual View as -> Brotli stays read-only with no wrapper edit notice.
+        let valid_br: &[u8] = &[
+            0xD0, 0x00, 0x10, b'h', b'e', b'l', b'l', b'o', b' ', b'b', b'r', b'o', b't', b'l', b'i', b'!', b'\n', 0x03,
+        ];
+        server_state.update(cx, |state, cx| state.select_key("brotli:1".into(), cx));
+        cx.run_until_parked();
+        server_state.update(cx, |state, cx| {
+            state.show_value_for_test(raw_bytes_value(valid_br.to_vec()));
+            cx.emit(ServerEvent::ValueLoaded);
+        });
+        editor.update(cx, |editor, cx| editor.set_view_as(DecodeFormat::Brotli, cx));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(WRAPPER_EDIT_NOTICE_ID).is_none());
+        })
+        .expect("render brotli key");
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(editor.view_as, DecodeFormat::Brotli);
+            assert!(editor.readonly, "manual Brotli stays read-only");
+            assert_eq!(editor.data_text().as_deref(), Some("hello brotli!\n"));
+        });
+
+        // Auto-detected gzip+JSON is editable with notice, while manual View as -> Gzip stays read-only.
+        let gz_json = encode_layers(&[WrapperLayer::Gzip], br#"{"ok":true}"#).expect("gz json");
+        server_state.update(cx, |state, cx| state.select_key("gz:manual".into(), cx));
+        cx.run_until_parked();
+        server_state.update(cx, |state, cx| {
+            state.show_value_for_test(raw_bytes_value(gz_json));
+            cx.emit(ServerEvent::ValueLoaded);
+        });
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(WRAPPER_EDIT_NOTICE_ID).is_some());
+        })
+        .expect("render auto gzip json");
+        editor.read_with(cx, |editor, _| {
+            assert!(!editor.readonly, "auto gzip+JSON must be editable");
+        });
+
+        editor.update(cx, |editor, cx| editor.set_view_as(DecodeFormat::Gzip, cx));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(WRAPPER_EDIT_NOTICE_ID).is_none());
+        })
+        .expect("render manual gzip override");
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(editor.view_as, DecodeFormat::Gzip);
+            assert!(editor.readonly, "manual gzip View-as override stays read-only");
         });
     }
 }

@@ -570,6 +570,9 @@ lcs_result_summary = "Longest common subsequence: %{bytes} bytes"
 value_preview_range_banner = "Showing bytes %{start}–%{end} of %{size} (read-only chunked preview)"
 preview_prev_chunk = "Previous 256 KB chunk"
 preview_next_chunk = "Next 256 KB chunk"
+wrapper_save_notice = "Saves as %{chain}; stored bytes will differ"
+wrapper_verify_failed = "Encoded value failed round-trip verification; nothing was written"
+wrapper_history_mismatch = "Historical version does not match the current wrapper; switch to Hex to restore or diff it"
 
 [key_tree]
 copy_key_tooltip = "Copy key name"

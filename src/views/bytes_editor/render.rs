@@ -83,6 +83,9 @@ impl Render for ZedisBytesEditor {
             .when_some(self.vector_stats, |this, stats| {
                 this.child(render_vector_stats_bar("bytes-vector-stats", &stats, cx))
             })
+            .when_some(self.wrapper_save_chain.clone(), |this, chain| {
+                this.child(self.render_wrapper_save_notice(chain.as_ref(), cx))
+            })
             .when(self.is_json_value && !self.hex_mode && self.jsonpath_open, |this| {
                 this.child(self.render_jsonpath_bar(cx))
                     .when_some(self.jsonpath_result.clone(), |this, outcome| {

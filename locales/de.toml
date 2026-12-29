@@ -570,6 +570,9 @@ lcs_result_summary = "Längste gemeinsame Teilfolge: %{bytes} Bytes"
 value_preview_range_banner = "Bytes %{start}–%{end} von %{size} (schreibgeschützte Blockvorschau)"
 preview_prev_chunk = "Vorheriger 256-KB-Block"
 preview_next_chunk = "Nächster 256-KB-Block"
+wrapper_save_notice = "Speichert als %{chain}; die gespeicherten Bytes weichen ab"
+wrapper_verify_failed = "Der neu kodierte Wert hat die Round-Trip-Prüfung nicht bestanden; es wurde nichts geschrieben"
+wrapper_history_mismatch = "Die historische Version passt nicht zum aktuellen Wrapper; zum Wiederherstellen oder Vergleichen zu Hex wechseln"
 
 [key_tree]
 copy_key_tooltip = "Key-Namen kopieren"

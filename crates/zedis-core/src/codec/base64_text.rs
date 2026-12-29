@@ -29,15 +29,24 @@ pub const MIN_LEN: usize = 16;
 
 /// The decoded bytes, if `text` is well-formed Base64 of either alphabet.
 pub fn decode(text: &str) -> Option<Vec<u8>> {
+    decode_with_variant(text).map(|(bytes, _, _)| bytes)
+}
+
+/// The decoded bytes plus `(url_safe, padded)` if `text` is well-formed Base64.
+pub fn decode_with_variant(text: &str) -> Option<(Vec<u8>, bool, bool)> {
     let text = text.trim();
     if text.len() < MIN_LEN {
         return None;
     }
-    decode_manual(text).ok()
+    decode_manual_with_variant(text).ok()
 }
 
 /// Decodes Base64 (standard or URL-safe, with or without `=`) of any non-empty length.
 pub fn decode_manual(text: &str) -> Result<Vec<u8>, String> {
+    decode_manual_with_variant(text).map(|(bytes, _, _)| bytes)
+}
+
+fn decode_manual_with_variant(text: &str) -> Result<(Vec<u8>, bool, bool), String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("empty input".to_string());
@@ -53,13 +62,16 @@ pub fn decode_manual(text: &str) -> Result<Vec<u8>, String> {
     let url_safe = body
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    let padded = padding > 0 || body.len().is_multiple_of(4);
     // An alphanumeric-only string fits both alphabets and decodes the same
     // either way; `+` / `/` versus `-` / `_` decides the rest.
     if standard {
         decode_with(text, body, padding, &STANDARD, &STANDARD_NO_PAD)
+            .map(|bytes| (bytes, false, padded))
             .ok_or_else(|| "invalid standard Base64 payload".to_string())
     } else if url_safe {
         decode_with(text, body, padding, &URL_SAFE, &URL_SAFE_NO_PAD)
+            .map(|bytes| (bytes, true, padded))
             .ok_or_else(|| "invalid URL-safe Base64 payload".to_string())
     } else {
         Err("contains non-Base64 characters".to_string())
