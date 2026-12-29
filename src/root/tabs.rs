@@ -16,9 +16,35 @@
 //! moved, closed and remembered for the next launch, and the strip that draws
 //! them as pills.
 
-use super::*;
-use crate::states::{MAX_WORKSPACE_TABS, update_session_and_save_quiet};
-use gpui::KeyDownEvent;
+use super::Zedis;
+use crate::connection::{get_server, get_servers};
+use crate::constants::editor_key_bar_height;
+use crate::helpers::{
+    get_mono_font_family, humanize_keystroke, is_quiet_tag, resolve_tag_color, workspace_tab_bar_background,
+};
+use crate::states::{
+    GlobalEvent, MAX_WORKSPACE_TABS, ReadySessionRestore, ServerEvent, ServerView, ZedisGlobalStore,
+    get_active_alerts_snapshot, get_metrics_cache, i18n_common, i18n_sidebar, update_session_and_save_quiet,
+};
+use crate::views::ZedisContent;
+use gpui::{
+    Action, App, Context, Entity, KeyDownEvent, MouseButton, Pixels, Role, SharedString, Subscription, Window, div,
+    prelude::*, px,
+};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    ActiveTheme, Disableable, Icon, InteractiveElementExt, Sizable, StyledExt, ThemeStyled, WindowExt,
+    button::{Button, ButtonVariants},
+    h_flex,
+    label::Label,
+    menu::ContextMenuExt,
+    notification::Notification,
+    scroll::ScrollableMask,
+    tooltip::Tooltip,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 /// Upper bound on workspace tabs — each tab holds its own `ZedisServerState`
 /// (heartbeat, pooled connections, loaded keys), so the cap keeps a runaway
@@ -176,6 +202,47 @@ fn tabs_surviving_removal(ids: &[&str], active: usize, exists: impl Fn(&str) -> 
 }
 
 impl Zedis {
+    /// Point the ⌘K / ⌘P palettes at the active tab — its server state, so
+    /// they search the right connection's keys after a tab switch, and its
+    /// page, which is where they and the other overlays (⌘/, ⌘⇧F) leave
+    /// the focus.
+    pub(super) fn rebind_palettes(&mut self, cx: &mut Context<Self>) {
+        let (server_state, page_focus) = {
+            let content = self.tabs[self.active_tab].content.read(cx);
+            (content.server_state(), content.focus_handle())
+        };
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.bind_to_tab(server_state.clone(), cx));
+        self.command_palette.update(cx, |palette, _| {
+            palette.bind_to_tab(server_state.clone(), page_focus.clone());
+        });
+        self.recent_keys_palette
+            .update(cx, |palette, _| palette.bind_to_tab(server_state, page_focus.clone()));
+        self.multi_search
+            .update(cx, |search, _| search.bind_to_page(page_focus.clone()));
+        self.shortcuts_overlay
+            .update(cx, |overlay, _| overlay.bind_to_page(page_focus));
+    }
+
+    /// Project the active tab's connection into the global store so the
+    /// single-selection consumers (sidebar highlight, title bar, tray, status
+    /// bar, …) follow the tab switch. Safe to call with an unchanged
+    /// selection: `connect_server` re-announces it, and the active content's
+    /// `select` is a no-op for the same `(server_id, db)`.
+    pub(super) fn project_active_tab(&mut self, cx: &mut Context<Self>) {
+        let (id, db) = {
+            let tab = &self.tabs[self.active_tab];
+            (tab.server_id.clone(), tab.db)
+        };
+        cx.global::<ZedisGlobalStore>().clone().update(cx, |state, cx| {
+            if id.is_empty() {
+                state.clear_selected_server(cx);
+            } else {
+                state.connect_server(id, db, cx);
+            }
+        });
+    }
+
     /// Switch the active tab: the outgoing tab stops reacting to global
     /// route/server broadcasts, the incoming one resumes, and the palettes
     /// are rebound to the incoming tab's server state. No-op when `ix` is
@@ -838,6 +905,48 @@ impl Zedis {
             cx.global::<ZedisGlobalStore>()
                 .clone()
                 .update(cx, |state, cx| state.activate(route, cx));
+        }
+    }
+
+    /// Materialize a queued new-tab request now that a [`Window`] is available
+    /// to construct [`ZedisContent`].
+    pub(super) fn open_pending_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_new_tab.take() else {
+            return;
+        };
+        let existing = (!pending.force)
+            .then(|| {
+                self.tabs
+                    .iter()
+                    .position(|tab| tab.server_id.as_str() == pending.server_id.as_str() && tab.db == pending.db)
+            })
+            .flatten();
+        if let Some(ix) = existing {
+            self.activate_tab(ix, Some(window), cx);
+            if pending.view == ServerView::Metrics {
+                self.focus_open_server_metrics_on_tab(ix, pending.server_id.into(), cx);
+            } else {
+                self.project_active_tab(cx);
+            }
+        } else if self.tabs.len() >= MAX_TABS {
+            // `pending_session_restore` just expanded the strip, so enforce
+            // the tab cap before appending another tab and open in place.
+            window.push_notification(Self::tab_limit_notification(cx), cx);
+            self.open_target_in_active_tab(pending.server_id, pending.db, pending.view, cx);
+        } else {
+            // Build the new tab's content now that we have the `Window`, make
+            // it the active tab, then project the connection — the fresh
+            // content (already subscribed) receives the `ServerSelected` and
+            // loads the server.
+            let content = cx.new(|cx| ZedisContent::new(window, cx));
+            self.tabs[self.active_tab]
+                .content
+                .update(cx, |content, cx| content.set_active(false, cx));
+            self.tabs
+                .push(ContentTab::new(pending.server_id.clone(), pending.db, content, cx));
+            self.active_tab = self.tabs.len() - 1;
+            self.rebind_palettes(cx);
+            self.open_target_in_active_tab(pending.server_id, pending.db, pending.view, cx);
         }
     }
 }

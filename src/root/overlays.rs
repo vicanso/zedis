@@ -22,10 +22,13 @@
 //! new one returns the focus to where the first was opened from.
 
 use super::Zedis;
+use crate::dialogs::config_recovery_message;
+use crate::helpers::ConfigRecovery;
 use crate::views::HeldFocus;
 #[cfg(test)]
 use gpui::App;
-use gpui::Context;
+use gpui::{Context, Window};
+use gpui_kit::component::{WindowExt, notification::Notification};
 
 /// One of the root's global overlays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +40,24 @@ pub(super) enum Overlay {
 }
 
 impl Zedis {
+    /// Drain any queued toast notification and startup config-recovery notices
+    /// onto `window`.
+    pub(super) fn flush_pending_notifications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(notification) = self.pending_notification.take() {
+            window.push_notification(notification, cx);
+        }
+        for recovery in std::mem::take(&mut self.pending_config_recoveries) {
+            let message = config_recovery_message(&recovery, cx);
+            // Losing the server list (secrets included) is an error; a
+            // successful restore from `.bak` is only worth a warning.
+            let notification = match recovery {
+                ConfigRecovery::Reset { .. } => Notification::error(message),
+                ConfigRecovery::RestoredFromBackup { .. } => Notification::warning(message),
+            };
+            window.push_notification(notification, cx);
+        }
+    }
+
     /// Toggle the command palette (⌘K).
     pub fn toggle_command_palette(&mut self, cx: &mut Context<Self>) {
         let held = self.close_other_overlays(Overlay::CommandPalette, cx);

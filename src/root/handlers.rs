@@ -15,7 +15,25 @@
 //! What the root does with the actions its window receives: themes,
 //! language and zoom, the server tools, the tabs, the menus and Esc.
 
-use super::*;
+use super::tabs::PendingNewTab;
+use super::{MAX_TABS, TabAction, Zedis};
+use crate::connection::{DangerKind, get_server};
+use crate::helpers::{
+    DEFAULT_UI_FONT_SIZE, DiagnosticsAction, EditorAction, MemuAction, NavAction, SidebarServerAction,
+    UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, WindowAction, WorkspaceTabAction, ZoomAction, apply_default_ui_font_size,
+};
+use crate::states::{
+    GlobalEvent, LocaleAction, NotificationCategory, Route, SelectThemeAction, ServerToolsAction, ServerView,
+    SettingsAction, ThemeAction, ZedisGlobalStore, save_ui_locale, update_app_state_and_save,
+};
+use crate::views::{
+    ExportSource, confirm_dangerous_command, open_account, open_compare, open_features_dialog, open_key_export,
+    open_key_import, open_settings, open_trash_dialog, open_troubleshoot_report,
+};
+use crate::window_setup::{apply_named_theme, restore_default_themes, theme_mode_for_appearance};
+use gpui::{Context, Window, prelude::*};
+use gpui_kit::component::{Theme, ThemeMode, WindowExt, notification::Notification};
+use tracing::{error, info};
 
 /// A theme mode picked: applied at once, and saved.
 pub(super) fn on_theme(_this: &mut Zedis, e: &ThemeAction, _window: &mut Window, cx: &mut Context<Zedis>) {

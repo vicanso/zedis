@@ -15,87 +15,35 @@
 //! The `Zedis` root view: sidebar, workspace tabs (one connection each),
 //! title bar, and the global action handlers. `main.rs` only launches it.
 
-#[cfg(not(target_family = "wasm"))]
-use crate::connection::servers_toml_redacted;
-use crate::connection::{DangerKind, clear_expired_cache, get_server, get_servers};
-use crate::constants::{SIDEBAR_AUTO_COLLAPSE_WIDTH, editor_key_bar_height};
-#[cfg(not(target_family = "wasm"))]
-use crate::db::PanelUsageManager;
-use crate::db::{TRASH_RETENTION_MS, purge_all_trash};
-use crate::dialogs::*;
-#[cfg(not(target_family = "wasm"))]
-use crate::helpers::channel;
-use crate::helpers::pacing;
-#[cfg(not(target_family = "wasm"))]
-use crate::helpers::{BuildVariant, CrashReport, UpdateInfo, get_or_create_config_dir, is_app_store_build};
-use crate::helpers::{
-    ConfigRecovery, DEFAULT_UI_FONT_SIZE, DiagnosticsAction, EditorAction, MemuAction, NavAction, SidebarServerAction,
-    UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, WindowAction, WorkspaceTabAction, ZoomAction, apply_default_ui_font_size,
-    apply_font_fallbacks, get_mono_font_family, humanize_keystroke, is_quiet_tag, resolve_tag_color, unix_ts_millis,
-    workspace_tab_bar_background,
-};
-#[cfg(not(target_family = "wasm"))]
-use crate::helpers::{
-    Delivery, DiagnosticsInput, download_and_verify, export_diagnostics, fetch_latest_release, install_update,
-    installer_requires_quit, platform_info,
-};
+use crate::constants::SIDEBAR_AUTO_COLLAPSE_WIDTH;
+use crate::helpers::{ConfigRecovery, apply_font_fallbacks};
 use crate::startup::PKG_NAME;
-#[cfg(not(target_family = "wasm"))]
-use crate::startup::{GIT_SHA, VERSION};
-#[cfg(not(target_family = "wasm"))]
-use crate::states::i18n_update;
-use crate::states::{
-    ConnectionHealth, GlobalEvent, LocaleAction, NotificationCategory, ReadySessionRestore, Route, SelectThemeAction,
-    ServerEvent, ServerToolsAction, ServerView, SettingsAction, ThemeAction, ZedisGlobalStore,
-    get_active_alerts_snapshot, get_metrics_cache, i18n_common, i18n_sidebar, save_ui_locale,
-    update_app_state_and_save,
-};
-// The window placement is written to `zedis.toml`; a tab has no file (ADR 9).
-#[cfg(not(target_family = "wasm"))]
-use crate::states::{WindowPlacement, save_app_state, update_app_state_and_save_quiet};
+use crate::states::{ReadySessionRestore, ZedisGlobalStore};
 use crate::views::{
-    ExportSource, ZedisCommandPalette, ZedisContent, ZedisMultiSearch, ZedisRecentKeysPalette, ZedisShortcutsOverlay,
-    ZedisSidebar, ZedisTitleBar, confirm_dangerous_command, confirm_remove_server, open_account, open_compare,
-    open_connection_diagnostics, open_features_dialog, open_key_export, open_key_import, open_new_group_dialog,
-    open_settings, open_trash_dialog, open_troubleshoot_report,
+    ZedisCommandPalette, ZedisContent, ZedisMultiSearch, ZedisRecentKeysPalette, ZedisShortcutsOverlay, ZedisSidebar,
+    ZedisTitleBar,
 };
-use crate::window_setup::*;
-use gpui::{
-    Action, App, Bounds, Entity, MouseButton, Pixels, Point, Role, ScrollHandle, SharedString, Subscription, Task,
-    Window, div, prelude::*, px,
-};
-use std::collections::{HashMap, HashSet};
-// Only the custom-drawn title bar path uses this (Linux/FreeBSD keep
-// server-side decorations — see the cfg at the open_window call).
-use gpui_kit::assets::IconName;
-use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, InteractiveElementExt, Sizable, StyledExt, Theme, ThemeMode, ThemeStyled,
-    WindowExt,
-    button::{Button, ButtonVariants},
-    h_flex,
-    label::Label,
-    menu::ContextMenuExt,
-    notification::Notification,
-    scroll::ScrollableMask,
-    tooltip::Tooltip,
-    v_flex,
-};
-#[cfg(not(target_family = "wasm"))]
-use rust_i18n::t;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use tracing::{error, info};
+use gpui::{Bounds, Entity, Pixels, ScrollHandle, Task, Window, div, prelude::*};
+use gpui_kit::component::{ActiveTheme, h_flex, notification::Notification, v_flex};
+use std::collections::HashSet;
 
 /// The desktop-only half of the root — see the module for why it is one.
 #[cfg(not(target_family = "wasm"))]
 mod desktop;
+mod diagnostics;
 mod handlers;
+mod housekeeping;
 mod overlays;
+mod sidebar_actions;
 mod sidebar_resize;
 mod tabs;
+/// The browser twin of [`desktop`] for shared window-state and focus hooks.
+#[cfg(target_family = "wasm")]
+mod web;
 
 #[cfg(not(target_family = "wasm"))]
 use desktop::DesktopOnly;
+use housekeeping::start_housekeeping;
 use sidebar_resize::SidebarDrag;
 use tabs::PendingNewTab;
 pub(crate) use tabs::{ContentTab, MAX_TABS, TabAction};
@@ -139,54 +87,6 @@ pub struct Zedis {
     /// at startup — before any window existed to report it. Consumed in
     /// `render`, one notification each.
     pub(crate) pending_config_recoveries: Vec<ConfigRecovery>,
-}
-
-/// The root's housekeeping loop, for as long as the window is open.
-fn start_housekeeping(cx: &mut Context<Zedis>) -> Task<()> {
-    cx.spawn(async move |this, cx| {
-        // 30s ticks. The recycle-bin sweep and the idle expiry of every
-        // tab's key histories piggyback on this loop:
-        // first run on the first tick (~30s after launch, so a previous
-        // session's expired entries don't linger), then hourly — this
-        // keeps the 24h retention honest even for a Zedis left running
-        // for days. Off-thread: it's a full-table redb scan.
-        // The tick and the hourly count are paced per target
-        // (`helpers::pacing`): 30s × 120 on the desktop.
-        const TRASH_SWEEP_EVERY_TICKS: u64 = pacing::HOUSEKEEPING_HOURLY_TICKS;
-        let mut tick: u64 = 0;
-        loop {
-            cx.background_executor().timer(pacing::HOUSEKEEPING_TICK).await;
-            clear_expired_cache();
-            if tick.is_multiple_of(TRASH_SWEEP_EVERY_TICKS) {
-                // A week-long expiry needs no finer check than hourly.
-                let _ = this.update(cx, |root, cx| {
-                    root.prune_closed_tab_metrics(cx);
-                    root.sync_active_alerts(cx);
-                    for tab in &root.tabs {
-                        let state = tab.content.read(cx).server_state();
-                        state.update(cx, |state, cx| state.sweep_expired_histories(cx));
-                    }
-                });
-                cx.background_spawn(async {
-                    match purge_all_trash(unix_ts_millis() - TRASH_RETENTION_MS) {
-                        Ok(removed) if removed > 0 => info!(removed, "purged expired trash entries"),
-                        Ok(_) => {}
-                        Err(e) => error!(error = %e, "trash purge failed"),
-                    }
-                })
-                .detach();
-            }
-            tick += 1;
-        }
-    })
-}
-
-/// The connection diagnostics window for a saved connection — the
-/// sidebar's Diagnose Connection.
-fn diagnose_connection(server_id: &str, window: &mut Window, cx: &mut App) {
-    if let Ok(server) = get_server(server_id) {
-        open_connection_diagnostics(server, window, cx);
-    }
 }
 
 impl Zedis {
@@ -244,259 +144,8 @@ impl Zedis {
 
     /// The active tab's content column (what the root lays out and whose
     /// status bar is shown).
-    fn active_content(&self) -> Entity<ZedisContent> {
+    pub(super) fn active_content(&self) -> Entity<ZedisContent> {
         self.tabs[self.active_tab].content.clone()
-    }
-
-    /// Writes the diagnostics bundle (see `helpers::diagnostics`) and reveals
-    /// it. The summary is assembled here because only the root knows the
-    /// active tab's connection.
-    #[cfg(not(target_family = "wasm"))]
-    fn export_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let info = platform_info();
-        let store = cx.global::<ZedisGlobalStore>().read(cx);
-        let mut summary = format!(
-            "Zedis diagnostics\nversion: {VERSION} ({GIT_SHA})\nrenderer: {}\nos: {}-{}\narch: {}\nconfig_dir: {}\nlocale: {}\ntheme: {:?} / {:?}\napp_store_build: {}\ntime: {}\n",
-            BuildVariant::current().renderer(),
-            info.os_type,
-            info.version,
-            info.architecture,
-            get_or_create_config_dir()
-                .map(|d| d.display().to_string())
-                .unwrap_or_default(),
-            store.locale(),
-            store.theme(),
-            store.theme_name(),
-            is_app_store_build(),
-            jiff::ZonedDateTime::now().strftime("%Y-%m-%dT%H:%M:%S%:z"),
-        );
-        let app_config = store.redacted_toml().unwrap_or_else(|e| format!("<unavailable: {e}>"));
-        let locale = store.locale().to_string();
-        let state = self.active_content().read(cx).server_state();
-        let state = state.read(cx);
-        if !state.server_id().is_empty() {
-            let features = state.features();
-            let unusable: Vec<String> = features
-                .unusable()
-                .iter()
-                .map(|(c, s)| format!("{} ({s:?})", c.label()))
-                .collect();
-            summary.push_str(&format!(
-            "\n[active connection]\nserver_id: {}\nredis_version: {}\nserver_type: {}\nflavor: {}\nreadonly: {}\nhealth: {:?}\nlast_error: {:?}\nfeatures_probed: {}\nunusable_commands: {}\n",
-            state.server_id(),
-            state.version(),
-            state.nodes_description().server_type,
-            features.flavor.label(),
-            state.readonly(),
-            state.connection_health(),
-            state.last_connection_error(),
-            features.probed,
-            if unusable.is_empty() {
-                "none".to_string()
-            } else {
-                unusable.join(", ")
-            },
-        ));
-        }
-        let servers_config = servers_toml_redacted().unwrap_or_else(|e| format!("<unavailable: {e}>"));
-        let mut input = DiagnosticsInput {
-            summary,
-            app_config,
-            servers_config,
-        };
-        input.append_panel_usage(&PanelUsageManager::list_all());
-        // Reading the logs and writing the zip is file work: off the UI
-        // thread, and the notice lands when it is done.
-        cx.spawn_in(window, async move |_, cx| {
-            let result = cx.background_spawn(async move { export_diagnostics(&input) }).await;
-            let _ = cx.update(|window, cx| match result {
-                Ok(path) => {
-                    info!(path = %path.display(), "diagnostics bundle written");
-                    let message = t!(
-                        "sidebar.diagnostics_saved",
-                        path = path.display().to_string(),
-                        locale = &locale
-                    );
-                    window.push_notification(Notification::success(message.to_string()), cx);
-                    cx.reveal_path(&path);
-                }
-                Err(e) => {
-                    error!(error = %e, "diagnostics bundle failed");
-                    let message = t!("sidebar.diagnostics_failed", error = e.to_string(), locale = &locale);
-                    window.push_notification(Notification::error(message.to_string()), cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// The bundle is a zip of local files; a tab has neither the files nor
-    /// a place to put it. The menu item that reaches this is not offered.
-    #[cfg(target_family = "wasm")]
-    fn export_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let _ = (window, cx);
-        tracing::warn!("the diagnostics bundle is not available in the browser build");
-    }
-
-    /// Point the ⌘K / ⌘P palettes at the active tab — its server state, so
-    /// they search the right connection's keys after a tab switch, and its
-    /// page, which is where they and the other overlays (⌘/, ⌘⇧F) leave
-    /// the focus.
-    fn rebind_palettes(&mut self, cx: &mut Context<Self>) {
-        let (server_state, page_focus) = {
-            let content = self.tabs[self.active_tab].content.read(cx);
-            (content.server_state(), content.focus_handle())
-        };
-        self.sidebar
-            .update(cx, |sidebar, cx| sidebar.bind_to_tab(server_state.clone(), cx));
-        self.command_palette.update(cx, |palette, _| {
-            palette.bind_to_tab(server_state.clone(), page_focus.clone());
-        });
-        self.recent_keys_palette
-            .update(cx, |palette, _| palette.bind_to_tab(server_state, page_focus.clone()));
-        self.multi_search
-            .update(cx, |search, _| search.bind_to_page(page_focus.clone()));
-        self.shortcuts_overlay
-            .update(cx, |overlay, _| overlay.bind_to_page(page_focus));
-    }
-
-    /// Project the active tab's connection into the global store so the
-    /// single-selection consumers (sidebar highlight, title bar, tray, status
-    /// bar, …) follow the tab switch. Safe to call with an unchanged
-    /// selection: `connect_server` re-announces it, and the active content's
-    /// `select` is a no-op for the same `(server_id, db)`.
-    fn project_active_tab(&mut self, cx: &mut Context<Self>) {
-        let (id, db) = {
-            let tab = &self.tabs[self.active_tab];
-            (tab.server_id.clone(), tab.db)
-        };
-        cx.global::<ZedisGlobalStore>().clone().update(cx, |state, cx| {
-            if id.is_empty() {
-                state.clear_selected_server(cx);
-            } else {
-                state.connect_server(id, db, cx);
-            }
-        });
-    }
-
-    /// The sidebar's menu on a connection (#204): each item is what the app
-    /// already does from elsewhere — the row's click, the card's Edit, Clone
-    /// and Delete, the status bar's link toggle — reached from the list.
-    fn on_sidebar_server_action(&mut self, action: &SidebarServerAction, window: &mut Window, cx: &mut Context<Self>) {
-        let store = cx.global::<ZedisGlobalStore>().clone();
-        match action {
-            SidebarServerAction::Open(id) => store.update(cx, |state, cx| {
-                let db = state.open_db_for(id);
-                state.connect_server(id.to_string(), db, cx);
-            }),
-            SidebarServerAction::OpenInNewTab(id) => store.update(cx, |state, cx| {
-                let db = state.open_db_for(id);
-                state.open_server_in_new_tab(id.to_string(), db, cx);
-            }),
-            SidebarServerAction::Edit(id) => store.update(cx, |state, cx| state.edit_server(id, cx)),
-            SidebarServerAction::Clone(id) => store.update(cx, |state, cx| state.clone_server(id, cx)),
-            SidebarServerAction::Diagnose(id) => diagnose_connection(id, window, cx),
-            SidebarServerAction::MoveToGroup { id, group } => store.update(cx, |state, cx| {
-                state.set_server_group(id, Some(group.to_string()), cx);
-            }),
-            SidebarServerAction::MoveToNewGroup(id) => open_new_group_dialog(id.clone(), window, cx),
-            SidebarServerAction::Disconnect(id) | SidebarServerAction::Reconnect(id) => {
-                let disconnect = matches!(action, SidebarServerAction::Disconnect(_));
-                // Every tab on the connection: the sidebar's dot is theirs
-                // together, and one left connected would keep it green.
-                let states: Vec<_> = self
-                    .tabs
-                    .iter()
-                    .filter(|tab| tab.server_id == id.as_ref())
-                    .map(|tab| tab.content.read(cx).server_state())
-                    .collect();
-                for state in states {
-                    state.update(cx, |state, cx| {
-                        if disconnect {
-                            state.disconnect(cx);
-                        } else {
-                            state.reconnect(cx);
-                        }
-                    });
-                }
-            }
-            SidebarServerAction::Delete(id) => confirm_remove_server(id, window, cx),
-        }
-    }
-
-    /// Hand the sidebar the link health of every open tab's server, so its
-    /// dots say what the status bar says — for every tab, not only the
-    /// active one. Two tabs on one server share a pool, so the better
-    /// reading wins: a connected tab means the server answers.
-    fn sync_sidebar_health(&self, cx: &mut Context<Self>) {
-        fn rank(health: ConnectionHealth) -> u8 {
-            match health {
-                ConnectionHealth::Unknown => 0,
-                ConnectionHealth::Offline => 1,
-                ConnectionHealth::Reconnecting => 2,
-                ConnectionHealth::Connected => 3,
-            }
-        }
-        let mut health: HashMap<String, ConnectionHealth> = HashMap::new();
-        for tab in &self.tabs {
-            if tab.server_id.is_empty() {
-                continue;
-            }
-            let reading = tab.content.read(cx).server_state().read(cx).connection_health();
-            let slot = health.entry(tab.server_id.clone()).or_default();
-            if rank(reading) > rank(*slot) {
-                *slot = reading;
-            }
-        }
-        self.sidebar.update(cx, |sidebar, cx| sidebar.set_health(health, cx));
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    fn persist_window_state(
-        &mut self,
-        new_bounds: Bounds<Pixels>,
-        display: Option<(String, Point<Pixels>)>,
-        maximized: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.last_bounds = new_bounds;
-        self.save_window_placement(new_bounds, display, maximized, cx);
-    }
-
-    /// The browser sizes the page, and a tab has no file to write a
-    /// placement to: the comparison above is all there is (ADR 9).
-    #[cfg(target_family = "wasm")]
-    fn persist_window_state(
-        &mut self,
-        new_bounds: Bounds<Pixels>,
-        display: Option<(String, Point<Pixels>)>,
-        maximized: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.last_bounds = new_bounds;
-        let _ = (display, maximized, cx);
-    }
-
-    /// Put the focus in the page before a dialog opens over it.
-    ///
-    /// The desktop's Settings is a window of its own: it takes the focus and
-    /// the main window keeps its own as it was, so there is nothing to do.
-    #[cfg(not(target_family = "wasm"))]
-    fn keep_focus_in_page(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
-
-    /// In the browser Settings is a dialog, and a dialog hands the focus
-    /// back to whatever held it when it opened. Opened from the title bar's
-    /// menu that is the menu's button — outside the element these action
-    /// handlers hang off — so once the dialog closed, ⌘, and every other
-    /// focus-routed shortcut did nothing until the page was clicked. A field
-    /// in the page that already holds the focus keeps it: that is where the
-    /// caret should come back to.
-    #[cfg(target_family = "wasm")]
-    fn keep_focus_in_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let content = self.active_content();
-        if !content.read(cx).contains_focused(window, cx) {
-            content.update(cx, |content, cx| content.reclaim_focus(window, cx));
-        }
     }
 
     fn render_titlebar(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
@@ -504,6 +153,33 @@ impl Zedis {
             return h_flex().into_any_element();
         };
         title_bar.clone().into_any_element()
+    }
+
+    /// What a frame does before it draws: the window's placement saved
+    /// when it moved, what was left to say (notifications, recovered
+    /// configuration), the prompts, the font size, and a tab asked for —
+    /// which needs the `Window` to be built.
+    fn prepare_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current_bounds = window.bounds();
+        if current_bounds != self.last_bounds {
+            // The display the window is currently on, used to anchor the saved
+            // placement to it (so it survives multi-monitor rearrangement).
+            let display = window
+                .display(cx)
+                .and_then(|d| Some((d.uuid().ok()?.to_string(), d.bounds().origin)));
+            self.persist_window_state(current_bounds, display, window.is_maximized(), cx);
+        }
+        self.flush_pending_notifications(window, cx);
+        // The crash report, the install-quit prompt, and the What's New toast.
+        #[cfg(not(target_family = "wasm"))]
+        self.open_desktop_prompts(window, cx);
+        if let Some(font_size) = cx.global::<ZedisGlobalStore>().read(cx).font_rem_px() {
+            window.set_rem_size(font_size);
+        }
+        if let Some(plan) = self.pending_session_restore.take() {
+            self.apply_restored_session(plan, window, cx);
+        }
+        self.open_pending_new_tab(window, cx);
     }
 }
 
@@ -600,82 +276,6 @@ impl Render for Zedis {
             .on_action(cx.listener(handlers::on_menu))
             .on_action(cx.listener(handlers::on_editor))
             .on_action(cx.listener(handlers::on_nav))
-    }
-}
-
-impl Zedis {
-    /// What a frame does before it draws: the window's placement saved
-    /// when it moved, what was left to say (notifications, recovered
-    /// configuration), the prompts and the welcome card, the font size,
-    /// and a tab asked for — which needs the `Window` to be built.
-    fn prepare_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let current_bounds = window.bounds();
-        if current_bounds != self.last_bounds {
-            // The display the window is currently on, used to anchor the saved
-            // placement to it (so it survives multi-monitor rearrangement).
-            let display = window
-                .display(cx)
-                .and_then(|d| Some((d.uuid().ok()?.to_string(), d.bounds().origin)));
-            self.persist_window_state(current_bounds, display, window.is_maximized(), cx);
-        }
-        if let Some(notification) = self.pending_notification.take() {
-            window.push_notification(notification, cx);
-        }
-        for recovery in std::mem::take(&mut self.pending_config_recoveries) {
-            let message = config_recovery_message(&recovery, cx);
-            // Losing the server list (secrets included) is an error; a
-            // successful restore from `.bak` is only worth a warning.
-            let notification = match recovery {
-                ConfigRecovery::Reset { .. } => Notification::error(message),
-                ConfigRecovery::RestoredFromBackup { .. } => Notification::warning(message),
-            };
-            window.push_notification(notification, cx);
-        }
-        // The crash report, the install-quit prompt, and the What's New toast.
-        #[cfg(not(target_family = "wasm"))]
-        self.open_desktop_prompts(window, cx);
-        if let Some(font_size) = cx.global::<ZedisGlobalStore>().read(cx).font_rem_px() {
-            window.set_rem_size(font_size);
-        }
-        if let Some(plan) = self.pending_session_restore.take() {
-            self.apply_restored_session(plan, window, cx);
-        }
-        if let Some(pending) = self.pending_new_tab.take() {
-            let existing = (!pending.force)
-                .then(|| {
-                    self.tabs
-                        .iter()
-                        .position(|tab| tab.server_id.as_str() == pending.server_id.as_str() && tab.db == pending.db)
-                })
-                .flatten();
-            if let Some(ix) = existing {
-                self.activate_tab(ix, Some(window), cx);
-                if pending.view == ServerView::Metrics {
-                    self.focus_open_server_metrics_on_tab(ix, pending.server_id.into(), cx);
-                } else {
-                    self.project_active_tab(cx);
-                }
-            } else if self.tabs.len() >= MAX_TABS {
-                // `pending_session_restore` just expanded the strip, so enforce
-                // the tab cap before appending another tab and open in place.
-                window.push_notification(Self::tab_limit_notification(cx), cx);
-                self.open_target_in_active_tab(pending.server_id, pending.db, pending.view, cx);
-            } else {
-                // Build the new tab's content now that we have the `Window`, make
-                // it the active tab, then project the connection — the fresh
-                // content (already subscribed) receives the `ServerSelected` and
-                // loads the server.
-                let content = cx.new(|cx| ZedisContent::new(window, cx));
-                self.tabs[self.active_tab]
-                    .content
-                    .update(cx, |content, cx| content.set_active(false, cx));
-                self.tabs
-                    .push(ContentTab::new(pending.server_id.clone(), pending.db, content, cx));
-                self.active_tab = self.tabs.len() - 1;
-                self.rebind_palettes(cx);
-                self.open_target_in_active_tab(pending.server_id, pending.db, pending.view, cx);
-            }
-        }
     }
 }
 

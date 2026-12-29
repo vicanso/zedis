@@ -20,11 +20,19 @@
 //! of a gate per field, per initialiser and per method (CLAUDE.md, *Desktop
 //! first*).
 
-use super::*;
-use crate::helpers::focus_installer_ui;
+use super::Zedis;
+use crate::connection::get_servers;
+use crate::dialogs::{open_crash_dialog, whats_new_notification};
 #[cfg(target_os = "macos")]
 use crate::helpers::relaunch;
-use gpui::Subscription;
+use crate::helpers::{
+    CrashReport, Delivery, UpdateInfo, channel, download_and_verify, fetch_latest_release, focus_installer_ui,
+    install_update, installer_requires_quit, is_app_store_build, pacing,
+};
+use crate::states::{WindowPlacement, ZedisGlobalStore, i18n_update, save_app_state, update_app_state_and_save_quiet};
+use gpui::{Bounds, Context, Pixels, Point, Subscription, Task, Window, prelude::*};
+use gpui_kit::component::{WindowExt, notification::Notification};
+use tracing::{error, info};
 
 /// The desktop-only state of the [`Zedis`] root.
 pub(crate) struct DesktopOnly {
@@ -387,8 +395,25 @@ impl Zedis {
         }));
     }
 
+    pub(super) fn persist_window_state(
+        &mut self,
+        new_bounds: Bounds<Pixels>,
+        display: Option<(String, Point<Pixels>)>,
+        maximized: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.last_bounds = new_bounds;
+        self.save_window_placement(new_bounds, display, maximized, cx);
+    }
+
+    /// Put the focus in the page before a dialog opens over it.
+    ///
+    /// The desktop's Settings is a window of its own: it takes the focus and
+    /// the main window keeps its own as it was, so there is nothing to do.
+    pub(super) fn keep_focus_in_page(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
     /// Debounce, then write the placement into `zedis.toml`.
-    pub(super) fn save_window_placement(
+    fn save_window_placement(
         &mut self,
         new_bounds: Bounds<Pixels>,
         display: Option<(String, Point<Pixels>)>,

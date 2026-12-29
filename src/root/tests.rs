@@ -14,11 +14,18 @@
 
 use super::tabs::WORKSPACE_NEW_TAB_ID;
 use super::*;
-use crate::connection::{RedisServer, set_servers_cache};
-use crate::states::ZedisAppState;
+use crate::connection::{RedisServer, get_servers, set_servers_cache};
+#[cfg(not(target_family = "wasm"))]
+use crate::dialogs::{WHATS_NEW_DIALOG_NOTES_ID, WHATS_NEW_NOTIFICATION_ACTION_ID};
+use crate::helpers::{DEFAULT_UI_FONT_SIZE, MemuAction, NavAction, WorkspaceTabAction, ZoomAction};
+use crate::states::{
+    GlobalEvent, LocaleAction, Route, ServerToolsAction, ServerView, SettingsAction, ThemeAction, ZedisAppState,
+    ZedisGlobalStore, get_active_alerts_snapshot,
+};
 use crate::test_support::{hold_the_server_list, init_ui};
-use gpui::{AnyWindowHandle, TestAppContext, px, size};
-use gpui_kit::component::Root;
+use crate::window_setup::place_notifications;
+use gpui::{Action, AnyWindowHandle, AppContext, Entity, Pixels, SharedString, TestAppContext, px, size};
+use gpui_kit::component::{ActiveTheme, Root, ThemeMode, WindowExt};
 use gpui_kit::test::TestWindowExt;
 
 pub(super) fn open_root_with_size(
