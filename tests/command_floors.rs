@@ -78,6 +78,12 @@ const GATED: &[(&str, &str)] = &[
         "CLUSTER MIGRATION",
         "floors::ATOMIC_SLOT_MIGRATION (the Redis dialect; Valkey's MIGRATESLOTS is not in commands.json)",
     ),
+    (
+        "EVALSHA_RO",
+        "floors::EVAL_RO — read-only toggle gated in lua_script_library",
+    ),
+    ("FCALL", "floors::FUNCTIONS + ServerCommand::FunctionList"),
+    ("FCALL_RO", "floors::FUNCTIONS + ServerCommand::FunctionList"),
     ("FUNCTION", "floors::FUNCTIONS + ServerCommand::FunctionList"),
     ("FUNCTION DELETE", "floors::FUNCTIONS + ServerCommand::FunctionLoad"),
     ("FUNCTION DUMP", "floors::FUNCTIONS"),
@@ -104,6 +110,10 @@ const GATED: &[(&str, &str)] = &[
         "floors::LCS + ServerCommand::Lcs — checked in string_lcs and probed",
     ),
     ("LMPOP", "floors::LMPOP — checked in list_mpop"),
+    (
+        "SPUBLISH",
+        "floors::SHARDED_PUBSUB — sharded toggle gated in pubsub_editor",
+    ),
     ("SSUBSCRIBE", "floors::SHARDED_PUBSUB"),
     ("XACKDEL", "floors::STREAM_REF_POLICIES"),
     (
@@ -143,8 +153,102 @@ fn literal_at(source: &str, from: usize) -> Option<(String, usize)> {
     Some((rest[..end].to_string(), from + 1 + end + 1))
 }
 
-/// Every `cmd("NAME")` in `source`, with the first literal `.arg("…")` that
-/// follows it — enough to tell `CLIENT NO-TOUCH` from `CLIENT SETNAME`.
+/// Whether `literal` looks like a Redis command name (rather than a format
+/// string like `"{}.EXISTS"` or a human-readable message).
+fn is_command_literal(literal: &str) -> bool {
+    !literal.is_empty()
+        && literal
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Collect every top-level command-shaped string literal inside a `cmd(...)`
+/// argument expression starting right after `(`, returning `(literals, after_close_paren)`.
+///
+/// String literals inside nested calls (such as `format!("{}.EXISTS", ...)` or
+/// `.expect("name")`) sit at parenthesis depth >= 2 and are ignored, while
+/// conditional expressions (`if cond { "FCALL_RO" } else { "FCALL" }`) stay at
+/// depth 1 and yield every branch.
+fn scan_cmd_args(source: &str, start: usize) -> Option<(Vec<String>, usize)> {
+    let bytes = source.as_bytes();
+    let mut i = start;
+    let mut depth = 1usize;
+    let mut literals = Vec::new();
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let content_start = i + 1;
+                i += 1;
+                let mut escaped = false;
+                let mut closed = false;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return None;
+                }
+                if depth == 1 {
+                    let literal = &source[content_start..i];
+                    if is_command_literal(literal) {
+                        literals.push(literal.to_string());
+                    }
+                }
+                i += 1;
+            }
+            b'\'' => {
+                if i + 2 < bytes.len() && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                    i += 3;
+                } else if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+                    i += 4;
+                } else {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return Some((literals, i));
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Every command literal inside a `cmd(...)` expression in `source`, with the
+/// first literal `.arg("…")` that follows it — enough to tell `CLIENT NO-TOUCH`
+/// from `CLIENT SETNAME`, and to extract both branches of `cmd(if cond { "A" } else { "B" })`.
 /// `#[cfg(test)]` onwards is not scanned: a test's commands run against a
 /// server the test itself chose.
 fn commands_sent(source: &str) -> BTreeSet<(String, Option<String>)> {
@@ -152,26 +256,70 @@ fn commands_sent(source: &str) -> BTreeSet<(String, Option<String>)> {
     let mut found = BTreeSet::new();
     let mut at = 0;
     while let Some(offset) = code[at..].find("cmd(") {
-        let start = at + offset + "cmd(".len();
+        let cmd_pos = at + offset;
+        let start = cmd_pos + "cmd(".len();
         at = start;
-        let Some((name, after)) = literal_at(code, start) else {
+        let is_word_boundary = cmd_pos == 0
+            || (!code.as_bytes()[cmd_pos - 1].is_ascii_alphanumeric() && code.as_bytes()[cmd_pos - 1] != b'_');
+        if !is_word_boundary {
+            continue;
+        }
+        let Some((names, after)) = scan_cmd_args(code, start) else {
             continue;
         };
-        // The chain that follows, up to whatever ends the statement.
+        if names.is_empty() {
+            continue;
+        }
+        // The chain that follows, up to whatever ends the statement (or the next `.cmd(`).
         let tail = &code[after..];
         let stop = tail
             .find(';')
             .unwrap_or(tail.len())
             .min(tail.find(".query_async").unwrap_or(tail.len()))
-            .min(tail.find(".exec_async").unwrap_or(tail.len()));
+            .min(tail.find(".exec_async").unwrap_or(tail.len()))
+            .min(tail.find(".cmd(").unwrap_or(tail.len()));
         let sub = tail[..stop]
             .find(".arg(")
             .and_then(|o| literal_at(tail, o + ".arg(".len()))
             .map(|(literal, _)| literal)
-            .filter(|literal| literal.chars().all(|c| c.is_ascii_alphabetic() || c == '-'));
-        found.insert((name.to_ascii_uppercase(), sub.map(|s| s.to_ascii_uppercase())));
+            .filter(|literal| literal.chars().all(|c| c.is_ascii_alphabetic() || c == '-'))
+            .map(|s| s.to_ascii_uppercase());
+        for name in names {
+            found.insert((name.to_ascii_uppercase(), sub.clone()));
+        }
+        at = after;
     }
     found
+}
+
+#[test]
+fn conditional_cmd_expressions_extract_every_branch_and_keep_subcommand() {
+    let source = r#"
+        fn send(cond: bool, flag: bool) {
+            let _ = cmd(if cond { "A" } else { "B" }).query_async(c);
+            let _ = cmd(if flag {
+                "X"
+            } else {
+                "Y"
+            })
+            .arg("SUB")
+            .exec_async(c);
+            let _ = cmd("CLIENT").arg("NO-TOUCH").query_async(c);
+            let _ = client_cmd(&["LIST"]);
+            let _ = cmd(&format!("{}.EXISTS", prefix)).query_async(c);
+        }
+    "#;
+    let found = commands_sent(source);
+    let expected: BTreeSet<(String, Option<String>)> = [
+        ("A".to_string(), None),
+        ("B".to_string(), None),
+        ("X".to_string(), Some("SUB".to_string())),
+        ("Y".to_string(), Some("SUB".to_string())),
+        ("CLIENT".to_string(), Some("NO-TOUCH".to_string())),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(found, expected);
 }
 
 #[test]

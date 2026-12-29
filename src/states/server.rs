@@ -579,8 +579,8 @@ impl ZedisServerState {
         )
     }
 
-    /// Whether the server is a Cluster: many nodes, so what needs one
-    /// connection to one node (the Lua debugger) is not offered.
+    /// Whether the server is a Cluster (multi-node topology, as opposed to
+    /// Standalone or Sentinel).
     pub fn is_cluster(&self) -> bool {
         self.nodes_description().server_type == "Cluster"
     }

@@ -69,6 +69,7 @@ const WRITES: &[&str] = &[
     "INCRBYFLOAT",
     "LMOVE",
     "LMPOP",
+    "LPUSH",
     "LREM",
     "LSET",
     "LTRIM",
@@ -126,6 +127,8 @@ const WRITES: &[&str] = &[
     "TS.CREATERULE",
     "TS.DELETERULE",
     // Scripting: may write whatever the script says.
+    "EVALSHA",
+    "FCALL",
     "FUNCTION",
     "FUNCTION DELETE",
     "SCRIPT",
@@ -159,6 +162,9 @@ const WRITES: &[&str] = &[
     "SENTINEL FAILOVER",
     "SENTINEL SET",
     "SLOWLOG RESET",
+    // Pub/Sub writes (Capability::PublishMessage).
+    "PUBLISH",
+    "SPUBLISH",
     // These hold the connection they run on, which is why the read-only
     // allowlist does not name them: they are only ever sent on a dedicated
     // connection of the desktop's own (`subscription.rs`, and the tunnelled
@@ -201,31 +207,135 @@ fn literal_at(source: &str, from: usize) -> Option<(String, usize)> {
     Some((rest[..end].to_string(), from + 1 + end + 1))
 }
 
-/// Every `cmd("NAME")` in `source`, with the first literal `.arg("…")` that
-/// follows — enough to tell `CONFIG GET` from `CONFIG SET`. Kept in step
-/// with `tests/command_floors.rs`, which scans the same crate the same way.
+/// Whether `literal` looks like a Redis command name (rather than a format
+/// string like `"{}.EXISTS"` or a human-readable message).
+fn is_command_literal(literal: &str) -> bool {
+    !literal.is_empty()
+        && literal
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Collect every top-level command-shaped string literal inside a `cmd(...)`
+/// argument expression starting right after `(`, returning `(literals, after_close_paren)`.
+/// Kept in step with `tests/command_floors.rs`.
+fn scan_cmd_args(source: &str, start: usize) -> Option<(Vec<String>, usize)> {
+    let bytes = source.as_bytes();
+    let mut i = start;
+    let mut depth = 1usize;
+    let mut literals = Vec::new();
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let content_start = i + 1;
+                i += 1;
+                let mut escaped = false;
+                let mut closed = false;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return None;
+                }
+                if depth == 1 {
+                    let literal = &source[content_start..i];
+                    if is_command_literal(literal) {
+                        literals.push(literal.to_string());
+                    }
+                }
+                i += 1;
+            }
+            b'\'' => {
+                if i + 2 < bytes.len() && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                    i += 3;
+                } else if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+                    i += 4;
+                } else {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return Some((literals, i));
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Every command literal inside a `cmd(...)` expression in `source`, with the
+/// first literal `.arg("…")` that follows — enough to tell `CONFIG GET` from
+/// `CONFIG SET`, and to extract both branches of `cmd(if cond { "A" } else { "B" })`.
+/// Kept in step with `tests/command_floors.rs`, which scans the same crate the same way.
 fn commands_sent(source: &str) -> BTreeSet<(String, Option<String>)> {
     let code = source.split("#[cfg(test)]").next().unwrap_or_default();
     let mut found = BTreeSet::new();
     let mut at = 0;
     while let Some(offset) = code[at..].find("cmd(") {
-        let start = at + offset + "cmd(".len();
+        let cmd_pos = at + offset;
+        let start = cmd_pos + "cmd(".len();
         at = start;
-        let Some((name, after)) = literal_at(code, start) else {
+        let is_word_boundary = cmd_pos == 0
+            || (!code.as_bytes()[cmd_pos - 1].is_ascii_alphanumeric() && code.as_bytes()[cmd_pos - 1] != b'_');
+        if !is_word_boundary {
+            continue;
+        }
+        let Some((names, after)) = scan_cmd_args(code, start) else {
             continue;
         };
+        if names.is_empty() {
+            continue;
+        }
         let tail = &code[after..];
         let stop = tail
             .find(';')
             .unwrap_or(tail.len())
             .min(tail.find(".query_async").unwrap_or(tail.len()))
-            .min(tail.find(".exec_async").unwrap_or(tail.len()));
+            .min(tail.find(".exec_async").unwrap_or(tail.len()))
+            .min(tail.find(".cmd(").unwrap_or(tail.len()));
         let sub = tail[..stop]
             .find(".arg(")
             .and_then(|o| literal_at(tail, o + ".arg(".len()))
             .map(|(literal, _)| literal)
-            .filter(|literal| literal.chars().all(|c| c.is_ascii_alphabetic() || c == '-'));
-        found.insert((name.to_ascii_uppercase(), sub.map(|s| s.to_ascii_uppercase())));
+            .filter(|literal| literal.chars().all(|c| c.is_ascii_alphabetic() || c == '-'))
+            .map(|s| s.to_ascii_uppercase());
+        for name in names {
+            found.insert((name.to_ascii_uppercase(), sub.clone()));
+        }
+        at = after;
     }
     found
 }

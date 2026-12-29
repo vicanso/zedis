@@ -18,7 +18,7 @@ Drawn up 2026-10-31 after comparing `docs/FEATURES.md` with what other Redis GUI
 
 ## A. Strong Differentiators (rarely or never seen in other Redis GUIs)
 
-### A1. Lua Script Debugger (`SCRIPT DEBUG` / LDB) — **Done**
+### A1. Lua Script Debugger (`SCRIPT DEBUG` / LDB) — **Removed 2026-12-02 (`0c12c68c`)**
 - **Why**: Debugging Lua today means `redis-cli --ldb` in a terminal. No mainstream GUI offers breakpoints, stepping and variable inspection for Redis scripts. This would pair naturally with the existing Lua Script Library.
 - **Builds on**:
   - `src/views/lua_script_library.rs`, `src/views/script_editor.rs`, `crates/zedis-db/src/lua_scripts.rs`
@@ -96,7 +96,7 @@ Drawn up 2026-10-31 after comparing `docs/FEATURES.md` with what other Redis GUI
 
 ## B. Medium-Effort Reputation Builders
 
-### B1. Built-in Benchmark — **Done (2026-10-31)**
+### B1. Built-in Benchmark — **Removed 2026-12-02 (`0c12c68c`)**
 - **Why**: A GUI `redis-benchmark` with charts, plus side-by-side comparison of two servers or two configs, fits the existing "why does prod differ from staging?" tooling (CONFIG diff).
 - **Builds on**: `src/views/charts.rs`, `crates/zedis-connection/src/compare.rs`, connection pool in `manager/`.
 - **Scope**: Presets (GET/SET/INCR/LPUSH/HSET/ZADD/pipeline N), concurrency, payload size, key-space size, duration. Results: ops/s, p50/p95/p99 latency, histogram. Keys use a random throwaway prefix that is cleaned up afterwards. Results can be compared across runs and exported to CSV.
@@ -113,7 +113,7 @@ Drawn up 2026-10-31 after comparing `docs/FEATURES.md` with what other Redis GUI
 - **Constraints**: Show the MONITOR performance warning up front. Not available on most managed clouds (probe through `ServerCommand`).
 - **Implemented**:
   - `crates/zedis-core/src/tally.rs`: extended `MonitorTally` with 2D cross-tabulations (`command_prefixes`: `Command × Key prefix`, and `client_commands`: `Client × Command`) alongside the 1D `clients`, `commands`, and `prefixes` tallies.
-  - `src/views/monitor.rs` + `src/views/monitor/{replay,summary}.rs`: command-count-bounded (`1,000`/`5,000`/`10,000` with 60s safety cap) and time-bounded (`5s`/`10s`/`30s`) sampling, 5-column aggregate summary with multi-token click-through, CSV/JSON exports, and **Read-Only Replay** (`MonitorReplayDialog`, `run_monitor_replay_paced` preserving captured timestamps and `sdscatrepr` quoted arguments at `1x / 2x / Max` speed onto non-Prod targets with `BenchmarkSummary` latency percentiles).
+  - `src/views/monitor.rs` + `src/views/monitor/{replay,summary}.rs` + `crates/zedis-connection/src/monitor_replay.rs`: command-count-bounded (`1,000`/`5,000`/`10,000` with 60s safety cap) and time-bounded (`5s`/`10s`/`30s`) sampling, 5-column aggregate summary with multi-token click-through, CSV/JSON exports, and **Read-Only Replay** (`MonitorReplayDialog`, `run_monitor_replay_paced` in `monitor_replay.rs` preserving captured timestamps and `sdscatrepr` quoted arguments at `1x / 2x / Max` speed onto non-Prod targets with `BenchmarkSummary` latency percentiles).
 
 ### B3. `zedis://` Deep Links & Sharing — **Done (2026-10-31)**
 - **Why**: A teammate pastes `zedis://open?server=<name>&db=3&key=order:42` into chat or a ticket, and one click opens that key. The web build supports this naturally with URLs.
@@ -144,12 +144,12 @@ Drawn up 2026-10-31 after comparing `docs/FEATURES.md` with what other Redis GUI
 
 | Step | Area | Summary | Status | Remaining |
 |---|---|---|---|---|
-| A1 | Scripting | Lua script debugger (`SCRIPT DEBUG` / LDB) | **Done** (desktop, standalone/Sentinel/Cluster) | — |
+| A1 | Scripting | Lua script debugger (`SCRIPT DEBUG` / LDB) | **Removed 2026-12-02 (`0c12c68c`)** | — |
 | A2 | Debugging | Key timeline / watch via keyspace notifications | **Done** (`zedis-db` snapshots ≤50/key 7d, Watch This Prefix, KeyTimelineDialog diff & Markdown export) | — |
 | A3 | Monitoring | Background alert rules + desktop notifications | **Done** (opt-in per server, webhook JSON POST, tray indicator & Metrics quick jump) | — |
 | A4 | Insight | Keyspace schema inference & data dictionary export | **Done** (online SCAN + offline RDB pattern collapsing, field type inference, Markdown/JSON export) | — |
 | A5 | Data Ops | Bulk migration: throttle, resume, verify, follow mode | **Done** (pattern + type `SCAN`, `zedis-db` job checkpoints & resume, rate limit, verify + Compare jump, best-effort `follow` live sync) | — |
-| B1 | Performance | Built-in benchmark with charts and run comparison | **Done** (6 presets, pipeline/concurrency knobs, histogram + timeline charts, baseline diff, auto-cleanup) | — |
+| B1 | Performance | Built-in benchmark with charts and run comparison | **Removed 2026-12-02 (`0c12c68c`)** | — |
 | B2 | Performance | MONITOR recording & aggregate analysis | **Done** (time/count sampling, 2D cross-tabs, CSV/JSON export, read-only `1x`/`2x`/`Max` replay) | — |
 | B3 | Workflow | `zedis://` deep links & "copy link to key" | **Done** (`zedis://open?server=&db=&key=&view=`, web query links, OS URL scheme registration, Copy link to key in tree & editor) | — |
 | B4 | Extensibility | Bidirectional Custom Decoder (`encode_command` write-back & JSON import/export) | **Done** (opt-in `encode_command` write-back before `SET`, error toast on non-zero exit, JSON rule import/export) | — |
