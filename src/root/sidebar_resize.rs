@@ -242,7 +242,11 @@ impl Zedis {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{open_root, open_root_with_size, stored};
     use super::*;
+    use crate::test_support::init_ui;
+    use gpui::{AnyWindowHandle, TestAppContext, point};
+    use gpui_kit::test::{TestEventExt, TestWindowExt};
 
     #[test]
     fn the_edge_moves_by_the_pointer_travel_and_keeps_the_grab_offset() {
@@ -296,6 +300,272 @@ mod tests {
         assert!(
             preview > threshold && preview < min,
             "{threshold:?} < {preview:?} < {min:?}"
+        );
+    }
+
+    fn sidebar_width_px(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Pixels {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("sidebar-container").bounds().size.width
+        })
+        .expect("the window is open")
+    }
+
+    fn drag_sidebar_to(cx: &mut TestAppContext, handle: AnyWindowHandle, target_x: Pixels) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let center = window.find(SIDEBAR_RESIZE_HANDLE_ID).bounds().center();
+            window.drag(center, point(target_x, center.y), cx);
+            window.render_frame(cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn sidebar_border_drag_resizes_clamps_and_double_click_resets(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, _) = open_root(cx);
+
+        assert_eq!(sidebar_width_px(cx, handle), px(180.));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find(SIDEBAR_RESIZE_HANDLE_ID).visible());
+        })
+        .expect("the window is open");
+
+        drag_sidebar_to(cx, handle, px(280.));
+        assert_eq!(sidebar_width_px(cx, handle), px(280.));
+        assert_eq!(stored(cx, |s| s.sidebar_width()), Some(px(280.)));
+
+        // Upper clamp: 400px max.
+        drag_sidebar_to(cx, handle, px(500.));
+        assert_eq!(sidebar_width_px(cx, handle), px(400.));
+        assert_eq!(stored(cx, |s| s.sidebar_width()), Some(px(400.)));
+
+        // Lower clamp above collapse threshold (106px < 140px < 160px).
+        drag_sidebar_to(cx, handle, px(140.));
+        assert_eq!(sidebar_width_px(cx, handle), px(160.));
+        assert!(!stored(cx, |s| s.sidebar_collapsed()));
+        assert_eq!(stored(cx, |s| s.sidebar_width()), Some(px(160.)));
+
+        // Widen again, then double-click handle to reset to default 180px.
+        drag_sidebar_to(cx, handle, px(280.));
+        assert_eq!(sidebar_width_px(cx, handle), px(280.));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.double_click(SIDEBAR_RESIZE_HANDLE_ID, cx);
+            window.render_frame(cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        assert_eq!(stored(cx, |s| s.sidebar_width()), None);
+        assert_eq!(sidebar_width_px(cx, handle), px(180.));
+    }
+
+    /// The edge moves by the pointer's travel since the press (grabbing it
+    /// off the hairline never jumps it), and past a width limit it follows
+    /// damped, then snaps back to the stored legal width on release.
+    #[gpui::test]
+    fn sidebar_drag_keeps_grab_offset_and_rubber_bands_past_limits(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, _) = open_root(cx);
+        assert_eq!(sidebar_width_px(cx, handle), px(180.));
+
+        let press = |cx: &mut TestAppContext, dx: Pixels| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let center = window.find(SIDEBAR_RESIZE_HANDLE_ID).bounds().center();
+                let grab = point(center.x + dx, center.y);
+                window.pointer_move(grab, None, cx);
+                window.pointer_down(grab, MouseButton::Left, cx);
+                grab
+            })
+            .expect("the window is open")
+        };
+        let move_to = |cx: &mut TestAppContext, to: gpui::Point<Pixels>| {
+            cx.update_window(handle, |_, window, cx| {
+                window.pointer_move(to, Some(MouseButton::Left), cx);
+            })
+            .expect("the window is open");
+            cx.run_until_parked();
+        };
+        let release = |cx: &mut TestAppContext, at: gpui::Point<Pixels>| {
+            cx.update_window(handle, |_, window, cx| window.pointer_up(at, MouseButton::Left, cx))
+                .expect("the window is open");
+            cx.run_until_parked();
+        };
+
+        // Grabbed 3px right of the hairline and moved 4px: the edge moves 4px.
+        // (The first 3px start the drag; GPUI reports moves after that.)
+        let grab = press(cx, px(3.));
+        move_to(cx, point(grab.x + px(3.), grab.y));
+        move_to(cx, point(grab.x + px(4.), grab.y));
+        assert_eq!(sidebar_width_px(cx, handle), px(184.), "the edge keeps the grab offset");
+
+        // Far past the maximum: drawn damped beyond 400px, stored at 400px.
+        let far = point(grab.x + px(400.), grab.y);
+        move_to(cx, far);
+        let stretched = sidebar_width_px(cx, handle);
+        assert!(
+            stretched > px(400.) && stretched < px(454.),
+            "rubber band past max: {stretched:?}"
+        );
+        assert_eq!(stored(cx, |s| s.sidebar_width()), Some(px(400.)));
+        release(cx, far);
+        assert_eq!(sidebar_width_px(cx, handle), px(400.), "snaps to the legal width");
+
+        // Between the collapse threshold and the minimum: damped, not collapsed.
+        let grab = press(cx, px(0.));
+        move_to(cx, point(grab.x - px(3.), grab.y));
+        let short = point(grab.x - px(270.), grab.y);
+        move_to(cx, short);
+        let squeezed = sidebar_width_px(cx, handle);
+        assert!(
+            squeezed > px(106.) && squeezed < px(160.),
+            "rubber band past min: {squeezed:?}"
+        );
+        assert!(!stored(cx, |s| s.sidebar_collapsed()));
+        assert_eq!(stored(cx, |s| s.sidebar_width()), Some(px(160.)));
+        release(cx, short);
+        assert_eq!(sidebar_width_px(cx, handle), px(160.), "snaps to the minimum");
+    }
+
+    #[gpui::test]
+    fn sidebar_drag_past_threshold_auto_collapses_reexpands_and_preserves_width(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, _) = open_root(cx);
+
+        drag_sidebar_to(cx, handle, px(260.));
+        assert_eq!(sidebar_width_px(cx, handle), px(260.));
+        assert_eq!(stored(cx, |s| s.sidebar_width()), Some(px(260.)));
+
+        // Begin a continuous drag gesture on the handle and pull left past 106px threshold.
+        let handle_center = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let center = window.find(SIDEBAR_RESIZE_HANDLE_ID).bounds().center();
+                window.pointer_move(center, None, cx);
+                window.pointer_down(center, MouseButton::Left, cx);
+                window.pointer_move(point(center.x - px(10.), center.y), Some(MouseButton::Left), cx);
+                window.pointer_move(point(px(80.), center.y), Some(MouseButton::Left), cx);
+                window.render_frame(cx);
+                center
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+
+        assert!(stored(cx, |s| s.sidebar_collapsed()));
+        assert_eq!(sidebar_width_px(cx, handle), px(52.));
+        assert_eq!(stored(cx, |s| s.sidebar_width()), Some(px(260.)));
+
+        // Without releasing, drag back right past the threshold to re-expand seamlessly.
+        cx.update_window(handle, |_, window, cx| {
+            window.pointer_move(point(px(220.), handle_center.y), Some(MouseButton::Left), cx);
+            window.render_frame(cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        assert!(!stored(cx, |s| s.sidebar_collapsed()));
+        assert_eq!(sidebar_width_px(cx, handle), px(220.));
+
+        // Pull left again past threshold and release pointer: collapses & restores pre-drag 260px.
+        cx.update_window(handle, |_, window, cx| {
+            window.pointer_move(point(px(80.), handle_center.y), Some(MouseButton::Left), cx);
+            window.pointer_up(point(px(80.), handle_center.y), MouseButton::Left, cx);
+            window.render_frame(cx);
+            assert!(window.try_find(SIDEBAR_RESIZE_HANDLE_ID).is_none());
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        assert!(stored(cx, |s| s.sidebar_collapsed()));
+        assert_eq!(sidebar_width_px(cx, handle), px(52.));
+        assert_eq!(stored(cx, |s| s.sidebar_width()), Some(px(260.)));
+
+        // Clicking the rail expand button restores the pre-drag 260px width.
+        cx.update_window(handle, |_, window, cx| {
+            window.click("sidebar-rail-toggle", cx);
+            window.render_frame(cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        assert!(!stored(cx, |s| s.sidebar_collapsed()));
+        assert_eq!(sidebar_width_px(cx, handle), px(260.));
+    }
+
+    #[gpui::test]
+    fn narrow_window_clamps_rendered_sidebar_without_overwriting_saved_width(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| {
+            cx.global::<ZedisGlobalStore>().clone().update(cx, |state, _| {
+                state.set_sidebar_collapsed(false);
+                state.set_sidebar_width(Some(px(400.)));
+            });
+        });
+
+        let (handle, _) = open_root_with_size(cx, px(960.), px(600.));
+        assert_eq!(sidebar_width_px(cx, handle), px(360.));
+        assert_eq!(stored(cx, |s| s.sidebar_width()), Some(px(400.)));
+    }
+
+    #[gpui::test]
+    fn narrow_window_auto_collapses_sidebar_until_user_expands(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, _) = open_root_with_size(cx, px(960.), px(600.));
+
+        assert_eq!(sidebar_width_px(cx, handle), px(52.));
+        assert!(stored(cx, |s| s.sidebar_collapsed()));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.click("sidebar-rail-toggle", cx);
+            window.render_frame(cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+
+        assert_eq!(sidebar_width_px(cx, handle), px(180.));
+        assert!(!stored(cx, |s| s.sidebar_collapsed()));
+    }
+
+    #[gpui::test]
+    fn editor_key_tree_stays_stable_when_sidebar_resizes(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, _) = open_root(cx);
+
+        cx.update(|cx| {
+            cx.global::<ZedisGlobalStore>()
+                .clone()
+                .update(cx, |state, cx| state.connect_server("scratch".into(), 0, cx));
+        });
+        cx.run_until_parked();
+
+        let before_tree_width = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                window.find("key-tree-container").bounds().size.width
+            })
+            .expect("the window is open");
+
+        drag_sidebar_to(cx, handle, px(300.));
+        assert_eq!(sidebar_width_px(cx, handle), px(300.));
+
+        let after_tree_width = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                window.find("key-tree-container").bounds().size.width
+            })
+            .expect("the window is open");
+
+        assert!(
+            (after_tree_width - before_tree_width).abs() <= px(1.0),
+            "key tree width drifted during sidebar resize: before={before_tree_width:?}, after={after_tree_width:?}"
         );
     }
 }

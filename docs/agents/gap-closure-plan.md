@@ -363,7 +363,12 @@ The Lua debugger is not a web gap: it was removed from the product in `0c12c68c`
 | G3.3 | Commands | Logical copy keeps hash-field TTLs | Pending |
 | G3.4 | Commands | `XDELEX` reference policy on entry delete | Pending |
 | G3.5 | Commands | `DELEX … IFDEQ` guarded delete of the open key | Pending |
-| G4.1–G4.6 | Refactor | Test moves, value.rs, root.rs, entry_panel, long functions, remaining modules | Pending |
+| G4.1 | Refactor | Move inline tests out into `<module>/tests.rs` | Done |
+| G4.2 | Refactor | Split `src/states/server/value.rs` (`data.rs`, `key_type.rs`, `save.rs`, `tests.rs`) | Pending |
+| G4.3 | Refactor | Split non-wiring logic out of `src/root.rs` | Pending |
+| G4.4 | Refactor | Split `src/views/kv_table/entry_panel.rs` (`form.rs`, `detail.rs`) | Pending |
+| G4.5 | Refactor | Split remaining long functions (≤ 120 lines each) | Pending |
+| G4.6 | Refactor | Split remaining large modules | Pending |
 | G5 | Locales | zh-TW and ko | Pending |
 | G6 | Connections | SSH ProxyJump chains (≤ 4 hops) | Pending |
 | G7.1 | Web | Sentinel administration via bridge | Pending |

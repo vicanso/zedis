@@ -1,0 +1,924 @@
+// Copyright 2026 Tree xie.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::tabs::WORKSPACE_NEW_TAB_ID;
+use super::*;
+use crate::connection::{RedisServer, set_servers_cache};
+use crate::states::ZedisAppState;
+use crate::test_support::{hold_the_server_list, init_ui};
+use gpui::{AnyWindowHandle, TestAppContext, px, size};
+use gpui_kit::component::Root;
+use gpui_kit::test::TestWindowExt;
+
+pub(super) fn open_root_with_size(
+    cx: &mut TestAppContext,
+    width: Pixels,
+    height: Pixels,
+) -> (AnyWindowHandle, Entity<Zedis>) {
+    cx.update(place_notifications);
+    let mut root = None;
+    let handle = cx.open_window(size(width, height), |window, cx| {
+        let view = cx.new(|cx| Zedis::new(window, cx));
+        root = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    cx.run_until_parked();
+    (handle.into(), root.expect("the window built the root"))
+}
+
+pub(super) fn open_root(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Zedis>) {
+    open_root_with_size(cx, px(1280.), px(800.))
+}
+
+/// Send `action` from inside the active page, as a key or a menu does.
+fn send(cx: &mut TestAppContext, handle: AnyWindowHandle, root: &Entity<Zedis>, action: impl Action) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let focus = root.read(cx).active_content().read(cx).focus_handle();
+        focus.focus(window, cx);
+        window.dispatch_action(Box::new(action), cx);
+    })
+    .expect("the window is open");
+    cx.run_until_parked();
+}
+
+pub(super) fn stored<T>(cx: &mut TestAppContext, read: impl FnOnce(&ZedisAppState) -> T) -> T {
+    cx.read(|cx| read(cx.global::<ZedisGlobalStore>().read(cx)))
+}
+
+/// The strip as the root holds it: each tab's connection, and which tab
+/// is active.
+fn strip(cx: &mut TestAppContext, root: &Entity<Zedis>) -> (Vec<(String, usize)>, usize) {
+    root.read_with(cx, |root, _| {
+        (
+            root.tabs.iter().map(|tab| (tab.server_id.clone(), tab.db)).collect(),
+            root.active_tab,
+        )
+    })
+}
+
+/// Ask for a tab on each of `ids`, as the sidebar's Open in New Tab
+/// does; `force` is ⌘⇧-click, which opens one even where there is one.
+fn open_in_new_tabs(cx: &mut TestAppContext, handle: AnyWindowHandle, ids: &[&str], force: bool) {
+    for id in ids {
+        let id = SharedString::from(id.to_string());
+        cx.update(|cx| {
+            cx.global::<ZedisGlobalStore>()
+                .state()
+                .update(cx, |_, cx| cx.emit(GlobalEvent::ServerOpenInNewTab(id, 0, force)));
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("the window is open");
+        cx.run_until_parked();
+    }
+}
+
+fn owned(tabs: &[(&str, usize)]) -> Vec<(String, usize)> {
+    tabs.iter().map(|(id, db)| (id.to_string(), *db)).collect()
+}
+
+fn dialog_open(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.has_active_dialog(cx)
+    })
+    .expect("the window is open")
+}
+
+/// The settings the root's actions change, and where its routes go: the
+/// language, the zoom, the theme, the Protos and Scripts pages, a
+/// server tool's view and Pub/Sub back on the editor.
+#[gpui::test]
+fn the_roots_actions_change_what_they_name(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let (handle, root) = open_root(cx);
+
+    send(cx, handle, &root, LocaleAction::De);
+    assert_eq!(stored(cx, |s| s.locale().to_string()), "de");
+    send(cx, handle, &root, ZoomAction::In);
+    assert_eq!(stored(cx, |s| s.font_rem_px()), Some(DEFAULT_UI_FONT_SIZE + 1.));
+    send(cx, handle, &root, ZoomAction::Reset);
+    // The default size is stored as no size at all.
+    assert_eq!(
+        stored(cx, |s| s.font_rem_px().unwrap_or(DEFAULT_UI_FONT_SIZE)),
+        DEFAULT_UI_FONT_SIZE
+    );
+    send(cx, handle, &root, ThemeAction::Dark);
+    assert_eq!(stored(cx, |s| s.theme()), Some(ThemeMode::Dark));
+    assert!(cx.read(|cx| cx.theme().is_dark()));
+
+    send(cx, handle, &root, SettingsAction::Protos);
+    assert!(matches!(stored(cx, |s| s.route()), Route::Protos));
+    send(cx, handle, &root, SettingsAction::Scripts);
+    assert!(matches!(stored(cx, |s| s.route()), Route::Scripts));
+
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |state, cx| state.connect_server("scratch".into(), 0, cx));
+    });
+    cx.run_until_parked();
+    send(cx, handle, &root, ServerToolsAction::Monitor);
+    assert_eq!(stored(cx, |s| s.route().server_view()), Some(ServerView::Monitor));
+    send(cx, handle, &root, ServerToolsAction::Persistence);
+    assert_eq!(stored(cx, |s| s.route().server_view()), Some(ServerView::Persistence));
+    send(cx, handle, &root, ServerToolsAction::PubsubMode);
+    assert_eq!(stored(cx, |s| s.route().server_view()), Some(ServerView::Editor));
+}
+
+/// A tab asked for is built on the next frame; ⌘1 goes to the first,
+/// a tab's Close takes it away, and ⌘W closes the active tab while
+/// there is another.
+#[gpui::test]
+fn the_roots_tabs_follow_their_actions(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let (handle, root) = open_root(cx);
+    let tabs = |cx: &mut TestAppContext| root.read_with(cx, |root, _| (root.tabs.len(), root.active_tab));
+    assert_eq!(tabs(cx), (1, 0));
+
+    for _ in 0..2 {
+        cx.update(|cx| {
+            cx.global::<ZedisGlobalStore>()
+                .state()
+                .update(cx, |_, cx| cx.emit(GlobalEvent::ServerOpenInNewTab("".into(), 0, true)));
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("the window is open");
+        cx.run_until_parked();
+    }
+    assert_eq!(tabs(cx), (3, 2));
+
+    send(cx, handle, &root, WorkspaceTabAction::Select(0));
+    assert_eq!(tabs(cx), (3, 0));
+    send(cx, handle, &root, TabAction::Close(2));
+    assert_eq!(tabs(cx).0, 2);
+    send(cx, handle, &root, MemuAction::Close);
+    assert_eq!(tabs(cx).0, 1);
+    send(cx, handle, &root, MemuAction::Close);
+    assert_eq!(tabs(cx).0, 1, "the last tab is the app's to close");
+}
+
+/// A drag moves a tab and the active one with it; Open in New Tab finds
+/// the tab already open on that connection rather than opening a second;
+/// the tab menu's Close Right and Close Others leave what they name —
+/// and each change is written down for the next launch.
+#[gpui::test]
+fn the_tab_strip_moves_finds_and_closes_its_tabs(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let (handle, root) = open_root(cx);
+    open_in_new_tabs(cx, handle, &["a", "b", "c"], true);
+    assert_eq!(strip(cx, &root), (owned(&[("", 0), ("a", 0), ("b", 0), ("c", 0)]), 3));
+
+    root.update(cx, |root, cx| root.move_tab(3, 0, cx));
+    cx.run_until_parked();
+    assert_eq!(strip(cx, &root), (owned(&[("c", 0), ("", 0), ("a", 0), ("b", 0)]), 0));
+    assert_eq!(stored(cx, |s| s.open_tabs().to_vec()), strip(cx, &root).0);
+
+    open_in_new_tabs(cx, handle, &["a"], false);
+    assert_eq!(strip(cx, &root), (owned(&[("c", 0), ("", 0), ("a", 0), ("b", 0)]), 2));
+
+    send(cx, handle, &root, TabAction::CloseRight(1));
+    assert_eq!(strip(cx, &root), (owned(&[("c", 0), ("", 0)]), 1));
+    send(cx, handle, &root, TabAction::CloseOthers(0));
+    assert_eq!(strip(cx, &root), (owned(&[("c", 0)]), 0));
+    assert_eq!(stored(cx, |s| s.open_tabs().to_vec()), owned(&[("c", 0)]));
+}
+
+/// A selection made in a tab is that tab's connection from then on. Past
+/// the limit, Open in New Tab opens in the tab that is active and says
+/// why there is no new one.
+#[gpui::test]
+fn a_tab_follows_its_selection_and_one_past_the_limit_opens_in_place(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let (handle, root) = open_root(cx);
+    // Home tabs: no connection, so nothing else has anything to say.
+    let home = vec![""; MAX_TABS - 1];
+    open_in_new_tabs(cx, handle, &home, true);
+    assert_eq!(strip(cx, &root).0.len(), MAX_TABS);
+
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .state()
+            .update(cx, |_, cx| cx.emit(GlobalEvent::ServerSelected("picked".into(), 2)));
+    });
+    cx.run_until_parked();
+    let (tabs, active) = strip(cx, &root);
+    assert_eq!(tabs[active], ("picked".to_string(), 2));
+    assert_eq!(stored(cx, |s| s.open_tabs().to_vec()), tabs);
+
+    let shown = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.notifications(cx).len()
+        })
+        .expect("the window is open")
+    };
+    let before = shown(cx);
+    open_in_new_tabs(cx, handle, &[""], true);
+    assert_eq!(shown(cx), before + 1, "the limit is said");
+    let (tabs, active) = strip(cx, &root);
+    assert_eq!(tabs.len(), MAX_TABS, "no ninth tab");
+    assert_eq!(tabs[active], (String::new(), 0), "the active tab took it");
+}
+
+/// The tabs a session ended with come back, each on its database: one on
+/// a connection that is gone is left out, and the remembered selection's
+/// tab is the active one.
+#[gpui::test]
+fn a_session_s_tabs_come_back_and_the_remembered_one_is_active(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let _list = hold_the_server_list();
+    let before = get_servers().unwrap_or_default();
+    let entry = |id: &str| RedisServer {
+        id: id.to_string(),
+        name: id.to_string(),
+        ..Default::default()
+    };
+    set_servers_cache(vec![entry("tab-a"), entry("tab-b")]);
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>().clone().update(cx, |state, cx| {
+            state.set_open_tabs(owned(&[("", 0), ("tab-a", 1), ("gone", 0), ("tab-b", 2)]));
+            state.connect_server("tab-b".into(), 2, cx);
+        });
+    });
+    cx.run_until_parked();
+    let (_handle, root) = open_root(cx);
+    let restored = strip(cx, &root);
+    set_servers_cache(before);
+    assert_eq!(restored, (owned(&[("", 0), ("tab-a", 1), ("tab-b", 2)]), 2));
+}
+
+/// First frame stays dialog-free (welcome modal removed); Esc closes an
+/// active dialog without leaving the route, and server tools open cleanly.
+#[gpui::test]
+fn the_root_opens_its_dialogs(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let (handle, root) = open_root(cx);
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("the window is open");
+    cx.run_until_parked();
+    assert!(!dialog_open(cx, handle), "no welcome modal on empty launch");
+
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |state, cx| state.connect_server("scratch".into(), 0, cx));
+    });
+    cx.run_until_parked();
+    send(cx, handle, &root, ServerToolsAction::Capabilities);
+    assert!(dialog_open(cx, handle), "Capabilities dialog opens");
+    let route = stored(cx, |s| s.route());
+    send(cx, handle, &root, NavAction::Back);
+    assert!(!dialog_open(cx, handle), "Esc closes it");
+    assert_eq!(stored(cx, |s| s.route()), route, "and goes nowhere");
+
+    send(cx, handle, &root, ServerToolsAction::Trash);
+    assert!(dialog_open(cx, handle), "Trash dialog opens");
+    cx.update_window(handle, |_, window, cx| window.close_all_dialogs(cx))
+        .expect("the window is open");
+    cx.run_until_parked();
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[gpui::test]
+fn whats_new_notification_opens_changelog_dialog(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let (handle, root) = open_root(cx);
+    root.update(cx, |root, cx| {
+        root.desktop.pending_whats_new = Some("0.19.0".to_string());
+        cx.notify();
+    });
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("the window is open");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!window.notifications(cx).is_empty(), "post-update toast is shown");
+        assert!(window.find(WHATS_NEW_NOTIFICATION_ACTION_ID).visible());
+        window.click(WHATS_NEW_NOTIFICATION_ACTION_ID, cx);
+    })
+    .expect("the window is open");
+    cx.run_until_parked();
+    assert!(dialog_open(cx, handle), "clicking action opens changelog dialog");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find(WHATS_NEW_DIALOG_NOTES_ID).visible());
+    })
+    .expect("the window is open");
+}
+
+/// The workspace tab strip is hidden with a single tab; with two or more,
+/// its trailing New Tab button aligns horizontally with the sidebar's
+/// Home band, clicking it opens another Home tab, and reaching `MAX_TABS`
+/// disables it instead of growing past the limit.
+#[gpui::test]
+fn the_workspace_tab_strip_aligns_with_sidebar_and_creates_tabs_until_limit(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let (handle, root) = open_root(cx);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(WORKSPACE_NEW_TAB_ID).is_none(),
+            "tab strip stays hidden when only one tab is open"
+        );
+    })
+    .expect("the window is open");
+
+    open_in_new_tabs(cx, handle, &[""], true);
+    assert_eq!(strip(cx, &root), (owned(&[("", 0), ("", 0)]), 1));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let new_btn = window.find(WORKSPACE_NEW_TAB_ID);
+        let home_btn = window.find("sidebar-home-item");
+        assert!(new_btn.visible());
+        assert_ne!(new_btn.disabled(), Some(true));
+        let new_center_y = new_btn.bounds().center().y;
+        let home_center_y = home_btn.bounds().center().y;
+        assert!(
+            (new_center_y - home_center_y).abs() <= px(1.0),
+            "tab strip new-tab button ({new_center_y:?}) should align with sidebar home ({home_center_y:?})"
+        );
+        window.click(WORKSPACE_NEW_TAB_ID, cx);
+    })
+    .expect("the window is open");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("the window is open");
+    cx.run_until_parked();
+
+    assert_eq!(strip(cx, &root), (owned(&[("", 0), ("", 0), ("", 0)]), 2));
+
+    let remaining = vec![""; MAX_TABS - 3];
+    open_in_new_tabs(cx, handle, &remaining, true);
+    assert_eq!(strip(cx, &root).0.len(), MAX_TABS);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let new_btn = window.find(WORKSPACE_NEW_TAB_ID);
+        assert_eq!(new_btn.disabled(), Some(true));
+        window.click(WORKSPACE_NEW_TAB_ID, cx);
+    })
+    .expect("the window is open");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("the window is open");
+    cx.run_until_parked();
+
+    assert_eq!(
+        strip(cx, &root).0.len(),
+        MAX_TABS,
+        "disabled new-tab button must not exceed MAX_TABS"
+    );
+}
+
+#[gpui::test]
+fn deferred_web_session_restore_reconciles_multi_tab_and_empty_server_list(cx: &mut TestAppContext) {
+    use crate::states::{UserPreferences, WorkspaceSession};
+
+    init_ui(cx);
+    let _list = hold_the_server_list();
+    let before = get_servers().unwrap_or_default();
+    let entry = |id: &str| RedisServer {
+        id: id.to_string(),
+        name: id.to_string(),
+        ..Default::default()
+    };
+
+    // Case 1: Empty server cache at startup + deferred restore keeps remembered session
+    // intact during Home boot, then restores valid tabs & active route on initial fetch.
+    set_servers_cache(Vec::new());
+    let mut session = WorkspaceSession::default();
+    session.set_route_and_selection_for_test(
+        "config",
+        Some(("srv-b".to_string(), 2)),
+        owned(&[("srv-a", 0), ("gone", 0), ("srv-b", 2)]),
+    );
+    let deferred_state = cx.new(|_| ZedisAppState::from_parts(UserPreferences::default(), session, false));
+    cx.update(|cx| {
+        cx.set_global(ZedisGlobalStore::new(deferred_state.clone()));
+        deferred_state.update(cx, |state, cx| state.activate_deferred_boot(cx));
+    });
+    assert!(stored(cx, |s| s.has_pending_server_restore()));
+    assert_eq!(stored(cx, |s| s.route()), Route::Home);
+
+    let (handle, root) = open_root(cx);
+    assert_eq!(strip(cx, &root), (owned(&[("", 0)]), 0));
+
+    set_servers_cache(vec![entry("srv-a"), entry("srv-b")]);
+    cx.update(|cx| {
+        deferred_state.update(cx, |state, cx| state.on_initial_server_list_loaded(cx));
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("the window is open");
+    cx.run_until_parked();
+
+    assert!(!stored(cx, |s| s.has_pending_server_restore()));
+    assert_eq!(strip(cx, &root), (owned(&[("srv-a", 0), ("srv-b", 2)]), 1));
+    assert_eq!(
+        stored(cx, |s| s.route()),
+        Route::Server {
+            id: "srv-b".into(),
+            db: 2,
+            view: ServerView::Config,
+        }
+    );
+
+    // Case 2: Initial server list arrives empty `[]` — must still clear pending state and settle on Home.
+    set_servers_cache(Vec::new());
+    let mut empty_session = WorkspaceSession::default();
+    empty_session.set_route_and_selection_for_test(
+        "metrics",
+        Some(("srv-missing".to_string(), 0)),
+        owned(&[("srv-missing", 0)]),
+    );
+    let empty_state = cx.new(|_| ZedisAppState::from_parts(UserPreferences::default(), empty_session, false));
+    cx.update(|cx| {
+        cx.set_global(ZedisGlobalStore::new(empty_state.clone()));
+        empty_state.update(cx, |state, cx| state.activate_deferred_boot(cx));
+    });
+    let (handle2, root2) = open_root(cx);
+    cx.update(|cx| {
+        empty_state.update(cx, |state, cx| state.on_initial_server_list_loaded(cx));
+    });
+    cx.run_until_parked();
+    cx.update_window(handle2, |_, window, cx| window.render_frame(cx))
+        .expect("the window is open");
+    cx.run_until_parked();
+
+    assert!(!stored(cx, |s| s.has_pending_server_restore()));
+    assert_eq!(strip(cx, &root2), (owned(&[("", 0)]), 0));
+    assert_eq!(stored(cx, |s| s.route()), Route::Home);
+
+    set_servers_cache(before);
+}
+
+#[gpui::test]
+fn deferred_restore_keeps_open_tabs_when_navigating_to_protos_or_home_before_servers_load(cx: &mut TestAppContext) {
+    use crate::states::{UserPreferences, WorkspaceSession};
+
+    init_ui(cx);
+    let _list = hold_the_server_list();
+    let before = get_servers().unwrap_or_default();
+    let entry = |id: &str| RedisServer {
+        id: id.to_string(),
+        name: id.to_string(),
+        ..Default::default()
+    };
+
+    // Case A: Navigate to Route::Protos before /v1/servers resolves.
+    set_servers_cache(Vec::new());
+    let mut session = WorkspaceSession::default();
+    session.set_route_and_selection_for_test(
+        "config",
+        Some(("srv-b".to_string(), 2)),
+        owned(&[("srv-a", 0), ("srv-b", 2)]),
+    );
+    let state = cx.new(|_| ZedisAppState::from_parts(UserPreferences::default(), session, false));
+    cx.update(|cx| {
+        cx.set_global(ZedisGlobalStore::new(state.clone()));
+        state.update(cx, |state, cx| state.activate_deferred_boot(cx));
+    });
+    let (handle, root) = open_root(cx);
+
+    cx.update(|cx| state.update(cx, |state, cx| state.go_to(Route::Protos, cx)));
+    cx.run_until_parked();
+    assert!(stored(cx, |s| s.has_pending_server_restore()));
+    assert_eq!(stored(cx, |s| s.route()), Route::Protos);
+
+    set_servers_cache(vec![entry("srv-a"), entry("srv-b")]);
+    cx.update(|cx| state.update(cx, |state, cx| state.on_initial_server_list_loaded(cx)));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("the window is open");
+    cx.run_until_parked();
+
+    assert!(!stored(cx, |s| s.has_pending_server_restore()));
+    assert_eq!(stored(cx, |s| s.route()), Route::Protos);
+    assert_eq!(strip(cx, &root), (owned(&[("srv-a", 0), ("srv-b", 2)]), 1));
+
+    // Case B: Explicitly navigate to Route::Home while already on the boot Home route.
+    set_servers_cache(Vec::new());
+    let mut home_session = WorkspaceSession::default();
+    home_session.set_route_and_selection_for_test(
+        "config",
+        Some(("srv-b".to_string(), 2)),
+        owned(&[("srv-a", 0), ("srv-b", 2)]),
+    );
+    let home_state = cx.new(|_| ZedisAppState::from_parts(UserPreferences::default(), home_session, false));
+    cx.update(|cx| {
+        cx.set_global(ZedisGlobalStore::new(home_state.clone()));
+        home_state.update(cx, |state, cx| state.activate_deferred_boot(cx));
+    });
+    let (handle_home, root_home) = open_root(cx);
+
+    cx.update(|cx| home_state.update(cx, |state, cx| state.go_to(Route::Home, cx)));
+    cx.run_until_parked();
+    assert!(stored(cx, |s| s.has_pending_server_restore()));
+
+    set_servers_cache(vec![entry("srv-a"), entry("srv-b")]);
+    cx.update(|cx| home_state.update(cx, |state, cx| state.on_initial_server_list_loaded(cx)));
+    cx.run_until_parked();
+    cx.update_window(handle_home, |_, window, cx| window.render_frame(cx))
+        .expect("the window is open");
+    cx.run_until_parked();
+
+    assert_eq!(stored(cx, |s| s.route()), Route::Home);
+    assert_eq!(stored(cx, |s| s.selected_server().cloned()), None);
+    assert_eq!(
+        stored(cx, |s| s.open_tabs().to_vec()),
+        owned(&[("srv-a", 0), ("srv-b", 2)])
+    );
+    assert_eq!(strip(cx, &root_home).0, owned(&[("srv-a", 0), ("srv-b", 2)]));
+
+    // Case C: Protos -> clear_selected_server (sidebar Home) still restores open_tabs.
+    set_servers_cache(Vec::new());
+    let mut clear_session = WorkspaceSession::default();
+    clear_session.set_route_and_selection_for_test(
+        "config",
+        Some(("srv-b".to_string(), 2)),
+        owned(&[("srv-a", 0), ("srv-b", 2)]),
+    );
+    let clear_state = cx.new(|_| ZedisAppState::from_parts(UserPreferences::default(), clear_session, false));
+    cx.update(|cx| {
+        cx.set_global(ZedisGlobalStore::new(clear_state.clone()));
+        clear_state.update(cx, |state, cx| state.activate_deferred_boot(cx));
+    });
+    let (handle_clear, root_clear) = open_root(cx);
+    cx.update(|cx| {
+        clear_state.update(cx, |state, cx| {
+            state.go_to(Route::Protos, cx);
+            state.clear_selected_server(cx);
+        });
+    });
+    cx.run_until_parked();
+    set_servers_cache(vec![entry("srv-a"), entry("srv-b")]);
+    cx.update(|cx| clear_state.update(cx, |state, cx| state.on_initial_server_list_loaded(cx)));
+    cx.run_until_parked();
+    cx.update_window(handle_clear, |_, window, cx| window.render_frame(cx))
+        .expect("the window is open");
+    cx.run_until_parked();
+
+    assert_eq!(stored(cx, |s| s.route()), Route::Home);
+    assert_eq!(strip(cx, &root_clear).0, owned(&[("srv-a", 0), ("srv-b", 2)]));
+
+    set_servers_cache(before);
+}
+
+#[gpui::test]
+fn deferred_restore_preserves_active_tab_across_inplace_startup_deep_link(cx: &mut TestAppContext) {
+    use crate::helpers::DeepLink;
+    use crate::states::{UserPreferences, WorkspaceSession};
+
+    init_ui(cx);
+    let _list = hold_the_server_list();
+    let before = get_servers().unwrap_or_default();
+    let entry = |id: &str| RedisServer {
+        id: id.to_string(),
+        name: id.to_string(),
+        ..Default::default()
+    };
+
+    set_servers_cache(Vec::new());
+    let mut session = WorkspaceSession::default();
+    session.set_route_and_selection_for_test(
+        "config",
+        Some(("srv-b".to_string(), 2)),
+        owned(&[("srv-a", 0), ("srv-b", 2)]),
+    );
+    let state = cx.new(|_| ZedisAppState::from_parts(UserPreferences::default(), session, false));
+    cx.update(|cx| {
+        cx.set_global(ZedisGlobalStore::new(state.clone()));
+        state.update(cx, |state, cx| state.activate_deferred_boot(cx));
+    });
+    let (handle, root) = open_root(cx);
+
+    // Initial server list loads, followed immediately (before prepare_frame) by an
+    // in-place startup deep link to `srv-c` Metrics view.
+    set_servers_cache(vec![entry("srv-a"), entry("srv-b"), entry("srv-c")]);
+    cx.update(|cx| state.update(cx, |state, cx| state.on_initial_server_list_loaded(cx)));
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            state.open_deep_link(
+                DeepLink {
+                    server: "srv-c".to_string(),
+                    db: Some(1),
+                    key: Some("k1".to_string()),
+                    view: Some("metrics".to_string()),
+                },
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("the window is open");
+    cx.run_until_parked();
+
+    // Tab 0 ("srv-a") stays intact; the restored active tab (index 1, previously "srv-b")
+    // handles the in-place deep link to ("srv-c", 1).
+    assert_eq!(strip(cx, &root), (owned(&[("srv-a", 0), ("srv-c", 1)]), 1));
+    assert_eq!(
+        stored(cx, |s| s.route()),
+        Route::Server {
+            id: "srv-c".into(),
+            db: 1,
+            view: ServerView::Metrics,
+        }
+    );
+    assert_eq!(
+        stored(cx, |s| s.open_tabs().to_vec()),
+        owned(&[("srv-a", 0), ("srv-c", 1)])
+    );
+    root.read_with(cx, |root, cx| {
+        assert_ne!(
+            root.tabs[0].content.read(cx).server_state().read(cx).server_id(),
+            "srv-c"
+        );
+    });
+
+    set_servers_cache(before);
+}
+
+#[gpui::test]
+fn deferred_restore_enforces_max_tabs_when_pending_new_tab_coincides_with_restore(cx: &mut TestAppContext) {
+    use crate::helpers::DeepLink;
+    use crate::states::{UserPreferences, WorkspaceSession};
+
+    init_ui(cx);
+    let _list = hold_the_server_list();
+    let before = get_servers().unwrap_or_default();
+    let entry = |id: &str| RedisServer {
+        id: id.to_string(),
+        name: id.to_string(),
+        ..Default::default()
+    };
+
+    let saved_tabs = owned(&[
+        ("s1", 0),
+        ("s2", 0),
+        ("s3", 0),
+        ("s4", 0),
+        ("s5", 0),
+        ("s6", 0),
+        ("s7", 0),
+        ("s8", 0),
+    ]);
+    let mut servers: Vec<RedisServer> = (1..=9).map(|i| entry(&format!("s{i}"))).collect();
+    set_servers_cache(Vec::new());
+    let mut session = WorkspaceSession::default();
+    session.set_route_and_selection_for_test("editor", Some(("s2".to_string(), 0)), saved_tabs);
+    let state = cx.new(|_| ZedisAppState::from_parts(UserPreferences::default(), session, false));
+    cx.update(|cx| {
+        cx.set_global(ZedisGlobalStore::new(state.clone()));
+        state.update(cx, |state, cx| state.activate_deferred_boot(cx));
+    });
+    let (handle, root) = open_root(cx);
+
+    set_servers_cache(std::mem::take(&mut servers));
+    cx.update(|cx| state.update(cx, |state, cx| state.on_initial_server_list_loaded(cx)));
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            state.open_deep_link(
+                DeepLink {
+                    server: "s9".to_string(),
+                    db: Some(0),
+                    key: None,
+                    view: Some("editor".to_string()),
+                },
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("the window is open");
+    cx.run_until_parked();
+
+    let (tabs, active) = strip(cx, &root);
+    assert_eq!(tabs.len(), tabs::MAX_TABS);
+    assert_eq!(active, 1);
+    assert_eq!(
+        tabs,
+        owned(&[
+            ("s1", 0),
+            ("s9", 0),
+            ("s3", 0),
+            ("s4", 0),
+            ("s5", 0),
+            ("s6", 0),
+            ("s7", 0),
+            ("s8", 0)
+        ])
+    );
+    assert_eq!(
+        stored(cx, |s| s.route()),
+        Route::Server {
+            id: "s9".into(),
+            db: 0,
+            view: ServerView::Editor,
+        }
+    );
+
+    set_servers_cache(before);
+}
+
+#[gpui::test]
+fn opening_server_metrics_focuses_alerting_tab_and_db_preserving_tabs_and_alerts(cx: &mut TestAppContext) {
+    use crate::connection::save_servers;
+    use crate::db::get_alert_rules_manager;
+    use crate::states::MetricsTab;
+    use crate::test_support::hold_the_alert_snapshot;
+    use zedis_core::alerts::{AlertComparator, AlertMetric, AlertRule, AlertSample};
+
+    init_ui(cx);
+    let _list = hold_the_server_list();
+    let _alerts = hold_the_alert_snapshot();
+    get_active_alerts_snapshot().clear();
+    let before = get_servers().unwrap_or_default();
+
+    let servers = vec![
+        RedisServer {
+            id: "alert-srv".to_string(),
+            name: "Alerting".to_string(),
+            ..Default::default()
+        },
+        RedisServer {
+            id: "other-srv".to_string(),
+            name: "Other".to_string(),
+            ..Default::default()
+        },
+        RedisServer {
+            id: "unopened-srv".to_string(),
+            name: "Unopened".to_string(),
+            default_db: Some(4),
+            ..Default::default()
+        },
+    ];
+    smol::block_on(save_servers(servers)).expect("save servers");
+
+    get_alert_rules_manager()
+        .save_rules(
+            "alert-srv",
+            true,
+            vec![AlertRule {
+                metric: AlertMetric::LinkOffline,
+                enabled: true,
+                comparator: AlertComparator::Above,
+                threshold: 0.0,
+                sustained_secs: 0,
+                cooldown_secs: 60,
+            }],
+            None,
+        )
+        .expect("save alert rules");
+
+    let (handle, root) = open_root(cx);
+    // Tab 0: ("alert-srv", 0) with no alerts
+    // Tab 1: ("alert-srv", 3) with Failed status and LinkOffline alert
+    // Tab 2 (active foreground): ("other-srv", 1)
+    open_in_new_tabs(cx, handle, &["alert-srv", "other-srv"], true);
+    cx.update(|cx| {
+        root.update(cx, |root, cx| {
+            root.tabs[0]
+                .content
+                .read(cx)
+                .server_state()
+                .update(cx, |state, _| state.bind_failed_server_for_test("alert-srv", 0));
+            root.tabs[0].server_id = "alert-srv".to_string();
+            root.tabs[0].db = 0;
+
+            let alerting_state = root.tabs[1].content.read(cx).server_state();
+            alerting_state.update(cx, |state, cx| {
+                state.bind_failed_server_for_test("alert-srv", 3);
+                state.evaluate_alert_sample_for_test(
+                    AlertSample {
+                        timestamp_ms: 10_000,
+                        link_offline: true,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                assert_eq!(state.active_alerts().len(), 1);
+            });
+            root.tabs[1].server_id = "alert-srv".to_string();
+            root.tabs[1].db = 3;
+
+            root.tabs[2]
+                .content
+                .read(cx)
+                .server_state()
+                .update(cx, |state, _| state.bind_failed_server_for_test("other-srv", 1));
+            root.tabs[2].server_id = "other-srv".to_string();
+            root.tabs[2].db = 1;
+            root.active_tab = 2;
+            root.sync_active_alerts(cx);
+        });
+        cx.global::<ZedisGlobalStore>().clone().update(cx, |state, cx| {
+            state.set_pending_metrics_tab(Some(MetricsTab::RawInfo));
+            state.focus_open_server_metrics("other-srv".into(), 1, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Trigger the tray alert jump for `alert-srv`.
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |state, cx| state.open_server_metrics("alert-srv".to_string(), cx));
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("the window is open");
+    cx.run_until_parked();
+
+    // Preferred the alerting `db == 3` tab (index 1), preserved both sibling tabs
+    // (`("alert-srv", 0)` and `("other-srv", 1)`), switched to Metrics Overview,
+    // and kept `active_alerts` + snapshot intact without resetting `Failed` state.
+    assert_eq!(
+        strip(cx, &root),
+        (owned(&[("alert-srv", 0), ("alert-srv", 3), ("other-srv", 1)]), 1)
+    );
+    assert_eq!(
+        stored(cx, |s| s.selected_server().cloned()),
+        Some(("alert-srv".to_string(), 3))
+    );
+    assert_eq!(
+        stored(cx, |s| s.route()),
+        Route::Server {
+            id: "alert-srv".into(),
+            db: 3,
+            view: ServerView::Metrics,
+        }
+    );
+    assert_eq!(
+        stored(cx, |s| s.pending_metrics_tab()),
+        None,
+        "consumed by ZedisMetrics"
+    );
+    root.read_with(cx, |root, cx| {
+        let tab1_state = root.tabs[1].content.read(cx).server_state().read(cx);
+        assert_eq!(tab1_state.db(), 3);
+        assert_eq!(tab1_state.active_alerts().len(), 1);
+        assert_eq!(tab1_state.active_alerts()[0].metric, AlertMetric::LinkOffline);
+        let tab2_state = root.tabs[2].content.read(cx).server_state().read(cx);
+        assert_eq!(tab2_state.server_id(), "other-srv");
+        assert_eq!(tab2_state.db(), 1);
+    });
+    assert_eq!(get_active_alerts_snapshot().count_for("alert-srv"), 1);
+
+    // Fallback when no open tab matches `unopened-srv`: uses `open_db_for` (db=4)
+    // and opens a new tab instead of overwriting the active `alert-srv` tab.
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>().clone().update(cx, |state, cx| {
+            state.open_server_metrics("unopened-srv".to_string(), cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("the window is open");
+    cx.run_until_parked();
+
+    assert_eq!(
+        strip(cx, &root),
+        (
+            owned(&[
+                ("alert-srv", 0),
+                ("alert-srv", 3),
+                ("other-srv", 1),
+                ("unopened-srv", 4)
+            ]),
+            3
+        )
+    );
+    assert_eq!(
+        stored(cx, |s| s.route()),
+        Route::Server {
+            id: "unopened-srv".into(),
+            db: 4,
+            view: ServerView::Metrics,
+        }
+    );
+    root.read_with(cx, |root, cx| {
+        let tab1_state = root.tabs[1].content.read(cx).server_state().read(cx);
+        assert_eq!(tab1_state.active_alerts().len(), 1);
+    });
+
+    get_active_alerts_snapshot().clear();
+    smol::block_on(save_servers(before)).expect("restore servers");
+}
