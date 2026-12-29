@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::rows::{ResolvedServerRow, expanded_server_button, rail_monogram_button};
 use super::*;
-use crate::states::ServerView;
+use crate::states::{ServerView, i18n_sidebar, update_session_and_save};
 use crate::test_support::init_ui;
-use gpui::{AnyWindowHandle, Entity, Fill, MouseButton, TestAppContext, point, px, size};
+use gpui::{AnyWindowHandle, Entity, Fill, Hsla, Modifiers, MouseButton, Pixels, TestAppContext, point, px, size};
 use gpui_kit::component::{Root, Theme, ThemeMode};
 use gpui_kit::test::{TestEventExt, TestWindowExt};
 use std::cell::RefCell;

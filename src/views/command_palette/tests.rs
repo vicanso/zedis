@@ -13,10 +13,15 @@
 // limitations under the License.
 
 use super::*;
+use crate::helpers::{fuzzy_score_prepared, prepare_fuzzy_query};
+use crate::states::{
+    LoadedKeys, MetricsTab, RedisKeySpaceStats, Route, ServerToolsAction, ServerView, ZedisGlobalStore,
+};
 use crate::test_support::init_ui;
 use gpui::{AppContext, TestAppContext, px, size};
 use gpui_kit::component::Root;
 use gpui_kit::test::TestWindowExt;
+use std::collections::HashMap;
 
 /// A row runs on a click — down and up on the row — not on the press:
 /// pressing and dragging off cancels, a drag from the panel out to the

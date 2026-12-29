@@ -17,8 +17,16 @@
 //! send (ADR 9, amended 2026-10-17), and that hands them back. The page's own
 //! memory would lose them at the next reload.
 
-use super::*;
+use super::RedisMetrics;
+use super::cache::decimate_samples;
 use crate::connection::bridge_storage;
+use crate::helpers::unix_ts_millis;
+use crate::states::ZedisServerState;
+use gpui::Context;
+use parking_lot::RwLock;
+use std::collections::HashMap;
+use std::sync::LazyLock;
+use tracing::warn;
 
 /// The desktop's cadence: one sample a minute per server, from this page.
 const METRICS_PERSIST_INTERVAL_MS: i64 = 60_000;

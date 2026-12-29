@@ -17,197 +17,42 @@
 //! Whole-keyspace search (a fresh SCAN per query) stays out of scope and is
 //! served by the ⌘F key-tree filter instead.
 
-use super::key_tree::db_select::{open_switch_db_dialog, selectable_db_indices, should_show_db_switcher};
 use crate::db::{get_favorites_manager, get_recent_keys_manager, recent_keys_scope};
-use crate::helpers::{ShortcutsAction, fuzzy_score_prepared, prepare_fuzzy_query};
-use crate::states::{
-    LoadedKeys, MetricsTab, RedisKeySpaceStats, Route, ServerToolsAction, ServerView, SettingsAction, ToolCatalog,
-    ToolGateSnapshot, ToolVerdict, ZedisGlobalStore, ZedisServerState, i18n_command_palette, i18n_shortcuts,
-};
-// The application's own chores: About is a window and the rest are about an
-// installed program, none of which a page has (#240).
+use crate::states::{ZedisServerState, i18n_command_palette};
 use crate::views::overlay_handoff::{HeldFocus, OverlayHandoff};
 use crate::views::placeholders::Placeholders;
-#[cfg(not(target_family = "wasm"))]
-use crate::{
-    helpers::{DiagnosticsAction, MemuAction, UpdateAction, is_app_store_build},
-    states::i18n_sidebar,
-};
-use gpui::{App, Context, FocusHandle, Focusable, ScrollHandle, SharedString, Window, prelude::*};
-use rust_i18n::t;
-use std::collections::{BinaryHeap, HashMap};
+use gpui::{App, Context, Entity, FocusHandle, Focusable, Point, ScrollHandle, SharedString, Window, prelude::*};
+use gpui_kit::component::input::InputState;
 use std::mem::take;
 
+mod build;
 mod defaults;
+mod execute;
+mod items;
 mod render;
-use defaults::{RECENT_KEYS_DEFAULT_LIMIT, build_empty_general_items, push_servers};
 
-/// Cap on loaded-key matches shown in the palette. Keeps a non-empty query
-/// on a large keyspace from turning tens of thousands of loaded keys into
-/// palette rows (and from scoring/sorting an unbounded list per keystroke).
-const KEY_RESULT_CAP: usize = 50;
+#[cfg(test)]
+use build::{DbCommandSource, push_database_commands};
+use defaults::RECENT_KEYS_DEFAULT_LIMIT;
+#[cfg(not(target_family = "wasm"))]
+use items::AppChore;
+#[cfg(test)]
+use items::{KEY_RESULT_CAP, top_matching_keys};
+use items::{PaletteCommand, PaletteItem, PaletteSection, Scope};
 
-/// Leading sigils that switch the palette's scope (VS Code style): `>` lists
-/// navigation commands/pages, `*` lists the active server's favorites. With
-/// neither, the palette searches servers + the active connection's loaded keys.
-const CMD_SIGIL: char = '>';
-const FAV_SIGIL: char = '*';
 /// The dim layer behind the panel; a click on it closes the palette.
 pub(crate) const COMMAND_PALETTE_BACKDROP_ID: &str = "command-palette-backdrop";
 
-/// Orders candidate keys in `BinaryHeap` so the *worst* entry sits at the
-/// root (lowest fuzzy score first, or lexicographically largest key on a tie),
-/// letting a bounded heap of `KEY_RESULT_CAP` replace the 50th-best candidate
-/// in O(log K) without allocating a full match vector across 100k+ keys.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ScoredKey<'a> {
-    score: i32,
-    key: &'a SharedString,
-    type_hint: &'static str,
-}
-
-impl Ord for ScoredKey<'_> {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        other.score.cmp(&self.score).then_with(|| self.key.cmp(other.key))
-    }
-}
-
-impl PartialOrd for ScoredKey<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-fn top_matching_keys<'a>(keys: &'a LoadedKeys, query: &str) -> Vec<(i32, &'a SharedString, &'static str)> {
-    let prepared = prepare_fuzzy_query(query);
-    let mut heap: BinaryHeap<ScoredKey<'a>> = BinaryHeap::with_capacity(KEY_RESULT_CAP);
-    for (key, key_type) in keys.iter() {
-        let Some(score) = fuzzy_score_prepared(&prepared, key) else {
-            continue;
-        };
-        let cand = ScoredKey {
-            score,
-            key,
-            type_hint: key_type.as_str(),
-        };
-        if heap.len() < KEY_RESULT_CAP {
-            heap.push(cand);
-        } else if let Some(mut worst) = heap.peek_mut()
-            && (cand.score > worst.score || (cand.score == worst.score && cand.key < worst.key))
-        {
-            *worst = cand;
-        }
-    }
-    let mut out = heap.into_vec();
-    out.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.key.cmp(b.key)));
-    out.into_iter().map(|s| (s.score, s.key, s.type_hint)).collect()
-}
-
-/// Which slice of candidates the palette shows, selected by a leading sigil.
-#[derive(Clone, Copy, PartialEq)]
-enum Scope {
-    /// No sigil: configured servers + (when typing) loaded keys and commands.
-    General,
-    /// `>`: navigation commands / pages + the shortcuts reference.
-    Commands,
-    /// `*`: the active server's favorited keys.
-    Favorites,
-}
-
-/// Section headings used when `⌘K` opens with an empty query.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum PaletteSection {
-    RecentKeys,
-    QuickActions,
-    Servers,
-}
-
-impl PaletteSection {
-    fn i18n_key(self) -> &'static str {
-        match self {
-            Self::RecentKeys => "section_recent_keys",
-            Self::QuickActions => "section_quick_actions",
-            Self::Servers => "section_servers",
-        }
-    }
-}
-
-/// What activating a palette row does.
-#[derive(Clone)]
-pub(super) enum PaletteCommand {
-    /// Connect to / switch to a configured server (by id).
-    Server(String),
-    /// Navigate to a route.
-    Route(Route),
-    /// Jump to a sub-tab inside [`ServerView::Metrics`].
-    MetricsTab(MetricsTab),
-    /// Jump to a loaded key on the active server (select it + open the
-    /// editor). Only built for a non-empty query or recent-key defaults.
-    Key(gpui::SharedString),
-    /// Switch the active server connection to database `usize`.
-    SwitchDatabase(usize),
-    /// Open the manual database index prompt ("Switch database…").
-    OpenSwitchDatabaseDialog,
-    /// Open the keyboard-shortcuts reference overlay (⌘/). Handed off
-    /// to the global `ShortcutsAction` handler so the palette stays
-    /// decoupled from the overlay entity.
-    ShowShortcuts,
-    /// Switch the editor area into Pub/Sub (channel) mode on the active
-    /// connection — needs the ServerState entity, so handled like `Key`.
-    PubsubMode,
-    /// Open the Settings window. Handed to the global `SettingsAction`
-    /// handler like the shortcuts reference: Settings is a window of its
-    /// own, and `Route::Settings` draws the connections page — going
-    /// there is what "Open Settings" used to do instead.
-    OpenSettings,
-    /// A Tools-menu entry that opens a dialog or a window rather than a
-    /// page — the recycle bin, import, export, compare, the capability
-    /// matrix. Handed to the root's `ServerToolsAction` handler, the same
-    /// one the status bar's menu dispatches to (#221).
-    Tool(ServerToolsAction),
-    /// The title-bar menu's application items — About, the update check,
-    /// the logs folder, the diagnostics bundle — handed to the handlers the
-    /// menu dispatches to. The desktop's alone: a page has no second window
-    /// to open and no installed program to update, so the browser build has
-    /// neither the variant nor the rows (#240).
-    #[cfg(not(target_family = "wasm"))]
-    AppChore(AppChore),
-}
-
-/// The application items of the title-bar menu, as the palette lists them.
-#[cfg(not(target_family = "wasm"))]
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(super) enum AppChore {
-    About,
-    CheckUpdates,
-    OpenLogs,
-    ExportDiagnostics,
-}
-
-pub(super) struct PaletteItem {
-    pub(super) label: gpui::SharedString,
-    /// Secondary muted text (host:port for servers, empty for commands).
-    pub(super) hint: gpui::SharedString,
-    /// String the fuzzy query is scored against.
-    pub(super) search: String,
-    /// Score already computed against the *current* query during
-    /// `build_items` (key rows are scored there to cap them) — `ranked`
-    /// reuses it instead of scoring the same string a second time.
-    pub(super) prescore: Option<i32>,
-    pub(super) section: Option<PaletteSection>,
-    pub(super) command: PaletteCommand,
-}
-
 pub struct ZedisCommandPalette {
     /// The active connection's state — source of loaded keys for deep search.
-    server_state: gpui::Entity<ZedisServerState>,
+    server_state: Entity<ZedisServerState>,
     /// Favorited keys for the active server, snapshotted when the palette
     /// opens so the per-keystroke `build_items` stays DB- and alloc-light.
-    favorites: Vec<gpui::SharedString>,
+    favorites: Vec<SharedString>,
     /// Recently opened keys for the active `(server_id, db)`, snapshotted on open.
-    recent_keys: Vec<gpui::SharedString>,
+    recent_keys: Vec<SharedString>,
     open: bool,
-    query: gpui::Entity<gpui_kit::component::input::InputState>,
+    query: Entity<InputState>,
     selected: usize,
     focus_handle: FocusHandle,
     /// Set when the palette is opened; `render` consumes it to reset
@@ -247,52 +92,14 @@ pub struct ZedisCommandPalette {
     placeholders: Placeholders,
 }
 
-/// Source parameters for populating database switch commands.
-struct DbCommandSource<'a> {
-    databases: usize,
-    databases_known: bool,
-    is_cluster: bool,
-    current_db: usize,
-    keyspace: Option<&'a HashMap<String, RedisKeySpaceStats>>,
-}
-
-/// Push `"Switch to database N"` and `"Switch database…"` commands for the active server.
-fn push_database_commands(items: &mut Vec<PaletteItem>, src: &DbCommandSource<'_>, locale: &str, cx: &App) {
-    if !should_show_db_switcher(src.databases, src.databases_known, src.is_cluster) {
-        return;
-    }
-    for db in selectable_db_indices(src.databases, src.databases_known, src.current_db, src.keyspace) {
-        let label: SharedString = t!("command_palette.cmd_switch_db_n", db = db, locale = locale).into();
-        let search = format!("{label} db{db} database select switch");
-        items.push(PaletteItem {
-            label,
-            hint: SharedString::default(),
-            search,
-            prescore: None,
-            section: None,
-            command: PaletteCommand::SwitchDatabase(db),
-        });
-    }
-    let switch_label = i18n_command_palette(cx, "cmd_switch_db");
-    let switch_search = format!("{switch_label} db database switch select other");
-    items.push(PaletteItem {
-        label: switch_label,
-        hint: SharedString::default(),
-        search: switch_search,
-        prescore: None,
-        section: None,
-        command: PaletteCommand::OpenSwitchDatabaseDialog,
-    });
-}
-
 impl ZedisCommandPalette {
     pub fn new(
-        server_state: gpui::Entity<ZedisServerState>,
+        server_state: Entity<ZedisServerState>,
         page_focus: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let query = cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx));
+        let query = cx.new(|cx| InputState::new(window, cx));
         let mut placeholders = Placeholders::new(cx);
         placeholders.add(&query, |cx| i18n_command_palette(cx, "search_placeholder"), window, cx);
         Self {
@@ -319,7 +126,7 @@ impl ZedisCommandPalette {
     /// Rebind to another tab (the root swaps this on workspace-tab switch):
     /// its server state, so the palette searches the active tab's keys, and
     /// its page, so a command leaves the focus in the tab it ran in.
-    pub fn bind_to_tab(&mut self, server_state: gpui::Entity<ZedisServerState>, page_focus: FocusHandle) {
+    pub fn bind_to_tab(&mut self, server_state: Entity<ZedisServerState>, page_focus: FocusHandle) {
         self.server_state = server_state;
         self.page_focus = page_focus;
     }
@@ -386,7 +193,7 @@ impl ZedisCommandPalette {
             // The ScrollHandle keeps its offset across open/close, so
             // without this the list stays scrolled where it was last
             // time while the selection is back at the top.
-            self.scroll_handle.set_offset(gpui::Point::default());
+            self.scroll_handle.set_offset(Point::default());
         } else {
             self.pending_restore = true;
         }
@@ -433,409 +240,10 @@ impl ZedisCommandPalette {
         self.pending_restore = true;
         cx.notify();
     }
-
-    /// Split the raw input into (scope, effective query). A leading `>` or `*`
-    /// sigil selects the scope; the remaining text is what actually gets
-    /// matched. With no sigil the trimmed input searches the General scope.
-    fn parse_query(&self, cx: &Context<Self>) -> (Scope, String) {
-        let raw = self.query.read(cx).value().to_string();
-        let trimmed = raw.trim_start();
-        if let Some(rest) = trimmed.strip_prefix(CMD_SIGIL) {
-            (Scope::Commands, rest.trim().to_string())
-        } else if let Some(rest) = trimmed.strip_prefix(FAV_SIGIL) {
-            (Scope::Favorites, rest.trim().to_string())
-        } else {
-            (Scope::General, raw.trim().to_string())
-        }
-    }
-
-    /// Build the candidate list for the current scope. General lists servers
-    /// first, then (on a non-empty query) loaded-key matches and commands; `>` lists
-    /// navigation commands + the shortcuts reference; `*` lists the active
-    /// server's favorites. `query` is the effective query (sigil stripped);
-    /// `ranked` scores against the same string.
-    fn build_items(&self, scope: Scope, query: &str, cx: &Context<Self>) -> Vec<PaletteItem> {
-        let mut items: Vec<PaletteItem> = Vec::new();
-
-        // `selected_server` can linger after navigating back to Home, so a
-        // server is "in context" only when one is selected AND we're not on a
-        // global page — otherwise Home would list server-scoped entries too.
-        let (has_server, current_route) = {
-            let state = cx.global::<ZedisGlobalStore>().read(cx);
-            (state.selected_server().is_some(), state.route())
-        };
-        let in_server_context = has_server && !matches!(current_route, Route::Home | Route::Settings);
-
-        match scope {
-            // `*` — the active server's starred keys (a leading star marks
-            // them). Kept out of the General list so servers stay up top; this
-            // is the keyboard-fast path to favorites.
-            Scope::Favorites => {
-                if in_server_context {
-                    for key in &self.favorites {
-                        items.push(PaletteItem {
-                            label: format!("★ {key}").into(),
-                            hint: gpui::SharedString::default(),
-                            search: key.to_string(),
-                            prescore: None,
-                            section: None,
-                            command: PaletteCommand::Key(key.clone()),
-                        });
-                    }
-                }
-            }
-
-            // `>` — navigation commands / pages, then the shortcuts reference.
-            Scope::Commands => self.push_commands(&mut items, &current_route, cx),
-
-            // No sigil — empty query surfaces sectioned defaults (recent keys,
-            // quick actions, configured servers); non-empty queries search servers,
-            // loaded keys, and commands together.
-            Scope::General if query.is_empty() => {
-                return build_empty_general_items(self, in_server_context, &current_route, cx);
-            }
-            Scope::General => {
-                push_servers(&mut items, None);
-                // Scored live on every keystroke against the SCAN-paginated
-                // subset the tree holds (not the whole keyspace; that search
-                // is the ⌘F tree filter). "Load more" can grow that subset to
-                // hundreds of thousands, so a hit is a borrow until it makes
-                // the shown few: the best `KEY_RESULT_CAP` are picked out
-                // without sorting — or cloning — every key that matched.
-                if in_server_context {
-                    let state = self.server_state.read(cx);
-                    for (score, key, type_hint) in top_matching_keys(state.keys(), query) {
-                        items.push(PaletteItem {
-                            label: key.clone(),
-                            hint: type_hint.into(),
-                            search: key.to_string(),
-                            // Carry the score so `ranked` doesn't fuzzy-match
-                            // the same key against the same query again.
-                            prescore: Some(score),
-                            section: None,
-                            command: PaletteCommand::Key(key.clone()),
-                        });
-                    }
-                }
-                // And the commands, once there is something to match them
-                // against: "metrics" typed without the `>` used to find
-                // nothing, on a palette the welcome dialog introduces as where
-                // every tool lives. The sigil still narrows the list to them
-                // and, with nothing typed, lists them all.
-                self.push_commands(&mut items, &current_route, cx);
-            }
-        }
-
-        items
-    }
-
-    /// The navigation commands — every page reachable from `current_route` —
-    /// then Pub/Sub mode and the shortcuts reference.
-    fn push_commands(&self, items: &mut Vec<PaletteItem>, current_route: &Route, cx: &Context<Self>) {
-        // Server views are offered against the current connection —
-        // `None` (not on a server route) hides them, replacing the old
-        // `needs_server` gate.
-        let conn = current_route.server();
-        let gates = ToolGateSnapshot::from_server_state(self.server_state.read(cx));
-
-        let home_label = i18n_command_palette(cx, "cmd_home");
-        if *current_route != Route::Home {
-            items.push(PaletteItem {
-                label: home_label.clone(),
-                hint: gpui::SharedString::default(),
-                search: home_label.to_string(),
-                prescore: None,
-                section: None,
-                command: PaletteCommand::Route(Route::Home),
-            });
-        }
-
-        if let Some((id, db)) = conn.clone() {
-            Self::push_server_route_commands(items, id, db, current_route, &gates, cx);
-        }
-        let settings_label = i18n_command_palette(cx, "cmd_settings");
-        items.push(PaletteItem {
-            label: settings_label.clone(),
-            hint: gpui::SharedString::default(),
-            search: settings_label.to_string(),
-            prescore: None,
-            section: None,
-            command: PaletteCommand::OpenSettings,
-        });
-        #[cfg(not(target_family = "wasm"))]
-        self.push_app_chores(items, cx);
-        // Pub/Sub mode and non-route Tools menu actions share the catalog's gates.
-        if conn.is_some() {
-            self.push_server_action_commands(items, &gates, cx);
-        }
-        let shortcuts_label = i18n_shortcuts(cx, "title");
-        items.push(PaletteItem {
-            label: shortcuts_label.clone(),
-            hint: gpui::SharedString::default(),
-            search: shortcuts_label.to_string(),
-            prescore: None,
-            section: None,
-            command: PaletteCommand::ShowShortcuts,
-        });
-    }
-
-    fn push_server_route_commands(
-        items: &mut Vec<PaletteItem>,
-        id: SharedString,
-        db: usize,
-        current_route: &Route,
-        gates: &ToolGateSnapshot,
-        cx: &App,
-    ) {
-        for entry in ToolCatalog::palette_views() {
-            let route = Route::Server {
-                id: id.clone(),
-                db,
-                view: entry.view,
-            };
-            if route == *current_route {
-                continue;
-            }
-            let Some(hint) = ToolCatalog::view_verdict(entry.view, gates, cx).palette_hint(cx) else {
-                continue;
-            };
-            let label = i18n_command_palette(cx, entry.cmd_key);
-            items.push(PaletteItem {
-                label: label.clone(),
-                hint,
-                search: label.to_string(),
-                prescore: None,
-                section: None,
-                command: PaletteCommand::Route(route),
-            });
-        }
-
-        if let Some(hint) = ToolCatalog::view_verdict(ServerView::Metrics, gates, cx).palette_hint(cx) {
-            for (key, tab) in [
-                ("cmd_server_load", MetricsTab::CommandStats),
-                ("cmd_server_info", MetricsTab::RawInfo),
-            ] {
-                let label = i18n_command_palette(cx, key);
-                items.push(PaletteItem {
-                    label: label.clone(),
-                    hint: hint.clone(),
-                    search: label.to_string(),
-                    prescore: None,
-                    section: None,
-                    command: PaletteCommand::MetricsTab(tab),
-                });
-            }
-        }
-    }
-
-    fn push_server_action_commands(&self, items: &mut Vec<PaletteItem>, gates: &ToolGateSnapshot, cx: &Context<Self>) {
-        if ToolCatalog::action_verdict(ServerToolsAction::PubsubMode, gates, cx) == ToolVerdict::Enabled {
-            let label = i18n_command_palette(cx, "cmd_pubsub");
-            items.push(PaletteItem {
-                label: label.clone(),
-                hint: gpui::SharedString::default(),
-                search: label.to_string(),
-                prescore: None,
-                section: None,
-                command: PaletteCommand::PubsubMode,
-            });
-        }
-        for tool in ToolCatalog::palette_actions(gates, cx) {
-            items.push(PaletteItem {
-                label: tool.label,
-                hint: gpui::SharedString::default(),
-                search: tool.search,
-                prescore: None,
-                section: None,
-                command: PaletteCommand::Tool(tool.action),
-            });
-        }
-        let (databases, databases_known, is_cluster, current_db, keyspace) = {
-            let s = self.server_state.read(cx);
-            (
-                s.databases(),
-                s.databases_known(),
-                s.is_cluster(),
-                s.db(),
-                s.redis_info().map(|info| info.keyspace.clone()),
-            )
-        };
-        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
-        push_database_commands(
-            items,
-            &DbCommandSource {
-                databases,
-                databases_known,
-                is_cluster,
-                current_db,
-                keyspace: keyspace.as_ref(),
-            },
-            &locale,
-            cx,
-        );
-    }
-
-    /// Filter+rank `items` by `query`. Returns indices into `items`, best
-    /// match first. Empty query keeps the natural (insertion) order.
-    /// About, Check for Updates, Open Logs Folder and Export Diagnostics,
-    /// on the title-bar menu's terms: an App Store build updates through the
-    /// store and is not offered the check. About is the quickest way to read
-    /// which build is running — what a nightly tester asks the palette for
-    /// — and "about" used to answer "No matches" (#240).
-    #[cfg(not(target_family = "wasm"))]
-    fn push_app_chores(&self, items: &mut Vec<PaletteItem>, cx: &Context<Self>) {
-        let mut chores: Vec<(gpui::SharedString, Option<gpui::SharedString>, AppChore)> = vec![(
-            i18n_command_palette(cx, "cmd_about"),
-            Some(i18n_command_palette(cx, "about_keywords")),
-            AppChore::About,
-        )];
-        if !is_app_store_build() {
-            chores.push((i18n_sidebar(cx, "check_updates"), None, AppChore::CheckUpdates));
-        }
-        chores.push((i18n_sidebar(cx, "open_logs"), None, AppChore::OpenLogs));
-        chores.push((
-            i18n_sidebar(cx, "export_diagnostics"),
-            None,
-            AppChore::ExportDiagnostics,
-        ));
-        for (label, keywords, chore) in chores {
-            let search = match keywords {
-                Some(keywords) => format!("{label} {keywords}"),
-                None => label.to_string(),
-            };
-            items.push(PaletteItem {
-                label,
-                hint: gpui::SharedString::default(),
-                search,
-                prescore: None,
-                section: None,
-                command: PaletteCommand::AppChore(chore),
-            });
-        }
-    }
-
-    fn ranked(items: &[PaletteItem], query: &str) -> Vec<usize> {
-        let prepared = prepare_fuzzy_query(query);
-        let mut scored: Vec<(i32, usize)> = items
-            .iter()
-            .enumerate()
-            .filter_map(|(i, it)| match it.prescore {
-                // Key rows were already scored against this same query in
-                // `build_items` — reuse instead of scoring twice.
-                Some(s) => Some((s, i)),
-                None => fuzzy_score_prepared(&prepared, &it.search).map(|s| (s, i)),
-            })
-            .collect();
-        // Stable sort, higher score first. Equal scores (e.g. empty
-        // query → all 0) keep insertion order (sort_by_key is stable).
-        scored.sort_by_key(|b| std::cmp::Reverse(b.0));
-        scored.into_iter().map(|(_, i)| i).collect()
-    }
-
-    fn execute(&mut self, command: &PaletteCommand, window: &mut Window, cx: &mut Context<Self>) {
-        let command = command.clone();
-        // The shortcuts overlay is owned by the `Zedis` root, not the
-        // palette; close here and let its global action handler open it.
-        if let PaletteCommand::ShowShortcuts = command {
-            self.close(cx);
-            window.dispatch_action(Box::new(ShortcutsAction::Toggle), cx);
-            return;
-        }
-        // The Settings window is opened by the root's handler too.
-        if let PaletteCommand::OpenSettings = command {
-            self.close(cx);
-            window.dispatch_action(Box::new(SettingsAction::Editor), cx);
-            return;
-        }
-        // So are the Tools menu's dialogs and windows.
-        if let PaletteCommand::Tool(action) = command {
-            self.close(cx);
-            window.dispatch_action(Box::new(action), cx);
-            return;
-        }
-        // And the application's chores: the root answers About and the logs
-        // folder, the global handlers the update check and the diagnostics.
-        #[cfg(not(target_family = "wasm"))]
-        if let PaletteCommand::AppChore(chore) = command {
-            self.close(cx);
-            match chore {
-                AppChore::About => window.dispatch_action(Box::new(MemuAction::About), cx),
-                AppChore::CheckUpdates => window.dispatch_action(Box::new(UpdateAction::Check), cx),
-                AppChore::OpenLogs => window.dispatch_action(Box::new(MemuAction::OpenLogs), cx),
-                AppChore::ExportDiagnostics => window.dispatch_action(Box::new(DiagnosticsAction::Export), cx),
-            }
-            return;
-        }
-        // Selecting a key needs the per-connection ServerState entity (not the
-        // global store), so handle it here rather than in the update_global
-        // block below: select the key, then jump to the editor.
-        if let PaletteCommand::Key(key) = &command {
-            let key = key.clone();
-            self.server_state.update(cx, |state, cx| state.select_key(key, cx));
-            cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-            });
-            self.close(cx);
-            return;
-        }
-        // Like `Key`: needs the per-connection ServerState entity.
-        if let PaletteCommand::PubsubMode = &command {
-            self.server_state.update(cx, |state, cx| state.change_channel_mode(cx));
-            cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-            });
-            self.close(cx);
-            return;
-        }
-        if let PaletteCommand::OpenSwitchDatabaseDialog = &command {
-            self.close(cx);
-            open_switch_db_dialog(self.server_state.clone(), window, cx);
-            return;
-        }
-        let active_server_id = self.server_state.read(cx).server_id().to_string();
-        cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-            store.update(cx, |state, cx| match command {
-                PaletteCommand::Server(id) => {
-                    let db = state.open_db_for(&id);
-                    state.connect_server(id, db, cx);
-                }
-                PaletteCommand::Route(route) => {
-                    // Mirror the sidebar Home button: returning to Home leaves
-                    // the server context, so clear the selected connection
-                    // (which itself routes Home) — otherwise the sidebar keeps
-                    // the old server row highlighted instead of Home.
-                    if route == Route::Home {
-                        state.clear_selected_server(cx);
-                    } else {
-                        state.go_to(route, cx);
-                    }
-                }
-                PaletteCommand::MetricsTab(tab) => {
-                    state.go_to_metrics_tab(tab, cx);
-                }
-                PaletteCommand::SwitchDatabase(db) => {
-                    if !active_server_id.is_empty() && state.selected_server() != Some(&(active_server_id.clone(), db))
-                    {
-                        state.set_selected_server((active_server_id.clone(), db), cx);
-                    }
-                }
-                // Handled above (early return); arms kept for exhaustiveness.
-                PaletteCommand::ShowShortcuts => {}
-                PaletteCommand::OpenSettings => {}
-                PaletteCommand::Tool(_) => {}
-                #[cfg(not(target_family = "wasm"))]
-                PaletteCommand::AppChore(_) => {}
-                PaletteCommand::Key(_) => {}
-                PaletteCommand::PubsubMode => {}
-                PaletteCommand::OpenSwitchDatabaseDialog => {}
-            });
-        });
-        self.close(cx);
-    }
 }
 
 impl Focusable for ZedisCommandPalette {
-    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
 }
