@@ -154,13 +154,21 @@ fn write_families(cx: &mut App, ui: String, mono: String) {
 
 #[cfg(target_os = "windows")]
 fn fallback_font_names() -> &'static [&'static str] {
-    &["Microsoft YaHei UI", "Microsoft YaHei", "Yu Gothic UI", "Malgun Gothic"]
+    &[
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Microsoft JhengHei UI",
+        "Microsoft JhengHei",
+        "Yu Gothic UI",
+        "Malgun Gothic",
+    ]
 }
 
 #[cfg(target_os = "linux")]
 fn fallback_font_names() -> &'static [&'static str] {
     &[
         "Noto Sans CJK SC",
+        "Noto Sans CJK TC",
         "Noto Sans CJK JP",
         "Noto Sans CJK KR",
         "WenQuanYi Micro Hei",

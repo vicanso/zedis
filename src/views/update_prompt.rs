@@ -538,7 +538,7 @@ mod tests {
         let window: AnyWindowHandle = handle.into();
         cx.run_until_parked();
 
-        for locale in ["en", "zh", "de", "es", "fr", "ja", "pt", "ru"] {
+        for locale in ["en", "zh", "zh-TW", "de", "es", "fr", "ja", "ko", "pt", "ru"] {
             cx.update(|cx| {
                 cx.global::<ZedisGlobalStore>()
                     .clone()

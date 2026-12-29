@@ -519,3 +519,40 @@ fn section_nav_buttons_support_keyboard_tab_and_enter(cx: &mut TestAppContext) {
     })
     .expect("settings window open");
 }
+
+#[gpui::test]
+fn switching_to_zh_tw_and_ko_rebuilds_and_renders_localized_settings(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let (handle, view) = open_settings(cx);
+    cx.run_until_parked();
+
+    for (code, expected_save) in [("zh-TW", "儲存"), ("ko", "저장")] {
+        let ix = locale_to_index(code);
+        assert_eq!(index_to_locale(ix), code);
+
+        cx.update(|cx| {
+            view.read(cx)
+                .locale_select
+                .clone()
+                .update(cx, |_, cx| cx.emit(ZedisSelectEvent::Change(ix)));
+        });
+        cx.run_until_parked();
+        assert_eq!(stored(cx, |s| s.locale().to_string()), code);
+        assert_eq!(t!("common.save", locale = code), expected_save);
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            cx.update(|cx| Theme::change(mode, None, cx));
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(view.read(cx).built_in, code);
+                let appearance = window.find("section_appearance");
+                let system = window.find("section_system");
+                assert!(appearance.visible());
+                assert!(system.visible());
+                assert!(appearance.label().is_some_and(|l| !l.is_empty()));
+                assert!(system.label().is_some_and(|l| !l.is_empty()));
+            })
+            .expect("settings window open");
+        }
+    }
+}

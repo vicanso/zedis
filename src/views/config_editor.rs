@@ -245,6 +245,8 @@ impl ZedisConfigEditor {
             }
         }));
 
+        // `starts_with("zh")` intentionally serves the bundled Simplified
+        // Chinese Redis parameter reference for `zh-TW` as well in v1.
         let config_docs_zh = cx.global::<ZedisGlobalStore>().read(cx).locale().starts_with("zh");
         let mut this = Self {
             server_state,
@@ -288,6 +290,7 @@ impl ZedisConfigEditor {
     }
 
     /// Reload help JSON only when the UI language no longer matches the map.
+    /// `starts_with("zh")` intentionally shares the Chinese reference across `zh` and `zh-TW`.
     fn refresh_docs_if_locale_changed(&mut self, cx: &mut Context<Self>) {
         let zh = cx.global::<ZedisGlobalStore>().read(cx).locale().starts_with("zh");
         if zh != self.config_docs_zh {

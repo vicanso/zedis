@@ -266,8 +266,10 @@ impl ZedisTitleBar {
                     for (action, code, name) in [
                         (LocaleAction::En, "en", "English"),
                         (LocaleAction::Zh, "zh", "中文"),
+                        (LocaleAction::ZhTw, "zh-TW", "繁體中文"),
                         (LocaleAction::Ru, "ru", "Русский"),
                         (LocaleAction::Ja, "ja", "日本語"),
+                        (LocaleAction::Ko, "ko", "한국어"),
                         (LocaleAction::Pt, "pt", "Português"),
                         (LocaleAction::Es, "es", "Español"),
                         (LocaleAction::De, "de", "Deutsch"),

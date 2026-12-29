@@ -123,10 +123,14 @@ pub struct SelectThemeAction {
 pub enum LocaleAction {
     /// English language
     En,
-    /// Chinese language
+    /// Simplified Chinese language
     Zh,
+    /// Traditional Chinese language
+    ZhTw,
     /// Japanese language
     Ja,
+    /// Korean language
+    Ko,
     /// Russian language
     Ru,
     /// Portuguese language
@@ -417,17 +421,25 @@ impl ZedisGlobalStore {
 impl Global for ZedisGlobalStore {}
 
 /// The bundled UI locales — one `locales/<lang>.toml` each.
-pub const SUPPORTED_LOCALES: [&str; 8] = ["en", "zh", "de", "es", "fr", "ja", "pt", "ru"];
+pub const SUPPORTED_LOCALES: [&str; 10] = ["en", "zh", "zh-TW", "de", "es", "fr", "ja", "ko", "pt", "ru"];
 
 /// The bundled locale for an OS language tag.
 pub fn language_from_system_locale(tag: Option<&str>) -> &'static str {
-    let lang = tag
+    let base = tag
         .unwrap_or_default()
         .trim()
-        .split(['-', '_', '.', '@'])
+        .split(['.', '@'])
         .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+        .unwrap_or_default();
+    let mut parts = base.split(['-', '_']).filter(|s| !s.is_empty());
+    let Some(primary) = parts.next() else {
+        return "en";
+    };
+    let lang = primary.to_ascii_lowercase();
+    if lang == "zh" {
+        let is_traditional = parts.any(|sub| matches!(sub.to_ascii_lowercase().as_str(), "tw" | "hk" | "mo" | "hant"));
+        return if is_traditional { "zh-TW" } else { "zh" };
+    }
     SUPPORTED_LOCALES
         .iter()
         .copied()
@@ -1306,12 +1318,23 @@ mod system_locale_tests {
     #[test]
     fn os_language_tags_map_to_bundled_locales() {
         assert_eq!(language_from_system_locale(Some("zh-Hans-CN")), "zh");
-        assert_eq!(language_from_system_locale(Some("zh_TW")), "zh");
+        assert_eq!(language_from_system_locale(Some("zh-CN")), "zh");
+        assert_eq!(language_from_system_locale(Some("zh-SG")), "zh");
+        assert_eq!(language_from_system_locale(Some("zh")), "zh");
+        assert_eq!(language_from_system_locale(Some("zh_TW")), "zh-TW");
+        assert_eq!(language_from_system_locale(Some("zh-TW")), "zh-TW");
+        assert_eq!(language_from_system_locale(Some("zh_TW.UTF-8")), "zh-TW");
+        assert_eq!(language_from_system_locale(Some("zh-HK")), "zh-TW");
+        assert_eq!(language_from_system_locale(Some("zh-MO")), "zh-TW");
+        assert_eq!(language_from_system_locale(Some("zh-Hant")), "zh-TW");
+        assert_eq!(language_from_system_locale(Some("zh-Hant-HK")), "zh-TW");
         assert_eq!(language_from_system_locale(Some("en-US")), "en");
         assert_eq!(language_from_system_locale(Some("pt-BR")), "pt");
         assert_eq!(language_from_system_locale(Some("de_DE.UTF-8")), "de");
         assert_eq!(language_from_system_locale(Some("JA")), "ja");
-        assert_eq!(language_from_system_locale(Some("ko-KR")), "en");
+        assert_eq!(language_from_system_locale(Some("ko-KR")), "ko");
+        assert_eq!(language_from_system_locale(Some("ko_KR.UTF-8")), "ko");
+        assert_eq!(language_from_system_locale(Some("nl-NL")), "en");
         assert_eq!(language_from_system_locale(Some("")), "en");
         assert_eq!(language_from_system_locale(None), "en");
         for &lang in &SUPPORTED_LOCALES {

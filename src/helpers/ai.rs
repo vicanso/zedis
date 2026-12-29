@@ -50,10 +50,12 @@ impact and keep each recommendation short.";
 fn language_name(locale: &str) -> &'static str {
     match locale {
         "zh" => "Chinese",
+        "zh-TW" => "Traditional Chinese (Taiwan)",
         "de" => "German",
         "es" => "Spanish",
         "fr" => "French",
         "ja" => "Japanese",
+        "ko" => "Korean",
         "pt" => "Portuguese",
         "ru" => "Russian",
         _ => "English",
@@ -408,10 +410,14 @@ mod tests {
     #[test]
     fn system_prompt_targets_locale_language() {
         assert_eq!(language_name("zh"), "Chinese");
+        assert_eq!(language_name("zh-TW"), "Traditional Chinese (Taiwan)");
         assert_eq!(language_name("ja"), "Japanese");
+        assert_eq!(language_name("ko"), "Korean");
         // Unknown / English codes fall back to English.
         assert_eq!(language_name("xx"), "English");
         assert!(build_system_prompt("zh").ends_with("Write your entire response in Chinese."));
+        assert!(build_system_prompt("zh-TW").ends_with("Write your entire response in Traditional Chinese (Taiwan)."));
+        assert!(build_system_prompt("ko").ends_with("Write your entire response in Korean."));
         assert!(build_system_prompt("de").contains("German"));
     }
 

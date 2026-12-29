@@ -183,7 +183,7 @@
     true,
   );
 
-  const SUPPORTED_LOCALES = ["en", "zh", "de", "es", "fr", "ja", "pt", "ru"];
+  const SUPPORTED_LOCALES = ["en", "zh", "zh-TW", "de", "es", "fr", "ja", "ko", "pt", "ru"];
   // The UI language the first frame will `t!`. Saved preference lives in
   // the same `localStorage` key the wasm writes (`zedis:zedis.toml`); a
   // first visit follows `navigator.language`. Always also load `en`, the
@@ -191,12 +191,22 @@
   function preferredLocale() {
     try {
       const toml = localStorage.getItem("zedis:zedis.toml") || "";
-      const m = toml.match(/^\s*locale\s*=\s*"([a-z]+)"/m);
+      const m = toml.match(/^\s*locale\s*=\s*"([A-Za-z-]+)"/m);
       if (m && SUPPORTED_LOCALES.includes(m[1])) return m[1];
     } catch {
       // private mode / denied storage: fall through to the browser language
     }
-    const lang = (navigator.language || "en").split("-")[0].toLowerCase();
+    const raw = (navigator.language || "en").trim().split(/[.@]/)[0];
+    const parts = raw
+      .split(/[-_]/)
+      .filter(Boolean)
+      .map((s) => s.toLowerCase());
+    const lang = parts[0] || "en";
+    if (lang === "zh") {
+      return parts.slice(1).some((s) => s === "tw" || s === "hk" || s === "mo" || s === "hant")
+        ? "zh-TW"
+        : "zh";
+    }
     return SUPPORTED_LOCALES.includes(lang) ? lang : "en";
   }
 

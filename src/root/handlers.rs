@@ -62,8 +62,10 @@ pub(super) fn on_select_theme(_this: &mut Zedis, e: &SelectThemeAction, _window:
 pub(super) fn on_locale(_this: &mut Zedis, e: &LocaleAction, _window: &mut Window, cx: &mut Context<Zedis>) {
     let locale = match e {
         LocaleAction::Zh => "zh",
+        LocaleAction::ZhTw => "zh-TW",
         LocaleAction::En => "en",
         LocaleAction::Ja => "ja",
+        LocaleAction::Ko => "ko",
         LocaleAction::Ru => "ru",
         LocaleAction::Pt => "pt",
         LocaleAction::De => "de",

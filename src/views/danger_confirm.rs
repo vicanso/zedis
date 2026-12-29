@@ -446,7 +446,7 @@ fn compose_message(
 mod tests {
     use super::*;
 
-    const LOCALES: [&str; 8] = ["en", "zh", "de", "es", "fr", "ja", "pt", "ru"];
+    const LOCALES: [&str; 10] = ["en", "zh", "zh-TW", "de", "es", "fr", "ja", "ko", "pt", "ru"];
 
     const KINDS: [DangerKind; 18] = [
         DangerKind::FlushAll,
@@ -540,7 +540,7 @@ mod tests {
 
     #[test]
     fn every_placeholder_of_a_body_is_filled() {
-        for locale in ["en", "zh", "de", "es", "fr", "ja", "pt", "ru"] {
+        for locale in LOCALES {
             let body = compose_message(
                 &DangerKind::BatchDelete { count: 60 },
                 None,
@@ -571,7 +571,7 @@ mod tests {
 
     #[test]
     fn a_script_question_has_its_own_words() {
-        for locale in ["en", "zh", "de", "es", "fr", "ja", "pt", "ru"] {
+        for locale in LOCALES {
             let body = compose_message(
                 &DangerKind::Script,
                 None,

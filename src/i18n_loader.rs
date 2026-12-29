@@ -382,10 +382,10 @@ mod tests {
     fn loads_flattens_and_resolves_locales() {
         let backend = runtime_backend();
 
-        // All eight shipped locales are present.
+        // All ten shipped locales are present.
         let locales = backend.available_locales();
-        assert_eq!(locales.len(), 8, "expected 8 locales, got {locales:?}");
-        for lang in ["en", "zh", "de", "es", "fr", "ja", "pt", "ru"] {
+        assert_eq!(locales.len(), 10, "expected 10 locales, got {locales:?}");
+        for lang in ["en", "zh", "zh-TW", "de", "es", "fr", "ja", "ko", "pt", "ru"] {
             assert!(locales.iter().any(|l| l.as_ref() == lang), "missing locale {lang}");
         }
 
@@ -400,6 +400,8 @@ mod tests {
             backend.translate("zh", "status_bar.group_admin").as_deref(),
             Some("管理")
         );
+        assert_eq!(backend.translate("zh-TW", "common.save").as_deref(), Some("儲存"));
+        assert_eq!(backend.translate("ko", "common.save").as_deref(), Some("저장"));
         // Unknown keys return None so the `fallback = "en"` chain can engage.
         assert!(backend.translate("en", "status_bar.__does_not_exist__").is_none());
     }

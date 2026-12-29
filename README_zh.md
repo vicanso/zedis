@@ -35,6 +35,7 @@ https://github.com/user-attachments/assets/01f2a42e-7278-409e-900d-eb1d830a10a5
 - 🧠 **看得懂你的数据** —— 自动剥离最多两层嵌套包装（Base64 与 gzip / zlib / zstd / LZ4 / Snappy），提供 30 种内置解码器（**View as** 自动检测或手动选择，支持按服务器持久化 key 模式规则绑定），覆盖 JSON、XML、YAML、Java 序列化、纯 Rust Hessian 2.0、PHP `serialize()`、Python pickle、MessagePack、Protobuf（`.proto` schema 与无 schema 原始线格式）、CBOR、BSON、JWT、URL 编码、压缩格式（gzip、zlib、raw deflate、zstd、LZ4 block/frame、Snappy framed/raw/xerial、Brotli）、float32/float64/float16/bfloat16 向量、Unix 时间戳、图片及外部自定义脚本解码器。
 - 📊 **内置可观测性与按需告警** —— 实时指标与 7 天历史、按服务器开启的阈值告警（支持可选 Webhook 推送与系统托盘告警指示）、在线/离线 RDB 内存分析、慢日志、HOTKEYS 与一键排查报告。
 - 🔐 **生产环境更安全** —— Prod 连接默认锁写（每次解锁 15 分钟），危险命令需输入服务器名确认，连接凭据按机器加密存储，且零遥测。
+- 🌐 **10 种界面语言** —— English、简体中文（中文）、繁體中文、한국어、日本語、Русский、Português、Español、Deutsch 与 Français。
 
 正在使用 **Another Redis Desktop Manager**、**Tiny RDM**、**Redis Insight**，或从 **AWS ElastiCache** / **GCP Memorystore** / **Azure Cache for Redis** 导出实例列表？直接粘贴导出文件、CLI JSON 输出或连接 URI，即可一次性迁入全部连接。
 

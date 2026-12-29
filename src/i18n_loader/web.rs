@@ -22,10 +22,10 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 
-/// The eight shipped UI locales. Same set as `SUPPORTED_LOCALES` in app
+/// The ten shipped UI locales. Same set as `SUPPORTED_LOCALES` in app
 /// state; listed here so the browser backend can name them without embedding
 /// the files.
-const WASM_LOCALES: [&str; 8] = ["en", "zh", "de", "es", "fr", "ja", "pt", "ru"];
+const WASM_LOCALES: [&str; 10] = ["en", "zh", "zh-TW", "de", "es", "fr", "ja", "ko", "pt", "ru"];
 
 /// Parsed locale maps, filled by [`install_locale_toml`] after a fetch.
 static INSTALLED: LazyLock<Mutex<HashMap<String, HashMap<String, String>>>> =
@@ -51,7 +51,7 @@ impl LazyLocaleBackend {
     }
 }
 
-/// Build the runtime translation backend: the names are the known eight; the
+/// Build the runtime translation backend: the names are the known ten; the
 /// contents arrive through [`install_locale_toml`].
 pub fn runtime_backend() -> LazyLocaleBackend {
     LazyLocaleBackend {

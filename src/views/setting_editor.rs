@@ -94,8 +94,10 @@ const SETTINGS_DIALOG_CHROME: f32 = 160.;
 const LOCALES: &[(&str, &str)] = &[
     ("en", "English"),
     ("zh", "中文"),
+    ("zh-TW", "繁體中文"),
     ("ru", "Русский"),
     ("ja", "日本語"),
+    ("ko", "한국어"),
     ("pt", "Português"),
     ("es", "Español"),
     ("de", "Deutsch"),

@@ -32,8 +32,10 @@
 //!   nothing in the source could possibly produce it. The bridge's own
 //!   pages (`zedis-web/www/*.html` / `*.js`, the `[web_account]` section,
 //!   ADR 17) count as source too: their keys are quoted there.
+//! - **Placeholder parity**: every string value in every `locales/<lang>.toml`
+//!   must carry the exact same `%{name}` placeholder set as `locales/en.toml`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -114,6 +116,92 @@ fn locales_share_the_exact_key_set_of_en() {
     assert!(
         failures.is_empty(),
         "locale key sets are out of sync with en.toml:\n  {}",
+        failures.join("\n  ")
+    );
+}
+
+fn collect_values(table: &toml::Table, prefix: &str, values: &mut BTreeMap<String, String>) {
+    for (k, v) in table {
+        let path = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}.{k}")
+        };
+        match v {
+            toml::Value::Table(t) => collect_values(t, &path, values),
+            toml::Value::String(s) => {
+                values.insert(path, s.clone());
+            }
+            other => panic!("non-string value at `{path}`: {other:?}"),
+        }
+    }
+}
+
+fn extract_placeholders(value: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("%{") {
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find('}') {
+            out.insert(after[..end].to_string());
+            rest = &after[end + 1..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+#[test]
+fn locales_preserve_en_placeholders() {
+    let dir = repo_root().join("locales");
+    let entries = fs::read_dir(&dir).expect("locales/ directory not found");
+    let mut maps: Vec<(String, BTreeMap<String, String>)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let src = fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let table: toml::Table =
+            toml::from_str(&src).unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()));
+        let mut values = BTreeMap::new();
+        collect_values(&table, "", &mut values);
+        maps.push((stem.to_string(), values));
+    }
+    maps.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(maps.len(), 10, "expected 10 locale files in locales/");
+
+    let en_values = maps
+        .iter()
+        .find(|(stem, _)| stem == "en")
+        .map(|(_, values)| values.clone())
+        .expect("locales/en.toml must exist");
+
+    let mut failures = Vec::new();
+    for (stem, values) in &maps {
+        if stem == "en" {
+            continue;
+        }
+        for (key, en_val) in &en_values {
+            let Some(local_val) = values.get(key) else {
+                continue;
+            };
+            let en_ph = extract_placeholders(en_val);
+            let local_ph = extract_placeholders(local_val);
+            if en_ph != local_ph {
+                failures.push(format!(
+                    "locales/{stem}.toml `{key}` placeholders {local_ph:?} != en.toml {en_ph:?}"
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "locale placeholder sets differ from en.toml:\n  {}",
         failures.join("\n  ")
     );
 }

@@ -369,7 +369,7 @@ The Lua debugger is not a web gap: it was removed from the product in `0c12c68c`
 | G4.4 | Refactor | Split `src/views/kv_table/entry_panel.rs` (`form.rs`, `detail.rs`) | Done |
 | G4.5 | Refactor | Split remaining long functions (≤ 120 lines each) | Pending |
 | G4.6 | Refactor | Split remaining large modules | Pending |
-| G5 | Locales | zh-TW and ko | Pending |
+| G5 | Locales | zh-TW and ko | Done |
 | G6 | Connections | SSH ProxyJump chains (≤ 4 hops) | Done |
 | G7.1 | Web | Sentinel administration via bridge | Pending |
 | G7.2 | Web | Binary `.zedis-dump` export / import | Pending |
