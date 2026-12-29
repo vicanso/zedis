@@ -43,8 +43,9 @@ mod hll_editor;
 mod hotkeys;
 mod json_tree;
 mod jsonpath_completion;
-/// The page's key export: JSON or CSV built in memory and downloaded
-/// (`open_key_export`'s browser arm — the desktop has the migration window).
+/// The page's key export and import dialogs: `.zedis-dump`, JSON, CSV, or
+/// `.redis` built in memory and downloaded or picked (`open_key_export` /
+/// `open_key_import`'s browser arm — the desktop has the migration window).
 #[cfg(any(test, target_family = "wasm"))]
 mod key_export;
 mod key_op_dialog;

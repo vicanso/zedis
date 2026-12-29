@@ -255,10 +255,12 @@ impl Render for ZedisKeyExport {
             h_flex()
                 .w_full()
                 .gap_2()
+                .flex_wrap()
                 .justify_end()
                 .child(self.export_button(Format::CommandScript, filtered_count, cx))
                 .child(self.export_button(Format::Csv, filtered_count, cx))
                 .child(self.export_button(Format::Json, filtered_count, cx))
+                .child(self.export_button(Format::Binary, filtered_count, cx))
         };
 
         v_flex()

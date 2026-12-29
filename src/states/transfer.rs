@@ -16,9 +16,7 @@
 //! and batch execution runners shared across desktop migrations and browser
 //! key export/copy/import dialogs.
 
-#[cfg(not(target_family = "wasm"))]
-use crate::connection::{DumpEntry, DumpHeader};
-use crate::connection::{ReadableEntry, ServerDb};
+use crate::connection::{DumpEntry, DumpHeader, ReadableEntry, ServerDb};
 use crate::error::Error;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -31,21 +29,21 @@ mod sinks;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
 
+#[cfg(not(target_family = "wasm"))]
+pub use runner::apply_follow_event;
 #[cfg(any(test, target_family = "wasm"))]
 pub use runner::preview_readable_entries_conflicts;
-#[cfg(not(target_family = "wasm"))]
 pub use runner::{
-    BinaryExportSpec, BinaryImportSpec, apply_follow_event, run_binary_export_transfer, run_binary_import_transfer,
-    run_binary_import_transfer_at,
-};
-pub use runner::{
-    CopyTransferSpec, ReadableExportSpec, ReadableImportSpec, run_copy_transfer, run_readable_export_transfer,
-    run_readable_import_transfer,
+    BinaryExportSpec, BinaryImportSpec, CopyTransferSpec, ReadableExportSpec, ReadableImportSpec,
+    run_binary_export_transfer, run_binary_import_transfer, run_binary_import_transfer_at, run_copy_transfer,
+    run_readable_export_transfer, run_readable_import_transfer,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use sinks::{DesktopFileBinarySink, DesktopFileBinarySource, DesktopFileReadableSink, SyncCheckpoint};
 #[cfg(any(test, target_family = "wasm"))]
-pub use sinks::{MemoryReadableOutput, MemoryReadableSink, NoopCheckpoint};
+pub use sinks::{
+    MemoryBinaryOutput, MemoryBinarySink, MemoryBinarySource, MemoryReadableOutput, MemoryReadableSink, NoopCheckpoint,
+};
 
 /// Number of keys read, dumped, restored, or imported per batch round trip.
 pub const TRANSFER_BATCH_SIZE: usize = 64;
@@ -352,12 +350,18 @@ pub trait ReadableExportSink: Send {
     fn finish(self) -> BoxFuture<'static, Result<Self::Output>>;
 }
 
-/// Destination seam for framed `.zedis-dump` binary exports (desktop + native tests).
-#[cfg(not(target_family = "wasm"))]
+/// Per-batch write result returned by a [`BinaryDumpSink`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BinaryBatchWrite {
+    pub accepted_entries: usize,
+    pub stopped_early: bool,
+}
+
+/// Destination seam for framed `.zedis-dump` binary exports.
 pub trait BinaryDumpSink: Send {
     type Output: Send + 'static;
 
-    fn write_batch<'a>(&'a mut self, entries: &'a [DumpEntry]) -> BoxFuture<'a, Result<()>>;
+    fn write_batch<'a>(&'a mut self, entries: &'a [DumpEntry]) -> BoxFuture<'a, Result<BinaryBatchWrite>>;
 
     fn resume_state(&self) -> SinkResumeState {
         SinkResumeState::default()
@@ -366,8 +370,7 @@ pub trait BinaryDumpSink: Send {
     fn finish(self) -> BoxFuture<'static, Result<Self::Output>>;
 }
 
-/// Source seam for framed `.zedis-dump` binary imports (desktop + native tests).
-#[cfg(not(target_family = "wasm"))]
+/// Source seam for framed `.zedis-dump` binary imports.
 pub trait BinaryDumpSource: Send {
     fn header(&self) -> &DumpHeader;
 

@@ -13,15 +13,18 @@
 // limitations under the License.
 
 //! Concrete adapters for [`CheckpointSink`], [`ReadableExportSink`], and
-//! desktop binary dump streams.
+//! binary `.zedis-dump` streams (desktop files and in-memory browser buffers).
 
 use super::*;
 #[cfg(any(test, target_family = "wasm"))]
-use crate::connection::ReadableDocument;
+use crate::connection::{DUMP_FOOTER_LEN, ReadableDocument};
+use crate::connection::{DumpReader, DumpWriter};
 #[cfg(not(target_family = "wasm"))]
-use crate::connection::{DumpReader, DumpWriter, csv_header, entry_to_csv, entry_to_json, entry_to_redis_commands};
+use crate::connection::{csv_header, entry_to_csv, entry_to_json, entry_to_redis_commands};
 #[cfg(not(target_family = "wasm"))]
 use std::fs::{File, OpenOptions};
+#[cfg(any(test, target_family = "wasm"))]
+use std::io::Cursor;
 #[cfg(not(target_family = "wasm"))]
 use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
 #[cfg(not(target_family = "wasm"))]
@@ -120,6 +123,152 @@ impl ReadableExportSink for MemoryReadableSink {
                 text: self.document.finish(),
                 stopped_early: self.stopped_early,
             })
+        })
+    }
+}
+
+/// Finished output produced by [`MemoryBinarySink`].
+#[cfg(any(test, target_family = "wasm"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryBinaryOutput {
+    pub exported: usize,
+    pub bytes: Vec<u8>,
+    pub stopped_early: bool,
+}
+
+/// In-memory `.zedis-dump` export sink backed by [`DumpWriter<Vec<u8>>`],
+/// capped at `max_bytes` (including the 8-byte `ZEND` + `CRC32` footer) so
+/// browser tabs never exhaust memory and early-stopped archives remain valid.
+#[cfg(any(test, target_family = "wasm"))]
+pub struct MemoryBinarySink {
+    writer: DumpWriter<Vec<u8>>,
+    max_bytes: usize,
+    exported: usize,
+    stopped_early: bool,
+}
+
+#[cfg(any(test, target_family = "wasm"))]
+impl MemoryBinarySink {
+    pub fn new(header: &DumpHeader, max_bytes: usize) -> Result<Self> {
+        let writer = DumpWriter::new(Vec::new(), header)?;
+        if writer.inner_ref().len() + DUMP_FOOTER_LEN > max_bytes {
+            return Err(Error::Invalid {
+                message: format!("dump header exceeds {max_bytes}-byte cap"),
+            });
+        }
+        Ok(Self {
+            writer,
+            max_bytes,
+            exported: 0,
+            stopped_early: false,
+        })
+    }
+}
+
+#[cfg(any(test, target_family = "wasm"))]
+impl BinaryDumpSink for MemoryBinarySink {
+    type Output = MemoryBinaryOutput;
+
+    fn write_batch<'a>(&'a mut self, entries: &'a [DumpEntry]) -> BoxFuture<'a, Result<BinaryBatchWrite>> {
+        Box::pin(async move {
+            let mut write = BinaryBatchWrite {
+                accepted_entries: 0,
+                stopped_early: self.stopped_early,
+            };
+            if self.stopped_early {
+                return Ok(write);
+            }
+            for entry in entries {
+                let next_total = self
+                    .writer
+                    .inner_ref()
+                    .len()
+                    .saturating_add(entry.encoded_len())
+                    .saturating_add(DUMP_FOOTER_LEN);
+                if next_total > self.max_bytes {
+                    self.stopped_early = true;
+                    write.stopped_early = true;
+                    break;
+                }
+                self.writer.write_entry(entry)?;
+                self.exported += 1;
+                write.accepted_entries += 1;
+            }
+            Ok(write)
+        })
+    }
+
+    fn finish(self) -> BoxFuture<'static, Result<Self::Output>> {
+        Box::pin(async move {
+            Ok(MemoryBinaryOutput {
+                exported: self.exported,
+                bytes: self.writer.finish()?,
+                stopped_early: self.stopped_early,
+            })
+        })
+    }
+}
+
+/// In-memory `.zedis-dump` import source backed by [`DumpReader<Cursor<Vec<u8>>>`],
+/// enforcing a `max_bytes` cap matching browser readable imports.
+#[cfg(any(test, target_family = "wasm"))]
+pub struct MemoryBinarySource {
+    reader: DumpReader<Cursor<Vec<u8>>>,
+    header: DumpHeader,
+}
+
+#[cfg(any(test, target_family = "wasm"))]
+impl MemoryBinarySource {
+    pub fn open(bytes: Vec<u8>, max_bytes: usize) -> Result<Self> {
+        if bytes.len() > max_bytes {
+            return Err(Error::Invalid {
+                message: format!("dump file ({} bytes) exceeds {max_bytes}-byte limit", bytes.len()),
+            });
+        }
+        let reader = DumpReader::open(Cursor::new(bytes))?;
+        let header = reader.header().clone();
+        Ok(Self { reader, header })
+    }
+
+    /// Validates an entire in-memory `.zedis-dump` buffer (magic, version,
+    /// header, entry framing, and `ZEND` + `CRC32` footer) and returns the
+    /// exact entry count stored inside it.
+    pub fn validate_and_count(bytes: &[u8], max_bytes: usize) -> Result<(DumpHeader, usize)> {
+        if bytes.len() > max_bytes {
+            return Err(Error::Invalid {
+                message: format!("dump file ({} bytes) exceeds {max_bytes}-byte limit", bytes.len()),
+            });
+        }
+        let mut reader = DumpReader::open(Cursor::new(bytes))?;
+        let header = reader.header().clone();
+        let mut count = 0usize;
+        while reader.read_entry()?.is_some() {
+            count += 1;
+        }
+        Ok((header, count))
+    }
+}
+
+#[cfg(any(test, target_family = "wasm"))]
+impl BinaryDumpSource for MemoryBinarySource {
+    fn header(&self) -> &DumpHeader {
+        &self.header
+    }
+
+    fn read_batch(&mut self, max_entries: usize) -> BoxFuture<'_, Result<(Vec<DumpEntry>, bool)>> {
+        Box::pin(async move {
+            let mut batch = Vec::with_capacity(max_entries);
+            let mut eof = false;
+            while batch.len() < max_entries {
+                match self.reader.read_entry()? {
+                    Some(entry) => batch.push(entry),
+                    None => {
+                        eof = true;
+                        break;
+                    }
+                }
+            }
+            Ok((batch, eof))
         })
     }
 }
@@ -347,11 +496,12 @@ impl DesktopFileBinarySink {
 impl BinaryDumpSink for DesktopFileBinarySink {
     type Output = ();
 
-    fn write_batch<'a>(&'a mut self, entries: &'a [DumpEntry]) -> BoxFuture<'a, Result<()>> {
+    fn write_batch<'a>(&'a mut self, entries: &'a [DumpEntry]) -> BoxFuture<'a, Result<BinaryBatchWrite>> {
         Box::pin(async move {
             let mut writer = self.writer.take().ok_or_else(|| Error::Invalid {
                 message: "export writer missing".to_string(),
             })?;
+            let entry_count = entries.len();
             let entries = entries.to_vec();
             let (writer, offset, crc) = smol::unblock(move || -> Result<(DumpWriter<BufWriter<File>>, u64, u32)> {
                 for entry in &entries {
@@ -366,7 +516,10 @@ impl BinaryDumpSink for DesktopFileBinarySink {
             self.writer = Some(writer);
             self.file_offset = offset;
             self.file_crc32 = crc;
-            Ok(())
+            Ok(BinaryBatchWrite {
+                accepted_entries: entry_count,
+                stopped_early: false,
+            })
         })
     }
 

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! JSON/CSV key import dialog for the browser target ([`ZedisKeyImport`]).
+//! `.zedis-dump` / JSON / CSV key import dialog for the browser target ([`ZedisKeyImport`]).
 
 use super::*;
 
@@ -22,9 +22,37 @@ use crate::states::transfer::{
 };
 use crate::states::{ExecutorTimer, PaceDecision, PacedNotifier};
 
+#[derive(Clone)]
+pub(super) enum LoadedImportPayload {
+    Readable(Vec<ReadableEntry>),
+    Binary { bytes: Vec<u8>, entry_count: usize },
+}
+
+#[derive(Clone)]
 pub(super) struct LoadedImportFile {
     pub(super) name: SharedString,
-    pub(super) entries: Vec<ReadableEntry>,
+    pub(super) payload: LoadedImportPayload,
+}
+
+impl LoadedImportFile {
+    #[cfg(test)]
+    pub(super) fn readable(name: impl Into<SharedString>, entries: Vec<ReadableEntry>) -> Self {
+        Self {
+            name: name.into(),
+            payload: LoadedImportPayload::Readable(entries),
+        }
+    }
+
+    pub(super) fn entry_count(&self) -> usize {
+        match &self.payload {
+            LoadedImportPayload::Readable(entries) => entries.len(),
+            LoadedImportPayload::Binary { entry_count, .. } => *entry_count,
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.entry_count() == 0
+    }
 }
 
 pub(super) enum ImportPhase {
@@ -107,7 +135,7 @@ impl ZedisKeyImport {
         if self.is_running() || self.preview_running {
             return;
         }
-        let pick_task = open_file(cx, ".json,.csv", MAX_EXPORT_BYTES as u64);
+        let pick_task = open_file(cx, ".zedis-dump,.json,.csv", MAX_EXPORT_BYTES as u64);
         self._task = Some(cx.spawn(async move |this, cx| {
             let Some(picked) = pick_task.await else {
                 return;
@@ -130,11 +158,11 @@ impl ZedisKeyImport {
                         view.chosen_file = None;
                         view.phase = ImportPhase::Failed(msg.into());
                     }
-                    Ok(PickedFile { name, bytes }) => match parse_picked_readable(&bytes) {
-                        Ok(entries) => {
+                    Ok(PickedFile { name, bytes }) => match parse_picked_import(bytes, MAX_EXPORT_BYTES) {
+                        Ok(payload) => {
                             view.chosen_file = Some(LoadedImportFile {
                                 name: name.into(),
-                                entries,
+                                payload,
                             });
                             view.phase = ImportPhase::Idle;
                         }
@@ -153,10 +181,10 @@ impl ZedisKeyImport {
         let Some(loaded) = &self.chosen_file else {
             return;
         };
-        if self.is_running() || self.preview_running || loaded.entries.is_empty() {
+        if self.is_running() || self.preview_running || loaded.is_empty() {
             return;
         }
-        let entries = loaded.entries.clone();
+        let payload = loaded.payload.clone();
         let at = ServerDb::new(self.server_id.as_str(), self.db);
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
@@ -169,7 +197,14 @@ impl ZedisKeyImport {
         self._task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    preview_readable_entries_conflicts(&at, &entries, PREVIEW_SAMPLE_LIMIT, &cancel).await
+                    match payload {
+                        LoadedImportPayload::Readable(entries) => {
+                            preview_readable_entries_conflicts(&at, &entries, PREVIEW_SAMPLE_LIMIT, &cancel).await
+                        }
+                        LoadedImportPayload::Binary { bytes, .. } => {
+                            Ok(preview_dump_bytes_conflicts(&at, &bytes, PREVIEW_SAMPLE_LIMIT, &cancel).await?)
+                        }
+                    }
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -196,11 +231,11 @@ impl ZedisKeyImport {
         let Some(loaded) = &self.chosen_file else {
             return;
         };
-        if self.is_running() || loaded.entries.is_empty() {
+        if self.is_running() || loaded.is_empty() {
             return;
         }
-        let entries = loaded.entries.clone();
-        let total = entries.len();
+        let payload = loaded.payload.clone();
+        let total = loaded.entry_count();
         self.drop_preview();
         self._progress_task = None;
         self.pacer.reset();
@@ -249,21 +284,42 @@ impl ZedisKeyImport {
 
         let timer = ExecutorTimer(cx.background_executor().clone());
         let bg_task = cx.background_spawn(async move {
-            let result = run_readable_import_transfer(
-                ReadableImportSpec {
-                    target: at,
-                    entries,
-                    conflict,
+            let ctl = TransferControl {
+                throttle: MigrationThrottle::Unlimited,
+                paused: Arc::new(AtomicBool::new(false)),
+                cancel,
+            };
+            let result = match payload {
+                LoadedImportPayload::Readable(entries) => {
+                    run_readable_import_transfer(
+                        ReadableImportSpec {
+                            target: at,
+                            entries,
+                            conflict,
+                        },
+                        ctl,
+                        &timer,
+                        Some(&tx),
+                    )
+                    .await
+                }
+                LoadedImportPayload::Binary { bytes, .. } => match MemoryBinarySource::open(bytes, MAX_EXPORT_BYTES) {
+                    Ok(source) => {
+                        run_binary_import_transfer(
+                            BinaryImportSpec {
+                                target: at,
+                                source,
+                                conflict,
+                            },
+                            ctl,
+                            &timer,
+                            Some(&tx),
+                        )
+                        .await
+                    }
+                    Err(err) => Err(err),
                 },
-                TransferControl {
-                    throttle: MigrationThrottle::Unlimited,
-                    paused: Arc::new(AtomicBool::new(false)),
-                    cancel,
-                },
-                &timer,
-                Some(&tx),
-            )
-            .await;
+            };
             drop(tx);
             result
         });
@@ -321,15 +377,27 @@ impl ZedisKeyImport {
     }
 }
 
-fn parse_picked_readable(bytes: &[u8]) -> Result<Vec<ReadableEntry>, String> {
-    let format = sniff_import_format(bytes).map_err(|e| e.to_string())?;
-    if format == ImportFormat::Binary {
-        return Err(
-            "binary .zedis-dump bundles are imported in the desktop app; choose a JSON or CSV export".to_string(),
-        );
+pub(super) fn parse_picked_import(bytes: Vec<u8>, max_bytes: usize) -> Result<LoadedImportPayload, String> {
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "{} (max {})",
+            format_size(bytes.len() as u64, DECIMAL),
+            format_size(max_bytes as u64, DECIMAL),
+        ));
     }
-    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
-    parse_readable_entries(text, format).map_err(|e| e.to_string())
+    let format = sniff_import_format(&bytes).map_err(|e| e.to_string())?;
+    match format {
+        ImportFormat::Binary => {
+            let (_header, entry_count) =
+                MemoryBinarySource::validate_and_count(&bytes, max_bytes).map_err(|e| e.to_string())?;
+            Ok(LoadedImportPayload::Binary { bytes, entry_count })
+        }
+        ImportFormat::Json | ImportFormat::Csv => {
+            let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+            let entries = parse_readable_entries(text, format).map_err(|e| e.to_string())?;
+            Ok(LoadedImportPayload::Readable(entries))
+        }
+    }
 }
 
 impl Render for ZedisKeyImport {
@@ -346,7 +414,7 @@ impl Render for ZedisKeyImport {
             i18n_migration(cx, "conflict_abort").to_string(),
         ];
         let file_label: SharedString = match &self.chosen_file {
-            Some(loaded) => format!("{} ({})", loaded.name, loaded.entries.len()).into(),
+            Some(loaded) => format!("{} ({})", loaded.name, loaded.entry_count()).into(),
             None => i18n_migration(cx, "no_file_chosen"),
         };
         let pick_label = if has_file {
@@ -482,7 +550,7 @@ impl Render for ZedisKeyImport {
     }
 }
 
-/// Open the JSON/CSV key import dialog over the page.
+/// Open the `.zedis-dump` / JSON / CSV key import dialog over the page.
 pub(crate) fn open_key_import_dialog(
     server_id: SharedString,
     server_name: SharedString,

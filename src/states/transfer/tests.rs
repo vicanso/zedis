@@ -17,8 +17,8 @@
 
 use super::*;
 use crate::connection::{
-    ConflictMode, DumpEntry, DumpHeader, DumpReader, DumpWriter, ImportFormat, RedisServer, ScriptedRespCarrier,
-    parse_readable_entries, register_test_server, resp_array, resp_bulk,
+    ConflictMode, DumpHeader, DumpReader, ImportFormat, RedisServer, ScriptedRespCarrier, TestServerGuard,
+    parse_readable_entries, preview_dump_bytes_conflicts, register_test_server, resp_array, resp_bulk,
 };
 use futures::executor::block_on;
 use std::io::Cursor;
@@ -76,76 +76,11 @@ impl TransferTimer for InstantRecordingTimer {
     }
 }
 
-struct MemoryBinarySink {
-    writer: DumpWriter<Vec<u8>>,
-}
-
-impl MemoryBinarySink {
-    fn new(header: &DumpHeader) -> Result<Self> {
-        Ok(Self {
-            writer: DumpWriter::new(Vec::new(), header)?,
-        })
-    }
-}
-
-impl BinaryDumpSink for MemoryBinarySink {
-    type Output = Vec<u8>;
-
-    fn write_batch<'a>(&'a mut self, entries: &'a [DumpEntry]) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            for entry in entries {
-                self.writer.write_entry(entry)?;
-            }
-            Ok(())
-        })
-    }
-
-    fn finish(self) -> BoxFuture<'static, Result<Self::Output>> {
-        Box::pin(async move { Ok(self.writer.finish()?) })
-    }
-}
-
-struct MemoryBinarySource {
-    reader: DumpReader<Cursor<Vec<u8>>>,
-    header: DumpHeader,
-}
-
-impl MemoryBinarySource {
-    fn open(bytes: Vec<u8>) -> Result<Self> {
-        let reader = DumpReader::open(Cursor::new(bytes))?;
-        let header = reader.header().clone();
-        Ok(Self { reader, header })
-    }
-}
-
-impl BinaryDumpSource for MemoryBinarySource {
-    fn header(&self) -> &DumpHeader {
-        &self.header
-    }
-
-    fn read_batch(&mut self, max_entries: usize) -> BoxFuture<'_, Result<(Vec<DumpEntry>, bool)>> {
-        Box::pin(async move {
-            let mut batch = Vec::with_capacity(max_entries);
-            let mut eof = false;
-            while batch.len() < max_entries {
-                match self.reader.read_entry()? {
-                    Some(entry) => batch.push(entry),
-                    None => {
-                        eof = true;
-                        break;
-                    }
-                }
-            }
-            Ok((batch, eof))
-        })
-    }
-}
-
 fn new_carrier_pair() -> (
     Arc<ScriptedRespCarrier>,
-    crate::connection::TestServerGuard,
+    TestServerGuard,
     Arc<ScriptedRespCarrier>,
-    crate::connection::TestServerGuard,
+    TestServerGuard,
 ) {
     let src_carrier = ScriptedRespCarrier::standalone("8.0.0");
     let dst_carrier = ScriptedRespCarrier::standalone("8.0.0");
@@ -444,12 +379,12 @@ fn binary_dump_and_import_skips_expired_keys_using_ttl_left() {
     let timer = InstantRecordingTimer::new();
     let mut cp = MemoryCheckpointSink::default();
 
-    let (export_outcome, archive_bytes) = block_on(run_binary_export_transfer(
+    let (export_outcome, archive_output) = block_on(run_binary_export_transfer(
         BinaryExportSpec {
             source: ServerDb::new(src_guard.server_id(), 0),
             key_source: KeySource::keys(vec!["k-live".into(), "k-exp".into()]),
             initial_cursor: MigrationResumeCursor::default(),
-            sink: MemoryBinarySink::new(&header).expect("sink"),
+            sink: MemoryBinarySink::new(&header, 64_000_000).expect("sink"),
         },
         TransferControl::default(),
         &timer,
@@ -458,12 +393,14 @@ fn binary_dump_and_import_skips_expired_keys_using_ttl_left() {
     ))
     .expect("binary export succeeds");
     assert_eq!(export_outcome.progress.keys_done, 2);
+    assert!(!export_outcome.stopped_early);
+    assert_eq!(archive_output.exported, 2);
 
     dst_carrier.on_command(&["RESTORE", "k-live"], b"+OK\r\n");
     let import_outcome = block_on(run_binary_import_transfer_at(
         BinaryImportSpec {
             target: ServerDb::new(dst_guard.server_id(), 0),
-            source: MemoryBinarySource::open(archive_bytes).expect("open archive"),
+            source: MemoryBinarySource::open(archive_output.bytes, 64_000_000).expect("open archive"),
             conflict: ConflictMode::Skip,
         },
         TransferControl::default(),
@@ -484,6 +421,115 @@ fn binary_dump_and_import_skips_expired_keys_using_ttl_left() {
         .filter_map(|args| args.get(1).cloned())
         .collect();
     assert_eq!(restored_keys, vec!["k-live"]);
+}
+
+#[test]
+fn memory_binary_sink_and_source_round_trip_preview_and_enforce_byte_cap() {
+    let (src_carrier, src_guard, dst_carrier, dst_guard) = new_carrier_pair();
+
+    for (key, payload) in [("b1", vec![0x10; 48]), ("b2", vec![0x20; 48]), ("b3", vec![0x30; 48])] {
+        src_carrier.on_command(&["PTTL", key], b":-1\r\n");
+        src_carrier.on_command(&["TYPE", key], b"+string\r\n");
+        src_carrier.on_command(&["DUMP", key], resp_bulk(&payload));
+    }
+
+    let header = DumpHeader {
+        format_version: 1,
+        source_server_name: "web-src".to_string(),
+        source_redis_version: "8.0.0".to_string(),
+        source_db: 0,
+        key_count: 3,
+        created_at_ms: 0,
+    };
+    let timer = InstantRecordingTimer::new();
+    let mut cp = NoopCheckpoint;
+
+    // 1. Full in-memory binary export -> conflict preview -> import round-trip.
+    let (full_outcome, full_out) = block_on(run_binary_export_transfer(
+        BinaryExportSpec {
+            source: ServerDb::new(src_guard.server_id(), 0),
+            key_source: KeySource::keys(vec!["b1".into(), "b2".into(), "b3".into()]),
+            initial_cursor: MigrationResumeCursor::default(),
+            sink: MemoryBinarySink::new(&header, 64_000_000).expect("full sink"),
+        },
+        TransferControl::default(),
+        &timer,
+        &mut cp,
+        None,
+    ))
+    .expect("full binary export");
+    assert!(!full_outcome.stopped_early);
+    assert_eq!(full_out.exported, 3);
+    let (_, counted) = MemoryBinarySource::validate_and_count(&full_out.bytes, 64_000_000).expect("validate archive");
+    assert_eq!(counted, 3);
+
+    dst_carrier.on_command(&["EXISTS", "b1"], b":1\r\n");
+    dst_carrier.on_command(&["EXISTS", "b2"], b":0\r\n");
+    dst_carrier.on_command(&["EXISTS", "b3"], b":0\r\n");
+    let cancel = AtomicBool::new(false);
+    let preview = block_on(preview_dump_bytes_conflicts(
+        &ServerDb::new(dst_guard.server_id(), 0),
+        &full_out.bytes,
+        10,
+        &cancel,
+    ))
+    .expect("preview dump bytes conflicts");
+    assert_eq!(preview.total, 3);
+    assert_eq!(preview.conflicting, 1);
+    assert_eq!(preview.free, 2);
+    assert_eq!(preview.sample_keys, vec!["b1"]);
+
+    // b1: BUSYKEY -> skipped; b2: RESTORE ok; b3: single-key error -> recorded as failed without aborting b2.
+    dst_carrier.on_command(&["RESTORE", "b1"], b"-BUSYKEY Target key name already exists.\r\n");
+    dst_carrier.on_command(&["RESTORE", "b2"], b"+OK\r\n");
+    dst_carrier.on_command(&["RESTORE", "b3"], b"-ERR payload exceeds limit\r\n");
+
+    let import_outcome = block_on(run_binary_import_transfer(
+        BinaryImportSpec {
+            target: ServerDb::new(dst_guard.server_id(), 0),
+            source: MemoryBinarySource::open(full_out.bytes.clone(), 64_000_000).expect("open full archive"),
+            conflict: ConflictMode::Skip,
+        },
+        TransferControl::default(),
+        &timer,
+        None,
+    ))
+    .expect("binary import");
+    assert_eq!(import_outcome.progress.keys_done, 1);
+    assert_eq!(import_outcome.progress.keys_skipped, 1);
+    assert_eq!(import_outcome.progress.keys_failed, 1);
+
+    // 2. MemoryBinarySource enforces max_bytes cap.
+    assert!(MemoryBinarySource::open(full_out.bytes.clone(), full_out.bytes.len() - 1).is_err());
+    assert!(MemoryBinarySource::validate_and_count(&full_out.bytes, full_out.bytes.len() - 1).is_err());
+
+    // 3. Capped MemoryBinarySink stops early before exceeding max_bytes and still writes a valid CRC footer.
+    let cap_for_one_entry = full_out.bytes.len() - 48;
+    let (capped_outcome, capped_out) = block_on(run_binary_export_transfer(
+        BinaryExportSpec {
+            source: ServerDb::new(src_guard.server_id(), 0),
+            key_source: KeySource::keys(vec!["b1".into(), "b2".into(), "b3".into()]),
+            initial_cursor: MigrationResumeCursor::default(),
+            sink: MemoryBinarySink::new(&header, cap_for_one_entry).expect("capped sink"),
+        },
+        TransferControl::default(),
+        &timer,
+        &mut cp,
+        None,
+    ))
+    .expect("capped binary export");
+    assert!(capped_outcome.stopped_early);
+    assert!(capped_out.stopped_early);
+    assert!(capped_out.bytes.len() <= cap_for_one_entry);
+    assert!(capped_out.exported >= 1 && capped_out.exported < 3);
+
+    let mut capped_reader = DumpReader::open(Cursor::new(&capped_out.bytes)).expect("capped archive valid");
+    let mut read_back = 0usize;
+    while capped_reader.read_entry().expect("valid entry").is_some() {
+        read_back += 1;
+    }
+    assert!(capped_reader.is_finished());
+    assert_eq!(read_back, capped_out.exported);
 }
 
 #[test]

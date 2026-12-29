@@ -174,13 +174,14 @@ pub use danger::{
 pub use diagnosis::{DiagHint, DiagOutcome, DiagReportRow, DiagStage, DiagStatus, diag_stages};
 #[cfg(not(target_family = "wasm"))]
 pub use diagnostics::run_diagnostics;
-pub use dump_restore::{
-    ConflictMode, ConflictPreview, DumpEntry, RestoreStatus, copy_key, copy_keys_batch, dump_keys_chunk,
-    get_keyspace_events_config, preview_key_conflicts, restore_key, restore_keys_chunk, scan_pattern_batch, ttl_left,
-};
-/// The `.zdis` file itself: desktop only, there being no file in a tab.
+/// Path-based `.zedis-dump` conflict scan for desktop files.
 #[cfg(not(target_family = "wasm"))]
-pub use dump_restore::{DumpHeader, DumpReader, DumpWriter, preview_dump_conflicts};
+pub use dump_restore::preview_dump_conflicts;
+pub use dump_restore::{
+    ConflictMode, ConflictPreview, DUMP_FOOTER_LEN, DumpEntry, DumpHeader, DumpReader, DumpWriter, RestoreStatus,
+    TypeHint, copy_key, copy_keys_batch, dump_keys_chunk, get_keyspace_events_config, preview_dump_bytes_conflicts,
+    preview_key_conflicts, restore_key, restore_keys_chunk, scan_pattern_batch, ttl_left,
+};
 pub use entry_check::sentinel_master_names;
 #[cfg(not(target_family = "wasm"))]
 pub use entry_check::test_connection;

@@ -48,17 +48,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
-// The `.zdis` file format — its reader, writer and checksum — is desktop
-// only: there is no file in a browser tab. The commands behind it (`DUMP`,
-// `RESTORE`, `EXISTS`) are what copy-key runs, and those travel through the
-// bridge like any other (ADR 9). One gated module rather than a gate per
-// item (CLAUDE.md, *Desktop first*).
+// The `.zdis` (`.zedis-dump`) framed codec — header, generic `Read`/`Write`
+// reader & writer, and IEEE CRC32 — is shared across desktop files and
+// browser in-memory buffers; only filesystem path helpers remain desktop-only.
 pub(crate) const MAGIC_HEADER: &[u8; 4] = b"ZDIS";
 
-#[cfg(not(target_family = "wasm"))]
 mod file;
 #[cfg(not(target_family = "wasm"))]
-pub use file::{DumpHeader, DumpReader, DumpWriter, preview_dump_conflicts};
+pub use file::preview_dump_conflicts;
+pub use file::{DUMP_FOOTER_LEN, DumpHeader, DumpReader, DumpWriter, preview_dump_bytes_conflicts};
 
 /// Type hint stored alongside each entry. Display-only; restore does not depend on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,7 +73,6 @@ pub enum TypeHint {
 }
 
 impl TypeHint {
-    #[cfg(not(target_family = "wasm"))]
     fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::String,
@@ -110,6 +107,14 @@ pub struct DumpEntry {
     pub pttl_ms: i64,
     pub type_hint: TypeHint,
     pub payload: Vec<u8>,
+}
+
+impl DumpEntry {
+    /// Exact byte length of this entry once framed inside a `.zedis-dump`
+    /// stream (`u32` key len + key + `i64` pttl + `u8` type + `u32` payload len + payload).
+    pub fn encoded_len(&self) -> usize {
+        4 + self.key.len() + 8 + 1 + 4 + self.payload.len()
+    }
 }
 
 /// What to do when `RESTORE` hits an existing key (`BUSYKEY`).

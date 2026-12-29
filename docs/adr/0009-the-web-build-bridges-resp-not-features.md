@@ -1351,3 +1351,12 @@ Decoder executes user-configured shell commands (`sh -c` / `cmd /C`). Running
 account-supplied commands on `zedis-bridge` would turn the bridge host into a
 remote command execution surface with access to its network and stored
 `master.key`, so script viewers are deliberately excluded from the web build.
+
+**Binary `.zedis-dump` export and import run in memory.** `DumpWriter<W>` and
+`DumpReader<R>` are generic over `std::io::Write` / `std::io::Read` and shared
+across targets; only path-based filesystem helpers remain desktop-only. In a
+browser tab, `MemoryBinarySink` and `MemoryBinarySource` assemble and parse
+`.zedis-dump` archives in memory under the same 64 MB cap as JSON / CSV
+downloads and file picks (even an early-stopped export finishes with a valid
+`ZEND` + `CRC32` footer), while `DUMP`, `EXISTS`, and `RESTORE` travel over
+`/v1/exec` with existing batch splitting.

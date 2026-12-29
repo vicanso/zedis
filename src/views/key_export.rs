@@ -13,28 +13,30 @@
 // limitations under the License.
 
 //! A page's key export and server-to-server copy: the keys' values read
-//! through the bridge and either written into one JSON or CSV document in the
-//! tab and downloaded, or copied straight to another server / db via `DUMP`
-//! and `RESTORE` (with type-aware re-creation when the target does not read
-//! the source's RDB payload version).
+//! through the bridge and either written into one binary `.zedis-dump`, JSON,
+//! CSV, or `.redis` command document in the tab and downloaded, or copied
+//! straight to another server / db via `DUMP` and `RESTORE` (with type-aware
+//! re-creation when the target does not read the source's RDB payload version).
 //!
 //! The desktop exports through the migration window (`migration_window.rs`).
-//! What the file destination downloads here is the same `ReadableDocument` the
-//! desktop's JSON / CSV export writes, held in memory, so it stops at
+//! What the file destination downloads here is the same `.zedis-dump` archive
+//! or `ReadableDocument` the desktop writes, held in memory, so it stops at
 //! [`MAX_EXPORT_BYTES`] rather than at whatever the tab can take.
 
 use super::export::{CopyPreset, ExportSource, export_filename_with, export_to_file_global, open_file};
 use crate::connection::{
-    ConflictMode, ConflictPreview, ImportFormat, ReadableEntry, ServerDb, get_server, get_servers,
-    parse_readable_entries, preview_key_conflicts, sniff_import_format,
+    ConflictMode, ConflictPreview, DumpHeader, ImportFormat, ReadableEntry, ServerDb, get_server, get_servers,
+    parse_readable_entries, preview_dump_bytes_conflicts, preview_key_conflicts, server_summary, sniff_import_format,
 };
+use crate::error::Error;
 use crate::helpers::channel::{self, recv_coalesced};
 use crate::helpers::{PickFailure, PickedFile};
 use crate::states::i18n_copy;
 use crate::states::transfer::{
-    CopyTransferSpec, KeySource, MemoryReadableSink, MigrationProgress, MigrationResumeCursor, MigrationThrottle,
-    NoopCheckpoint, ReadableExportFormat, ReadableExportSpec, TransferBatchUpdate, TransferControl, run_copy_transfer,
-    run_readable_export_transfer,
+    BinaryExportSpec, BinaryImportSpec, CopyTransferSpec, KeySource, MemoryBinarySink, MemoryBinarySource,
+    MemoryReadableSink, MigrationProgress, MigrationResumeCursor, MigrationThrottle, NoopCheckpoint,
+    ReadableExportFormat, ReadableExportSpec, TransferBatchUpdate, TransferControl, run_binary_export_transfer,
+    run_binary_import_transfer, run_copy_transfer, run_readable_export_transfer,
 };
 use crate::states::{ExecutorTimer, PaceDecision, PacedNotifier, ZedisGlobalStore, i18n_common, i18n_migration};
 use gpui::{AnyElement, App, Entity, SharedString, Subscription, Task, Window, prelude::*, px};
@@ -75,9 +77,11 @@ enum Destination {
     Server,
 }
 
-/// What a page exports to when downloading a file: the readable forms.
+/// What a page exports to when downloading a file: binary `.zedis-dump` or the
+/// readable forms.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Format {
+    Binary,
     Json,
     Csv,
     CommandScript,
@@ -86,9 +90,19 @@ enum Format {
 impl Format {
     fn extension(self) -> &'static str {
         match self {
+            Format::Binary => "zedis-dump",
             Format::Json => "json",
             Format::Csv => "csv",
             Format::CommandScript => "redis",
+        }
+    }
+
+    fn readable(self) -> Option<ReadableExportFormat> {
+        match self {
+            Format::Binary => None,
+            Format::Json => Some(ReadableExportFormat::Json),
+            Format::Csv => Some(ReadableExportFormat::Csv),
+            Format::CommandScript => Some(ReadableExportFormat::CommandScript),
         }
     }
 }
@@ -300,14 +314,10 @@ impl ZedisKeyExport {
         self.pacer.reset();
         let total = keys.len();
         let at = ServerDb::new(self.server_id.as_str(), self.db);
+        let server_name = self.server_name.to_string();
         let file_name = export_filename_with(&format!("{}-db{}", self.server_name, self.db), format.extension());
         let success = i18n_migration(cx, "export_title");
         let failure = i18n_migration(cx, "phase_failed");
-        let readable_format = match format {
-            Format::Json => ReadableExportFormat::Json,
-            Format::Csv => ReadableExportFormat::Csv,
-            Format::CommandScript => ReadableExportFormat::CommandScript,
-        };
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = cancel.clone();
         self.phase = Phase::RunningFile { format, done: 0, total };
@@ -337,25 +347,7 @@ impl ZedisKeyExport {
 
         let timer = ExecutorTimer(cx.background_executor().clone());
         let bg_task = cx.background_spawn(async move {
-            let mut cp = NoopCheckpoint;
-            let sink = MemoryReadableSink::new(readable_format, MAX_EXPORT_BYTES);
-            let result = run_readable_export_transfer(
-                ReadableExportSpec {
-                    source: at,
-                    key_source: KeySource::keys(keys),
-                    initial_cursor: MigrationResumeCursor::default(),
-                    sink,
-                },
-                TransferControl {
-                    throttle: MigrationThrottle::Unlimited,
-                    paused: Arc::new(AtomicBool::new(false)),
-                    cancel,
-                },
-                &timer,
-                &mut cp,
-                Some(&tx),
-            )
-            .await;
+            let result = run_file_export_bytes(format, at, server_name, keys, cancel, &timer, &tx).await;
             drop(tx);
             result
         });
@@ -368,9 +360,9 @@ impl ZedisKeyExport {
             let _ = this.update(cx, |view, cx| {
                 view.pacer.flush_now();
                 match result {
-                    Ok((_outcome, output)) => {
-                        let bytes = output.text.len();
-                        export_to_file_global(cx, output.text.into_bytes(), &file_name, success, failure);
+                    Ok(output) => {
+                        let bytes = output.bytes.len();
+                        export_to_file_global(cx, output.bytes, &file_name, success, failure);
                         view.phase = Phase::FinishedFile {
                             exported: output.exported,
                             bytes,
@@ -604,6 +596,7 @@ impl ZedisKeyExport {
 
     fn export_button(&self, format: Format, filtered_count: usize, cx: &mut Context<Self>) -> Button {
         let (id, label) = match format {
+            Format::Binary => ("key-export-binary", i18n_migration(cx, "format_binary")),
             Format::Json => ("key-export-json", i18n_common(cx, "export_json")),
             Format::Csv => ("key-export-csv", i18n_common(cx, "export_csv")),
             Format::CommandScript => ("key-export-redis", i18n_migration(cx, "format_redis_commands")),
@@ -619,6 +612,79 @@ impl ZedisKeyExport {
             .loading(running_this)
             .disabled(self.is_running() || filtered_count == 0)
             .on_click(cx.listener(move |this, _, _window, cx| this.start_file_export(format, cx)))
+    }
+}
+
+struct FileExportOutput {
+    exported: usize,
+    bytes: Vec<u8>,
+    stopped_early: bool,
+}
+
+async fn run_file_export_bytes(
+    format: Format,
+    at: ServerDb,
+    server_name: String,
+    keys: Vec<String>,
+    cancel: Arc<AtomicBool>,
+    timer: &ExecutorTimer,
+    tx: &channel::Sender<TransferBatchUpdate>,
+) -> Result<FileExportOutput, Error> {
+    let mut cp = NoopCheckpoint;
+    let ctl = TransferControl {
+        throttle: MigrationThrottle::Unlimited,
+        paused: Arc::new(AtomicBool::new(false)),
+        cancel,
+    };
+    if let Some(readable_format) = format.readable() {
+        let sink = MemoryReadableSink::new(readable_format, MAX_EXPORT_BYTES);
+        let (_outcome, output) = run_readable_export_transfer(
+            ReadableExportSpec {
+                source: at,
+                key_source: KeySource::keys(keys),
+                initial_cursor: MigrationResumeCursor::default(),
+                sink,
+            },
+            ctl,
+            timer,
+            &mut cp,
+            Some(tx),
+        )
+        .await?;
+        Ok(FileExportOutput {
+            exported: output.exported,
+            bytes: output.text.into_bytes(),
+            stopped_early: output.stopped_early,
+        })
+    } else {
+        let redis_version = server_summary(&at).await.map(|s| s.version).unwrap_or_default();
+        let header = DumpHeader {
+            format_version: 1,
+            source_server_name: server_name,
+            source_redis_version: redis_version,
+            source_db: at.db() as u32,
+            key_count: keys.len() as u64,
+            created_at_ms: jiff::Timestamp::now().as_millisecond(),
+        };
+        let sink = MemoryBinarySink::new(&header, MAX_EXPORT_BYTES)?;
+        let (_outcome, output) = run_binary_export_transfer(
+            BinaryExportSpec {
+                source: at,
+                key_source: KeySource::keys(keys),
+                initial_cursor: MigrationResumeCursor::default(),
+                sink,
+            },
+            ctl,
+            timer,
+            &mut cp,
+            Some(tx),
+        )
+        .await?;
+        Ok(FileExportOutput {
+            exported: output.exported,
+            bytes: output.bytes,
+            stopped_early: output.stopped_early,
+        })
     }
 }
 
@@ -721,9 +787,12 @@ pub(crate) fn open_key_copy_dialog(
 
 #[cfg(test)]
 mod tests {
-    use super::import::{ImportPhase, LoadedImportFile, ZedisKeyImport};
+    use super::import::{ImportPhase, LoadedImportFile, ZedisKeyImport, parse_picked_import};
     use super::*;
-    use crate::connection::{ReadableValue, RedisServer, set_servers_cache};
+    use crate::connection::{
+        DumpEntry, DumpWriter, ReadableValue, RedisServer, ScriptedRespCarrier, TypeHint, register_test_server,
+        resp_bulk, set_servers_cache,
+    };
     use crate::test_support::{hold_the_server_list, init_ui};
     use gpui::{AnyWindowHandle, AppContext, Background, Render, Role, TestAppContext, div, size};
     use gpui_kit::component::Root;
@@ -821,6 +890,10 @@ mod tests {
             assert!(window.has_active_dialog(cx));
             assert!(window.try_find("zedis-dialog-ok").is_none());
             assert!(window.try_find("key-export-close").is_some());
+            assert!(window.find("key-export-binary").visible());
+            assert!(window.find("key-export-json").visible());
+            assert!(window.find("key-export-csv").visible());
+            assert!(window.find("key-export-redis").visible());
             assert_eq!(primary_button_counts(window, cx), (0, 0));
 
             window
@@ -886,16 +959,16 @@ mod tests {
         frame(cx, handle, |window, cx| {
             let view = cx.new(|_| {
                 let mut import = ZedisKeyImport::new("kexp-a".into(), "Server A".into(), 0);
-                import.chosen_file = Some(LoadedImportFile {
-                    name: "keys.json".into(),
-                    entries: vec![ReadableEntry {
+                import.chosen_file = Some(LoadedImportFile::readable(
+                    "keys.json",
+                    vec![ReadableEntry {
                         key: "user:1".to_string(),
                         key_type: "string".to_string(),
                         pttl_ms: -1,
                         value: Some(ReadableValue::Text("v1".to_string())),
                         truncated: false,
                     }],
-                });
+                ));
                 import
             });
             ZedisDialog::new(i18n_migration(cx, "import_title"))
@@ -918,8 +991,6 @@ mod tests {
 
     #[gpui::test]
     fn web_key_export_copy_and_import_run_through_shared_transfer_runner(cx: &mut TestAppContext) {
-        use crate::connection::{ReadableValue, ScriptedRespCarrier, register_test_server, resp_bulk};
-
         init_ui(cx);
         let src_carrier = ScriptedRespCarrier::standalone("8.0.0");
         let dst_carrier = ScriptedRespCarrier::standalone("8.0.0");
@@ -972,6 +1043,23 @@ mod tests {
             );
         });
 
+        // Binary `.zedis-dump` export through ZedisKeyExport view entity.
+        export_view.update(cx, |v, cx| v.start_file_export(Format::Binary, cx));
+        cx.run_until_parked();
+        export_view.read_with(cx, |v, _| {
+            assert!(
+                matches!(
+                    v.phase,
+                    Phase::FinishedFile {
+                        exported: 1,
+                        stopped_early: false,
+                        ..
+                    }
+                ),
+                "unexpected binary file export phase"
+            );
+        });
+
         // Server-to-server copy through ZedisKeyExport view entity.
         export_view.update(cx, |v, cx| {
             v.set_destination(Destination::Server, cx);
@@ -1000,16 +1088,16 @@ mod tests {
         dst_carrier.on_command(&["SET", "imp:1"], b"+OK\r\n");
         let import_view = cx.new(|_| {
             let mut import = ZedisKeyImport::new(dst_guard.server_id().to_string().into(), "Dst".into(), 0);
-            import.chosen_file = Some(LoadedImportFile {
-                name: "imp.json".into(),
-                entries: vec![ReadableEntry {
+            import.chosen_file = Some(LoadedImportFile::readable(
+                "imp.json",
+                vec![ReadableEntry {
                     key: "imp:1".to_string(),
                     key_type: "string".to_string(),
                     pttl_ms: -1,
                     value: Some(ReadableValue::Text("v1".to_string())),
                     truncated: false,
                 }],
-            });
+            ));
             import
         });
         import_view.update(cx, |v, cx| v.start_import(cx));
@@ -1026,6 +1114,56 @@ mod tests {
                     }
                 ),
                 "unexpected import phase"
+            );
+        });
+
+        // Binary `.zedis-dump` import through ZedisKeyImport view entity.
+        let mut dump_writer = DumpWriter::new(
+            Vec::new(),
+            &DumpHeader {
+                format_version: 1,
+                source_server_name: "Src".into(),
+                source_redis_version: "8.0.0".into(),
+                source_db: 0,
+                key_count: 1,
+                created_at_ms: 0,
+            },
+        )
+        .expect("dump writer");
+        dump_writer
+            .write_entry(&DumpEntry {
+                key: b"imp:bin".to_vec(),
+                pttl_ms: -1,
+                type_hint: TypeHint::String,
+                payload: b"bin-payload".to_vec(),
+            })
+            .expect("write dump entry");
+        let dump_bytes = dump_writer.finish().expect("finish dump");
+        let binary_payload = parse_picked_import(dump_bytes, MAX_EXPORT_BYTES).expect("parse picked binary dump");
+
+        dst_carrier.on_command(&["RESTORE", "imp:bin"], b"+OK\r\n");
+        let bin_import_view = cx.new(|_| {
+            let mut import = ZedisKeyImport::new(dst_guard.server_id().to_string().into(), "Dst".into(), 0);
+            import.chosen_file = Some(LoadedImportFile {
+                name: "imp.zedis-dump".into(),
+                payload: binary_payload,
+            });
+            import
+        });
+        bin_import_view.update(cx, |v, cx| v.start_import(cx));
+        cx.run_until_parked();
+        bin_import_view.read_with(cx, |v, _| {
+            assert!(
+                matches!(
+                    v.phase,
+                    ImportPhase::Finished {
+                        written: 1,
+                        skipped: 0,
+                        failed: 0,
+                        cancelled: false,
+                    }
+                ),
+                "unexpected binary import phase"
             );
         });
     }

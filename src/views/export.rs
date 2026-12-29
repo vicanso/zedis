@@ -72,8 +72,9 @@ pub fn open_key_export(
 }
 
 /// …and in a page, which has neither a second window nor a file to stream
-/// into, a dialog that builds the JSON or CSV in memory and downloads it, or
-/// copies the keys to another server through the bridge.
+/// into, a dialog that builds the `.zedis-dump`, JSON, CSV, or `.redis` script
+/// in memory and downloads it, or copies the keys to another server through the
+/// bridge.
 #[cfg(target_family = "wasm")]
 pub fn open_key_export(
     server_id: SharedString,
@@ -130,8 +131,8 @@ pub fn open_key_import(
     super::open_migration_import_window(server_id, server_name, db, cx);
 }
 
-/// …and in a page, a dialog that picks a JSON or CSV export file and writes
-/// its entries through the bridge.
+/// …and in a page, a dialog that picks a `.zedis-dump`, JSON, or CSV export
+/// file and writes its entries through the bridge.
 #[cfg(target_family = "wasm")]
 pub fn open_key_import(
     server_id: SharedString,

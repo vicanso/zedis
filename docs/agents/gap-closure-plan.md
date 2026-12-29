@@ -372,5 +372,5 @@ The Lua debugger is not a web gap: it was removed from the product in `0c12c68c`
 | G5 | Locales | zh-TW and ko | Done |
 | G6 | Connections | SSH ProxyJump chains (≤ 4 hops) | Done |
 | G7.1 | Web | Sentinel administration via bridge | Done |
-| G7.2 | Web | Binary `.zedis-dump` export / import | Pending |
+| G7.2 | Web | Binary `.zedis-dump` export / import | Done |
 | G7.3 | Web | Large values via staged blobs (optional) | Optional — design review before starting |

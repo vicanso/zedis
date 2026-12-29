@@ -12,16 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The `.zdis` file: magic, header, framed entries, CRC32 footer — and the
-//! conflict preview that reads one. Desktop only; the layout is documented
-//! on the parent module.
+//! The `.zdis` (`.zedis-dump`) framed codec: magic, header, framed entries,
+//! CRC32 footer — generic over [`Read`] and [`Write`] on every target — plus
+//! the conflict previews that read one. The layout is documented on the parent
+//! module.
 
 use super::*;
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
+#[cfg(not(target_family = "wasm"))]
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
 const MAGIC_FOOTER: &[u8; 4] = b"ZEND";
+
+/// Length in bytes of the trailing `.zedis-dump` footer (`"ZEND"` + `u32` CRC32).
+pub const DUMP_FOOTER_LEN: usize = MAGIC_FOOTER.len() + std::mem::size_of::<u32>();
 
 const FORMAT_VERSION: u16 = 1;
 
@@ -138,6 +143,10 @@ impl<W: Write> DumpWriter<W> {
     pub fn flush(&mut self) -> Result<()> {
         self.inner.flush()?;
         Ok(())
+    }
+
+    pub fn inner_ref(&self) -> &W {
+        &self.inner
     }
 
     pub fn inner_mut(&mut self) -> &mut W {
@@ -309,9 +318,63 @@ impl<R: Read> DumpReader<R> {
     }
 }
 
+/// Dry-run import conflict scan over an in-memory `.zedis-dump` archive:
+/// streams key names out of `bytes` via [`DumpReader`] and checks `EXISTS` on
+/// `at` without writing.
+pub async fn preview_dump_bytes_conflicts(
+    at: &ServerDb,
+    bytes: &[u8],
+    sample_limit: usize,
+    cancel: &AtomicBool,
+) -> Result<ConflictPreview> {
+    let client = at.client().await?;
+    let mut reader = DumpReader::open(Cursor::new(bytes))?;
+    let mut preview = ConflictPreview::default();
+    const BATCH: usize = 64;
+
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        let mut batch = Vec::with_capacity(BATCH);
+        let mut eof = false;
+        while batch.len() < BATCH {
+            match reader.read_entry()? {
+                Some(entry) => batch.push(entry.key),
+                None => {
+                    eof = true;
+                    break;
+                }
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+        let exists = keys_exist(&client, &batch).await?;
+        for (key, is_there) in batch.into_iter().zip(exists) {
+            preview.total += 1;
+            if is_there {
+                preview.conflicting += 1;
+                if preview.sample_keys.len() < sample_limit {
+                    preview.sample_keys.push(String::from_utf8_lossy(&key).into_owned());
+                }
+            } else {
+                preview.free += 1;
+            }
+        }
+        if eof {
+            break;
+        }
+    }
+
+    preview.cancelled = cancel.load(Ordering::Acquire);
+    Ok(preview)
+}
+
 /// Dry-run import conflict scan: read every key name from a dump file and
 /// check `EXISTS` on the destination. Does **not** write. `sample_limit`
 /// caps how many conflicting key names are retained for the UI list.
+#[cfg(not(target_family = "wasm"))]
 pub async fn preview_dump_conflicts(
     server_id: &str,
     db: usize,
@@ -531,6 +594,54 @@ mod tests {
         let mut resumed = Crc32::from_state(saved);
         resumed.update(b"56789");
         assert_eq!(resumed.finalize(), 0xCBF43926);
+    }
+
+    #[test]
+    fn roundtrip_single_record_over_cursor_vec_and_encoded_len() {
+        let header = DumpHeader {
+            key_count: 1,
+            ..sample_header()
+        };
+        let entry = DumpEntry {
+            key: b"session:42".to_vec(),
+            pttl_ms: 15_000,
+            type_hint: TypeHint::String,
+            payload: vec![0x00, 0x03, b'a', b'b', b'c'],
+        };
+        let mut writer = DumpWriter::new(Vec::new(), &header).expect("writer init");
+        let header_prefix_len = writer.inner_ref().len();
+        writer.write_entry(&entry).expect("write single entry");
+        assert_eq!(writer.inner_ref().len() - header_prefix_len, entry.encoded_len());
+        let bytes = writer.finish().expect("finish");
+        assert_eq!(bytes.len(), header_prefix_len + entry.encoded_len() + DUMP_FOOTER_LEN);
+
+        let mut reader = DumpReader::open(Cursor::new(bytes)).expect("open cursor vec");
+        assert_eq!(reader.header().key_count, 1);
+        assert_eq!(reader.read_entry().expect("first entry"), Some(entry));
+        assert_eq!(reader.read_entry().expect("eof"), None);
+        assert!(reader.is_finished());
+    }
+
+    #[test]
+    fn rejects_truncated_and_corrupt_headers() {
+        // 1. Truncated mid-header before header JSON completes.
+        let valid = write_to_buf(&sample_header(), &[]);
+        assert!(DumpReader::open(Cursor::new(&valid[..10])).is_err());
+
+        // 2. Unsupported future format version.
+        let mut future_ver = valid.clone();
+        let next_ver = (FORMAT_VERSION + 1).to_le_bytes();
+        future_ver[4..6].copy_from_slice(&next_ver);
+        match DumpReader::open(Cursor::new(&future_ver)) {
+            Ok(_) => panic!("unsupported version must fail"),
+            Err(e) => assert!(e.to_string().contains("unsupported dump format version")),
+        }
+
+        // 3. Corrupt JSON inside the header envelope.
+        let mut bad_json = valid;
+        bad_json[12] = b'{';
+        bad_json[13] = b'!';
+        assert!(DumpReader::open(Cursor::new(&bad_json)).is_err());
     }
 
     #[test]

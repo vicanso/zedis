@@ -19,12 +19,12 @@ use super::*;
 use crate::connection::{
     ConflictMode, DumpEntry, ReadLimits, ReadableEntry, ReadableWriteStatus, RestoreStatus, ServerDb, dump_keys_chunk,
     is_foreign_payload, read_readable_chunk, restore_keys_chunk, restore_or_recreate_chunk, scan_pattern_batch,
-    write_readable_chunk,
+    ttl_left, write_readable_chunk,
 };
 #[cfg(any(test, target_family = "wasm"))]
 use crate::connection::{ConflictPreview, preview_key_conflicts};
 #[cfg(not(target_family = "wasm"))]
-use crate::connection::{copy_keys_batch, delete_keys, ttl_left};
+use crate::connection::{copy_keys_batch, delete_keys};
 use crate::error::Error;
 use crate::helpers::pacing;
 use ahash::AHashSet;
@@ -64,7 +64,6 @@ pub struct ReadableImportSpec {
 }
 
 /// Parameters for a framed `.zedis-dump` binary export transfer.
-#[cfg(not(target_family = "wasm"))]
 pub struct BinaryExportSpec<S: BinaryDumpSink> {
     pub source: ServerDb,
     pub key_source: KeySource,
@@ -73,7 +72,6 @@ pub struct BinaryExportSpec<S: BinaryDumpSink> {
 }
 
 /// Parameters for a framed `.zedis-dump` binary import transfer.
-#[cfg(not(target_family = "wasm"))]
 pub struct BinaryImportSpec<S: BinaryDumpSource> {
     pub target: ServerDb,
     pub source: S,
@@ -622,7 +620,6 @@ pub async fn run_readable_import_transfer(
 }
 
 /// Executes a framed `.zedis-dump` binary export transfer into `spec.sink`.
-#[cfg(not(target_family = "wasm"))]
 pub async fn run_binary_export_transfer<S: BinaryDumpSink>(
     spec: BinaryExportSpec<S>,
     ctl: TransferControl,
@@ -640,6 +637,7 @@ pub async fn run_binary_export_transfer<S: BinaryDumpSink>(
     struct BinaryLoop<'a, S: BinaryDumpSink> {
         src: &'a ServerDb,
         sink: Option<S>,
+        stopped_early: bool,
         ctl: &'a TransferControl,
         timer: &'a dyn TransferTimer,
         progress: &'a mut MigrationProgress,
@@ -657,6 +655,7 @@ pub async fn run_binary_export_transfer<S: BinaryDumpSink>(
     let mut loop_state = BinaryLoop {
         src: &spec.source,
         sink: Some(spec.sink),
+        stopped_early: false,
         ctl: &ctl,
         timer,
         progress: &mut progress,
@@ -674,15 +673,16 @@ pub async fn run_binary_export_transfer<S: BinaryDumpSink>(
             Box::pin(async move {
                 let batch_started_at = Instant::now();
                 let entries = dump_keys_chunk(state.src, &chunk).await?;
-                let dumped_count = entries.len();
-                let bytes_in_chunk: u64 = entries.iter().map(|e| e.payload.len() as u64).sum();
 
                 let sink = state.sink.as_mut().ok_or_else(|| Error::Invalid {
                     message: "binary export sink missing".to_string(),
                 })?;
-                sink.write_batch(&entries).await?;
+                let written = sink.write_batch(&entries).await?;
+                let accepted = &entries[..written.accepted_entries];
+                let dumped_count = accepted.len();
+                let bytes_in_chunk: u64 = accepted.iter().map(|e| e.payload.len() as u64).sum();
 
-                let mut log_lines: Vec<LogLine> = entries
+                let mut log_lines: Vec<LogLine> = accepted
                     .iter()
                     .map(|entry| LogLine {
                         key: String::from_utf8_lossy(&entry.key).into_owned(),
@@ -691,7 +691,7 @@ pub async fn run_binary_export_transfer<S: BinaryDumpSink>(
                         message: None,
                     })
                     .collect();
-                let skipped = chunk.len().saturating_sub(dumped_count);
+                let skipped = chunk.len().saturating_sub(entries.len());
                 if skipped > 0 {
                     let dumped_set: AHashSet<&[u8]> = entries.iter().map(|e| e.key.as_slice()).collect();
                     for key in chunk.iter().filter(|k| !dumped_set.contains(k.as_str().as_bytes())) {
@@ -703,12 +703,17 @@ pub async fn run_binary_export_transfer<S: BinaryDumpSink>(
                         });
                     }
                 }
+                let chunks_processed = if written.stopped_early {
+                    dumped_count + skipped
+                } else {
+                    chunk.len()
+                };
 
                 emit_update(
                     state.progress,
                     state.progress_tx,
                     TransferBatchUpdate {
-                        chunks_processed: chunk.len(),
+                        chunks_processed,
                         keys_done: dumped_count as u64,
                         keys_skipped: skipped as u64,
                         bytes_done: bytes_in_chunk,
@@ -717,6 +722,10 @@ pub async fn run_binary_export_transfer<S: BinaryDumpSink>(
                     },
                 )
                 .await;
+                if written.stopped_early {
+                    state.stopped_early = true;
+                    return Ok(BatchStep::StopEarly);
+                }
                 pace_and_wait_if_paused(state.ctl, chunk.len(), batch_started_at, state.timer).await;
                 Ok(BatchStep::Continue)
             })
@@ -724,6 +733,7 @@ pub async fn run_binary_export_transfer<S: BinaryDumpSink>(
     )
     .await?;
 
+    let stopped_early = loop_state.stopped_early;
     let sink = loop_state.sink.take().ok_or_else(|| Error::Invalid {
         message: "binary export sink missing".to_string(),
     })?;
@@ -733,14 +743,13 @@ pub async fn run_binary_export_transfer<S: BinaryDumpSink>(
         TransferOutcome {
             progress,
             cancelled: ctl.cancel.load(Ordering::Acquire),
-            stopped_early: false,
+            stopped_early,
         },
         output,
     ))
 }
 
 /// Executes a framed `.zedis-dump` binary import transfer using the current wall clock.
-#[cfg(not(target_family = "wasm"))]
 pub async fn run_binary_import_transfer<S: BinaryDumpSource>(
     spec: BinaryImportSpec<S>,
     ctl: TransferControl,
@@ -752,7 +761,6 @@ pub async fn run_binary_import_transfer<S: BinaryDumpSource>(
 
 /// Same as [`run_binary_import_transfer`] with an optional pinned `now_ms` for
 /// deterministic TTL-expiry testing.
-#[cfg(not(target_family = "wasm"))]
 pub async fn run_binary_import_transfer_at<S: BinaryDumpSource>(
     mut spec: BinaryImportSpec<S>,
     ctl: TransferControl,
