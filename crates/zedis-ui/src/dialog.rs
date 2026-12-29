@@ -13,12 +13,12 @@
 // limitations under the License.
 
 use gpui::{
-    AnyElement, App, ClickEvent, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels,
-    SharedString, Styled, Window, div,
+    AnyElement, App, ClickEvent, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Styled,
+    Window, div,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::dialog::{DialogButtonProps, DialogFooter};
+use gpui_kit::component::dialog::{Confirm, DialogButtonProps, DialogFooter};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{ActiveTheme, Icon, Theme, WindowExt, h_flex};
 use std::rc::Rc;
@@ -42,21 +42,12 @@ fn ok_shortcut_colors(danger: bool, theme: &Theme) -> (Hsla, Hsla, Hsla) {
 type ZedisDialogOnOk = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) -> bool + 'static>;
 type ZedisDialogOnClose = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
-fn danger_secondary_confirm(
-    event: &KeyDownEvent,
+fn run_danger_ok(
     on_ok: Option<&ZedisDialogOnOk>,
     on_close: Option<&ZedisDialogOnClose>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let ks = &event.keystroke;
-    if !ks.modifiers.secondary(cx)
-        || ks.modifiers.alt
-        || ks.modifiers.shift
-        || !matches!(ks.key.as_str(), "enter" | "return")
-    {
-        return;
-    }
     cx.stop_propagation();
     window.prevent_default();
     let click = ClickEvent::default();
@@ -67,6 +58,37 @@ fn danger_secondary_confirm(
             f(&click, window, cx);
         }
     }
+}
+
+fn wrap_danger_shortcuts(
+    content: impl IntoElement,
+    on_ok: Option<ZedisDialogOnOk>,
+    on_close: Option<ZedisDialogOnClose>,
+    full_width: bool,
+) -> impl IntoElement {
+    let ok_key = on_ok.clone();
+    let close_key = on_close.clone();
+    let wrapper = if full_width { div().w_full() } else { div() };
+    wrapper
+        .capture_action::<Confirm>(move |action, window, cx| {
+            if !action.secondary {
+                cx.propagate();
+                return;
+            }
+            run_danger_ok(on_ok.as_ref(), on_close.as_ref(), window, cx);
+        })
+        .capture_key_down(move |e, window, cx| {
+            let ks = &e.keystroke;
+            if !ks.modifiers.secondary(cx)
+                || ks.modifiers.alt
+                || ks.modifiers.shift
+                || !matches!(ks.key.as_str(), "enter" | "return")
+            {
+                return;
+            }
+            run_danger_ok(ok_key.as_ref(), close_key.as_ref(), window, cx);
+        })
+        .child(content)
 }
 
 /// A builder for creating confirmation dialogs with less boilerplate.
@@ -326,15 +348,12 @@ impl ZedisDialog {
                 };
                 if let Some(body) = body {
                     if danger {
-                        let ok_cb = on_ok.clone();
-                        let close_cb = on_close.clone();
-                        d = d.child(
-                            div()
-                                .on_key_down(move |e, window, cx| {
-                                    danger_secondary_confirm(e, ok_cb.as_ref(), close_cb.as_ref(), window, cx);
-                                })
-                                .child(body),
-                        );
+                        d = d.child(wrap_danger_shortcuts(
+                            body,
+                            on_ok.clone(),
+                            on_close.clone(),
+                            false,
+                        ));
                     } else {
                         d = d.child(body);
                     }
@@ -420,16 +439,12 @@ impl ZedisDialog {
                     }
                     let footer = DialogFooter::new().children(crate::form::platform_buttons(buttons));
                     if danger {
-                        let ok_cb = on_ok.clone();
-                        let close_cb = on_close.clone();
-                        d = d.footer(
-                            div()
-                                .w_full()
-                                .on_key_down(move |e, window, cx| {
-                                    danger_secondary_confirm(e, ok_cb.as_ref(), close_cb.as_ref(), window, cx);
-                                })
-                                .child(footer),
-                        );
+                        d = d.footer(wrap_danger_shortcuts(
+                            footer,
+                            on_ok.clone(),
+                            on_close.clone(),
+                            true,
+                        ));
                     } else {
                         d = d.footer(footer);
                     }

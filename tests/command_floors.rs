@@ -130,6 +130,7 @@ const GATED: &[(&str, &str)] = &[
         "XCFGSET",
         "floors::STREAM_IDMP — XCFGSET IDMP-DURATION / IDMP-MAXSIZE (Redis 8.6+)",
     ),
+    ("XDELEX", "floors::STREAM_REF_POLICIES"),
     ("XNACK", "floors::STREAM_NACK"),
     ("ZMPOP", "floors::ZMPOP — checked in zset_mpop"),
 ];

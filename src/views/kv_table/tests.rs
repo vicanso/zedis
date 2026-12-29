@@ -22,30 +22,35 @@ use super::entry_panel::{
 use super::layout::{
     DATA_COLUMN_MIN_WIDTH, ENTRY_PANEL_MIN_WIDTH, PanelSplit, TABLE_MIN_WIDTH, entry_panel_split, fit_columns,
 };
+use super::operations::STREAM_DELETE_POLICY_SELECT_ID;
 use super::toolbar::KV_TABLE_LOADED_ONLY_ID;
 use super::{DecodeFormat, JsonView, KeyType, ZedisKvTable};
 use crate::components::{KvTableColumn, KvTableMode, with_leading_columns};
-use crate::connection::StreamIdmpOption;
+use crate::connection::{
+    RedisServer, ScriptedRespCarrier, StreamIdmpOption, register_test_server, resp_array, resp_bulk,
+};
 use crate::helpers::{DEFAULT_UI_FONT_SIZE, new_hot_keys};
 use crate::states::{
     DataFormat, KvElement, PagedCollection, RedisHashValue, RedisListValue, RedisValue, RedisValueData, RowDensity,
-    ServerEvent, ZedisGlobalStore, ZedisServerState,
+    ServerEvent, ZedisGlobalStore, ZedisServerState, i18n_stream_editor,
 };
-use crate::test_support::init_ui;
+use crate::test_support::{init_ui, record_events, take_events};
 use gpui::{
     AnyWindowHandle, AppContext, Entity, Focusable, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
     PlatformInput, Role, SharedString, TestAppContext, px, size,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::base::test_support::texts;
-use gpui_kit::component::Root;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::table::TableDelegate;
-use gpui_kit::test::TestWindowExt;
+use gpui_kit::component::{Root, Theme, ThemeMode, WindowExt};
+use gpui_kit::test::{TestAppContextExt, TestWindowExt};
 use indexmap::IndexMap;
 use rust_i18n::t;
 use std::collections::HashMap;
+use std::net::TcpListener;
 use std::sync::Arc;
+use std::time::{Duration, Instant as WallInstant};
 use zedis_ui::ZedisFormFieldType;
 
 fn hash_value(rows: Vec<(KvElement, KvElement)>) -> RedisValue {
@@ -1586,4 +1591,377 @@ fn wrapped_protobuf_elements_render_preview_and_schema_json_tree(cx: &mut TestAp
     }
 
     ProtoManager::delete_proto(proto_id).expect("delete proto");
+}
+
+fn stream_unused_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("bind ephemeral port")
+        .port()
+}
+
+fn wait_until_stream(cx: &mut TestAppContext, mut predicate: impl FnMut(&mut TestAppContext) -> bool) {
+    let deadline = WallInstant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        if predicate(cx) || WallInstant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(predicate(cx), "timed out waiting for stream test condition");
+}
+
+fn count_stream_commands(carrier: &ScriptedRespCarrier, cmd_word: &str) -> usize {
+    carrier
+        .recorded_commands()
+        .iter()
+        .filter(|args| args.first().map(String::as_str) == Some(cmd_word))
+        .count()
+}
+
+fn encode_stream_entries(entries: &[(&str, &str)]) -> Vec<u8> {
+    let encoded: Vec<Vec<u8>> = entries
+        .iter()
+        .map(|(id, msg)| {
+            resp_array(&[
+                resp_bulk(id.as_bytes()).as_slice(),
+                resp_array(&[resp_bulk(b"msg").as_slice(), resp_bulk(msg.as_bytes()).as_slice()]).as_slice(),
+            ])
+        })
+        .collect();
+    let refs: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
+    resp_array(&refs)
+}
+
+fn setup_stream_table(
+    cx: &mut TestAppContext,
+    server: RedisServer,
+    carrier: &Arc<ScriptedRespCarrier>,
+    key: &str,
+    entries: &[(&str, &str)],
+) -> (
+    crate::connection::TestServerGuard,
+    AnyWindowHandle,
+    Entity<ZedisServerState>,
+    Entity<ZedisKvTable>,
+) {
+    carrier.on_command(&["DBSIZE"], b":1\r\n".to_vec());
+    carrier.on_command(
+        &["SCAN"],
+        resp_array(&[&resp_bulk(b"0"), &resp_array(&[&resp_bulk(key.as_bytes())])]),
+    );
+    carrier.on_command(&["TYPE", key], b"+stream\r\n".to_vec());
+    carrier.on_command(&["TTL", key], b":-1\r\n".to_vec());
+    carrier.on_command(&["XLEN", key], format!(":{}\r\n", entries.len()).into_bytes());
+    carrier.on_command(&["XREVRANGE", key], encode_stream_entries(entries));
+
+    let guard = register_test_server(server, carrier.clone());
+    let server_id: SharedString = guard.server_id().to_string().into();
+    let server_state = cx.new(|_| ZedisServerState::default());
+    server_state.update(cx, |state, cx| state.select(server_id, 0, cx));
+    wait_until_stream(cx, |cx| {
+        server_state.read_with(cx, |s, _| {
+            !s.version().is_empty() && !s.is_busy() && !s.scanning() && s.features().probed
+        })
+    });
+
+    let expected_len = entries.len();
+    server_state.update(cx, |state, cx| state.select_key(key.to_string().into(), cx));
+    wait_until_stream(cx, |cx| {
+        server_state.read_with(cx, |s, _| {
+            s.value()
+                .and_then(|v| v.stream_value())
+                .is_some_and(|st| st.values().len() == expected_len)
+        })
+    });
+
+    let mut table_slot = None;
+    let handle: AnyWindowHandle = cx
+        .open_window(size(px(960.), px(640.)), |window, cx| {
+            let cols = vec![KvTableColumn::new("ID", Some(180.)), KvTableColumn::new_flex("msg")];
+            let table = cx.new(|cx| {
+                ZedisKvTable::new(cols, server_state.clone(), window, cx)
+                    .mode(KvTableMode::ADD | KvTableMode::REMOVE | KvTableMode::FILTER)
+            });
+            table_slot = Some(table.clone());
+            Root::new(table, window, cx)
+        })
+        .into();
+    cx.run_until_parked();
+    (guard, handle, server_state, table_slot.expect("stream table opened"))
+}
+
+#[gpui::test]
+fn stream_delete_confirm_shows_policy_select_only_when_supported(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+    let key = "stream:policy:ui";
+    let entries = [("1700-2", "two"), ("1700-1", "one")];
+
+    // 1) Redis 8.6.1 shows the reference-policy Select defaulting to KEEPREF;
+    //    Prod tag escalates the warning copy; plain Enter cancels without deleting.
+    let carrier_86 = ScriptedRespCarrier::standalone("8.6.1");
+    let prod_server = RedisServer {
+        port: stream_unused_port(),
+        tag_color: Some("magenta".to_string()),
+        write_lock: Some(false),
+        ..Default::default()
+    };
+    let (_g86, handle_86, _s86, table_86) = setup_stream_table(cx, prod_server, &carrier_86, key, &entries);
+    cx.update_window(handle_86, |_, window, cx| {
+        table_86.update(cx, |table, cx| table.confirm_remove_row(0, window, cx));
+    })
+    .expect("open confirm 8.6.1");
+    cx.run_until_parked();
+
+    cx.update_window(handle_86, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        assert!(window.find(STREAM_DELETE_POLICY_SELECT_ID).visible());
+        assert_eq!(
+            window.find(STREAM_DELETE_POLICY_SELECT_ID).value(),
+            Some("KEEPREF"),
+            "Stream delete policy picker must default to KEEPREF"
+        );
+        let rendered: Vec<String> = texts(window).into_iter().map(|t| t.text().to_string()).collect();
+        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
+        let high_risk = t!("danger.high_risk_warning", locale = locale).to_string();
+        let keepref_hint = i18n_stream_editor(cx, "delete_policy_keepref_hint").to_string();
+        assert!(rendered.iter().any(|txt| txt.contains(&keepref_hint)), "{rendered:?}");
+        assert!(rendered.iter().any(|txt| txt.contains(&high_risk)), "{rendered:?}");
+        window.press("enter", cx);
+        assert!(!window.has_active_dialog(cx), "plain Enter must cancel danger dialog");
+    })
+    .expect("inspect 8.6.1 confirm dialog");
+    cx.run_until_parked();
+
+    // Verify Dark theme + enlarged 20px font keep the picker visible cleanly.
+    cx.update(|cx| {
+        Theme::change(ThemeMode::Dark, None, cx);
+        Theme::update(cx, |theme| theme.font_size = px(20.));
+    });
+    cx.update_window(handle_86, |_, window, cx| {
+        window.set_rem_size(px(20.));
+        table_86.update(cx, |table, cx| table.confirm_remove_row(0, window, cx));
+    })
+    .expect("reopen dark 20px");
+    cx.run_until_parked();
+    cx.update_window(handle_86, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find(STREAM_DELETE_POLICY_SELECT_ID).visible());
+        window.press("escape", cx);
+    })
+    .expect("close dark 20px");
+    cx.run_until_parked();
+    assert_eq!(count_stream_commands(&carrier_86, "XDELEX"), 0);
+    assert_eq!(count_stream_commands(&carrier_86, "XDEL"), 0);
+
+    // 2) Read-only server disables row removal entirely.
+    let carrier_ro = ScriptedRespCarrier::standalone("8.6.1");
+    let ro_server = RedisServer {
+        port: stream_unused_port(),
+        readonly: Some(true),
+        ..Default::default()
+    };
+    let (_gro, handle_ro, _sro, table_ro) = setup_stream_table(cx, ro_server, &carrier_ro, key, &entries);
+    cx.update_window(handle_ro, |_, window, cx| {
+        table_ro.update(cx, |table, cx| table.confirm_remove_row(0, window, cx));
+        assert!(
+            !window.has_active_dialog(cx),
+            "readonly server must not open delete dialog"
+        );
+    })
+    .expect("readonly check");
+
+    // 3) Redis 7.2.4 and Valkey 9.0.0 omit the Select and confirm with plain XDEL.
+    let carrier_valkey = ScriptedRespCarrier::standalone("9.0.0");
+    carrier_valkey.on_command(
+        &["INFO"],
+        resp_bulk(b"# Server\r\nserver_name:valkey\r\nvalkey_version:9.0.0\r\n# Clients\r\nconnected_clients:1\r\n# Memory\r\nused_memory:1024\r\n# Stats\r\ninstantaneous_ops_per_sec:0\r\n# Replication\r\nrole:master\r\n# Keyspace\r\n"),
+    );
+    let carriers = [
+        (ScriptedRespCarrier::standalone("7.2.4"), "redis-7.2.4"),
+        (carrier_valkey, "valkey-9.0.0"),
+    ];
+    for (carrier, label) in carriers {
+        carrier.on_command(&["XDEL", key], b":1\r\n".to_vec());
+        let srv = RedisServer {
+            port: stream_unused_port(),
+            ..Default::default()
+        };
+        let (_g, handle, _state, table) = setup_stream_table(cx, srv, &carrier, key, &entries);
+        cx.update_window(handle, |_, window, cx| {
+            table.update(cx, |table, cx| table.confirm_remove_row(0, window, cx));
+        })
+        .expect("open legacy confirm");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx), "{label}");
+            assert!(
+                window.try_find(STREAM_DELETE_POLICY_SELECT_ID).is_none(),
+                "{label} must hide XDELEX policy Select"
+            );
+            window.press("secondary-enter", cx);
+        })
+        .expect("confirm legacy XDEL");
+        wait_until_stream(cx, |_| count_stream_commands(&carrier, "XDEL") == 1);
+        assert_eq!(count_stream_commands(&carrier, "XDELEX"), 0, "{label}");
+    }
+}
+
+fn open_multi_stream_delete(cx: &mut TestAppContext, handle: AnyWindowHandle, table: &Entity<ZedisKvTable>) {
+    cx.update_window(handle, |_, window, cx| {
+        table.update(cx, |table, cx| {
+            table.table_state.update(cx, |state, _| {
+                state.delegate_mut().toggle_row_selection(0);
+                state.delegate_mut().toggle_row_selection(1);
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("kv-table-remove-selected", cx);
+    })
+    .expect("open multi stream delete");
+    cx.run_until_parked();
+}
+
+async fn pick_policy_and_confirm(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    downs: usize,
+    expected_word: &str,
+    hint_key: &str,
+) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.within(STREAM_DELETE_POLICY_SELECT_ID).click("input", cx);
+        for _ in 0..downs {
+            window.press("down", cx);
+        }
+        window.press("enter", cx);
+    })
+    .expect("select stream delete policy");
+    cx.wait_for(handle, Duration::from_millis(500), |window, _| {
+        window.find(STREAM_DELETE_POLICY_SELECT_ID).expanded() == Some(false)
+            && window.find(STREAM_DELETE_POLICY_SELECT_ID).value() == Some(expected_word)
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let hint = i18n_stream_editor(cx, hint_key).to_string();
+        assert!(texts(window).iter().any(|t| t.text().contains(&hint)));
+        window.press("secondary-enter", cx);
+        assert!(
+            !window.has_active_dialog(cx),
+            "secondary-enter must confirm after selecting {expected_word}"
+        );
+    })
+    .expect("confirm stream delete dialog");
+}
+
+fn recorded_xdelex_commands(carrier: &ScriptedRespCarrier) -> Vec<Vec<String>> {
+    carrier
+        .recorded_commands()
+        .into_iter()
+        .filter(|args| args.first().map(String::as_str) == Some("XDELEX"))
+        .collect()
+}
+
+#[gpui::test]
+async fn stream_delete_with_acked_and_delref_policies_handle_retained_single_and_multi(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+    let key = "stream:delex:ui";
+    let entries = [("1700-2", "two"), ("1700-1", "one")];
+    let carrier = ScriptedRespCarrier::standalone("8.6.1");
+    let srv = RedisServer {
+        port: stream_unused_port(),
+        ..Default::default()
+    };
+    let (_guard, handle, server_state, table) = setup_stream_table(cx, srv, &carrier, key, &entries);
+    let log = record_events(cx, &server_state);
+
+    // 1) Single-row delete with ACKED where Redis returns [2] (Retained) emits warning & reloads.
+    carrier.enqueue_reply(&["XDELEX", key], resp_array(&[b":2\r\n"]));
+    cx.update_window(handle, |_, window, cx| {
+        table.update(cx, |table, cx| table.confirm_remove_row(0, window, cx));
+    })
+    .expect("open single stream delete");
+    cx.run_until_parked();
+    pick_policy_and_confirm(cx, handle, 2, "ACKED", "delete_policy_acked_hint").await;
+
+    wait_until_stream(cx, |cx| {
+        count_stream_commands(&carrier, "XDELEX") == 1
+            && count_stream_commands(&carrier, "XREVRANGE") >= 2
+            && server_state.read_with(cx, |s, _| {
+                s.value()
+                    .and_then(|v| v.stream_value())
+                    .is_some_and(|st| st.values().len() == 2)
+            })
+    });
+    assert_eq!(
+        recorded_xdelex_commands(&carrier)[0],
+        vec!["XDELEX", key, "ACKED", "IDS", "1", "1700-2"]
+    );
+    let retained_one = cx.read(|cx| i18n_stream_editor(cx, "delex_retained_one").to_string());
+    let events = take_events(&log);
+    assert!(
+        events.iter().any(|e| e == &format!("notice Warning: {retained_one}")),
+        "expected retained single warning in {events:?}"
+    );
+
+    // 2) Multi-select delete returning [2, 2] emits plural warning & preserves rows after reload.
+    carrier.enqueue_reply(&["XDELEX", key], resp_array(&[b":2\r\n", b":2\r\n"]));
+    open_multi_stream_delete(cx, handle, &table);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-enter", cx);
+    })
+    .expect("confirm KEEPREF multi retain");
+
+    wait_until_stream(cx, |cx| {
+        count_stream_commands(&carrier, "XDELEX") == 2
+            && count_stream_commands(&carrier, "XREVRANGE") >= 3
+            && server_state.read_with(cx, |s, _| {
+                s.value()
+                    .and_then(|v| v.stream_value())
+                    .is_some_and(|st| st.values().len() == 2)
+            })
+    });
+    let retained_many = cx.read(|cx| {
+        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
+        t!("stream_editor.delex_retained_many", count = 2, locale = locale).to_string()
+    });
+    let multi_events = take_events(&log);
+    assert!(
+        multi_events
+            .iter()
+            .any(|e| e == &format!("notice Warning: {retained_many}")),
+        "expected retained many warning in {multi_events:?}"
+    );
+
+    // 3) Multi-select delete with DELREF deletes both cleanly without warning.
+    carrier.enqueue_reply(&["XDELEX", key], resp_array(&[b":1\r\n", b":1\r\n"]));
+    open_multi_stream_delete(cx, handle, &table);
+    pick_policy_and_confirm(cx, handle, 1, "DELREF", "delete_policy_delref_hint").await;
+
+    wait_until_stream(cx, |cx| {
+        count_stream_commands(&carrier, "XDELEX") == 3
+            && server_state.read_with(cx, |s, _| {
+                s.value()
+                    .and_then(|v| v.stream_value())
+                    .is_some_and(|st| st.values().is_empty() && st.size() == 0)
+            })
+    });
+    assert_eq!(
+        recorded_xdelex_commands(&carrier)[2],
+        vec!["XDELEX", key, "DELREF", "IDS", "2", "1700-2", "1700-1"]
+    );
+    let clean_events = take_events(&log);
+    assert!(
+        !clean_events.iter().any(|e| e.starts_with("notice Warning:")),
+        "clean delete must not warn: {clean_events:?}"
+    );
 }

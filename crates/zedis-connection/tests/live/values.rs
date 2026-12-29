@@ -1409,6 +1409,88 @@ fn standalone_stream_ack_delete_and_nack_settle_one_pending_entry() {
     });
 }
 
+/// `XDELEX <key> <policy> IDS n id…` (Redis 8.2+): verifies `ACKED` deletes
+/// acknowledged entries, retains entries with unacknowledged PEL references,
+/// reports `-1` for missing IDs, and `DELREF` removes both the stream entry
+/// and its group PEL references.
+#[test]
+#[ignore]
+fn standalone_stream_delete_with_policy_honors_acked_delref_and_missing() {
+    smol::block_on(async {
+        let id = register(server("it-stream-delex", standalone())).await;
+        if !supports(&id, floors::STREAM_REF_POLICIES).await {
+            eprintln!("skipped: XDELEX is Redis 8.2+");
+            return;
+        }
+        let at = ServerDb::new(&id, 0);
+        let mut c = conn(&id, 0).await;
+        let key = unique("stream-delex");
+        let mut ids = Vec::new();
+        for n in 1..=3 {
+            ids.push(
+                stream_add(&at, &key, "*", &[("n".to_string(), n.to_string())])
+                    .await
+                    .expect("xadd"),
+            );
+        }
+        let group = "g1";
+        group_create(&at, &key, group, "0").await.expect("xgroup create");
+        let _: redis::Value = cmd("XREADGROUP")
+            .arg("GROUP")
+            .arg(group)
+            .arg("c1")
+            .arg("COUNT")
+            .arg(3)
+            .arg("STREAMS")
+            .arg(&key)
+            .arg(">")
+            .query_async(&mut c)
+            .await
+            .expect("xreadgroup");
+        stream_ack(&at, &key, group, &ids[0]).await.expect("xack");
+
+        // `"0-1"` is <= `last_delivered_id` and absent from the stream, so Redis
+        // reports `-1` (`Missing`) whereas an ID > `last_delivered_id` would
+        // short-circuit as unacknowledged (`2`).
+        let outcomes = stream_delete_with_policy(
+            &at,
+            &key,
+            &[ids[0].clone(), ids[1].clone(), "0-1".to_string()],
+            StreamRefPolicy::Acked,
+        )
+        .await
+        .expect("xdelex acked");
+        assert_eq!(
+            outcomes,
+            vec![
+                StreamDeleteOutcome::Deleted,
+                StreamDeleteOutcome::Retained,
+                StreamDeleteOutcome::Missing,
+            ]
+        );
+        assert_eq!(stream_len(&at, &key).await.expect("xlen"), 2);
+
+        let pending_ids = async || -> Vec<String> {
+            pending_page(&at, &key, group, "-")
+                .await
+                .expect("xpending")
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect()
+        };
+        assert_eq!(pending_ids().await, ids[1..], "retained entry stays in PEL");
+
+        let delref = stream_delete_with_policy(&at, &key, &[ids[1].clone()], StreamRefPolicy::DelRef)
+            .await
+            .expect("xdelex delref");
+        assert_eq!(delref, vec![StreamDeleteOutcome::Deleted]);
+        assert_eq!(stream_len(&at, &key).await.expect("xlen after delref"), 1);
+        assert_eq!(pending_ids().await, vec![ids[2].clone()], "DELREF clears PEL ref");
+
+        cmd("DEL").arg(&key).exec_async(&mut c).await.expect("del");
+    });
+}
+
 #[test]
 #[ignore]
 fn standalone_string_range_queue_moves_mpop_and_group_tail() {

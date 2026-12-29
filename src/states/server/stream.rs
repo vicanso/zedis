@@ -25,10 +25,11 @@ use crate::helpers::fast_contains_ignore_case;
 use crate::states::{ZedisGlobalStore, i18n_stream_editor};
 use crate::{
     connection::{
-        PENDING_PAGE, ServerDb, StreamEntry, StreamGroup, StreamIdmpOption, StreamInfo, StreamPending, consumer_create,
-        consumer_delete, group_create, group_destroy, group_set_id, next_stream_id, pending_page, stream_ack,
-        stream_ack_delete, stream_ack_many, stream_add_with_options, stream_autoclaim, stream_cfgset, stream_claim,
-        stream_delete, stream_info, stream_len, stream_nack, stream_page, stream_set_id, stream_trim,
+        PENDING_PAGE, ServerDb, StreamDeleteOutcome, StreamEntry, StreamGroup, StreamIdmpOption, StreamInfo,
+        StreamPending, consumer_create, consumer_delete, group_create, group_destroy, group_set_id, next_stream_id,
+        pending_page, stream_ack, stream_ack_delete, stream_ack_many, stream_add_with_options, stream_autoclaim,
+        stream_cfgset, stream_claim, stream_delete, stream_delete_with_policy, stream_info, stream_len, stream_nack,
+        stream_page, stream_set_id, stream_trim,
     },
     error::Error,
 };
@@ -453,37 +454,35 @@ impl ZedisServerState {
         );
     }
 
-    /// Removes one stream entry with optimistic UI removal and rollback on failure.
+    /// Removes one stream entry with optimistic UI removal (`XDEL`) and rollback on failure.
     pub fn remove_stream_value(&mut self, entry_id: SharedString, cx: &mut Context<Self>) {
-        let entry_id_clone = entry_id.clone();
-        self.exec_stream_write(
-            ServerTask::RemoveStreamEntry,
-            cx,
-            move |stream| {
-                let pred = stream_filter_predicate(stream.keyword());
-                stream
-                    .page
-                    .mutate_rows(Some(&stream_entry_key), pred.as_deref(), |rows| {
-                        rows.retain(|(id, _)| id != &entry_id);
-                    });
-            },
-            move |key, at| async move {
-                stream_delete(&at, &key, &[entry_id_clone.as_str()]).await?;
-                Ok(())
-            },
-            |this, _, cx| {
-                if let Some(RedisValueData::Stream(stream_data)) =
-                    this.open.value.as_mut().and_then(|v| v.data.as_mut())
-                {
-                    Arc::make_mut(stream_data).page.sub_size(1);
-                }
-                cx.emit(ServerEvent::ValueUpdated);
-            },
-        );
+        self.remove_stream_value_with_policy(entry_id, None, cx);
+    }
+
+    /// Removes one stream entry using `XDELEX` when `policy` is `Some`, or `XDEL` when `None`.
+    pub fn remove_stream_value_with_policy(
+        &mut self,
+        entry_id: SharedString,
+        policy: Option<StreamRefPolicy>,
+        cx: &mut Context<Self>,
+    ) {
+        self.remove_stream_values_with_policy(vec![entry_id], policy, cx);
     }
 
     /// Removes several stream entries in one `XDEL` with optimistic UI removal and rollback on failure.
     pub fn remove_stream_values(&mut self, entry_ids: Vec<SharedString>, cx: &mut Context<Self>) {
+        self.remove_stream_values_with_policy(entry_ids, None, cx);
+    }
+
+    /// Removes one or more stream entries using `XDELEX` (`policy = Some`) or
+    /// `XDEL` (`policy = None`), reloading and notifying if `XDELEX` retains
+    /// entries still referenced in consumer-group pending lists.
+    pub fn remove_stream_values_with_policy(
+        &mut self,
+        entry_ids: Vec<SharedString>,
+        policy: Option<StreamRefPolicy>,
+        cx: &mut Context<Self>,
+    ) {
         if entry_ids.is_empty() {
             return;
         }
@@ -500,14 +499,52 @@ impl ZedisServerState {
                     });
             },
             move |key, at| async move {
-                let ids: Vec<&str> = entry_ids.iter().map(|id| id.as_str()).collect();
-                Ok(stream_delete(&at, &key, &ids).await?)
+                match policy {
+                    Some(policy) => {
+                        let owned: Vec<String> = entry_ids.iter().map(ToString::to_string).collect();
+                        let outcomes = stream_delete_with_policy(&at, &key, &owned, policy).await?;
+                        let deleted = outcomes.iter().filter(|o| **o == StreamDeleteOutcome::Deleted).count();
+                        let retained = outcomes.iter().filter(|o| **o == StreamDeleteOutcome::Retained).count();
+                        Ok((deleted, retained, true))
+                    }
+                    None => {
+                        let ids: Vec<&str> = entry_ids.iter().map(|id| id.as_str()).collect();
+                        let deleted = stream_delete(&at, &key, &ids).await? as usize;
+                        Ok((deleted, 0usize, false))
+                    }
+                }
             },
-            |this, removed, cx| {
+            |this, (deleted, retained, used_policy), cx| {
+                let (reverse, has_info) = this
+                    .open
+                    .value
+                    .as_ref()
+                    .and_then(|v| v.stream_value())
+                    .map(|s| (s.reverse, s.info.is_some()))
+                    .unwrap_or_default();
+                if retained > 0 {
+                    let message: SharedString = if retained == 1 {
+                        i18n_stream_editor(cx, "delex_retained_one")
+                    } else {
+                        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
+                        t!("stream_editor.delex_retained_many", count = retained, locale = locale)
+                            .to_string()
+                            .into()
+                    };
+                    this.emit_warning_notification(message, cx);
+                    this.reload_stream_value(reverse, cx);
+                    if has_info {
+                        this.fetch_stream_info(cx);
+                    }
+                    return;
+                }
                 if let Some(RedisValueData::Stream(stream_data)) =
                     this.open.value.as_mut().and_then(|v| v.data.as_mut())
                 {
-                    Arc::make_mut(stream_data).page.sub_size(removed as usize);
+                    Arc::make_mut(stream_data).page.sub_size(deleted);
+                }
+                if used_policy && has_info {
+                    this.fetch_stream_info(cx);
                 }
                 cx.emit(ServerEvent::ValueUpdated);
             },

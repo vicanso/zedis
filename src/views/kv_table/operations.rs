@@ -16,6 +16,113 @@
 //! add / remove / filter, type-native key ops, and the row right-click menu.
 
 use super::*;
+use crate::states::{StreamRefPolicy, escalate_dangerous_body, i18n_stream_editor};
+use gpui::rems;
+use gpui_kit::component::IndexPath;
+use gpui_kit::component::select::{Select, SelectItem};
+
+pub(super) const STREAM_DELETE_POLICY_SELECT_ID: &str = "stream-delete-policy-select";
+
+#[derive(Clone)]
+struct StreamPolicyOption {
+    policy: StreamRefPolicy,
+}
+
+impl StreamPolicyOption {
+    fn hint_key(policy: StreamRefPolicy) -> &'static str {
+        match policy {
+            StreamRefPolicy::KeepRef => "delete_policy_keepref_hint",
+            StreamRefPolicy::DelRef => "delete_policy_delref_hint",
+            StreamRefPolicy::Acked => "delete_policy_acked_hint",
+        }
+    }
+}
+
+impl SelectItem for StreamPolicyOption {
+    type Value = StreamRefPolicy;
+
+    fn title(&self) -> SharedString {
+        self.policy.word().into()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.policy
+    }
+}
+
+/// View entity for the stream entry delete confirm body when the server supports
+/// `XDELEX` reference policies (`KEEPREF`, `DELREF`, `ACKED`).
+pub(super) struct StreamDeleteConfirmBody {
+    message: SharedString,
+    policy_select: Entity<SelectState<Vec<StreamPolicyOption>>>,
+    _subscription: Subscription,
+}
+
+impl StreamDeleteConfirmBody {
+    fn new(message: SharedString, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let options = vec![
+            StreamPolicyOption {
+                policy: StreamRefPolicy::KeepRef,
+            },
+            StreamPolicyOption {
+                policy: StreamRefPolicy::DelRef,
+            },
+            StreamPolicyOption {
+                policy: StreamRefPolicy::Acked,
+            },
+        ];
+        let policy_select = cx.new(|cx| SelectState::new(options, Some(IndexPath::new(0)), window, cx));
+        let subscription = cx.subscribe(
+            &policy_select,
+            |_, _, event: &SelectEvent<Vec<StreamPolicyOption>>, cx| {
+                if matches!(event, SelectEvent::Confirm(_)) {
+                    cx.notify();
+                }
+            },
+        );
+        Self {
+            message,
+            policy_select,
+            _subscription: subscription,
+        }
+    }
+
+    pub(super) fn selected_policy(&self, cx: &App) -> StreamRefPolicy {
+        self.policy_select
+            .read(cx)
+            .selected_value()
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+impl Render for StreamDeleteConfirmBody {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let selected = self.selected_policy(cx);
+        v_flex()
+            .gap_3()
+            .w_full()
+            .child(Label::new(self.message.clone()).text_sm().whitespace_normal())
+            .child(
+                v_flex()
+                    .gap_1()
+                    .w_full()
+                    .child(
+                        Label::new(i18n_stream_editor(cx, "trim_policy_label"))
+                            .text_xs()
+                            .text_color(muted),
+                    )
+                    .child(Select::new(&self.policy_select).id(STREAM_DELETE_POLICY_SELECT_ID))
+                    .child(
+                        Label::new(i18n_stream_editor(cx, StreamPolicyOption::hint_key(selected)))
+                            .text_xs()
+                            .text_color(muted)
+                            .whitespace_normal(),
+                    ),
+            )
+    }
+}
 
 impl ZedisKvTable {
     /// Export the currently-loaded rows to a CSV file via `export_to_file`.
@@ -175,24 +282,15 @@ impl ZedisKvTable {
         let entity = cx.entity().clone();
         let table_state = self.table_state.clone();
         let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
-        let message = t!("common.remove_selected_prompt", count = rows.len(), locale = locale);
-        let title = i18n_common(cx, "remove_title");
-
-        ZedisDialog::new_alert(title, message.to_string())
-            .danger()
-            .ok_text(i18n_common(cx, "delete"))
-            .cancel_text(i18n_common(cx, "cancel"))
-            .ok_shortcut(humanize_keystroke("secondary-enter"))
-            .on_ok(move |_, window, cx| {
-                entity.update(cx, |this, cx| {
-                    this.dispatch_remove_many(&rows, cx);
-                    this.edit_row = None;
-                });
-                table_state.update(cx, |state, _| state.delegate_mut().clear_selection());
-                window.close_dialog(cx);
-                true
-            })
-            .open(window, cx);
+        let message = t!("common.remove_selected_prompt", count = rows.len(), locale = locale).to_string();
+        self.open_remove_confirm_dialog(message, window, cx, move |policy, window, cx| {
+            entity.update(cx, |this, cx| {
+                this.dispatch_remove_many_with_policy(&rows, policy, cx);
+                this.edit_row = None;
+            });
+            table_state.update(cx, |state, _| state.delegate_mut().clear_selection());
+            window.close_dialog(cx);
+        });
     }
 
     pub(super) fn handle_remove_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -242,7 +340,7 @@ impl ZedisKvTable {
         }
     }
 
-    fn confirm_remove_row(&mut self, row_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn confirm_remove_row(&mut self, row_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if !self.mode.contains(KvTableMode::REMOVE) {
             return;
         }
@@ -255,20 +353,56 @@ impl ZedisKvTable {
             row = row_ix + 1,
             value = value,
             locale = locale
-        );
-        let title = i18n_common(cx, "remove_title");
+        )
+        .to_string();
+        self.open_remove_confirm_dialog(message, window, cx, move |policy, window, cx| {
+            entity.update(cx, |this, cx| {
+                this.dispatch_remove_with_policy(row_ix, policy, cx);
+                this.edit_row = None;
+            });
+            window.close_dialog(cx);
+        });
+    }
 
-        ZedisDialog::new_alert(title, message.to_string())
+    fn open_remove_confirm_dialog(
+        &self,
+        message: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_confirm: impl Fn(Option<StreamRefPolicy>, &mut Window, &mut App) + 'static,
+    ) {
+        let title = i18n_common(cx, "remove_title");
+        let server_id = self.server_state.read(cx).server_id().to_string();
+        let message = escalate_dangerous_body(cx, &server_id, message);
+        let with_stream_policy =
+            self.projection.key_type() == KeyType::Stream && self.server_state.read(cx).supports_stream_ref_policies();
+        if with_stream_policy {
+            let body = cx.new(|cx| StreamDeleteConfirmBody::new(message, window, cx));
+            let body_for_ok = body.clone();
+            ZedisDialog::new(title)
+                .alert()
+                .icon(IconName::Info)
+                .danger()
+                .w(rems(28.).to_pixels(window.rem_size()))
+                .ok_text(i18n_common(cx, "delete"))
+                .cancel_text(i18n_common(cx, "cancel"))
+                .ok_shortcut(humanize_keystroke("secondary-enter"))
+                .child(move || body.clone())
+                .on_ok(move |_, window, cx| {
+                    let policy = body_for_ok.read(cx).selected_policy(cx);
+                    on_confirm(Some(policy), window, cx);
+                    true
+                })
+                .open(window, cx);
+            return;
+        }
+        ZedisDialog::new_alert(title, message)
             .danger()
             .ok_text(i18n_common(cx, "delete"))
             .cancel_text(i18n_common(cx, "cancel"))
             .ok_shortcut(humanize_keystroke("secondary-enter"))
             .on_ok(move |_, window, cx| {
-                entity.update(cx, |this, cx| {
-                    this.dispatch_remove(row_ix, cx);
-                    this.edit_row = None;
-                });
-                window.close_dialog(cx);
+                on_confirm(None, window, cx);
                 true
             })
             .open(window, cx);

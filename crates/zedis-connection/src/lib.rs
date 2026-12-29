@@ -277,11 +277,12 @@ pub use slot_stats::{SlotStatMetric, SlotStatRow};
 #[cfg(not(target_family = "wasm"))]
 pub use ssh_tunnel::{HostKeyApprover, HostKeyDecision, HostKeyPrompt, set_host_key_approver};
 pub use stream_ops::{
-    IDMP_MAX_DURATION_SEC, IDMP_MAX_SIZE, PENDING_PAGE, StreamConsumer, StreamEntry, StreamGroup, StreamIdmp,
-    StreamIdmpOption, StreamInfo, StreamPending, StreamRefPolicy, StreamSummary, StreamTrim, consumer_create,
-    consumer_delete, group_create, group_destroy, group_set_id, pending_page, stream_ack, stream_ack_delete,
-    stream_ack_many, stream_add, stream_add_with_options, stream_autoclaim, stream_cfgset, stream_claim, stream_delete,
-    stream_entry, stream_idmp_config, stream_info, stream_len, stream_nack, stream_page, stream_set_id, stream_trim,
+    IDMP_MAX_DURATION_SEC, IDMP_MAX_SIZE, PENDING_PAGE, StreamConsumer, StreamDeleteOutcome, StreamEntry, StreamGroup,
+    StreamIdmp, StreamIdmpOption, StreamInfo, StreamPending, StreamRefPolicy, StreamSummary, StreamTrim,
+    consumer_create, consumer_delete, group_create, group_destroy, group_set_id, pending_page, stream_ack,
+    stream_ack_delete, stream_ack_many, stream_add, stream_add_with_options, stream_autoclaim, stream_cfgset,
+    stream_claim, stream_delete, stream_delete_with_policy, stream_entry, stream_idmp_config, stream_info, stream_len,
+    stream_nack, stream_page, stream_set_id, stream_trim,
 };
 pub use stream_tail::{StreamGroupTailSpec, StreamTail, StreamTailEntry};
 pub use string_ops::{

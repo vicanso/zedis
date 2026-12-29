@@ -92,7 +92,7 @@ Zedis 会自动识别值的格式，并实时格式化显示。本页是详尽�
 ### Redis Streams
 **浏览、实时跟踪、管理消费者组，全程不离开 GUI。**
 
-浏览流条目、**实时跟踪**新消息（`XREAD BLOCK`，环形缓冲）、经 `XINFO` 查看消费者组与待处理消息，并管理消费者组（`XGROUP CREATE` / `SETID` / `DESTROY`，销毁带确认）。Redis 8.2+ 上，pending 行还提供一步到位的**确认并删除**（原子 `XACKDEL`），裁剪对话框新增**引用策略**（KEEPREF / DELREF / ACKED——被裁剪条目在各消费者组 pending 列表中的引用如何处置）；8.6+ 的信息视图展示**幂等生产者（IDMP）**计数——跟踪的生产者数、写入数、被抑制的重复数。8.8+ 上 pending 行还可以不确认地**释放**（`XNACK FAIL`：清除所属消费者、保留投递计数、可立即被 claim），每个消费者组行提供**创建消费者**（`XGROUP CREATECONSUMER`，6.2+）。
+浏览流条目、**实时跟踪**新消息（`XREAD BLOCK`，环形缓冲）、经 `XINFO` 查看消费者组与待处理消息，并管理消费者组（`XGROUP CREATE` / `SETID` / `DESTROY`，销毁带确认）。Redis 8.2+ 上，删除流条目改用带**引用策略**选择器（KEEPREF / DELREF / ACKED——若仍有 pending 引用被保留则弹出警告并重载）的原子 **`XDELEX`**，pending 行还提供一步到位的**确认并删除**（原子 `XACKDEL`），裁剪对话框新增**引用策略**（KEEPREF / DELREF / ACKED——被裁剪条目在各消费者组 pending 列表中的引用如何处置）；8.6+ 的信息视图展示**幂等生产者（IDMP）**计数——跟踪的生产者数、写入数、被抑制的重复数。8.8+ 上 pending 行还可以不确认地**释放**（`XNACK FAIL`：清除所属消费者、保留投递计数、可立即被 claim），每个消费者组行提供**创建消费者**（`XGROUP CREATECONSUMER`，6.2+）。
 
 ### Pub/Sub
 **订阅频道、发布消息，带实时消息日志。**

@@ -101,6 +101,7 @@ const WRITES: &[&str] = &[
     "XCFGSET",
     "XCLAIM",
     "XDEL",
+    "XDELEX",
     "XGROUP CREATE",
     "XGROUP CREATECONSUMER",
     "XGROUP DELCONSUMER",

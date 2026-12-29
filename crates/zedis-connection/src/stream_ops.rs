@@ -183,6 +183,20 @@ impl StreamRefPolicy {
     }
 }
 
+/// Per-entry outcome returned by `XDELEX` ([`stream_delete_with_policy`], Redis 8.2+).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamDeleteOutcome {
+    /// Entry was deleted from the stream (`1`).
+    Deleted,
+    /// Entry ID did not exist in the stream (`-1`).
+    Missing,
+    /// Entry was kept because consumer groups still hold unacknowledged
+    /// references (`2`, e.g. under [`StreamRefPolicy::Acked`]).
+    Retained,
+}
+
+const XDELEX_BATCH: usize = 500;
+
 /// `XLEN`.
 pub async fn stream_len(at: &ServerDb, key: &str) -> Result<usize> {
     Ok(cmd("XLEN").arg(key).query_async(&mut at.connection().await?).await?)
@@ -483,6 +497,55 @@ pub async fn stream_delete(at: &ServerDb, key: &str, ids: &[&str]) -> Result<u64
         c.arg(*id);
     }
     Ok(c.query_async(&mut at.connection().await?).await?)
+}
+
+fn xdelex_cmd(key: &str, ids: &[String], policy: StreamRefPolicy) -> Cmd {
+    let mut c = cmd("XDELEX");
+    c.arg(key).arg(policy.word()).arg("IDS").arg(ids.len());
+    for id in ids {
+        c.arg(id);
+    }
+    c
+}
+
+fn parse_xdelex_code(code: i64) -> StreamDeleteOutcome {
+    match code {
+        1 => StreamDeleteOutcome::Deleted,
+        -1 => StreamDeleteOutcome::Missing,
+        _ => StreamDeleteOutcome::Retained,
+    }
+}
+
+/// `XDELEX key [KEEPREF | DELREF | ACKED] IDS n id…` (Redis 8.2+,
+/// [`floors::STREAM_REF_POLICIES`]): deletes stream entries under the given
+/// consumer-group reference policy and returns one [`StreamDeleteOutcome`]
+/// per requested ID in order.
+pub async fn stream_delete_with_policy(
+    at: &ServerDb,
+    key: &str,
+    ids: &[String],
+    policy: StreamRefPolicy,
+) -> Result<Vec<StreamDeleteOutcome>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = at.client().await?;
+    if !client.supports(floors::STREAM_REF_POLICIES) {
+        return Err(Error::Invalid {
+            message: "XDELEX requires Redis 8.2 or later".to_string(),
+        });
+    }
+    let mut conn = client.connection();
+    if ids.len() <= XDELEX_BATCH {
+        let codes: Vec<i64> = xdelex_cmd(key, ids, policy).query_async(&mut conn).await?;
+        return Ok(codes.into_iter().map(parse_xdelex_code).collect());
+    }
+    let mut outcomes = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(XDELEX_BATCH) {
+        let codes: Vec<i64> = xdelex_cmd(key, chunk, policy).query_async(&mut conn).await?;
+        outcomes.extend(codes.into_iter().map(parse_xdelex_code));
+    }
+    Ok(outcomes)
 }
 
 /// `XTRIM`, with the reference policy where the server takes one.
@@ -963,5 +1026,21 @@ mod tests {
                 iids_duplicates: 0,
             })
         );
+    }
+
+    #[test]
+    fn xdelex_command_spells_policy_and_parses_outcome_codes() {
+        let ids = vec!["1-0".to_string(), "2-0".to_string()];
+        assert_eq!(
+            cmd_args(&xdelex_cmd("events", &ids, StreamRefPolicy::Acked)),
+            [b"XDELEX".as_slice(), b"events", b"ACKED", b"IDS", b"2", b"1-0", b"2-0",]
+        );
+        assert_eq!(
+            cmd_args(&xdelex_cmd("events", &ids[..1], StreamRefPolicy::DelRef)),
+            [b"XDELEX".as_slice(), b"events", b"DELREF", b"IDS", b"1", b"1-0"]
+        );
+        assert_eq!(parse_xdelex_code(1), StreamDeleteOutcome::Deleted);
+        assert_eq!(parse_xdelex_code(2), StreamDeleteOutcome::Retained);
+        assert_eq!(parse_xdelex_code(-1), StreamDeleteOutcome::Missing);
     }
 }

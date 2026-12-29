@@ -19,7 +19,7 @@
 use super::*;
 use crate::connection::StreamIdmpOption;
 use crate::helpers::ttl_secs;
-use crate::states::{KvElement, i18n_stream_editor};
+use crate::states::{KvElement, StreamRefPolicy, i18n_stream_editor};
 
 /// Internal form field names injected into the Stream Add Entry panel on Redis 8.6+.
 pub(in crate::views) const STREAM_IDMP_MODE_FIELD: &str = "__zedis_idmp_mode";
@@ -140,7 +140,12 @@ impl ZedisKvTable {
             .update(cx, |state, cx| state.set_hash_field_ttl(field, ttl, cx));
     }
 
-    pub(super) fn dispatch_remove(&self, row_ix: usize, cx: &mut App) {
+    pub(super) fn dispatch_remove_with_policy(
+        &self,
+        row_ix: usize,
+        stream_policy: Option<StreamRefPolicy>,
+        cx: &mut App,
+    ) {
         let Some(real_ix) = self.projection.real_index(row_ix) else {
             return;
         };
@@ -175,14 +180,20 @@ impl ZedisKvTable {
                 let Some(entry_id) = value.stream_value().and_then(|s| s.get_entry_id(real_ix)) else {
                     return;
                 };
-                self.server_state
-                    .update(cx, |state, cx| state.remove_stream_value(entry_id, cx));
+                self.server_state.update(cx, |state, cx| {
+                    state.remove_stream_value_with_policy(entry_id, stream_policy, cx)
+                });
             }
             _ => {}
         }
     }
 
-    pub(super) fn dispatch_remove_many(&self, rows: &[usize], cx: &mut App) {
+    pub(super) fn dispatch_remove_many_with_policy(
+        &self,
+        rows: &[usize],
+        stream_policy: Option<StreamRefPolicy>,
+        cx: &mut App,
+    ) {
         let value = self.projection.value();
         match self.projection.key_type() {
             KeyType::Hash => {
@@ -235,8 +246,9 @@ impl ZedisKvTable {
                         stream.get_entry_id(real)
                     })
                     .collect();
-                self.server_state
-                    .update(cx, |state, cx| state.remove_stream_values(ids, cx));
+                self.server_state.update(cx, |state, cx| {
+                    state.remove_stream_values_with_policy(ids, stream_policy, cx)
+                });
             }
             _ => {}
         }
