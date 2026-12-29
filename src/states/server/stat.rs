@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::Result;
 use crate::connection::{
-    ReplicationInfo, ServerCommand, ServerDb, dbsize, forget_client, get_server, heartbeat_probe, master_infos,
-    slow_logs, slowlog_settings,
+    RedisServer, ReplicationInfo, ServerCommand, ServerDb, SlowLogEntry, dbsize, forget_client, get_server,
+    heartbeat_probe, master_infos, slow_logs, slowlog_settings,
 };
 use crate::db::get_alert_rules_manager;
 use crate::helpers::{dispatch_alert_webhooks, pacing, unix_ts, unix_ts_millis};
@@ -278,6 +279,77 @@ pub struct RedisInfo {
     pub replication: ReplicationInfo,
 }
 
+fn fold_node_into_aggregate(total: &mut RedisInfo, info: &RedisInfo) {
+    // --- Clients (Sum) ---
+    total.metrics.connected_clients += info.metrics.connected_clients;
+    total.metrics.blocked_clients += info.metrics.blocked_clients;
+
+    // --- Client pause (strongest wins: a cluster is paused where any master is) ---
+    if info.metrics.paused_actions.rank() > total.metrics.paused_actions.rank() {
+        total.metrics.paused_actions = info.metrics.paused_actions;
+        total.metrics.paused_reason = info.metrics.paused_reason;
+    }
+    total.metrics.paused_timeout_ms = total.metrics.paused_timeout_ms.max(info.metrics.paused_timeout_ms);
+
+    // --- Memory (Sum) & Health (Max) ---
+    total.metrics.used_memory += info.metrics.used_memory;
+    total.metrics.used_memory_rss += info.metrics.used_memory_rss;
+    total.meta.maxmemory += info.meta.maxmemory;
+    if info.metrics.mem_fragmentation_ratio > total.metrics.mem_fragmentation_ratio {
+        total.metrics.mem_fragmentation_ratio = info.metrics.mem_fragmentation_ratio;
+    }
+
+    // --- Stats & CPU (Sum) ---
+    total.metrics.total_connections_received += info.metrics.total_connections_received;
+    total.metrics.total_commands_processed += info.metrics.total_commands_processed;
+    total.metrics.instantaneous_ops_per_sec += info.metrics.instantaneous_ops_per_sec;
+    total.metrics.instantaneous_input_kbps += info.metrics.instantaneous_input_kbps;
+    total.metrics.instantaneous_output_kbps += info.metrics.instantaneous_output_kbps;
+    total.metrics.keyspace_hits += info.metrics.keyspace_hits;
+    total.metrics.keyspace_misses += info.metrics.keyspace_misses;
+    total.metrics.evicted_keys += info.metrics.evicted_keys;
+    total.metrics.expired_keys += info.metrics.expired_keys;
+    total.metrics.rejected_connections += info.metrics.rejected_connections;
+    total.metrics.used_cpu_sys += info.metrics.used_cpu_sys;
+    total.metrics.used_cpu_user += info.metrics.used_cpu_user;
+
+    // --- Persistence ---
+    total.metrics.rdb_changes_since_last_save += info.metrics.rdb_changes_since_last_save;
+    total.metrics.aof_current_size += info.metrics.aof_current_size;
+    total.metrics.aof_base_size += info.metrics.aof_base_size;
+    total.metrics.rdb_bgsave_in_progress |= info.metrics.rdb_bgsave_in_progress;
+    total.metrics.aof_rewrite_in_progress |= info.metrics.aof_rewrite_in_progress;
+    total.metrics.loading |= info.metrics.loading;
+    total.metrics.rdb_last_bgsave_success &= info.metrics.rdb_last_bgsave_success;
+    total.metrics.aof_last_write_success &= info.metrics.aof_last_write_success;
+    total.metrics.aof_last_bgrewrite_success &= info.metrics.aof_last_bgrewrite_success;
+
+    total.metrics.rdb_last_save_time = total.metrics.rdb_last_save_time.min(info.metrics.rdb_last_save_time);
+    total.metrics.rdb_current_bgsave_time_sec = total
+        .metrics
+        .rdb_current_bgsave_time_sec
+        .max(info.metrics.rdb_current_bgsave_time_sec);
+    total.metrics.aof_current_rewrite_time_sec = total
+        .metrics
+        .aof_current_rewrite_time_sec
+        .max(info.metrics.aof_current_rewrite_time_sec);
+    total.metrics.rdb_last_bgsave_time_sec = total
+        .metrics
+        .rdb_last_bgsave_time_sec
+        .max(info.metrics.rdb_last_bgsave_time_sec);
+    total.metrics.aof_last_rewrite_time_sec = total
+        .metrics
+        .aof_last_rewrite_time_sec
+        .max(info.metrics.aof_last_rewrite_time_sec);
+
+    // --- Keyspace (Sum) ---
+    for (db, stats) in &info.keyspace {
+        let entry = total.keyspace.entry(db.clone()).or_default();
+        entry.keys += stats.keys;
+        entry.expires += stats.expires;
+    }
+}
+
 /// Aggregates metrics from multiple Redis Cluster nodes into a single global view.
 ///
 /// Strategies:
@@ -285,7 +357,6 @@ pub struct RedisInfo {
 /// - **Max**: Health indicators where the worst node defines the cluster state (Fragmentation).
 /// - **Static**: Version, OS (taken from the first node).
 pub fn aggregate_redis_info(infos: Vec<RedisInfo>) -> RedisInfo {
-    // Return default if no nodes are provided
     if infos.is_empty() {
         return RedisInfo::default();
     }
@@ -295,15 +366,12 @@ pub fn aggregate_redis_info(infos: Vec<RedisInfo>) -> RedisInfo {
         return total;
     }
 
-    // Concat replicas from later masters. The first master's replicas are
-    // already in `total` (via the clone above) so we only walk infos[1..].
+    // Concat replicas from later masters (`infos[0]` is already in `total`).
     for info in infos.iter().skip(1) {
         total.replicas.extend(info.replicas.iter().cloned());
     }
 
-    // Weighted average of avg_ttl per db: DbName -> (Σ avg_ttl·expires,
-    // Σ expires), read from every node — the first included, whose keyspace
-    // the loop below leaves in `total` as it is.
+    // Weighted average of avg_ttl per db across every master.
     let mut ttl_accumulator: HashMap<String, (u64, u64)> = HashMap::new();
     for info in &infos {
         for (db, stats) in &info.keyspace {
@@ -315,107 +383,11 @@ pub fn aggregate_redis_info(infos: Vec<RedisInfo>) -> RedisInfo {
         }
     }
 
-    // `total` *is* the first node, so the sums, maxes and flags fold the
-    // other nodes onto it. Walking every node here counted the first master
-    // twice: 7 keys in the database switcher for a db holding 6, and the
-    // same again for clients, memory and every throughput counter.
+    // `total` *is* the first node, so fold only `infos[1..]` onto it.
     for info in infos.iter().skip(1) {
-        // --- Clients (Sum) ---
-        total.metrics.connected_clients += info.metrics.connected_clients;
-        total.metrics.blocked_clients += info.metrics.blocked_clients;
-
-        // --- Client pause (strongest wins: a cluster is paused where any master is) ---
-        if info.metrics.paused_actions.rank() > total.metrics.paused_actions.rank() {
-            total.metrics.paused_actions = info.metrics.paused_actions;
-            total.metrics.paused_reason = info.metrics.paused_reason;
-        }
-        total.metrics.paused_timeout_ms = total.metrics.paused_timeout_ms.max(info.metrics.paused_timeout_ms);
-
-        // --- Memory (Sum) ---
-        total.metrics.used_memory += info.metrics.used_memory;
-        total.metrics.used_memory_rss += info.metrics.used_memory_rss;
-        total.meta.maxmemory += info.meta.maxmemory;
-
-        // --- Memory Health (Max) ---
-        // We take the maximum fragmentation ratio because the "worst" node
-        // determines the fragmentation risk of the cluster.
-        if info.metrics.mem_fragmentation_ratio > total.metrics.mem_fragmentation_ratio {
-            total.metrics.mem_fragmentation_ratio = info.metrics.mem_fragmentation_ratio;
-        }
-
-        // --- Stats (Sum) ---
-        total.metrics.total_connections_received += info.metrics.total_connections_received;
-        total.metrics.total_commands_processed += info.metrics.total_commands_processed;
-        total.metrics.instantaneous_ops_per_sec += info.metrics.instantaneous_ops_per_sec;
-        total.metrics.instantaneous_input_kbps += info.metrics.instantaneous_input_kbps;
-        total.metrics.instantaneous_output_kbps += info.metrics.instantaneous_output_kbps;
-        total.metrics.keyspace_hits += info.metrics.keyspace_hits;
-        total.metrics.keyspace_misses += info.metrics.keyspace_misses;
-        total.metrics.evicted_keys += info.metrics.evicted_keys;
-        // Left out, these two were the first master's alone in the Metrics
-        // CSV and history while every counter beside them was the cluster's.
-        total.metrics.expired_keys += info.metrics.expired_keys;
-        total.metrics.rejected_connections += info.metrics.rejected_connections;
-
-        // --- CPU (Sum) ---
-        // Accumulate total CPU time consumed by the entire cluster
-        total.metrics.used_cpu_sys += info.metrics.used_cpu_sys;
-        total.metrics.used_cpu_user += info.metrics.used_cpu_user;
-
-        // --- Persistence ---
-        // Sizes / changes: sum across masters (matches the SUM pattern
-        // used by used_memory above). AOF enabled flag is treated as
-        // homogeneous across the cluster — keep infos[0]'s value (the
-        // clone already set it), do not touch in the loop.
-        total.metrics.rdb_changes_since_last_save += info.metrics.rdb_changes_since_last_save;
-        total.metrics.aof_current_size += info.metrics.aof_current_size;
-        total.metrics.aof_base_size += info.metrics.aof_base_size;
-
-        // In-progress flags: OR — if ANY node is forking, treat the
-        // cluster as busy so the action button stays disabled.
-        total.metrics.rdb_bgsave_in_progress |= info.metrics.rdb_bgsave_in_progress;
-        total.metrics.aof_rewrite_in_progress |= info.metrics.aof_rewrite_in_progress;
-        total.metrics.loading |= info.metrics.loading;
-
-        // Success flags: AND — surface a failure banner if ANY node had
-        // its last save fail.
-        total.metrics.rdb_last_bgsave_success &= info.metrics.rdb_last_bgsave_success;
-        total.metrics.aof_last_write_success &= info.metrics.aof_last_write_success;
-        total.metrics.aof_last_bgrewrite_success &= info.metrics.aof_last_bgrewrite_success;
-
-        // Last save time: MIN (oldest snapshot wins — "0 = never" naturally
-        // dominates because nothing is smaller). Elapsed/duration counters
-        // are reported per-fork-event so MAX (the node still running, or
-        // the longest recent fork) is the most informative aggregate.
-        if info.metrics.rdb_last_save_time < total.metrics.rdb_last_save_time {
-            total.metrics.rdb_last_save_time = info.metrics.rdb_last_save_time;
-        }
-        if info.metrics.rdb_current_bgsave_time_sec > total.metrics.rdb_current_bgsave_time_sec {
-            total.metrics.rdb_current_bgsave_time_sec = info.metrics.rdb_current_bgsave_time_sec;
-        }
-        if info.metrics.aof_current_rewrite_time_sec > total.metrics.aof_current_rewrite_time_sec {
-            total.metrics.aof_current_rewrite_time_sec = info.metrics.aof_current_rewrite_time_sec;
-        }
-        if info.metrics.rdb_last_bgsave_time_sec > total.metrics.rdb_last_bgsave_time_sec {
-            total.metrics.rdb_last_bgsave_time_sec = info.metrics.rdb_last_bgsave_time_sec;
-        }
-        if info.metrics.aof_last_rewrite_time_sec > total.metrics.aof_last_rewrite_time_sec {
-            total.metrics.aof_last_rewrite_time_sec = info.metrics.aof_last_rewrite_time_sec;
-        }
-
-        // --- Keyspace (Sum) ---
-        for (db, stats) in &info.keyspace {
-            let entry = total.keyspace.entry(db.clone()).or_default();
-            entry.keys += stats.keys;
-            entry.expires += stats.expires;
-        }
+        fold_node_into_aggregate(&mut total, info);
     }
 
-    // 2. Post-processing
-
-    // Re-calculate human-readable memory string based on the summed byte count
-
-    // Finalize avg_ttl calculation for each DB
     for (db, stats) in total.keyspace.iter_mut() {
         if let Some((weighted_sum, total_expires)) = ttl_accumulator.get(db)
             && *total_expires > 0
@@ -978,30 +950,78 @@ impl ZedisServerState {
         );
     }
 
-    pub fn refresh_redis_info(&mut self, cx: &mut Context<Self>) {
-        if self.server_id.is_empty() {
+    fn apply_heartbeat_result(
+        &mut self,
+        server_id: &str,
+        db: usize,
+        opts: HeartbeatProbeOpts,
+        result: Result<HeartbeatSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
+        self.link.heartbeat_in_flight = false;
+        // Disconnected by hand while this beat was in flight: ignore stale reply.
+        if self.link.manually_offline {
             return;
         }
-        if !self.link.beat_due(self.facts.nodes().0) {
-            return;
+        match result {
+            Ok(snapshot) => {
+                let loading = snapshot.info.metrics.loading;
+                // Sentinel failover: resolved master demoted to replica underneath us.
+                if snapshot.info.meta.role == "slave" && self.nodes_description().server_type == "Sentinel" {
+                    warn!(server_id, "sentinel master demoted; re-resolving");
+                    forget_client(&ServerDb::new(server_id, db));
+                    if self.link.link_notice_due() {
+                        self.emit_warning_notification(i18n_status_bar(cx, "conn_master_changed"), cx);
+                    }
+                }
+                if snapshot.has_info {
+                    METRICS_CACHE.add_metrics(server_id, snapshot.info.metrics);
+                    maybe_persist_metrics(server_id, snapshot.info.metrics, cx);
+                }
+                if opts.refresh_dbsize {
+                    self.readings.note_beat_dbsize(opts.dbsize_stamp, snapshot.dbsize);
+                }
+                self.readings.set_redis_info(snapshot.info);
+                if let Some(slow_logs) = snapshot.slow_logs {
+                    self.readings.note_slow_logs(slow_logs, opts.last_slow_logs_checked_at);
+                }
+                if let Some(threshold_us) = snapshot.probed_slowlog_threshold {
+                    self.readings.set_slowlog_threshold(threshold_us);
+                    self.scan.set_slowlog_threshold_us(threshold_us);
+                }
+                self.evaluate_server_alerts(snapshot.has_info, false, cx);
+                cx.emit(ServerEvent::ServerRedisInfoUpdated);
+                self.note_ping_result(true, cx);
+                if !loading {
+                    self.retry_failed_load(cx);
+                }
+            }
+            Err(e) => {
+                forget_client(&ServerDb::new(server_id, db));
+                error!(error = %e, "Ping failed, client connection removed");
+                self.note_link_failure(&e);
+                self.note_ping_result(false, cx);
+            }
         }
+    }
 
+    pub fn refresh_redis_info(&mut self, cx: &mut Context<Self>) {
+        if self.server_id.is_empty() || !self.link.beat_due(self.facts.nodes().0) {
+            return;
+        }
         let slow_logs_check_interval = pacing::SLOW_LOG_CHECK_SECS;
         let mut last_slow_logs_checked_at = self.readings.slow_logs_checked_at();
-        // The status bar's key total: one `DBSIZE` at most every minute —
-        // the number needn't track every tick, and a steady denominator
-        // reads calmer than a live one. The same call the initial load
-        // made, so the total never changes its meaning between the connect
-        // and a minute later.
-        let refresh_dbsize = unix_ts() - self.readings.dbsize_refreshed_at() >= pacing::DBSIZE_REFRESH_SECS;
-        // Captured so a user-driven `DBSIZE` that lands while this beat is
-        // in flight is not overwritten by the beat's older total.
-        let dbsize_stamp = self.readings.dbsize_refreshed_at();
         if last_slow_logs_checked_at == 0 {
             last_slow_logs_checked_at = unix_ts() - slow_logs_check_interval;
         }
-        let probe_slowlog_threshold =
-            !self.readings.slowlog_threshold_probed() && self.command_block(ServerCommand::ConfigGet).is_none();
+        let opts = HeartbeatProbeOpts {
+            slow_logs_check_interval,
+            last_slow_logs_checked_at,
+            refresh_dbsize: unix_ts() - self.readings.dbsize_refreshed_at() >= pacing::DBSIZE_REFRESH_SECS,
+            dbsize_stamp: self.readings.dbsize_refreshed_at(),
+            probe_slowlog_threshold: !self.readings.slowlog_threshold_probed()
+                && self.command_block(ServerCommand::ConfigGet).is_none(),
+        };
 
         let server_id = self.server_id.clone();
         let db = self.db;
@@ -1010,170 +1030,123 @@ impl ZedisServerState {
         self.link.beat_started();
         self.spawn(
             ServerTask::RefreshRedisInfo,
-            move || async move {
-                let at = ServerDb::new(server_id.as_str(), db);
-                // One command when it can be: with a single master the probe
-                // is the `INFO` itself (`RedisClient::heartbeat_probe`).
-                let start = Instant::now();
-                let probed_info = heartbeat_probe(&at).await?;
-                let latency = start.elapsed();
-                let now = unix_ts();
-                let slow_logs = if now - last_slow_logs_checked_at >= slow_logs_check_interval {
-                    // A denied / missing SLOWLOG is normal on restricted
-                    // servers — the feature matrix greys the panel — so this
-                    // only leaves a trace, never a notice.
-                    let slow_logs = slow_logs(&at).await.unwrap_or_else(|e| {
-                        debug!(error = %e, "slowlog sample skipped");
-                        Vec::new()
-                    });
-                    Some(slow_logs)
-                } else {
-                    None
-                };
-                let probed_slowlog_threshold = if probe_slowlog_threshold && slow_logs.is_some() {
-                    Some(
-                        slowlog_settings(&at)
-                            .await
-                            .ok()
-                            .and_then(|settings| settings.slower_than_us),
-                    )
-                } else {
-                    None
-                };
-
-                // Default `INFO` (not `ALL`): it already carries every section
-                // `RedisInfo::parse` reads, while `ALL` additionally streams
-                // `commandstats`/`latencystats` — payloads that scale with the
-                // number of distinct commands and were parsed into nothing —
-                // on every heartbeat tick, per master.
-                let dbsize = if refresh_dbsize {
-                    match dbsize(&at).await {
-                        Ok(dbsize) => Some(dbsize),
-                        // Denied on a restricted proxy: keep the last known
-                        // total rather than guessing zero, and try again in a
-                        // minute.
-                        Err(e) => {
-                            debug!(error = %e, "DBSIZE unavailable; keeping the last key total");
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                let (servers, list): (Vec<_>, Vec<String>) = master_infos(&at, probed_info).await?.into_iter().unzip();
-                // No texts at all: a user who may not run `INFO`. The probe's
-                // PING is then the whole beat — the link is up, and there are
-                // no metrics to record (a row of zeros is not a sample).
-                let has_info = !list.is_empty();
-                let infos: Vec<RedisInfo> = list.iter().map(|info| RedisInfo::parse(info)).collect();
-                // Cluster only: keep a per-master persistence row so the
-                // Persistence panel can show which node is still forking.
-                let persistence_nodes = if servers.len() > 1 {
-                    servers
-                        .iter()
-                        .zip(infos.iter())
-                        .map(|(srv, node)| PersistenceNodeSnapshot {
-                            label: format!("{}:{}", srv.host, srv.port).into(),
-                            rdb_last_save_time: node.metrics.rdb_last_save_time,
-                            rdb_changes_since_last_save: node.metrics.rdb_changes_since_last_save,
-                            rdb_bgsave_in_progress: node.metrics.rdb_bgsave_in_progress,
-                            rdb_last_bgsave_success: node.metrics.rdb_last_bgsave_success,
-                            aof_enabled: node.metrics.aof_enabled,
-                            aof_rewrite_in_progress: node.metrics.aof_rewrite_in_progress,
-                            aof_current_size: node.metrics.aof_current_size,
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let node_zones: Vec<(String, String)> = servers
-                    .iter()
-                    .zip(infos.iter())
-                    .filter(|(_, node)| !node.meta.availability_zone.is_empty())
-                    .map(|(srv, node)| {
-                        (
-                            format!("{}:{}", srv.host, srv.port),
-                            node.meta.availability_zone.clone(),
-                        )
-                    })
-                    .collect();
-                let mut info = aggregate_redis_info(infos);
-                info.persistence_nodes = persistence_nodes;
-                info.node_zones = node_zones;
-                info.metrics.timestamp_ms = unix_ts_millis();
-                info.metrics.latency_ms = latency.as_millis() as u64;
-                Ok((info, has_info, slow_logs, probed_slowlog_threshold, dbsize))
-            },
-            move |this, result, cx| {
-                this.link.heartbeat_in_flight = false;
-                // Disconnected by hand while this beat was in flight: its
-                // answer is from before the disconnect. Let through, a success
-                // put the health back to Connected and the next beats never
-                // ran (they are paused while offline), so the dot showed a
-                // live link that could be neither dropped nor re-dialled.
-                if this.link.manually_offline {
-                    return;
-                }
-                match result {
-                    Ok((info, has_info, slow_logs, probed_slowlog_threshold, dbsize)) => {
-                        let loading = info.metrics.loading;
-                        // Sentinel: the node we resolved as master now reports
-                        // itself a replica — a failover happened underneath us.
-                        // Drop the client so the next call re-asks the sentinel
-                        // (and tell the user once; the cached value is reloaded
-                        // when the link settles).
-                        if info.meta.role == "slave" && this.nodes_description().server_type == "Sentinel" {
-                            warn!(
-                                server_id = server_id_clone.as_str(),
-                                "sentinel master demoted; re-resolving"
-                            );
-                            forget_client(&ServerDb::new(server_id_clone.as_str(), db));
-                            if this.link.link_notice_due() {
-                                this.emit_warning_notification(i18n_status_bar(cx, "conn_master_changed"), cx);
-                            }
-                        }
-                        if has_info {
-                            METRICS_CACHE.add_metrics(&server_id_clone, info.metrics);
-                            maybe_persist_metrics(&server_id_clone, info.metrics, cx);
-                        }
-                        if refresh_dbsize {
-                            this.readings.note_beat_dbsize(dbsize_stamp, dbsize);
-                        }
-                        this.readings.set_redis_info(info);
-                        if let Some(slow_logs) = slow_logs {
-                            this.readings.note_slow_logs(slow_logs, last_slow_logs_checked_at);
-                        }
-                        if let Some(threshold_us) = probed_slowlog_threshold {
-                            this.readings.set_slowlog_threshold(threshold_us);
-                            this.scan.set_slowlog_threshold_us(threshold_us);
-                        }
-                        this.evaluate_server_alerts(has_info, false, cx);
-                        cx.emit(ServerEvent::ServerRedisInfoUpdated);
-                        this.note_ping_result(true, cx);
-                        // Last, because it resets the state it runs on: the
-                        // load a refused or still-loading server failed. `INFO`
-                        // answers while the dataset loads and little else does,
-                        // so a beat that says so is not yet the time.
-                        if !loading {
-                            this.retry_failed_load(cx);
-                        }
-                    }
-                    Err(e) => {
-                        // Connection is invalid, remove cached client
-                        forget_client(&ServerDb::new(server_id_clone.as_str(), db));
-                        error!(error = %e, "Ping failed, client connection removed");
-                        // Remember *why* so the offline tooltip and the
-                        // editor's link panel can name it. Set before
-                        // note_ping_result, which emits the health transition
-                        // they read.
-                        this.note_link_failure(&e);
-                        this.note_ping_result(false, cx);
-                    }
-                }
-            },
+            move || fetch_heartbeat_snapshot(ServerDb::new(server_id.as_str(), db), opts),
+            move |this, result, cx| this.apply_heartbeat_result(&server_id_clone, db, opts, result, cx),
             cx,
         );
     }
+}
+
+#[derive(Clone, Copy)]
+struct HeartbeatProbeOpts {
+    slow_logs_check_interval: i64,
+    last_slow_logs_checked_at: i64,
+    refresh_dbsize: bool,
+    dbsize_stamp: i64,
+    probe_slowlog_threshold: bool,
+}
+
+struct HeartbeatSnapshot {
+    info: RedisInfo,
+    has_info: bool,
+    slow_logs: Option<Vec<SlowLogEntry>>,
+    probed_slowlog_threshold: Option<Option<i64>>,
+    dbsize: Option<u64>,
+}
+
+async fn sample_heartbeat_dbsize(at: &ServerDb, refresh_dbsize: bool) -> Option<u64> {
+    if !refresh_dbsize {
+        return None;
+    }
+    match dbsize(at).await {
+        Ok(total) => Some(total),
+        Err(e) => {
+            debug!(error = %e, "DBSIZE unavailable; keeping the last key total");
+            None
+        }
+    }
+}
+
+fn build_cluster_persistence_and_zones(
+    servers: &[RedisServer],
+    infos: &[RedisInfo],
+) -> (Vec<PersistenceNodeSnapshot>, Vec<(String, String)>) {
+    let persistence_nodes = if servers.len() > 1 {
+        servers
+            .iter()
+            .zip(infos.iter())
+            .map(|(srv, node)| PersistenceNodeSnapshot {
+                label: format!("{}:{}", srv.host, srv.port).into(),
+                rdb_last_save_time: node.metrics.rdb_last_save_time,
+                rdb_changes_since_last_save: node.metrics.rdb_changes_since_last_save,
+                rdb_bgsave_in_progress: node.metrics.rdb_bgsave_in_progress,
+                rdb_last_bgsave_success: node.metrics.rdb_last_bgsave_success,
+                aof_enabled: node.metrics.aof_enabled,
+                aof_rewrite_in_progress: node.metrics.aof_rewrite_in_progress,
+                aof_current_size: node.metrics.aof_current_size,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let node_zones = servers
+        .iter()
+        .zip(infos.iter())
+        .filter(|(_, node)| !node.meta.availability_zone.is_empty())
+        .map(|(srv, node)| {
+            (
+                format!("{}:{}", srv.host, srv.port),
+                node.meta.availability_zone.clone(),
+            )
+        })
+        .collect();
+    (persistence_nodes, node_zones)
+}
+
+async fn fetch_heartbeat_snapshot(at: ServerDb, opts: HeartbeatProbeOpts) -> Result<HeartbeatSnapshot> {
+    let start = Instant::now();
+    let probed_info = heartbeat_probe(&at).await?;
+    let latency = start.elapsed();
+    let now = unix_ts();
+    let slow_logs = if now - opts.last_slow_logs_checked_at >= opts.slow_logs_check_interval {
+        let entries = slow_logs(&at).await.unwrap_or_else(|e| {
+            debug!(error = %e, "slowlog sample skipped");
+            Vec::new()
+        });
+        Some(entries)
+    } else {
+        None
+    };
+    let probed_slowlog_threshold = if opts.probe_slowlog_threshold && slow_logs.is_some() {
+        Some(
+            slowlog_settings(&at)
+                .await
+                .ok()
+                .and_then(|settings| settings.slower_than_us),
+        )
+    } else {
+        None
+    };
+
+    let dbsize = sample_heartbeat_dbsize(&at, opts.refresh_dbsize).await;
+    let (servers, list): (Vec<_>, Vec<String>) = master_infos(&at, probed_info).await?.into_iter().unzip();
+    let has_info = !list.is_empty();
+    let infos: Vec<RedisInfo> = list.iter().map(|info| RedisInfo::parse(info)).collect();
+    let (persistence_nodes, node_zones) = build_cluster_persistence_and_zones(&servers, &infos);
+
+    let mut info = aggregate_redis_info(infos);
+    info.persistence_nodes = persistence_nodes;
+    info.node_zones = node_zones;
+    info.metrics.timestamp_ms = unix_ts_millis();
+    info.metrics.latency_ms = latency.as_millis() as u64;
+
+    Ok(HeartbeatSnapshot {
+        info,
+        has_info,
+        slow_logs,
+        probed_slowlog_threshold,
+        dbsize,
+    })
 }
 
 #[cfg(test)]

@@ -18,6 +18,7 @@ use crate::test_support::init_ui;
 use gpui::{AnyWindowHandle, MouseButton, TestAppContext, VisualTestContext, point, size};
 use gpui_kit::component::Root;
 use gpui_kit::test::{TestEventExt, TestWindowExt};
+use std::collections::HashMap;
 
 type Sent = Rc<RefCell<Vec<String>>>;
 

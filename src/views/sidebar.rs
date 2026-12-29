@@ -294,6 +294,105 @@ impl ZedisSidebar {
 
         self.state.sections = sections;
     }
+}
+
+struct SectionRowsRenderCtx<'a> {
+    is_match_route: bool,
+    named_groups: &'a [String],
+    ungrouped_label: &'a SharedString,
+    monograms: &'a mut std::vec::IntoIter<String>,
+    rows: &'a mut Vec<AnyElement>,
+    look: &'a ListLook,
+}
+
+impl ZedisSidebar {
+    fn render_section_server_rows(
+        &self,
+        section: &SidebarSection,
+        ctx: &mut SectionRowsRenderCtx<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sidebar = cx.entity().downgrade();
+        for server in &section.servers {
+            let entry = server.clone();
+            let is_current = ctx.is_match_route && entry.id == self.state.server_id;
+            let health = self.state.health.get(entry.id.as_ref()).copied().unwrap_or_default();
+            let shows_tools =
+                is_current && matches!(health, ConnectionHealth::Connected | ConnectionHealth::Reconnecting);
+            let monogram: SharedString = if ctx.look.sidebar_collapsed {
+                ctx.monograms.next().unwrap_or_else(|| "?".to_string()).into()
+            } else {
+                SharedString::default()
+            };
+            let server_id = entry.id.clone();
+            let is_menu_open = self.state.menu_open.as_ref() == Some(&server_id);
+            let menu = ServerMenu {
+                sidebar: sidebar.clone(),
+                id: server_id,
+                group: section.group.clone(),
+                groups: ctx.named_groups.to_vec(),
+                ungrouped: ctx.ungrouped_label.clone(),
+                link: match health {
+                    ConnectionHealth::Connected | ConnectionHealth::Reconnecting => Some(true),
+                    ConnectionHealth::Offline => Some(false),
+                    ConnectionHealth::Unknown => None,
+                },
+            };
+
+            let row = server_row(
+                ServerRowInput {
+                    entry,
+                    is_current,
+                    shows_tools,
+                    is_menu_open,
+                    health,
+                    monogram,
+                    menu,
+                    look: ctx.look,
+                },
+                window,
+                cx,
+            );
+
+            if shows_tools {
+                let active_server_state = self
+                    .server_state
+                    .clone()
+                    .filter(|state| server.id == state.read(cx).server_id());
+                #[cfg(test)]
+                let test_features = self.test_features_override.clone();
+                #[cfg(not(test))]
+                let test_features = None;
+                let tools_list =
+                    tools::render_active_server_tools(active_server_state, test_features, ctx.look, window, cx);
+                ctx.rows.push(active_server_group(row, tools_list, ctx.look));
+            } else {
+                ctx.rows.push(row);
+            }
+        }
+    }
+
+    fn render_empty_server_list(look: &ListLook, cx: &App) -> AnyElement {
+        div()
+            .id(SIDEBAR_EMPTY_ID)
+            .test_support()
+            .mx_2()
+            .mt_3()
+            .px_2()
+            .child(
+                Empty::new().p_2().header(
+                    EmptyHeader::new().title(
+                        EmptyTitle::new().child(
+                            Label::new(i18n_servers(cx, "empty_title"))
+                                .text_xs()
+                                .text_color(look.muted_fg),
+                        ),
+                    ),
+                ),
+            )
+            .into_any_element()
+    }
 
     /// Render the scrollable server list including grouped connection rows.
     fn render_server_list(
@@ -303,8 +402,6 @@ impl ZedisSidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let current_server_id = self.state.server_id.clone();
-
         let ungrouped_label = i18n_servers(cx, "ungrouped_label");
         let sidebar_collapsed = look.sidebar_collapsed;
 
@@ -318,7 +415,6 @@ impl ZedisSidebar {
             .collect();
 
         let mut rows: Vec<AnyElement> = Vec::new();
-
         let mut monograms = if sidebar_collapsed {
             unique_monograms(
                 self.state
@@ -331,7 +427,6 @@ impl ZedisSidebar {
             Vec::new().into_iter()
         };
 
-        let sidebar = cx.entity().downgrade();
         let mut named_groups: Vec<String> = Vec::new();
         for group in self.state.sections.iter().filter_map(|section| section.group.clone()) {
             if !named_groups.contains(&group) {
@@ -340,13 +435,23 @@ impl ZedisSidebar {
         }
 
         let hide_single_ungrouped = self.state.sections.len() == 1 && self.state.sections[0].group.is_none();
+        let mut render_ctx = SectionRowsRenderCtx {
+            is_match_route,
+            named_groups: &named_groups,
+            ungrouped_label: &ungrouped_label,
+            monograms: &mut monograms,
+            rows: &mut rows,
+            look,
+        };
         for (section_idx, section) in self.state.sections.iter().enumerate() {
             let show_header = !sidebar_collapsed && !hide_single_ungrouped;
             let is_collapsed = show_header && collapsed_keys.contains(&section.key);
             if show_header {
-                rows.push(group_header(section, is_collapsed, &ungrouped_label, look, window, cx));
+                render_ctx
+                    .rows
+                    .push(group_header(section, is_collapsed, &ungrouped_label, look, window, cx));
             } else if sidebar_collapsed && section_idx > 0 {
-                rows.push(
+                render_ctx.rows.push(
                     Separator::horizontal()
                         .mx_2()
                         .my_1()
@@ -355,90 +460,13 @@ impl ZedisSidebar {
                 );
             }
 
-            if is_collapsed {
-                continue;
-            }
-
-            for server in &section.servers {
-                let entry = server.clone();
-                let is_current = is_match_route && entry.id == current_server_id;
-                let health = self.state.health.get(entry.id.as_ref()).copied().unwrap_or_default();
-                let shows_tools =
-                    is_current && matches!(health, ConnectionHealth::Connected | ConnectionHealth::Reconnecting);
-                let monogram: SharedString = if sidebar_collapsed {
-                    monograms.next().unwrap_or_else(|| "?".to_string()).into()
-                } else {
-                    SharedString::default()
-                };
-                let server_id = entry.id.clone();
-                let is_menu_open = self.state.menu_open.as_ref() == Some(&server_id);
-                let menu = ServerMenu {
-                    sidebar: sidebar.clone(),
-                    id: server_id.clone(),
-                    group: section.group.clone(),
-                    groups: named_groups.clone(),
-                    ungrouped: ungrouped_label.clone(),
-                    link: match health {
-                        ConnectionHealth::Connected | ConnectionHealth::Reconnecting => Some(true),
-                        ConnectionHealth::Offline => Some(false),
-                        ConnectionHealth::Unknown => None,
-                    },
-                };
-
-                let row = server_row(
-                    ServerRowInput {
-                        entry,
-                        is_current,
-                        shows_tools,
-                        is_menu_open,
-                        health,
-                        monogram,
-                        menu,
-                        look,
-                    },
-                    window,
-                    cx,
-                );
-
-                if shows_tools {
-                    let active_server_state = self
-                        .server_state
-                        .clone()
-                        .filter(|state| server.id == state.read(cx).server_id());
-                    #[cfg(test)]
-                    let test_features = self.test_features_override.clone();
-                    #[cfg(not(test))]
-                    let test_features = None;
-                    let tools_list =
-                        tools::render_active_server_tools(active_server_state, test_features, look, window, cx);
-                    rows.push(active_server_group(row, tools_list, look));
-                } else {
-                    rows.push(row);
-                }
+            if !is_collapsed {
+                self.render_section_server_rows(section, &mut render_ctx, window, cx);
             }
         }
 
         if self.state.sections.is_empty() && !sidebar_collapsed {
-            rows.push(
-                div()
-                    .id(SIDEBAR_EMPTY_ID)
-                    .test_support()
-                    .mx_2()
-                    .mt_3()
-                    .px_2()
-                    .child(
-                        Empty::new().p_2().header(
-                            EmptyHeader::new().title(
-                                EmptyTitle::new().child(
-                                    Label::new(i18n_servers(cx, "empty_title"))
-                                        .text_xs()
-                                        .text_color(look.muted_fg),
-                                ),
-                            ),
-                        ),
-                    )
-                    .into_any_element(),
-            );
+            rows.push(Self::render_empty_server_list(look, cx));
         }
 
         v_flex()

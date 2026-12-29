@@ -18,7 +18,7 @@
 
 use super::bar_menus::{FilterMenu, TreeMoreMenu};
 use super::*;
-use gpui::{AnyElement, ClickEvent, rems};
+use gpui::{AnyElement, ClickEvent, Div, Stateful, rems};
 use gpui_kit::TestSupportExt;
 use gpui_kit::component::progress::Progress;
 
@@ -262,6 +262,91 @@ impl ZedisKeyTree {
 
     /// Render the tree view or empty state message
     ///
+    fn render_sticky_breadcrumb(
+        &self,
+        sticky: &[(usize, SharedString, usize)],
+        sticky_uniform_type: Option<KeyType>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let separator = self.server_state.read(cx).key_separator().to_string();
+        let sticky_tooltip: SharedString = sticky
+            .iter()
+            .map(|(_, label, _)| label.as_ref())
+            .collect::<Vec<_>>()
+            .join(separator.as_str())
+            .into();
+        let theme = cx.theme();
+        let border_color = theme.border;
+        let sticky_bg = theme.sidebar;
+        let icon_color = theme.foreground.alpha(0.9);
+        let label_color = theme.foreground;
+        let muted = theme.muted_foreground;
+        let hover_bg = theme.list_hover;
+        let radius = theme.radius;
+        let compact = cx
+            .try_global::<ZedisGlobalStore>()
+            .is_some_and(|store| store.read(cx).row_density() == RowDensity::Compact);
+
+        let mut crumb = h_flex()
+            .id("ktree-sticky-path")
+            .absolute()
+            .top_0()
+            .left(px(4.))
+            .right(px(4.))
+            .when_else(compact, |this| this.pt_1p5().pb_1(), |this| this.pt_3().pb_2())
+            .px_2()
+            .pl(px(TREE_INDENT_OFFSET + 3.))
+            .items_center()
+            .gap_1()
+            .font_family(get_mono_font_family())
+            .when_else(compact, |this| this.text_xs(), |this| this.text_sm())
+            .bg(sticky_bg)
+            .border_b_1()
+            .border_color(border_color)
+            .tooltip(move |window, cx| Tooltip::new(sticky_tooltip.clone()).build(window, cx))
+            .child(
+                Icon::new(IconName::FolderOpen)
+                    .when(compact, |this| this.small())
+                    .text_color(icon_color),
+            );
+        for (seg_idx, (ix, label, _)) in sticky.iter().enumerate() {
+            if seg_idx > 0 {
+                crumb = crumb.child(
+                    Label::new(separator.clone())
+                        .id(("ktree-sticky-sep", seg_idx))
+                        .text_xs()
+                        .text_color(muted),
+                );
+            }
+            let row_ix = *ix;
+            let is_last = seg_idx + 1 == sticky.len();
+            crumb = crumb.child(
+                focus_button(("ktree-sticky-seg", seg_idx), label.clone(), window, cx)
+                    .px_1()
+                    .py_0p5()
+                    .rounded(radius)
+                    .hover(move |s| s.bg(hover_bg))
+                    .when(is_last, |this| this.flex_1().min_w_0().justify_start())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.key_tree_list_state.update(cx, |state, cx| {
+                            state.scroll_to_item(IndexPath::new(row_ix), ScrollStrategy::Center, window, cx);
+                        });
+                    }))
+                    .child(
+                        Label::new(label.clone())
+                            .when_else(compact, |this| this.text_xs(), |this| this.text_sm())
+                            .text_color(label_color)
+                            .when(is_last, |l| l.text_ellipsis())
+                            .whitespace_nowrap(),
+                    ),
+            );
+        }
+        crumb.when_some(sticky_uniform_type, |this, ty| {
+            this.child(div().flex_none().pr_2().child(KeyTypeBadge::new(ty).plain(true)))
+        })
+    }
+
     /// Displays:
     /// - Tree structure with keys and folders (normal state)
     /// - "Key not exists" message (Exact mode with expired key)
@@ -281,28 +366,18 @@ impl ZedisKeyTree {
                 .and_then(|item| item.uniform_leaf_type)
         });
         let border_color = cx.theme().border;
-        let sticky_bg = cx.theme().sidebar;
-        let icon_color = cx.theme().foreground.alpha(0.9);
-        let label_color = cx.theme().foreground;
-        // Getting here while scanning means the tree has rows to show: the
-        // skeleton above only stands in for an empty one. Those rows are the
-        // *previous* answer during a refresh (`begin_refresh_scan` keeps them
-        // until the first batch replaces them), so say so — floating over the
-        // list rather than above it, which would shift every row on ⌘R.
         let scanning = self.server_state.read(cx).scanning();
         let muted = cx.theme().muted_foreground;
         let popover_bg = cx.theme().popover;
+        let crumb =
+            (!sticky.is_empty()).then(|| self.render_sticky_breadcrumb(&sticky, sticky_uniform_type, window, cx));
 
         div()
             .p_1()
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().sidebar_foreground)
             .h_full()
-            // Positioning context for the sticky-ancestor overlay below.
             .relative()
-            // Wheel/trackpad scrolling repaints the list without notifying its
-            // entity, so nudge a re-render here to keep the sticky overlay in
-            // step (scrollbar drags & keyboard nav land on existing notifies).
             .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
             .child(List::new(&self.key_tree_list_state))
             .when(scanning, |this| {
@@ -328,146 +403,37 @@ impl ZedisKeyTree {
                         ),
                 )
             })
-            .when(!sticky.is_empty(), |this| {
-                // Pinned ancestor path as ONE breadcrumb row with per-segment
-                // focusable jumps, keeping deep nesting compact.
-                let separator = self.server_state.read(cx).key_separator().to_string();
-                let path: SharedString = sticky
-                    .iter()
-                    .map(|(_, label, _)| label.as_ref())
-                    .collect::<Vec<_>>()
-                    .join(separator.as_str())
-                    .into();
-                let sticky_tooltip = path;
-                let hover_bg = cx.theme().list_hover;
-                let radius = cx.theme().radius;
-                let compact = cx
-                    .try_global::<ZedisGlobalStore>()
-                    .is_some_and(|store| store.read(cx).row_density() == RowDensity::Compact);
-                let mut crumb = h_flex()
-                    .id("ktree-sticky-path")
-                    .absolute()
-                    // Anchor at the container's very top and re-create the
-                    // `p_1` inset as own top padding — anchoring at top(4px)
-                    // left a sliver of the scrolled rows peeking above the
-                    // overlay (1px flicker while scrolling).
-                    .top_0()
-                    .left(px(4.))
-                    .right(px(4.))
-                    .when_else(compact, |this| this.pt_1p5().pb_1(), |this| this.pt_3().pb_2())
-                    .px_2()
-                    // Root indent + 3px for the rows' selection border so
-                    // the icon lines up with top-level rows.
-                    .pl(px(TREE_INDENT_OFFSET + 3.))
-                    .items_center()
-                    .gap_1()
-                    .font_family(get_mono_font_family())
-                    .when_else(compact, |this| this.text_xs(), |this| this.text_sm())
-                    .bg(sticky_bg)
-                    .border_b_1()
-                    .border_color(border_color)
-                    .tooltip(move |window, cx| Tooltip::new(sticky_tooltip.clone()).build(window, cx))
-                    .child(
-                        Icon::new(IconName::FolderOpen)
-                            .when(compact, |this| this.small())
-                            .text_color(icon_color),
-                    );
-                for (seg_idx, (ix, label, _)) in sticky.iter().enumerate() {
-                    if seg_idx > 0 {
-                        crumb = crumb.child(
-                            Label::new(separator.clone())
-                                .id(("ktree-sticky-sep", seg_idx))
-                                .text_xs()
-                                .text_color(muted),
-                        );
-                    }
-                    let row_ix = *ix;
-                    let is_last = seg_idx + 1 == sticky.len();
-                    crumb = crumb.child(
-                        focus_button(("ktree-sticky-seg", seg_idx), label.clone(), window, cx)
-                            .px_1()
-                            .py_0p5()
-                            .rounded(radius)
-                            .hover(move |s| s.bg(hover_bg))
-                            .when(is_last, |this| this.flex_1().min_w_0().justify_start())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.key_tree_list_state.update(cx, |state, cx| {
-                                    state.scroll_to_item(IndexPath::new(row_ix), ScrollStrategy::Center, window, cx);
-                                });
-                            }))
-                            .child(
-                                Label::new(label.clone())
-                                    .when_else(compact, |this| this.text_xs(), |this| this.text_sm())
-                                    .text_color(label_color)
-                                    .when(is_last, |l| l.text_ellipsis())
-                                    .whitespace_nowrap(),
-                            ),
-                    );
-                }
-                crumb = crumb.when_some(sticky_uniform_type, |this, ty| {
-                    this.child(div().flex_none().pr_2().child(KeyTypeBadge::new(ty).plain(true)))
-                });
-                this.child(crumb)
-            })
+            .children(crumb)
             .into_any_element()
     }
-    /// Render the search/filter input bar with query mode selector
-    ///
-    /// Features:
-    /// - Query mode dropdown (All/Prefix/Exact) with visual indicators
-    /// - Search input field with placeholder
-    /// - Search button (with loading state during scan)
-    /// - Clearable input (X button appears when text entered)
-    /// - Regex error line under the bar when the pattern will not compile
-    pub(super) fn render_keyword_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let server_state_clone = self.server_state.clone();
-        let server_state = self.server_state.read(cx);
-        let scanning = server_state.scanning();
-        let readonly = server_state.readonly();
-        let server_id = server_state.server_id().to_string();
-        let recent_scope = recent_keys_scope(server_id.as_str(), server_state.db());
-        let server_id_changed = server_id.as_str() != self.state.server_id.as_str();
-        let _ = server_state;
-        if server_id_changed {
-            self.state.server_id = server_id.clone().into();
-            self.keyword_state.update(cx, |state, cx| {
-                state.set_value(SharedString::default(), window, cx);
-            });
-        }
-        let (query, module_types, show_key_tree_ttl) = {
-            let server_state = self.server_state.read(cx);
-            (
-                server_state.query_spec().clone(),
-                server_state.module_types_seen(),
-                server_state.show_key_tree_ttl(),
-            )
-        };
+
+    fn build_query_mode_dropdown(
+        &self,
+        query: &KeyQuerySpec,
+        server_id: &str,
+        recent_scope: String,
+        module_types: Vec<ModuleTypeId>,
+        show_key_tree_ttl: bool,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
         let query_mode = query.query_mode();
         let regex_mode = query.regex_mode();
         let type_filter = query.type_filter();
         let ttl_filter = self.state.selected_ttl_filter;
         let sort = self.state.sort;
-        // Always offer the tag filter next to Type/TTL (not buried in ⋯ and
-        // not gated on whether any tag records exist — empty servers still
-        // show "All keys").
         let tag_filter_active = self.state.selected_tag_filter;
-
-        // Select icon based on query mode. In regex mode the mode no longer
-        // reaches the server — the scan runs unfiltered — so the box says
-        // "regex" instead of pretending to be one of the three.
         let icon = if regex_mode {
             Icon::new(IconName::Regex)
         } else {
             match query_mode {
-                QueryMode::All => Icon::new(IconName::Asterisk),     // * for all keys
-                QueryMode::Prefix => Icon::new(IconName::ChevronUp), // ~ for prefix
-                QueryMode::Exact => Icon::new(IconName::Equal),      // = for exact match
+                QueryMode::All => Icon::new(IconName::Asterisk),
+                QueryMode::Prefix => Icon::new(IconName::ChevronUp),
+                QueryMode::Exact => Icon::new(IconName::Equal),
             }
         };
-        let server_id_for_favorites: SharedString = server_id.clone().into();
         let filter_menu = FilterMenu {
-            server_state_clone,
-            server_id_for_favorites,
+            server_state_clone: self.server_state.clone(),
+            server_id_for_favorites: server_id.to_string().into(),
             recent_scope,
             query_mode,
             regex_mode,
@@ -484,7 +450,7 @@ impl ZedisKeyTree {
             || regex_mode
             || sort != KeySort::NameAsc;
         let dot_color = cx.theme().primary;
-        let query_mode_dropdown = Button::new("key-tree-query-mode-btn")
+        Button::new("key-tree-query-mode-btn")
             .ghost()
             .small()
             .compact()
@@ -502,7 +468,36 @@ impl ZedisKeyTree {
             )
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, window, cx| {
                 filter_menu.build(menu, window, cx)
+            })
+    }
+
+    /// Render the search/filter input bar with query mode selector
+    pub(super) fn render_keyword_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (scanning, readonly, server_id, recent_scope, query, module_types, show_key_tree_ttl) = {
+            let server_state = self.server_state.read(cx);
+            let server_id = server_state.server_id().to_string();
+            let recent_scope = recent_keys_scope(server_id.as_str(), server_state.db());
+            (
+                server_state.scanning(),
+                server_state.readonly(),
+                server_id,
+                recent_scope,
+                server_state.query_spec().clone(),
+                server_state.module_types_seen(),
+                server_state.show_key_tree_ttl(),
+            )
+        };
+        if server_id.as_str() != self.state.server_id.as_str() {
+            self.state.server_id = server_id.clone().into();
+            self.keyword_state.update(cx, |state, cx| {
+                state.set_value(SharedString::default(), window, cx);
             });
+        }
+        let regex_mode = query.regex_mode();
+        let type_filter = query.type_filter();
+        let query_mode_dropdown =
+            self.build_query_mode_dropdown(&query, &server_id, recent_scope, module_types, show_key_tree_ttl, cx);
+
         let same_keyword_in_flight = scanning && self.keyword_state.read(cx).value() == query.keyword_str();
         let search_btn = Button::new("key-tree-search-btn")
             .ghost()
@@ -513,10 +508,8 @@ impl ZedisKeyTree {
             .tooltip(with_hot_key("search", &i18n_common(cx, "search")))
             .icon(IconName::Search)
             .on_click(cx.listener(|this, _, _, cx| {
-                // Explicit search from the box → always a fresh query.
                 this.handle_filter(true, cx);
             }));
-        // keyword input
         let keyword_input = Input::new(&self.keyword_state)
             .w_full()
             .flex_1()
@@ -525,22 +518,17 @@ impl ZedisKeyTree {
             .prefix(query_mode_dropdown)
             .suffix(search_btn)
             .cleanable(true);
-        // "Multi-selecting" is the mode *or* any selection a modifier click
-        // built without it — the menu entry has to say the same thing the
-        // tree is doing.
+
         let (multi_select_mode, selected_count) = {
             let delegate = self.key_tree_list_state.read(cx).delegate();
             (delegate.enabled_multiple_selection, delegate.selected_items.len())
         };
         let enabled_multiple_selection = multi_select_mode || selected_count > 0;
-        let refresh_interval_sec = self.state.refresh_interval_sec;
-        let flat_view = self.state.flat_view;
-
         let more_menu = TreeMoreMenu {
             readonly,
             enabled_multiple_selection,
-            refresh_interval_sec,
-            flat_view,
+            refresh_interval_sec: self.state.refresh_interval_sec,
+            flat_view: self.state.flat_view,
             regex_mode,
         };
         let more_dropdown = Button::new("key-tree-more-dropdown")
@@ -552,17 +540,12 @@ impl ZedisKeyTree {
             });
 
         let active_filters = self.active_filters(type_filter, regex_mode, show_key_tree_ttl, cx);
-
-        // A regex that will not compile is reported under the bar, not by
-        // emptying the tree: half a pattern is a normal state while typing.
         let regex_error = query.regex_error().cloned();
         let danger = cx.theme().danger;
         let show_db_select = self.db_select.read(cx).should_show(cx);
         let bar = h_flex()
             .flex_shrink_0()
             .px_1p5()
-            // Subtract the outer container's 1px bottom border so the total
-            // bar height matches `ZedisEditor`'s border-box bar height.
             .h(editor_key_bar_height(window.rem_size()) - px(1.))
             .items_center()
             .w_full()

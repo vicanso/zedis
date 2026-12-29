@@ -20,18 +20,18 @@ use crate::{
     connection::{Capability, ServerCommand, account_is_read_only_on},
     constants::editor_key_bar_height,
     db::{
-        KeyMetadata, TagColor, get_favorites_manager, get_key_metadata_manager, get_recent_keys_manager,
-        get_search_history_manager, recent_keys_scope,
+        KeyMetadata, TagColor, get_favorites_manager, get_recent_keys_manager, get_search_history_manager,
+        recent_keys_scope,
     },
     helpers::{
-        DeepLink, EditorAction, KeyTreeNavAction, TtlChipKind, TtlFilter, TtlJitter, clearing_an_applied_filter,
-        folder_prefixes, format_ttl_chip, get_mono_font_family, group_thousands, humanize_keystroke, pacing,
-        saves_files, single_child_expanded_set, split_key_segments, theme_color_for_tag, ttl_chip_kind, ttl_secs,
-        ttl_secs_range, validate_long_string, with_hot_key,
+        DeepLink, EditorAction, KeyTreeNavAction, TtlChipKind, TtlFilter, TtlJitter, folder_prefixes, format_ttl_chip,
+        get_mono_font_family, group_thousands, humanize_keystroke, pacing, saves_files, single_child_expanded_set,
+        split_key_segments, theme_color_for_tag, ttl_chip_kind, ttl_secs, ttl_secs_range, validate_long_string,
+        with_hot_key,
     },
     states::{
-        GlobalEvent, KeyQuerySpec, KeyType, KeyTypeFilter, LoadMoreTarget, LoadedKeyTtls, LoadedKeys, ProbKind,
-        QueryMode, RowDensity, ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, dialog_button_props,
+        KeyQuerySpec, KeyType, KeyTypeFilter, LoadMoreTarget, LoadedKeyTtls, LoadedKeys, ModuleTypeId, ProbKind,
+        QueryMode, RowDensity, ServerView, ZedisGlobalStore, ZedisServerState, dialog_button_props,
         escalate_dangerous_body, get_session_option, i18n_common, i18n_editor, i18n_features, i18n_key_tag,
         i18n_key_tree, i18n_kv_table, i18n_shortcuts, i18n_timeseries, i18n_vector_set, key_tree_no_scan_body,
         save_session_option,
@@ -61,7 +61,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::component::{
-    list::{List, ListDelegate, ListEvent, ListItem, ListState},
+    list::{List, ListDelegate, ListItem, ListState},
     menu::DropdownMenu,
     tooltip::Tooltip,
 };
@@ -69,8 +69,8 @@ use indexmap::IndexMap;
 use rust_i18n::t;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, collections::HashMap, rc::Rc, str::FromStr, sync::Arc, time::Duration};
-use tracing::{info, warn};
+use std::{cell::RefCell, rc::Rc, time::Duration};
+use tracing::info;
 use web_time::Instant;
 use zedis_ui::{
     ZedisDialog, ZedisFormAddFieldsMode, ZedisFormField, ZedisFormFieldType, ZedisFormOptions, ZedisSkeletonLoading,
@@ -89,6 +89,8 @@ mod key_actions;
 mod pattern_ops;
 mod render;
 mod row_menu;
+mod setup;
+mod tree_update;
 
 pub(crate) use pattern_ops::{open_pattern_ops_dialog_for_ttl, open_pattern_ops_dialog_with_pattern};
 
@@ -383,291 +385,6 @@ impl ZedisKeyTree {
         self.keyword_state.focus_handle(cx).focus(window, cx);
     }
 
-    /// Create a new key tree view with event subscriptions
-    ///
-    /// Sets up reactive updates when server state changes and
-    /// initializes UI components (tree, search input).
-    pub fn new(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut subscriptions = Vec::new();
-
-        let focus_handle = cx.focus_handle();
-        focus_handle.focus(window, cx);
-
-        // Pause auto-refresh while the editor suite is cached but not
-        // visible (user is on Metrics/Slowlog/…). Resume when Editor is
-        // shown again so SCAN doesn't run against a hidden tree.
-        let global_state = cx.global::<ZedisGlobalStore>().state();
-        subscriptions.push(cx.subscribe(&global_state, |this, _global, event, cx| match event {
-            GlobalEvent::RouteChanged(route) => {
-                if route.server_view() == Some(ServerView::Editor) {
-                    this.start_auto_refresh(cx);
-                } else {
-                    this.auto_refresh_task = None;
-                }
-            }
-            // In the browser, tags and notes another account set on this
-            // server (ADR 17): the rows carry them from the build.
-            GlobalEvent::PageDataRefreshed { key_notes_of, rows, .. } => {
-                if key_notes_of
-                    .iter()
-                    .any(|id| id.as_str() == this.state.server_id.as_ref())
-                {
-                    this.update_key_tree(true, cx);
-                } else if *rows {
-                    // Favorites and recent keys are read as the tree is drawn.
-                    cx.notify();
-                }
-            }
-            GlobalEvent::RowDensityChanged(_) => {
-                this.key_tree_list_state.update(cx, |_, cx| cx.notify());
-                cx.notify();
-            }
-            _ => {}
-        }));
-
-        // A scan can be started programmatically (e.g. Memory Analyzer's
-        // "search this prefix"): mirror the externally-set keyword into the
-        // search box and the local caches so the tree, box and auto-refresh
-        // all agree. A scan typed into the box is a no-op here (values match).
-        subscriptions.push(cx.subscribe_in(
-            &server_state,
-            window,
-            |this, server_state, event: &ServerEvent, window, cx| {
-                if !matches!(event, ServerEvent::KeyScanStarted) {
-                    return;
-                }
-                let keyword = server_state.read(cx).keyword();
-                if this.keyword_state.read(cx).value() == keyword {
-                    return;
-                }
-                this.keyword_state.update(cx, |input, cx| {
-                    input.set_value(keyword.clone(), window, cx);
-                });
-                this.state.preserve_expand_on_scan = false;
-            },
-        ));
-        subscriptions.push(
-            cx.subscribe(&server_state, |this, server_state, event, cx| match event {
-                ServerEvent::KeyCollapseAll => {
-                    this.state.expanded_items.clear();
-                    this.state.suppressed_auto_expand.clear();
-                }
-                ServerEvent::FeaturesProbed => {
-                    // The no-SCAN banner (`get_tree_status_view`) reads the
-                    // probed matrix, which lands after the initial render —
-                    // repaint so the banner appears (or clears on re-probe).
-                    cx.notify();
-                }
-                ServerEvent::ServerSelected(_) => {
-                    this.reset(cx);
-                }
-                ServerEvent::KeyTreeUpdated => {
-                    this.schedule_key_tree_update(cx);
-                }
-                ServerEvent::ServerInfoUpdated => {
-                    let readonly = server_state.read(cx).readonly();
-                    this.key_tree_list_state.update(cx, |state, _cx| {
-                        state.delegate_mut().readonly = readonly;
-                    });
-                }
-                ServerEvent::EditionActionTriggered(action) if action == &EditorAction::Create => {
-                    this.should_enter_add_key_mode = Some(true);
-                    cx.notify();
-                }
-                ServerEvent::EditionActionTriggered(action) if action == &EditorAction::ReloadKeyTree => {
-                    // Manual refresh (cmd-r / ⋯ menu): re-scan with the
-                    // current keyword + query mode, keeping expanded folders.
-                    this.handle_filter(false, cx);
-                }
-                ServerEvent::KeySelected(key) => {
-                    // Remember the target for external jumps (command palette,
-                    // recent keys, multi-search, deep link); tree clicks keep
-                    // the user's current scroll position.
-                    let from_tree = this.state.suppress_next_scroll_key.take().as_ref() == Some(key);
-                    this.set_selected_folder(None, cx);
-                    if !from_tree {
-                        this.state.pending_scroll_key = Some(key.clone());
-                    }
-                    this.update_expand(key.clone(), cx);
-                }
-                ServerEvent::KeyScanReset if !this.state.preserve_expand_on_scan => {
-                    // New query / server switch: collapse + scroll to
-                    // top, and drop `last_scan` until the new scan settles
-                    // so an in-flight empty query does not show stale
-                    // partial-scan controls. A same-target refresh keeps
-                    // the flag set (cleared on KeyScanFinished) so this
-                    // arm is skipped and the expanded folders survive.
-                    this.state.last_scan = None;
-                    this.reset_expand(cx);
-                }
-                ServerEvent::KeyScanFinished => {
-                    this.finish_scan_round(cx);
-                }
-                ServerEvent::KeyScanPaged if !server_state.read(cx).scanning() => {
-                    this.finish_scan_round(cx);
-                }
-                _ => {}
-            }),
-        );
-
-        // Initialize keyword search input with placeholder
-        let keyword_state = cx.new(|cx| InputState::new(window, cx).clean_on_escape());
-        let db_select = cx.new(|cx| db_select::KeyTreeDbSelect::new(server_state.clone(), window, cx));
-        // Placeholder carries the focus shortcut (`EditorAction::Search` as
-        // bound) so the affordance is discoverable right where it lands.
-        // Single-line — a `\n` in a placeholder panics the wrapped-lines
-        // cache (see CLAUDE.md).
-        let mut placeholders = Placeholders::new(cx);
-        placeholders.add(&keyword_state, |cx| i18n_common(cx, "keyword_placeholder"), window, cx);
-        // initial focus
-        keyword_state.update(cx, |state, cx| {
-            state.focus(window, cx);
-        });
-
-        let (server_id, session_query_mode, readonly) = {
-            let server_state_value = server_state.read(cx);
-            (
-                server_state_value.server_id().to_string(),
-                server_state_value.query_mode(),
-                server_state_value.readonly(),
-            )
-        };
-        let mut option_query_mode = None;
-        let mut refresh_interval_sec = 0;
-        if let Ok(option) = get_session_option(&server_id) {
-            option_query_mode = option.query_mode.as_deref().and_then(|s| QueryMode::from_str(s).ok());
-            refresh_interval_sec = option.refresh_interval_sec.unwrap_or_default();
-        }
-        if !server_id.is_empty()
-            && let Some(query_mode) = option_query_mode
-            && query_mode != session_query_mode
-        {
-            server_state.update(cx, |state, cx| state.set_query_mode(query_mode, cx));
-        }
-
-        // Enter always searches. × / Escape / delete-to-empty after a MATCH
-        // scan starts an unfiltered SCAN — the loaded set is those hits, so
-        // a local rebuild cannot restore the tree. Typing then backspacing a
-        // draft never submitted leaves `server_state.keyword()` empty and does not.
-        subscriptions.push(
-            cx.subscribe_in(&keyword_state, window, |view, input, event, _, cx| match event {
-                InputEvent::PressEnter { .. } => {
-                    view.handle_filter(true, cx);
-                }
-                InputEvent::Change
-                    if clearing_an_applied_filter(
-                        input.read(cx).value().as_ref(),
-                        view.server_state.read(cx).keyword().as_ref(),
-                    ) =>
-                {
-                    view.handle_filter(true, cx);
-                }
-                _ => {}
-            }),
-        );
-
-        info!(server_id, "Creating new key tree view");
-
-        let delegate = KeyTreeDelegate {
-            items: Vec::new(),
-            enabled_multiple_selection: false,
-            selected_items: AHashSet::with_capacity(5),
-            range_anchor: None,
-            range_base: AHashSet::new(),
-            readonly,
-            server_state: server_state.clone(),
-            menu_row: Default::default(),
-            selected_folder: None,
-        };
-        let key_tree_list_state = cx.new(|cx| ListState::new(delegate, window, cx));
-        subscriptions.push(cx.on_focus_out(&focus_handle, window, |this, _event, window, cx| {
-            if window.has_active_dialog(cx) {
-                return;
-            }
-            let delegate = this.key_tree_list_state.read(cx).delegate();
-            if delegate.menu_row.borrow().is_some() || delegate.selected_folder.is_none() {
-                return;
-            }
-            this.key_tree_list_state.update(cx, |state, cx| {
-                state.delegate_mut().selected_folder = None;
-                state.set_selected_index(None, window, cx);
-                cx.notify();
-            });
-            cx.notify();
-        }));
-        subscriptions.push(cx.subscribe(&key_tree_list_state, |view, _, event, cx| match event {
-            ListEvent::Select(ix) => {
-                view.select_item_by_index(ix, false, cx);
-            }
-            ListEvent::Confirm(ix) => {
-                view.select_item_by_index(ix, true, cx);
-            }
-            ListEvent::Cancel => {
-                view.exit_or_clear_multi_select(cx);
-            }
-        }));
-        // Programmatic scrolls (keyboard navigation, the sticky-breadcrumb /
-        // scroll_to_item jumps) notify the list state without any wheel event
-        // reaching the container, which would leave the sticky breadcrumb
-        // stale. Re-render when the offset actually moved; the comparison
-        // keeps unrelated list notifies from ping-ponging renders.
-        subscriptions.push(cx.observe(&key_tree_list_state, |this, state, cx| {
-            let y = state.read(cx).scroll_handle().base_handle().offset().y.as_f32();
-            if (y - this.last_observed_scroll_y).abs() > f32::EPSILON {
-                this.last_observed_scroll_y = y;
-                cx.notify();
-            }
-        }));
-
-        let flat_view = cx.global::<ZedisGlobalStore>().read(cx).key_tree_flat_view();
-
-        let mut this = Self {
-            focus_handle,
-            state: KeyTreeState {
-                flat_view,
-                server_id: server_id.into(),
-                refresh_interval_sec,
-                expanded_items: AHashSet::with_capacity(EXPANDED_ITEMS_INITIAL_CAPACITY),
-                ..Default::default()
-            },
-            key_tree_list_state,
-            keyword_state,
-            placeholders,
-            server_state,
-            db_select,
-            should_enter_add_key_mode: None,
-            auto_refresh_task: None,
-            pending_tree_update: None,
-            build_task: None,
-            last_tree_update_at: None,
-            last_observed_scroll_y: 0.0,
-            _subscriptions: subscriptions,
-        };
-
-        // A scan that finished before this view existed left no trace it can
-        // subscribe to — read it off the state before the first build.
-        this.catch_up_with_finished_scan(window, cx);
-        // A key selected before this view was constructed (e.g. from a deep
-        // link or multi-search jump) emitted `KeySelected` before our
-        // subscription existed: expand its parent folders and queue a scroll
-        // so the initial tree build reveals it.
-        if let Some(selected_key) = this.server_state.read(cx).key().filter(|k| !k.is_empty()) {
-            let (separator, max_depth) = {
-                let s = this.server_state.read(cx);
-                (s.key_separator().to_string(), s.max_key_tree_depth())
-            };
-            for prefix in folder_prefixes(&selected_key, &separator, max_depth) {
-                this.state.expanded_items.insert(prefix.into());
-            }
-            this.state.pending_scroll_key = Some(selected_key);
-        }
-        // Initial tree build
-        this.update_key_tree(true, cx);
-        this.start_auto_refresh(cx);
-
-        this
-    }
-
     fn start_auto_refresh(&mut self, cx: &mut Context<Self>) {
         let auto_refresh_interval_sec = self.state.refresh_interval_sec;
         if auto_refresh_interval_sec == 0 {
@@ -857,224 +574,6 @@ impl ZedisKeyTree {
 
     /// Update the key tree structure when server state changes
     ///
-    /// Rebuilds the tree only if the tree ID has changed (indicating new keys loaded).
-    /// Preserves expanded folder state across rebuilds. Auto-expands all folders
-    /// if the total key count is below the threshold.
-    ///
-    /// Uses a cached keys snapshot to avoid re-cloning all keys from server state
-    /// when only expanded_items changed (e.g., folder expand/collapse).
-    fn update_key_tree(&mut self, force_update: bool, cx: &mut Context<Self>) {
-        // Resolve the "Load more" labels up front, while `cx` is free (reading
-        // `server_state` below borrows it for the rest of the function).
-        let load_more_label = i18n_key_tree(cx, "load_more");
-        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
-        let server_state = self.server_state.read(cx);
-        let key_tree_id = server_state.key_tree_id();
-
-        tracing::debug!(
-            key_tree_server_id = server_state.server_id(),
-            key_tree_id,
-            "Server state updated"
-        );
-
-        // Skip rebuild if tree ID hasn't changed (same keys)
-        if !force_update && self.state.key_tree_id == key_tree_id {
-            return;
-        }
-        self.state.key_tree_id = key_tree_id.to_string().into();
-
-        // The keys as they are now: a pointer copy of a persistent map
-        // (`LoadedKeys`), already in key order — `new_key_tree_items` needs
-        // sorted input and `apply_local_key_filters` keeps the order. This
-        // used to copy every key here, on the UI thread, and sort the copy
-        // in the build; with a scan rebuilding every ~100ms, that was the
-        // cost of a large keyspace.
-        let keys_snapshot = server_state.keys().clone();
-        // Persistent HAMT pointer copy (`O(1)`): concurrent `SCAN` writes on
-        // the UI thread path-copy only touched HAMT nodes instead of cloning
-        // the whole TTL map.
-        let key_ttls_snapshot = server_state.key_ttls().clone();
-        let readonly = server_state.readonly();
-        let query = server_state.query_spec().clone();
-        let folder_scan = server_state.folder_scan_snapshot();
-        let scan_completed = server_state.scan_completed();
-        let query_mode = query.effective_mode();
-        let total_dbsize = server_state.dbsize();
-        let top_level_scanning = server_state.scanning();
-        let loaded = keys_snapshot.len();
-        let top_load_more_label: SharedString = if let Some(total) = total_dbsize
-            && total as usize >= loaded
-            && total > 0
-        {
-            t!(
-                "key_tree.load_more_keys",
-                loaded = group_thousands(loaded as u64),
-                total = group_thousands(total),
-                locale = locale
-            )
-            .to_string()
-            .into()
-        } else {
-            t!(
-                "key_tree.load_more_keys_unknown_total",
-                loaded = group_thousands(loaded as u64),
-                locale = locale
-            )
-            .to_string()
-            .into()
-        };
-        // Server-side SCAN TYPE already narrows the snapshot; re-apply
-        // locally so tag-sourced rows and older Redis paths stay honest.
-        let type_filter_snapshot = server_state.type_filter();
-        let separator = server_state.key_separator().to_string();
-        let max_key_tree_depth = server_state.max_key_tree_depth();
-        // Without tree TTL chips, `key_ttls` is empty — ignore any stale
-        // TTL filter so the tree is not accidentally wiped.
-        let ttl_enabled = server_state.show_key_tree_ttl();
-        let preserve_expand = self.state.preserve_expand_on_scan;
-        if !top_level_scanning {
-            self.state.preserve_expand_on_scan = false;
-        }
-
-        let expanded_items = self.state.expanded_items.clone();
-        let suppressed = self.state.suppressed_auto_expand.clone();
-
-        let view_handle = cx.entity().downgrade();
-        let keyword = query.keyword_match();
-        let sort = self.state.sort;
-        let flat = self.state.flat_view;
-
-        // Snapshot client-side annotations for this server up-front so
-        // the background tree-build task doesn't have to re-enter the
-        // manager (which would also pull the DashMap guard onto the
-        // worker thread). Empty map when the table is empty or load
-        // fails — the tree still renders, just without colour bars.
-        let metadata_snapshot = {
-            let sid: &str = self.state.server_id.as_ref();
-            if sid.is_empty() {
-                Arc::new(HashMap::new())
-            } else {
-                get_key_metadata_manager().records(sid).unwrap_or_else(|e| {
-                    warn!(error = %e, "key tags / notes unavailable");
-                    Arc::new(HashMap::new())
-                })
-            }
-        };
-        let tag_filter_snapshot = self.state.selected_tag_filter;
-        let ttl_filter_snapshot = if ttl_enabled {
-            self.state.selected_ttl_filter
-        } else {
-            TtlFilter::All
-        };
-        let build = self.key_tree_list_state.update(cx, move |_state, cx| {
-            cx.spawn(async move |handle, cx| {
-                let task = cx.background_spawn(async move {
-                    let start = Instant::now();
-                    let keys_input = build_key_tree_source(
-                        &keys_snapshot,
-                        type_filter_snapshot,
-                        tag_filter_snapshot,
-                        ttl_filter_snapshot,
-                        &key_ttls_snapshot,
-                        &metadata_snapshot,
-                    );
-                    let loaded = keys_snapshot.len();
-                    let (mut items, listed) = new_key_tree_items(KeyTreeBuildInput {
-                        keys: keys_input,
-                        keyword,
-                        sort,
-                        flat,
-                        expanded_items,
-                        suppressed,
-                        separator: &separator,
-                        max_key_tree_depth,
-                        key_ttls: &key_ttls_snapshot,
-                        metadata: &metadata_snapshot,
-                    });
-                    // Stamp the inline-spinner flag on folders whose lazy scan
-                    // is still running. Skipped entirely when nothing is
-                    // scanning (the common case).
-                    if folder_scan.has_scanning() {
-                        for item in items.iter_mut() {
-                            if item.is_folder && folder_scan.is_folder_scanning(item.id.as_ref()) {
-                                item.is_scanning = true;
-                            }
-                        }
-                    }
-                    stamp_incomplete_folders(&mut items, &folder_scan);
-                    let mut items = append_load_more_rows(items, &folder_scan, &load_more_label);
-                    if !scan_completed
-                        && !top_level_scanning
-                        && !items.is_empty()
-                        && query_mode != QueryMode::Exact
-                        && tag_filter_snapshot.is_none()
-                    {
-                        append_top_level_load_more(&mut items, top_load_more_label);
-                    }
-                    fill_parent_indices(&mut items);
-                    stamp_uniform_folder_types(&mut items);
-                    tracing::debug!("Key tree build time: {:?}", start.elapsed());
-                    // What the status bar counts. Nothing to say while the
-                    // tree lists every loaded key: the count then follows
-                    // the scan itself.
-                    (items, (listed != loaded).then_some(listed))
-                });
-
-                let (result, listed) = task.await;
-                let mut scroll_row = None;
-                let _ = view_handle.update(cx, |view: &mut ZedisKeyTree, cx| {
-                    view.server_state
-                        .update(cx, |state, cx| state.set_listed_keys(listed, cx));
-                    // Scroll a jumped-to key into view now that the rebuilt
-                    // rows exist. A key that is filtered out (or not scanned
-                    // yet) simply has no row — drop the request instead of
-                    // scrolling somewhere arbitrary.
-                    if let Some(key) = view.state.pending_scroll_key.take()
-                        && let Some(index) = result.iter().position(|item| item.id == key)
-                    {
-                        scroll_row = Some(index);
-                        view.state.scroll_to_index = Some(IndexPath::new(index));
-                    }
-                    // A refresh keeps its rows until the new batch lands,
-                    // so an empty tree here is either a server that really
-                    // has nothing left or a scan still on its way — neither
-                    // is a reason to throw the reader's folders away. Only a
-                    // real "no results" (new query, flag not set) collapses.
-                    if result.is_empty() && !preserve_expand {
-                        view.reset_expand(cx);
-                    }
-                    cx.notify();
-                });
-                let folder_row = handle
-                    .update(cx, |this, cx| {
-                        let delegate = this.delegate_mut();
-                        delegate.items = result;
-                        delegate.retain_selection();
-                        if let Some(row) = scroll_row {
-                            delegate.range_anchor = Some(row);
-                        }
-                        delegate.readonly = readonly;
-                        let folder_row = delegate.selected_folder.as_ref().and_then(|folder| {
-                            delegate
-                                .items
-                                .iter()
-                                .position(|item| item.is_folder && &item.id == folder)
-                        });
-                        cx.notify();
-                        folder_row
-                    })
-                    .ok()
-                    .flatten();
-                let _ = view_handle.update(cx, |view: &mut ZedisKeyTree, cx| {
-                    view.state.pending_selected_index = Some(folder_row.map(IndexPath::new));
-                    cx.notify();
-                });
-            })
-        });
-        // Replacing the previous build cancels it: see `build_task`.
-        self.build_task = Some(build);
-    }
-
     /// Rebuild the tree after a tag/note change so leaf rows and
     /// ancestor folder aggregates stay consistent (local-only, no re-SCAN).
     fn refresh_metadata_for_key(&mut self, _key: &SharedString, cx: &mut Context<Self>) {

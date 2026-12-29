@@ -19,33 +19,27 @@
 
 use super::key_tree::db_select::{open_switch_db_dialog, selectable_db_indices, should_show_db_switcher};
 use crate::db::{get_favorites_manager, get_recent_keys_manager, recent_keys_scope};
-use crate::helpers::{ShortcutsAction, fuzzy_score_prepared, get_mono_font_family, prepare_fuzzy_query};
+use crate::helpers::{ShortcutsAction, fuzzy_score_prepared, prepare_fuzzy_query};
 use crate::states::{
     LoadedKeys, MetricsTab, RedisKeySpaceStats, Route, ServerToolsAction, ServerView, SettingsAction, ToolCatalog,
     ToolGateSnapshot, ToolVerdict, ZedisGlobalStore, ZedisServerState, i18n_command_palette, i18n_shortcuts,
 };
 // The application's own chores: About is a window and the rest are about an
 // installed program, none of which a page has (#240).
-use crate::views::OverlayLayout;
-use crate::views::overlay_handoff::{
-    HeldFocus, OverlayEntrance, OverlayHandoff, finish_overlay_backdrop, overlay_backdrop, overlay_dismiss_button,
-    style_overlay_panel,
-};
+use crate::views::overlay_handoff::{HeldFocus, OverlayHandoff};
 use crate::views::placeholders::Placeholders;
 #[cfg(not(target_family = "wasm"))]
 use crate::{
     helpers::{DiagnosticsAction, MemuAction, UpdateAction, is_app_store_build},
     states::i18n_sidebar,
 };
-use gpui::{App, Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, SharedString, Window, div, prelude::*};
-use gpui_kit::TestSupportExt;
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
-use gpui_kit::component::{ActiveTheme, StyledExt, kbd::Kbd, label::Label, v_flex};
+use gpui::{App, Context, FocusHandle, Focusable, ScrollHandle, SharedString, Window, prelude::*};
 use rust_i18n::t;
 use std::collections::{BinaryHeap, HashMap};
 use std::mem::take;
 
 mod defaults;
+mod render;
 use defaults::{RECENT_KEYS_DEFAULT_LIMIT, build_empty_general_items, push_servers};
 
 /// Cap on loaded-key matches shown in the palette. Keeps a non-empty query
@@ -202,16 +196,6 @@ pub(super) struct PaletteItem {
     pub(super) prescore: Option<i32>,
     pub(super) section: Option<PaletteSection>,
     pub(super) command: PaletteCommand,
-}
-
-/// One `<sigil> label` segment of the palette footer's scope legend.
-fn scope_hint(sigil: &str, label: gpui::SharedString, text: gpui::Hsla) -> impl IntoElement {
-    gpui_kit::component::h_flex()
-        .id(gpui::SharedString::from(format!("palette-scope-{sigil}")))
-        .gap_1p5()
-        .items_center()
-        .child(Kbd::label(sigil.to_string()))
-        .child(Label::new(label).text_xs().text_color(text))
 }
 
 pub struct ZedisCommandPalette {
@@ -567,45 +551,7 @@ impl ZedisCommandPalette {
         }
 
         if let Some((id, db)) = conn.clone() {
-            for entry in ToolCatalog::palette_views() {
-                let route = Route::Server {
-                    id: id.clone(),
-                    db,
-                    view: entry.view,
-                };
-                if route == *current_route {
-                    continue;
-                }
-                let Some(hint) = ToolCatalog::view_verdict(entry.view, &gates, cx).palette_hint(cx) else {
-                    continue;
-                };
-                let label = i18n_command_palette(cx, entry.cmd_key);
-                items.push(PaletteItem {
-                    label: label.clone(),
-                    hint,
-                    search: label.to_string(),
-                    prescore: None,
-                    section: None,
-                    command: PaletteCommand::Route(route),
-                });
-            }
-
-            if let Some(hint) = ToolCatalog::view_verdict(ServerView::Metrics, &gates, cx).palette_hint(cx) {
-                for (key, tab) in [
-                    ("cmd_server_load", MetricsTab::CommandStats),
-                    ("cmd_server_info", MetricsTab::RawInfo),
-                ] {
-                    let label = i18n_command_palette(cx, key);
-                    items.push(PaletteItem {
-                        label: label.clone(),
-                        hint: hint.clone(),
-                        search: label.to_string(),
-                        prescore: None,
-                        section: None,
-                        command: PaletteCommand::MetricsTab(tab),
-                    });
-                }
-            }
+            Self::push_server_route_commands(items, id, db, current_route, &gates, cx);
         }
         let settings_label = i18n_command_palette(cx, "cmd_settings");
         items.push(PaletteItem {
@@ -620,50 +566,7 @@ impl ZedisCommandPalette {
         self.push_app_chores(items, cx);
         // Pub/Sub mode and non-route Tools menu actions share the catalog's gates.
         if conn.is_some() {
-            if ToolCatalog::action_verdict(ServerToolsAction::PubsubMode, &gates, cx) == ToolVerdict::Enabled {
-                let label = i18n_command_palette(cx, "cmd_pubsub");
-                items.push(PaletteItem {
-                    label: label.clone(),
-                    hint: gpui::SharedString::default(),
-                    search: label.to_string(),
-                    prescore: None,
-                    section: None,
-                    command: PaletteCommand::PubsubMode,
-                });
-            }
-            for tool in ToolCatalog::palette_actions(&gates, cx) {
-                items.push(PaletteItem {
-                    label: tool.label,
-                    hint: gpui::SharedString::default(),
-                    search: tool.search,
-                    prescore: None,
-                    section: None,
-                    command: PaletteCommand::Tool(tool.action),
-                });
-            }
-            let (databases, databases_known, is_cluster, current_db, keyspace) = {
-                let s = self.server_state.read(cx);
-                (
-                    s.databases(),
-                    s.databases_known(),
-                    s.is_cluster(),
-                    s.db(),
-                    s.redis_info().map(|info| info.keyspace.clone()),
-                )
-            };
-            let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
-            push_database_commands(
-                items,
-                &DbCommandSource {
-                    databases,
-                    databases_known,
-                    is_cluster,
-                    current_db,
-                    keyspace: keyspace.as_ref(),
-                },
-                &locale,
-                cx,
-            );
+            self.push_server_action_commands(items, &gates, cx);
         }
         let shortcuts_label = i18n_shortcuts(cx, "title");
         items.push(PaletteItem {
@@ -674,6 +577,102 @@ impl ZedisCommandPalette {
             section: None,
             command: PaletteCommand::ShowShortcuts,
         });
+    }
+
+    fn push_server_route_commands(
+        items: &mut Vec<PaletteItem>,
+        id: SharedString,
+        db: usize,
+        current_route: &Route,
+        gates: &ToolGateSnapshot,
+        cx: &App,
+    ) {
+        for entry in ToolCatalog::palette_views() {
+            let route = Route::Server {
+                id: id.clone(),
+                db,
+                view: entry.view,
+            };
+            if route == *current_route {
+                continue;
+            }
+            let Some(hint) = ToolCatalog::view_verdict(entry.view, gates, cx).palette_hint(cx) else {
+                continue;
+            };
+            let label = i18n_command_palette(cx, entry.cmd_key);
+            items.push(PaletteItem {
+                label: label.clone(),
+                hint,
+                search: label.to_string(),
+                prescore: None,
+                section: None,
+                command: PaletteCommand::Route(route),
+            });
+        }
+
+        if let Some(hint) = ToolCatalog::view_verdict(ServerView::Metrics, gates, cx).palette_hint(cx) {
+            for (key, tab) in [
+                ("cmd_server_load", MetricsTab::CommandStats),
+                ("cmd_server_info", MetricsTab::RawInfo),
+            ] {
+                let label = i18n_command_palette(cx, key);
+                items.push(PaletteItem {
+                    label: label.clone(),
+                    hint: hint.clone(),
+                    search: label.to_string(),
+                    prescore: None,
+                    section: None,
+                    command: PaletteCommand::MetricsTab(tab),
+                });
+            }
+        }
+    }
+
+    fn push_server_action_commands(&self, items: &mut Vec<PaletteItem>, gates: &ToolGateSnapshot, cx: &Context<Self>) {
+        if ToolCatalog::action_verdict(ServerToolsAction::PubsubMode, gates, cx) == ToolVerdict::Enabled {
+            let label = i18n_command_palette(cx, "cmd_pubsub");
+            items.push(PaletteItem {
+                label: label.clone(),
+                hint: gpui::SharedString::default(),
+                search: label.to_string(),
+                prescore: None,
+                section: None,
+                command: PaletteCommand::PubsubMode,
+            });
+        }
+        for tool in ToolCatalog::palette_actions(gates, cx) {
+            items.push(PaletteItem {
+                label: tool.label,
+                hint: gpui::SharedString::default(),
+                search: tool.search,
+                prescore: None,
+                section: None,
+                command: PaletteCommand::Tool(tool.action),
+            });
+        }
+        let (databases, databases_known, is_cluster, current_db, keyspace) = {
+            let s = self.server_state.read(cx);
+            (
+                s.databases(),
+                s.databases_known(),
+                s.is_cluster(),
+                s.db(),
+                s.redis_info().map(|info| info.keyspace.clone()),
+            )
+        };
+        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+        push_database_commands(
+            items,
+            &DbCommandSource {
+                databases,
+                databases_known,
+                is_cluster,
+                current_db,
+                keyspace: keyspace.as_ref(),
+            },
+            &locale,
+            cx,
+        );
     }
 
     /// Filter+rank `items` by `query`. Returns indices into `items`, best
@@ -838,309 +837,6 @@ impl ZedisCommandPalette {
 impl Focusable for ZedisCommandPalette {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.focus_handle.clone()
-    }
-}
-
-impl Render for ZedisCommandPalette {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.open {
-            self.handoff.sync_open(false);
-            // Zero-footprint when closed; hand back (or on) the focus the
-            // palette took, deferred here from the window-less close paths.
-            if take(&mut self.pending_restore) {
-                self.hand_focus_on(window, cx);
-            }
-            return div().into_any_element();
-        }
-        let entrance_epoch = self.handoff.sync_open(true);
-
-        // Long-lived (the root keeps it), so the placeholder follows a
-        // language change made since it was built (#222).
-        self.placeholders.follow(window, cx);
-
-        // Deferred from `toggle` (global action handler has no Window):
-        // reset and focus the search input on the first render after open.
-        if self.pending_focus {
-            self.pending_focus = false;
-            // Remember the pre-open focus so a dismissal can hand it back.
-            self.prev_focus = self.handoff.opener_focus(|| window.focused(cx));
-            self.query.update(cx, |state, cx| {
-                state.set_value(gpui::SharedString::default(), window, cx);
-                state.focus(window, cx);
-            });
-        }
-
-        let (scope, query_str) = self.parse_query(cx);
-        // Rebuild + re-rank only when the inputs actually changed: the
-        // query text, the scope sigil, or the loaded key set (a scan page
-        // landing while the palette is open bumps `key_tree_id`). Plain
-        // notifies — arrow-key selection, hover — reuse the cache.
-        let key_tree_id = self.server_state.read(cx).key_tree_id().to_string();
-        let signature_current = self
-            .items_signature
-            .as_ref()
-            .is_some_and(|(s, q, id)| *s == scope && q == &query_str && id == &key_tree_id);
-        if !signature_current {
-            // A new query (or scope) is a new list: the best match is the
-            // one to highlight, not whatever row the old list had selected.
-            // A scan page landing under the same query keeps the selection.
-            let query_changed = self
-                .items_signature
-                .as_ref()
-                .is_none_or(|(s, q, _)| *s != scope || q != &query_str);
-            if query_changed {
-                self.selected = 0;
-                self.scroll_handle.scroll_to_item(0);
-            }
-            self.cached_items = self.build_items(scope, &query_str, cx);
-            self.cached_order = Self::ranked(&self.cached_items, &query_str);
-            self.items_signature = Some((scope, query_str.clone(), key_tree_id));
-        }
-        let items = &self.cached_items;
-        let order = &self.cached_order;
-        let count = order.len();
-        // Clamp selection to the filtered list.
-        let selected = if count == 0 { 0 } else { self.selected.min(count - 1) };
-
-        let theme = cx.theme();
-        let border = theme.border;
-        let active = theme.list_active;
-        let hover = theme.list_hover;
-        let muted = theme.muted_foreground;
-        let radius = theme.radius;
-
-        let layout = OverlayLayout::for_viewport(window, 40.0, 31.5);
-        let entrance = OverlayEntrance::sample("command-palette-entrance", entrance_epoch, window, cx);
-
-        // Rows are direct children of this tracked, scrollable
-        // container so `scroll_handle.scroll_to_item(ix)` lines up with
-        // the row index. `max_h` caps the list and triggers scrolling;
-        // because the panel is no longer stretched (backdrop uses
-        // `items_start`), the list sizes to its content below the cap,
-        // so the popup is adaptive on Home. The sibling scrollbar
-        // (added on the wrapper) reads the same handle.
-        let mut list = v_flex()
-            .id("zedis-palette-list")
-            .w_full()
-            .gap_0p5()
-            .p_1()
-            .max_h(layout.list_max_h(6.0))
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll_handle);
-        let mut row_to_child: Vec<usize> = Vec::with_capacity(count);
-        if count == 0 {
-            list = list.child(
-                Label::new(i18n_command_palette(cx, "empty"))
-                    .text_sm()
-                    .text_color(muted)
-                    .p_2(),
-            );
-        } else {
-            let mut last_section: Option<PaletteSection> = None;
-            let mut child_idx: usize = 0;
-            for (row, &item_idx) in order.iter().enumerate() {
-                let it = &items[item_idx];
-                if query_str.is_empty()
-                    && let Some(section) = it.section
-                    && last_section != Some(section)
-                {
-                    last_section = Some(section);
-                    let header_idx = child_idx;
-                    child_idx += 1;
-                    list = list.child(
-                        div()
-                            .id(("zedis-palette-section", header_idx))
-                            .test_support()
-                            .px_2()
-                            .when(row > 0, |this| this.pt_2())
-                            .when(row == 0, |this| this.pt_0p5())
-                            .pb_0p5()
-                            .child(
-                                Label::new(i18n_command_palette(cx, section.i18n_key()))
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(muted),
-                            ),
-                    );
-                }
-                row_to_child.push(child_idx);
-                child_idx += 1;
-                let is_sel = row == selected;
-                let cmd = it.command.clone();
-                let is_key = matches!(it.command, PaletteCommand::Key(_));
-                let mut r = gpui_kit::component::h_flex()
-                    .id(("zedis-palette-row", row))
-                    .test_support()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1p5()
-                    .rounded(radius)
-                    .when(!is_sel, |this| this.hover(move |this| this.bg(hover)))
-                    .child(
-                        div().flex_1().min_w_0().overflow_hidden().child(
-                            Label::new(it.label.clone())
-                                .text_sm()
-                                .when(is_key, |label| label.font_family(get_mono_font_family()))
-                                .truncate(),
-                        ),
-                    )
-                    .when(!it.hint.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .flex_none()
-                                .child(Label::new(it.hint.clone()).text_xs().text_color(muted)),
-                        )
-                    })
-                    // Pressed shows on mouse-down; the command runs on a
-                    // click (down and up on this row), so dragging off
-                    // cancels. stop_propagation keeps the click from
-                    // reaching the backdrop's close handler.
-                    .active(move |this| this.bg(active))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.execute(&cmd, window, cx);
-                        cx.stop_propagation();
-                    }));
-                if is_sel {
-                    r = r.bg(active);
-                }
-                list = list.child(r);
-            }
-        }
-
-        // Snapshot the resolved command for the keyboard handler so it
-        // doesn't need to re-rank inside the listener.
-        let chosen: Option<PaletteCommand> = order.get(selected).map(|&i| items[i].command.clone());
-
-        let backdrop = overlay_backdrop(COMMAND_PALETTE_BACKDROP_ID, &self.focus_handle, entrance)
-            // Wheel events stay on the palette instead of scrolling the page.
-            // A click (down and up) on the dim backdrop closes. The panel
-            // swallows its own mouse-downs, so a drag that starts inside
-            // the panel and ends out here is not a click.
-            .on_click(cx.listener(|this, _, _window, cx| this.dismiss(cx)))
-            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                match event.keystroke.key.as_str() {
-                    "escape" => {
-                        this.dismiss(cx);
-                        cx.stop_propagation();
-                    }
-                    "down" => {
-                        if count > 0 {
-                            this.selected = (selected + 1).min(count - 1);
-                            // Keep the (clamped) selection on-screen;
-                            // without this the highlight scrolls out of
-                            // the fixed-height list and looks like it
-                            // ran past the last item. Map logical row index to
-                            // actual child index (accounting for section headers).
-                            let child_ix = row_to_child.get(this.selected).copied().unwrap_or(this.selected);
-                            this.scroll_handle.scroll_to_item(child_ix);
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                    }
-                    "up" => {
-                        this.selected = selected.saturating_sub(1);
-                        let child_ix = if this.selected == 0 {
-                            0
-                        } else {
-                            row_to_child.get(this.selected).copied().unwrap_or(this.selected)
-                        };
-                        this.scroll_handle.scroll_to_item(child_ix);
-                        cx.notify();
-                        cx.stop_propagation();
-                    }
-                    "enter" => {
-                        if let Some(cmd) = &chosen {
-                            this.execute(cmd, window, cx);
-                        }
-                        cx.stop_propagation();
-                    }
-                    // Everything else (typing) falls through to the input.
-                    _ => {}
-                }
-            }));
-        let entity = cx.entity();
-        let panel = style_overlay_panel(v_flex(), layout, entrance, cx)
-            .overflow_hidden()
-            .child(
-                gpui_kit::component::h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(gpui_kit::component::input::Input::new(&self.query)),
-                    )
-                    .child(overlay_dismiss_button(
-                        "command-palette-esc-dismiss",
-                        move |_, cx| {
-                            entity.update(cx, |this, cx| this.dismiss(cx));
-                        },
-                        cx,
-                    )),
-            )
-            .child(
-                // Relative wrapper so the absolutely-positioned
-                // scrollbar overlays the list (not the window),
-                // and stays a sibling of the scroller so it
-                // doesn't scroll with the content.
-                div().relative().child(list).child(
-                    // `ScrollbarMode::Always`: the theme
-                    // default is `Scrolling`, which only
-                    // shows the bar for a brief fade after
-                    // the offset *changes* — and keyboard
-                    // nav only changes the offset once
-                    // selection is pushed past the viewport
-                    // (near the bottom), so the bar appeared
-                    // to show "only at the bottom". Always
-                    // keeps it visible the whole time the
-                    // list overflows; it still auto-hides
-                    // when the list fits (scrollbar.rs:574).
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .child(Scrollbar::vertical(&self.scroll_handle).mode(ScrollbarMode::Always)),
-                ),
-            )
-            .when(scope == Scope::General, |this| {
-                // Footer: the `>` / `*` scope legend, plus (while typing)
-                // a note that ⌘K key results are the *loaded* subset and
-                // ⌘F searches the whole database — drawing the ⌘K/⌘F line.
-                this.child(
-                    v_flex()
-                        .w_full()
-                        .border_t_1()
-                        .border_color(border)
-                        .child(
-                            gpui_kit::component::h_flex()
-                                .gap_4()
-                                .px_3()
-                                .py_1p5()
-                                .child(scope_hint(">", i18n_command_palette(cx, "scope_commands"), muted))
-                                .child(scope_hint("*", i18n_command_palette(cx, "scope_favorites"), muted)),
-                        )
-                        .when(!query_str.is_empty(), |this| {
-                            this.child(
-                                Label::new(i18n_command_palette(cx, "keys_hint"))
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .px_3()
-                                    .pb_1p5(),
-                            )
-                        }),
-                )
-            });
-        finish_overlay_backdrop(backdrop, "command-palette-focus-trap", &self.focus_handle, panel)
     }
 }
 

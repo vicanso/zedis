@@ -210,7 +210,6 @@ fn on_tree_action(this: &mut ZedisKeyTree, e: &KeyTreeAction, window: &mut Windo
             }
         }
         KeyTreeAction::RefreshAll => {
-            // Refresh keeps the expanded folders in place.
             this.handle_filter(false, cx);
         }
         KeyTreeAction::CollapseAllKeys => {
@@ -249,15 +248,11 @@ fn on_tree_action(this: &mut ZedisKeyTree, e: &KeyTreeAction, window: &mut Windo
             this.keyword_state.update(cx, |state, cx| {
                 state.set_value(keyword, window, cx);
             });
-            // Picking a keyword (history / "search this prefix") is a
-            // fresh query.
             this.handle_filter(true, cx);
         }
         KeyTreeAction::Clear => {
             this.handle_clear_history(cx);
         }
-        KeyTreeAction::EditKeyTag(key) => edit_key_tag(this, key, window, cx),
-        KeyTreeAction::BatchTagSelectedKeys => tag_picks(this, window, cx),
         KeyTreeAction::SetTagFilter(color_name) => {
             let new_filter = if color_name.is_empty() {
                 None
@@ -296,7 +291,20 @@ fn on_tree_action(this: &mut ZedisKeyTree, e: &KeyTreeAction, window: &mut Windo
             let on = !this.server_state.read(cx).regex_keyword();
             this.set_regex_mode(on, cx);
         }
-        KeyTreeAction::SelectFavoriteKey(key) => {
+        other => on_tree_target_action(this, other, window, cx),
+    }
+}
+
+fn on_tree_target_action(
+    this: &mut ZedisKeyTree,
+    e: &KeyTreeAction,
+    window: &mut Window,
+    cx: &mut Context<ZedisKeyTree>,
+) {
+    match e {
+        KeyTreeAction::EditKeyTag(key) => edit_key_tag(this, key, window, cx),
+        KeyTreeAction::BatchTagSelectedKeys => tag_picks(this, window, cx),
+        KeyTreeAction::SelectFavoriteKey(key) | KeyTreeAction::SelectRecentKey(key) => {
             this.select_item(key.clone(), false, false, false, cx);
         }
         KeyTreeAction::CopyKeyName(key) => {
@@ -323,9 +331,6 @@ fn on_tree_action(this: &mut ZedisKeyTree, e: &KeyTreeAction, window: &mut Windo
             window.push_notification(Notification::info(i18n_common(cx, "copied_key_link")), cx);
         }
         KeyTreeAction::CopyFolderPrefix(id) => {
-            // The folder's scan prefix, from the same function
-            // RefreshFolder uses — with the configured separator,
-            // which a hard-coded `:` ignored.
             let prefix = this.server_state.read(cx).folder_prefix(id.as_str());
             cx.write_to_clipboard(ClipboardItem::new_string(prefix));
             window.push_notification(Notification::info(i18n_common(cx, "copied_to_clipboard")), cx);
@@ -342,8 +347,6 @@ fn on_tree_action(this: &mut ZedisKeyTree, e: &KeyTreeAction, window: &mut Windo
             });
         }
         KeyTreeAction::RenameKey(key) => {
-            // Select first so the editor's rename dialog prefills this
-            // key; emit_editor_action re-checks Capability::RenameKey.
             let key = key.clone();
             this.server_state.update(cx, |state, cx| {
                 state.select_key(key, cx);
@@ -352,9 +355,6 @@ fn on_tree_action(this: &mut ZedisKeyTree, e: &KeyTreeAction, window: &mut Windo
         }
         KeyTreeAction::ToggleFavoriteKey(key) => toggle_favorite(this, key, cx),
         KeyTreeAction::ClearFavorites => clear_favorites(this, cx),
-        KeyTreeAction::SelectRecentKey(key) => {
-            this.select_item(key.clone(), false, false, false, cx);
-        }
         KeyTreeAction::ClearRecentKeys => clear_recent_keys(this, cx),
         KeyTreeAction::DeleteMultipleKeys => delete_picks(this, window, cx),
         KeyTreeAction::DeleteKey(id) => delete_key(this, id, window, cx),
@@ -375,8 +375,6 @@ fn on_tree_action(this: &mut ZedisKeyTree, e: &KeyTreeAction, window: &mut Windo
         KeyTreeAction::SetTtlMultipleKeys => set_ttl_picks(this, window, cx),
         KeyTreeAction::SetTtlFolder(id) => set_ttl_folder(this, id, window, cx),
         KeyTreeAction::SetTtlKey(id) => set_ttl_key(this, id, window, cx),
-        // At once, as the editor's own Remove TTL is: it destroys
-        // nothing, and the row says what it did.
         KeyTreeAction::PersistKey(id) => {
             let keys = vec![id.clone()];
             this.server_state
@@ -386,6 +384,7 @@ fn on_tree_action(this: &mut ZedisKeyTree, e: &KeyTreeAction, window: &mut Windo
         KeyTreeAction::ExportFolder(folder) => export_folder(this, folder, window, cx),
         KeyTreeAction::ExportKey(id) => export_key(this, id, window, cx),
         KeyTreeAction::PatternBulkOps => pattern_ops::open_pattern_ops_dialog(this, window, cx),
+        _ => {}
     }
 }
 
@@ -429,6 +428,76 @@ fn delete_selected_tree_target(this: &mut ZedisKeyTree, window: &mut Window, cx:
     }
 }
 
+fn step_tree_selection(this: &mut ZedisKeyTree, up: bool, window: &mut Window, cx: &mut Context<ZedisKeyTree>) {
+    let next_ix = this.key_tree_list_state.update(cx, |state, cx| {
+        let items = &state.delegate().items;
+        if items.is_empty() {
+            return None;
+        }
+        let current = state.selected_index().map(|ix| ix.row).or_else(|| {
+            let server_state = this.server_state.read(cx);
+            if let Some(folder) = &state.delegate().selected_folder {
+                items.iter().position(|item| item.is_folder && &item.id == folder)
+            } else if let Some(key) = server_state.key() {
+                items.iter().position(|item| !item.is_folder && item.id == key)
+            } else {
+                None
+            }
+        });
+        let next_row = match (up, current) {
+            (false, None) => 0,
+            (true, None) => items.len() - 1,
+            (false, Some(row)) => (row + 1) % items.len(),
+            (true, Some(row)) => {
+                if row == 0 {
+                    items.len() - 1
+                } else {
+                    row - 1
+                }
+            }
+        };
+        let ix = IndexPath::new(next_row);
+        state.focus_handle(cx).focus(window, cx);
+        state.set_selected_index(Some(ix), window, cx);
+        state.scroll_to_item(ix, ScrollStrategy::Top, window, cx);
+        cx.notify();
+        Some(ix)
+    });
+    if let Some(ix) = next_ix {
+        this.select_item_by_index(&ix, false, cx);
+        cx.notify();
+    }
+    cx.stop_propagation();
+}
+
+fn confirm_tree_selection(this: &mut ZedisKeyTree, cx: &mut Context<ZedisKeyTree>) {
+    let target = this.key_tree_list_state.read_with(cx, |state, cx| {
+        if let Some(ix) = state.selected_index() {
+            return Some(ix);
+        }
+        let items = &state.delegate().items;
+        if let Some(folder) = &state.delegate().selected_folder {
+            items
+                .iter()
+                .position(|item| item.is_folder && &item.id == folder)
+                .map(IndexPath::new)
+        } else if let Some(key) = this.server_state.read(cx).key() {
+            items
+                .iter()
+                .position(|item| !item.is_folder && item.id == key)
+                .map(IndexPath::new)
+        } else {
+            None
+        }
+    });
+    if let Some(ix) = target {
+        this.select_item_by_index(&ix, true, cx);
+        cx.stop_propagation();
+    } else {
+        cx.propagate();
+    }
+}
+
 /// Scoped `KeyTree` navigation, pick, delete, and escape handlers.
 fn on_tree_nav_action(
     this: &mut ZedisKeyTree,
@@ -448,77 +517,14 @@ fn on_tree_nav_action(
                 cx.propagate();
                 return;
             }
-            let next_ix = this.key_tree_list_state.update(cx, |state, cx| {
-                let items = &state.delegate().items;
-                if items.is_empty() {
-                    return None;
-                }
-                let current = state.selected_index().map(|ix| ix.row).or_else(|| {
-                    let server_state = this.server_state.read(cx);
-                    if let Some(folder) = &state.delegate().selected_folder {
-                        items.iter().position(|item| item.is_folder && &item.id == folder)
-                    } else if let Some(key) = server_state.key() {
-                        items.iter().position(|item| !item.is_folder && item.id == key)
-                    } else {
-                        None
-                    }
-                });
-                let next_row = match (event, current) {
-                    (KeyTreeNavAction::Down, None) => 0,
-                    (KeyTreeNavAction::Up, None) => items.len() - 1,
-                    (KeyTreeNavAction::Down, Some(row)) => (row + 1) % items.len(),
-                    (KeyTreeNavAction::Up, Some(row)) => {
-                        if row == 0 {
-                            items.len() - 1
-                        } else {
-                            row - 1
-                        }
-                    }
-                    _ => return None,
-                };
-                let ix = IndexPath::new(next_row);
-                state.focus_handle(cx).focus(window, cx);
-                state.set_selected_index(Some(ix), window, cx);
-                state.scroll_to_item(ix, ScrollStrategy::Top, window, cx);
-                cx.notify();
-                Some(ix)
-            });
-            if let Some(ix) = next_ix {
-                this.select_item_by_index(&ix, false, cx);
-                cx.notify();
-            }
-            cx.stop_propagation();
+            step_tree_selection(this, matches!(event, KeyTreeNavAction::Up), window, cx);
         }
         KeyTreeNavAction::Confirm => {
             if !tree_focused {
                 cx.propagate();
                 return;
             }
-            let target = this.key_tree_list_state.read_with(cx, |state, cx| {
-                if let Some(ix) = state.selected_index() {
-                    return Some(ix);
-                }
-                let items = &state.delegate().items;
-                if let Some(folder) = &state.delegate().selected_folder {
-                    items
-                        .iter()
-                        .position(|item| item.is_folder && &item.id == folder)
-                        .map(IndexPath::new)
-                } else if let Some(key) = this.server_state.read(cx).key() {
-                    items
-                        .iter()
-                        .position(|item| !item.is_folder && item.id == key)
-                        .map(IndexPath::new)
-                } else {
-                    None
-                }
-            });
-            if let Some(ix) = target {
-                this.select_item_by_index(&ix, true, cx);
-                cx.stop_propagation();
-            } else {
-                cx.propagate();
-            }
+            confirm_tree_selection(this, cx);
         }
         KeyTreeNavAction::TogglePick => {
             if !tree_focused {
@@ -726,7 +732,15 @@ fn on_tree_key_down(
     if !no_mods || !matches!(key, "right" | "left") {
         return;
     }
+    handle_tree_horizontal_arrow(this, key == "right", window, cx);
+}
 
+fn handle_tree_horizontal_arrow(
+    this: &mut ZedisKeyTree,
+    right: bool,
+    window: &mut Window,
+    cx: &mut Context<ZedisKeyTree>,
+) {
     let target = this.key_tree_list_state.read_with(cx, |state, _| {
         let ix = state.selected_index()?;
         let items = &state.delegate().items;
@@ -745,7 +759,7 @@ fn on_tree_key_down(
         return;
     };
 
-    if key == "right" {
+    if right {
         if is_folder && !expanded {
             this.select_item(id, true, true, false, cx);
             cx.stop_propagation();

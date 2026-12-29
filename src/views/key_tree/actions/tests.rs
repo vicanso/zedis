@@ -14,9 +14,10 @@
 
 use super::*;
 use crate::helpers::new_hot_keys;
+use crate::states::ServerEvent;
 use crate::test_support::init_ui;
 use gpui::{AnyWindowHandle, Keystroke, Role, TestAppContext, point, size};
-use gpui_kit::component::Root;
+use gpui_kit::component::{Root, list::ListEvent};
 use gpui_kit::test::{TestQueryExt, TestWindowExt};
 
 /// A tree on `server`, which the scratch configuration does not know —

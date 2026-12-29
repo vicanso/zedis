@@ -180,6 +180,110 @@ impl KeyTreeDelegate {
     }
 }
 
+struct RowContentParams {
+    compact: bool,
+    menu_open_here: bool,
+    show_check_icon: bool,
+    selected: bool,
+    show_inline_delete: bool,
+    max_label_cols: usize,
+    opaque_hover_bg: Hsla,
+}
+
+fn compute_leaf_label_cols(
+    entry: &KeyTreeItem,
+    has_type_badge: bool,
+    has_checkbox: bool,
+    has_ttl: bool,
+    compact: bool,
+    window: &Window,
+    cx: &App,
+) -> usize {
+    let content_width = content_area_width(window, cx);
+    let stored_width = cx.global::<ZedisGlobalStore>().read(cx).key_tree_width();
+    let (pane_width, _, _) = effective_key_tree_width(stored_width, window.rem_size(), content_width);
+    leaf_label_col_budget(LeafLabelLayout {
+        pane_width_px: pane_width.as_f32(),
+        rem_px: window.rem_size().as_f32(),
+        depth: entry.depth,
+        has_type_badge,
+        has_checkbox,
+        has_ttl,
+        compact,
+    })
+}
+
+impl KeyTreeDelegate {
+    fn render_row_content(
+        ix: IndexPath,
+        entry: &KeyTreeItem,
+        params: RowContentParams,
+        ttl_chip: Option<(SharedString, Hsla)>,
+        cx: &mut Context<ListState<Self>>,
+    ) -> Div {
+        let is_folder = entry.is_folder;
+        let hide_type_badge = !is_folder && entry.hide_type_badge;
+        let icon = (!hide_type_badge).then(|| row_icon(entry, params.compact, cx));
+        let has_ttl_chip = ttl_chip.is_some();
+        let delete_tooltip = i18n_key_tree(cx, "delete_key_tooltip");
+        let del_id = entry.id.clone();
+
+        div()
+            .h_flex()
+            .gap_2()
+            .flex_1()
+            .min_w_0()
+            .relative()
+            .children(icon)
+            .child(row_name(
+                ix,
+                entry,
+                params.menu_open_here,
+                params.max_label_cols,
+                params.compact,
+                cx,
+            ))
+            .when(params.show_check_icon, |this| {
+                let pick_id = entry.id.clone();
+                let row = ix.row;
+                this.child(
+                    Checkbox::new((ROW_CHECKBOX_ID, ix.row))
+                        .when(params.compact, |this| this.small())
+                        .checked(params.selected)
+                        .tab_stop(false)
+                        .flex_none()
+                        .on_click(cx.listener(move |state, picked: &bool, _, cx| {
+                            cx.stop_propagation();
+                            state.delegate_mut().set_pick(pick_id.clone(), *picked, row);
+                            cx.notify();
+                        })),
+                )
+            })
+            .when_some(ttl_chip, |this, (chip_label, chip_color)| {
+                this.child(ttl_slot(
+                    ix.row,
+                    chip_label,
+                    chip_color,
+                    params.show_inline_delete,
+                    &del_id,
+                    &delete_tooltip,
+                ))
+            })
+            .when(is_folder && entry.is_scanning, |this| {
+                this.child(Spinner::new().small().color(cx.theme().muted_foreground))
+            })
+            .when_some(entry.uniform_leaf_type, |this, uniform_type| {
+                this.child(KeyTypeBadge::new(uniform_type).plain(true))
+            })
+            .when(is_folder, |this| {
+                this.child(folder_count(ix, entry, params.menu_open_here, cx))
+            })
+            .when(params.show_inline_delete && !has_ttl_chip, |this| {
+                this.child(row_hover_delete(ix.row, del_id, delete_tooltip, params.opaque_hover_bg))
+            })
+    }
+}
+
 impl ListDelegate for KeyTreeDelegate {
     type Item = ListItem;
 
@@ -200,38 +304,21 @@ impl ListDelegate for KeyTreeDelegate {
         }
         let is_folder = entry.is_folder;
         let hide_type_badge = !is_folder && entry.hide_type_badge;
-        let icon = (!hide_type_badge).then(|| row_icon(entry, compact, cx));
-
         let is_dark = cx.theme().is_dark();
-        let is_scanning = entry.is_scanning;
 
-        // Selection — highlight either the folder currently focused in the
-        // tree or the editor's active leaf key, keyed off persistent state so
-        // it survives tree rebuilds without showing two active rows at once.
         let is_selected_row = match &self.selected_folder {
             Some(folder) => is_folder && folder == &entry.id,
             None => !is_folder && self.server_state.read(cx).key().as_ref() == Some(&entry.id),
         };
-        // Theme-neutral selection fill (`list_active`) so the active key reads
-        // clearly on any theme without competing with tag bars; checked
-        // multi-select rows use a softer accent wash distinct from `list_active`.
         let selected_row_bg = cx.theme().list_active;
         let checked_row_bg = cx.theme().primary.alpha(if is_dark { 0.14 } else { 0.09 });
+        let hover_bg = cx.theme().list_hover;
 
         let show_ttl = self.server_state.read(cx).show_key_tree_ttl();
         let ttl_chip = ttl_chip(entry, show_ttl, cx);
 
-        // Quiet hover wash (`list_hover`), always weaker than `selected_row_bg`.
-        let hover_bg = cx.theme().list_hover;
-        // The check column appears in the mode, and also whenever a
-        // selection exists — modifier clicks can build one without it.
         let show_check_icon = (self.enabled_multiple_selection || !self.selected_items.is_empty()) && !is_folder;
-        let selected = if show_check_icon && let Some(item) = self.items.get(ix.row) {
-            let id = &item.id;
-            self.selected_items.contains(id)
-        } else {
-            false
-        };
+        let selected = show_check_icon && self.selected_items.contains(&entry.id);
         let row_surface = cx.theme().sidebar;
         let opaque_selected_bg = row_surface.blend(selected_row_bg);
         let opaque_hover_bg = if is_selected_row {
@@ -241,96 +328,72 @@ impl ListDelegate for KeyTreeDelegate {
         } else {
             row_surface.blend(hover_bg)
         };
-        let selected_items_count = self.selected_items.len();
-        let readonly = self.readonly;
+
         let menu_row = self.menu_row.clone();
         let menu_open_here = menu_row.borrow().as_ref() == Some(&entry.id);
         let tree = cx.entity().downgrade();
-        // Remove TTL is offered unless the key is known not to expire
-        // (`-1`), or known to be gone (`-2`); with the TTL column off it is
-        // not known, and offered.
-        let may_expire = entry.ttl_secs.is_none_or(|secs| secs >= 0);
-        // Pre-resolve the tag colour (the left-edge bar) before the ListItem
-        // builder chain: theming reads can't borrow `cx` across the chain.
-        // The note and a folder's tags are `row_name`'s.
-        let tag_color = entry.tag.map(|c| theme_color_for_tag(c, cx));
-        // Left bar: the key's tag colour, transparent when untagged (so the
-        // row is the same width either way). The selected row is marked by
-        // its fill alone — it used to take this bar over in the accent
-        // colour, which hid the tag of the one key being looked at.
-        let row_border = tag_color.unwrap_or(gpui::transparent_black());
-        let del_id = entry.id.clone();
-        // Inline delete only on leaf keys (folders use their context-menu
-        // delete), only when writes are allowed, and never beside the
-        // selection checkbox: the row-hover button is drawn over the row's
-        // end, which is where the checkbox sits, so ticking a key opened
-        // its delete confirmation (#196). The context menu still deletes.
-        let show_inline_delete = !is_folder && !show_check_icon && Capability::DeleteKey.allowed(readonly);
-        // When the row shows a TTL chip, scope the inline delete to that chip
-        // slot (hover the chip to swap it for the delete) instead of revealing
-        // on hover of the whole row. Rows without a chip fall back to row-hover.
-        let has_ttl_chip = ttl_chip.is_some();
-        let content_width = content_area_width(window, cx);
-        let stored_width = cx.global::<ZedisGlobalStore>().read(cx).key_tree_width();
-        let (pane_width, _, _) = effective_key_tree_width(stored_width, window.rem_size(), content_width);
-        let max_label_cols = leaf_label_col_budget(LeafLabelLayout {
-            pane_width_px: pane_width.as_f32(),
-            rem_px: window.rem_size().as_f32(),
-            depth: entry.depth,
-            has_type_badge: !hide_type_badge,
-            has_checkbox: show_check_icon,
-            has_ttl: has_ttl_chip,
+        let row_border = entry
+            .tag
+            .map(|c| theme_color_for_tag(c, cx))
+            .unwrap_or(gpui::transparent_black());
+        let show_inline_delete = !is_folder && !show_check_icon && Capability::DeleteKey.allowed(self.readonly);
+
+        let max_label_cols = compute_leaf_label_cols(
+            entry,
+            !hide_type_badge,
+            show_check_icon,
+            ttl_chip.is_some(),
             compact,
-        });
-        let delete_tooltip = i18n_key_tree(cx, "delete_key_tooltip");
-        let guide_color = cx.theme().muted_foreground.alpha(0.5);
-        let guides = depth_guides(entry.depth, guide_color, compact);
+            window,
+            cx,
+        );
+        let guides = depth_guides(entry.depth, cx.theme().muted_foreground.alpha(0.5), compact);
         let row_menu = RowMenu {
             id: entry.id.clone(),
             is_folder,
             selected,
-            selected_items_count,
-            readonly,
-            may_expire,
+            selected_items_count: self.selected_items.len(),
+            readonly: self.readonly,
+            may_expire: entry.ttl_secs.is_none_or(|secs| secs >= 0),
         };
+        let content = Self::render_row_content(
+            ix,
+            entry,
+            RowContentParams {
+                compact,
+                menu_open_here,
+                show_check_icon,
+                selected,
+                show_inline_delete,
+                max_label_cols,
+                opaque_hover_bg,
+            },
+            ttl_chip,
+            cx,
+        );
         Some(
             ListItem::new(ix)
                 .font_family(get_mono_font_family())
                 .w_full()
-                // Padding/background/hover live on the content div below so the
-                // hover fill is full-bleed and high-contrast; zero ListItem's
-                // own padding here.
                 .py_0()
                 .px_0()
                 .when_else(compact, |this| this.mb_0().text_xs(), |this| this.mb_1().text_sm())
                 .child(
                     div()
-                        // Hover group so the inline delete button (below)
-                        // can reveal itself only while this row is hovered.
                         .group("ktree-row")
-                        // Positioning context for the absolute dashed guides.
                         .relative()
                         .w_full()
                         .when_else(compact, |this| this.py_0p5(), |this| this.py_1p5())
                         .px_2()
                         .pl(px(TREE_INDENT_BASE) * entry.depth + px(TREE_INDENT_OFFSET))
-                        // Extra right padding so the floating scrollbar (16px
-                        // track) doesn't cover folder counts, TTL chips, or the
-                        // inline delete button.
                         .pr(px(ROW_RIGHT_PADDING_PX))
-                        // 3px left bar carries the tag colour; transparent when
-                        // untagged, so the row never shifts.
                         .border_l_3()
                         .border_color(row_border)
-                        // Checked rows get a subtle tint; the active row's fill
-                        // overrides it, and hover stays quieter than selection.
                         .when(selected && !is_selected_row, |this| this.bg(checked_row_bg))
                         .when(is_selected_row, |this| this.bg(opaque_selected_bg))
                         .when(!is_selected_row, |this| this.hover(|s| s.bg(opaque_hover_bg)))
                         .children(guides)
                         .context_menu(move |menu, _window, cx| {
-                            // This row's tooltip is withheld until the menu
-                            // is dismissed (`menu_row`).
                             menu_row.replace(Some(row_menu.id.clone()));
                             let _ = tree.update(cx, |_, cx| cx.notify());
                             let open = menu_row.clone();
@@ -342,70 +405,7 @@ impl ListDelegate for KeyTreeDelegate {
                             .detach();
                             row_menu.build(menu, cx)
                         })
-                        .child(
-                            div()
-                                .h_flex()
-                                .gap_2()
-                                .flex_1()
-                                .min_w_0()
-                                // Positioning context for the absolute, hover-only
-                                // delete button below (out of flow → reserves no
-                                // width). The TTL chip hides on hover so the button
-                                // takes its spot without overlapping it.
-                                .relative()
-                                .children(icon)
-                                .child(row_name(ix, entry, menu_open_here, max_label_cols, compact, cx))
-                                // A checkbox of its own, not a picture of one: it
-                                // picks the key whether or not the mode is on (a
-                                // selection made with modifier clicks shows it
-                                // too, where the row's plain click opens the key),
-                                // and the row's click does not also run.
-                                .when(show_check_icon, |this| {
-                                    let pick_id = entry.id.clone();
-                                    let row = ix.row;
-                                    this.child(
-                                        Checkbox::new((ROW_CHECKBOX_ID, ix.row))
-                                            .when(compact, |this| this.small())
-                                            .checked(selected)
-                                            .tab_stop(false)
-                                            .flex_none()
-                                            .on_click(cx.listener(move |state, picked: &bool, _, cx| {
-                                                cx.stop_propagation();
-                                                state.delegate_mut().set_pick(pick_id.clone(), *picked, row);
-                                                cx.notify();
-                                            })),
-                                    )
-                                })
-                                .when_some(ttl_chip, |this, (chip_label, chip_color)| {
-                                    this.child(ttl_slot(
-                                        ix.row,
-                                        chip_label,
-                                        chip_color,
-                                        show_inline_delete,
-                                        &del_id,
-                                        &delete_tooltip,
-                                    ))
-                                })
-                                .when(is_folder && is_scanning, |this| {
-                                    // Inline spinner while this folder's lazy
-                                    // prefix-scan is still in flight.
-                                    this.child(Spinner::new().small().color(cx.theme().muted_foreground))
-                                })
-                                .when_some(entry.uniform_leaf_type, |this, uniform_type| {
-                                    this.child(KeyTypeBadge::new(uniform_type).plain(true))
-                                })
-                                .when(entry.is_folder, |this| {
-                                    this.child(folder_count(ix, entry, menu_open_here, cx))
-                                })
-                                .when(show_inline_delete && !has_ttl_chip, |this| {
-                                    this.child(row_hover_delete(
-                                        ix.row,
-                                        del_id.clone(),
-                                        delete_tooltip.clone(),
-                                        opaque_hover_bg,
-                                    ))
-                                }),
-                        ),
+                        .child(content),
                 ),
         )
     }

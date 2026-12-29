@@ -196,20 +196,14 @@ pub struct ZedisBytesEditor {
 }
 
 impl ZedisBytesEditor {
-    /// Create a new string editor with code editing capabilities
-    ///
-    /// Initializes a code editor with:
-    /// - JSON syntax highlighting by default
-    /// - Line numbers and indent guides
-    /// - Search functionality
-    /// - Soft wrap for long lines
-    /// - Automatic value updates when server state changes
-    pub fn new(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut subscriptions = Vec::new();
-
-        // Subscribe to server state changes to update editor when value changes
+    fn subscribe_server_state(
+        subscriptions: &mut Vec<Subscription>,
+        server_state: &Entity<ZedisServerState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         subscriptions.push(cx.subscribe_in(
-            &server_state,
+            server_state,
             window,
             |this, _server_state, event, window, cx| match event {
                 ServerEvent::ValueLoaded | ServerEvent::ValueModeViewUpdated => {
@@ -263,10 +257,14 @@ impl ZedisBytesEditor {
                 this.refresh_for_view_as_rules_change(cx);
             }
         }));
+    }
 
-        let soft_wrap = server_state.read(cx).soft_wrap();
-
-        // Configure code editor with JSON syntax highlighting
+    fn build_code_editor(
+        subscriptions: &mut Vec<Subscription>,
+        soft_wrap: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<EditorState> {
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language(DEFAULT_LANGUAGE)
@@ -292,9 +290,6 @@ impl ZedisBytesEditor {
                 if this.suppress_editor_change {
                     return;
                 }
-                // Compare with the original to determine if modified — as
-                // the rope the editor holds: `value()` copied the whole text
-                // (up to the 5 MiB inline cap) into a string per keystroke.
                 let original = this.data.to_string().unwrap_or_default();
                 let modified = *editor.read(cx).text() != *original.as_ref();
 
@@ -308,10 +303,18 @@ impl ZedisBytesEditor {
                 cx.notify();
             }
         }));
+        editor
+    }
 
+    fn build_json_tree(
+        subscriptions: &mut Vec<Subscription>,
+        server_state: Entity<ZedisServerState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ZedisJsonTree> {
         // The JSON tree edits a plain string's document locally and hands
         // the text back; for a RedisJSON key the server reloads instead.
-        let json_tree = cx.new(|cx| ZedisJsonTree::new(server_state.clone(), cx));
+        let json_tree = cx.new(|cx| ZedisJsonTree::new(server_state, cx));
         subscriptions.push(
             cx.subscribe_in(&json_tree, window, |this, _, event, window, cx| match event {
                 JsonTreeEvent::DocEdited(text) => {
@@ -332,36 +335,25 @@ impl ZedisBytesEditor {
                 }
             }),
         );
+        json_tree
+    }
 
-        let readonly = server_state.read(cx).readonly();
-        info!("Creating new string editor view");
-
-        // JSONPath query bar — a one-line field that re-evaluates on Enter.
-        // It is an `EditorState` rather than an `InputState` only because
-        // completion lives on the editor engine: gpui-component moved the LSP
-        // (and with it `CompletionProvider`) into the editor's extras, so a
-        // single-line `Input` can no longer offer suggestions. Everything
-        // below files the editor back down to a query bar — one row, no
-        // gutter, no find panel, Enter submits instead of inserting a newline.
-        // It stays a separate state from the main editor so it doesn't compete
-        // for focus or share an undo stack.
+    fn build_jsonpath_bar(
+        subscriptions: &mut Vec<Subscription>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (
+        Entity<EditorState>,
+        Placeholders,
+        Rc<RefCell<JsonDoc>>,
+        Entity<EditorState>,
+    ) {
         let jsonpath_doc: Rc<RefCell<JsonDoc>> = Rc::new(RefCell::new(JsonDoc::default()));
-        // `clean_on_escape`: when the completion menu is closed, Esc
-        // clears the query input. If the menu is open, the editor's own
-        // escape handler closes the menu first and returns, so Esc
-        // dismisses the menu before it ever clears the text.
         let jsonpath_input = cx.new(|cx| {
             EditorState::new(window, cx)
                 .line_number(false)
                 .indent_guides(false)
-                // `folding` defaults to true and reserves the fold-icon
-                // hitbox on the left even with line numbers off — the
-                // cursor and placeholder floated ~a gutter's width from
-                // the field's edge until this was switched off.
                 .folding(false)
-                // A one-line query, not code: no auto-closing `[` / `'` / `"`
-                // pairs (gpui-kit 0.6.1 defaults them on for every
-                // EditorState).
                 .auto_close(false)
                 .searchable(false)
                 .soft_wrap(false)
@@ -377,8 +369,6 @@ impl ZedisBytesEditor {
             cx,
         );
         {
-            // Context-aware key autocomplete. The provider shares the
-            // lazily-parsed document with the editor via `jsonpath_doc`.
             let provider: Rc<dyn CompletionProvider> = Rc::new(JsonPathCompletionProvider::new(jsonpath_doc.clone()));
             jsonpath_input.update(cx, |state, _| {
                 state.lsp_mut().completion_provider = Some(provider);
@@ -389,13 +379,6 @@ impl ZedisBytesEditor {
                 this.run_jsonpath_query(window, cx);
             }
         }));
-
-        // Read-only JSON editor for displaying query results. Lazily filled
-        // by `run_jsonpath_query`. Same code-editor configuration as the main
-        // editor so the result is syntax-highlighted, scrollable, and searchable.
-        // Sizing to the content up to ~220px, then scrolling internally, is
-        // measured in `render_jsonpath_result`: `auto_grow` belongs to the
-        // textarea engine and a code editor has no equivalent.
         let jsonpath_result_editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language(DEFAULT_LANGUAGE)
@@ -404,6 +387,24 @@ impl ZedisBytesEditor {
                 .soft_wrap(true)
                 .active_line_only_when_focused(true)
         });
+        (jsonpath_input, placeholders, jsonpath_doc, jsonpath_result_editor)
+    }
+
+    /// Create a new string editor with code editing capabilities.
+    pub fn new(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut subscriptions = Vec::new();
+        Self::subscribe_server_state(&mut subscriptions, &server_state, window, cx);
+
+        let (soft_wrap, readonly) = {
+            let s = server_state.read(cx);
+            (s.soft_wrap(), s.readonly())
+        };
+        let editor = Self::build_code_editor(&mut subscriptions, soft_wrap, window, cx);
+        let json_tree = Self::build_json_tree(&mut subscriptions, server_state.clone(), window, cx);
+        info!("Creating new string editor view");
+
+        let (jsonpath_input, placeholders, jsonpath_doc, jsonpath_result_editor) =
+            Self::build_jsonpath_bar(&mut subscriptions, window, cx);
 
         let view_as_select = new_view_as_select(DecodeFormat::Auto, window, cx);
         subscriptions.push(cx.subscribe_in(
