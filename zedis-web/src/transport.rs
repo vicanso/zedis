@@ -20,11 +20,11 @@
 //! host it is the native client — which is why this module is not itself
 //! browser-only, and its tests run in an ordinary `cargo test`.
 //!
-//! It carries six of that crate's seams, across five submodules — `commands`
-//! ([`RespCarrier`], [`BridgeWatch`], [`BridgeControl`]), `storage`
-//! ([`BridgeStorage`]), `servers` ([`BridgeServerStore`]), `accounts`
-//! ([`BridgeAccounts`]) and `page_data` ([`BridgePageData`]) — over the
-//! requests this file makes for all of them.
+//! It carries seven of that crate's seams, across six submodules — `commands`
+//! ([`RespCarrier`], [`BridgeWatch`], [`BridgeControl`]), `sentinel`
+//! ([`BridgeSentinel`]), `storage` ([`BridgeStorage`]), `servers`
+//! ([`BridgeServerStore`]), `accounts` ([`BridgeAccounts`]) and `page_data`
+//! ([`BridgePageData`]) — over the requests this file makes for all of them.
 
 use futures::AsyncReadExt as _;
 use futures::StreamExt as _;
@@ -57,6 +57,7 @@ use zedis_connection::{
 mod accounts;
 mod commands;
 mod page_data;
+mod sentinel;
 mod servers;
 mod storage;
 
@@ -276,7 +277,7 @@ mod tests {
     use super::*;
     use gpui::http_client::FakeHttpClient;
     use std::time::{Duration, Instant};
-    use zedis_connection::{BridgeInviteKind, KillOutcome, WatchItem, set_servers_cache};
+    use zedis_connection::{BridgeInviteKind, BridgeSentinel, KillOutcome, WatchItem, set_servers_cache};
 
     fn exec_payload(request: &BridgeRequest) -> serde_json::Value {
         serde_json::to_value(ExecWireRequest::from_bridge_request(request)).expect("exec payload json")
@@ -1246,5 +1247,100 @@ mod tests {
             })
         );
         assert_eq!(routes[5].2, serde_json::json!({ "wait_ms": WATCH_WAIT_MS }));
+    }
+
+    #[test]
+    fn sentinel_reads_and_mutations_call_their_server_scoped_routes() {
+        let (transport, seen) = transport_recording(
+            200,
+            r#"{"masters":[{"name":"mymaster","ip":"10.0.0.1","port":6379,"flags":"master","quorum":2,"num_replicas":1,"num_other_sentinels":2,"down_after_ms":5000,"failover_timeout_ms":180000,"parallel_syncs":1}],
+                "chosen_master":"mymaster",
+                "replicas":[{"ip":"10.0.0.2","port":6380,"flags":"slave","master_link_status":"up","slave_priority":100,"slave_repl_offset":99}],
+                "sentinels":[{"name":"s2","ip":"10.0.0.9","port":26379,"flags":"sentinel","down_after_ms":5000}],
+                "replies":[{"sentinel":"10.0.0.1:26379","ok":"OK"}],
+                "reply":"OK"}"#,
+        );
+        futures::executor::block_on(async {
+            let info = transport.sentinel_info("srv 1".into()).await.expect("info");
+            assert_eq!(info.chosen_master.as_deref(), Some("mymaster"));
+            assert_eq!(info.masters.len(), 1);
+            assert_eq!(info.replicas.len(), 1);
+
+            let masters = transport.sentinel_masters("srv 1".into()).await.expect("masters");
+            assert_eq!(masters[0].name, "mymaster");
+
+            let replicas = transport
+                .sentinel_replicas("srv 1".into(), "mymaster".into())
+                .await
+                .expect("replicas");
+            assert_eq!(replicas[0].port, 6380);
+
+            let peers = transport
+                .sentinel_sentinels("srv 1".into(), "mymaster".into())
+                .await
+                .expect("sentinels");
+            assert_eq!(peers[0].name, "s2");
+
+            let quorum = transport
+                .sentinel_ckquorum("srv 1".into(), "mymaster".into())
+                .await
+                .expect("ckquorum");
+            assert_eq!(quorum[0].result.as_deref().ok(), Some("OK"));
+
+            assert_eq!(
+                transport
+                    .sentinel_failover("srv 1".into(), "mymaster".into())
+                    .await
+                    .expect("failover"),
+                "OK"
+            );
+            transport
+                .sentinel_monitor("srv 1".into(), "m2".into(), "10.0.0.5".into(), 6379, 2)
+                .await
+                .expect("monitor");
+            transport
+                .sentinel_set("srv 1".into(), "mymaster".into(), vec![("quorum".into(), "3".into())])
+                .await
+                .expect("set");
+            transport
+                .sentinel_remove("srv 1".into(), "m2".into())
+                .await
+                .expect("remove");
+            transport
+                .sentinel_reset("srv 1".into(), "*".into())
+                .await
+                .expect("reset");
+            transport
+                .sentinel_flushconfig("srv 1".into())
+                .await
+                .expect("flushconfig");
+        });
+
+        let routes = routes(&seen);
+        let paths: Vec<(&str, &str)> = routes.iter().map(|(m, p, _)| (m.as_str(), p.as_str())).collect();
+        assert_eq!(
+            paths,
+            [
+                ("GET", "/v1/servers/srv%201/sentinel/info"),
+                ("GET", "/v1/servers/srv%201/sentinel/masters"),
+                ("POST", "/v1/servers/srv%201/sentinel/replicas"),
+                ("POST", "/v1/servers/srv%201/sentinel/sentinels"),
+                ("POST", "/v1/servers/srv%201/sentinel/ckquorum"),
+                ("POST", "/v1/servers/srv%201/sentinel/failover"),
+                ("POST", "/v1/servers/srv%201/sentinel/monitor"),
+                ("POST", "/v1/servers/srv%201/sentinel/set"),
+                ("POST", "/v1/servers/srv%201/sentinel/remove"),
+                ("POST", "/v1/servers/srv%201/sentinel/reset"),
+                ("POST", "/v1/servers/srv%201/sentinel/flushconfig"),
+            ]
+        );
+        assert_eq!(
+            routes[6].2,
+            serde_json::json!({ "master_name": "m2", "ip": "10.0.0.5", "port": 6379, "quorum": 2 })
+        );
+        assert_eq!(
+            routes[7].2,
+            serde_json::json!({ "master_name": "mymaster", "options": [["quorum", "3"]] })
+        );
     }
 }

@@ -20,6 +20,7 @@
 //! always were.
 
 use super::*;
+use gpui_kit::TestSupportExt;
 
 impl ZedisTopology {
     /// Ask the sentinels for their view of the masters once the panel knows
@@ -35,6 +36,7 @@ impl ZedisTopology {
 
     pub(super) fn render_sentinel_body(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let state = self.server_state.read(cx);
+        let account_readonly = account_is_read_only_on(state.server_id());
         let desc = state.nodes_description();
         let sentinel_masters: Vec<SentinelMaster> = state.sentinel_masters().to_vec();
         let theme = cx.theme();
@@ -249,9 +251,10 @@ impl ZedisTopology {
         }
 
         // The entry named no master and the sentinel has several: offer the
-        // others. Switching rewrites the saved entry and reconnects.
+        // others when the signed-in account may save server entries (bridge
+        // read-only / `:ro` accounts cannot `PUT /v1/servers/{id}`).
         let master_names = desc.sentinel_master_names.clone();
-        let switcher = (master_names.len() > 1).then(|| {
+        let switcher = (master_names.len() > 1 && !account_readonly).then(|| {
             let mut row = h_flex().items_center().gap_1().child(
                 Label::new(i18n_topology(cx, "sentinel_switch_master"))
                     .text_xs()
@@ -316,7 +319,14 @@ impl ZedisTopology {
                 .child(actions),
         );
         if !can_write {
-            col = col.child(Alert::warning("sentinel-readonly-banner", i18n_topology(cx, "readonly_banner")).small());
+            let banner = i18n_topology(cx, "readonly_banner");
+            col = col.child(
+                div()
+                    .id("topo-snt-readonly-banner")
+                    .test_support()
+                    .aria_value(banner.clone())
+                    .child(Alert::warning("sentinel-readonly-banner", banner).small()),
+            );
         }
         col.child(v_flex().gap_1().children(rows))
             // A Sentinel deployment has no slots: the cluster tabs are said

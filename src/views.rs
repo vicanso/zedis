@@ -76,7 +76,6 @@ mod score_filter_dialog;
 mod script_editor;
 mod search_manager;
 mod secondary_window;
-#[cfg(not(target_family = "wasm"))]
 mod sentinel_dialogs;
 mod server_report_dialog;
 mod servers;
@@ -153,7 +152,6 @@ pub use list_editor::new_list_kv_table;
 pub use lua_script_library::ZedisLuaScriptLibrary;
 pub use memory_analysis::ZedisMemoryAnalysis;
 pub use score_filter_dialog::open_score_filter_dialog;
-#[cfg(not(target_family = "wasm"))]
 pub use sentinel_dialogs::{ZedisSentinelMonitorDialog, ZedisSentinelSetDialog};
 pub use server_report_dialog::{ServerReport, open_server_report_dialog};
 pub use timeseries_explorer::ZedisTimeSeriesExplorer;

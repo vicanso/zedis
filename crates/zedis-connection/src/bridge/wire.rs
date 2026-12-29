@@ -20,7 +20,9 @@ use super::{
 };
 use crate::config::RedisServer;
 use crate::diagnosis::DiagReportRow;
+use crate::error::Error;
 use crate::script_kill::{KillReply, KillTarget};
+use crate::sentinel_types::{SentinelMaster, SentinelPeer, SentinelReplica, SentinelReply};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -426,4 +428,117 @@ pub struct PutScriptWireRequest<S> {
     pub script: S,
     #[serde(default)]
     pub shared: bool,
+}
+
+/// Wire representation of one per-sentinel reply ([`SentinelReply`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentinelReplyWire {
+    pub sentinel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl From<SentinelReply> for SentinelReplyWire {
+    fn from(reply: SentinelReply) -> Self {
+        match reply.result {
+            Ok(ok) => Self {
+                sentinel: reply.sentinel,
+                ok: Some(ok),
+                error: None,
+            },
+            Err(err) => Self {
+                sentinel: reply.sentinel,
+                ok: None,
+                error: Some(err.to_string()),
+            },
+        }
+    }
+}
+
+impl SentinelReplyWire {
+    pub fn into_reply(self) -> SentinelReply {
+        let result = match (self.ok, self.error) {
+            (Some(ok), None) => Ok(ok),
+            (_, Some(message)) => Err(Error::Invalid { message }),
+            (None, None) => Ok(String::new()),
+        };
+        SentinelReply {
+            sentinel: self.sentinel,
+            result,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SentinelMastersWireResponse {
+    pub masters: Vec<SentinelMaster>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SentinelInfoWireResponse {
+    pub masters: Vec<SentinelMaster>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_master: Option<String>,
+    #[serde(default)]
+    pub replicas: Vec<SentinelReplica>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SentinelMasterWireRequest {
+    pub master_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SentinelReplicasWireResponse {
+    pub replicas: Vec<SentinelReplica>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SentinelPeersWireResponse {
+    pub sentinels: Vec<SentinelPeer>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SentinelRepliesWireResponse {
+    pub replies: Vec<SentinelReplyWire>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SentinelFailoverWireResponse {
+    pub reply: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SentinelMonitorWireRequest {
+    pub master_name: String,
+    pub ip: String,
+    pub port: u16,
+    pub quorum: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SentinelSetWireRequest {
+    pub master_name: String,
+    pub options: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SentinelResetWireRequest {
+    pub pattern: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SentinelConfirmWireRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
 }

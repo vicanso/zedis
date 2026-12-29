@@ -38,68 +38,11 @@ use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use zedis_core::string::format_host_port;
 
+pub use crate::sentinel_types::{
+    SENTINEL_SET_OPTIONS, SentinelMaster, SentinelPeer, SentinelReplica, SentinelReply, summarize_replies,
+};
+
 type Result<T, E = Error> = std::result::Result<T, E>;
-
-/// One monitored master as a sentinel describes it (`SENTINEL MASTERS`).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct SentinelMaster {
-    pub name: String,
-    pub ip: String,
-    pub port: u16,
-    /// `master`, or with `s_down` / `o_down` / `failover_in_progress` …
-    pub flags: String,
-    pub quorum: u32,
-    pub num_replicas: u32,
-    pub num_other_sentinels: u32,
-    pub down_after_ms: u64,
-    pub failover_timeout_ms: u64,
-    pub parallel_syncs: u32,
-}
-
-impl SentinelMaster {
-    /// Whether the sentinel currently sees this master as down.
-    pub fn is_down(&self) -> bool {
-        self.flags.split(',').any(|f| f == "s_down" || f == "o_down")
-    }
-}
-
-/// One replica of a monitored master (`SENTINEL REPLICAS <master>`).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct SentinelReplica {
-    pub ip: String,
-    pub port: u16,
-    /// `slave`, or with `s_down` / `o_down` / `disconnected` …
-    pub flags: String,
-    pub master_link_status: String,
-    pub slave_priority: u32,
-    pub slave_repl_offset: u64,
-}
-
-impl SentinelReplica {
-    /// Whether the sentinel currently sees this replica as down or disconnected.
-    pub fn is_down(&self) -> bool {
-        self.flags
-            .split(',')
-            .any(|f| f == "s_down" || f == "o_down" || f == "disconnected")
-    }
-}
-
-/// What one sentinel answered to a broadcast command.
-#[derive(Debug)]
-pub struct SentinelReply {
-    /// `host:port` of the sentinel.
-    pub sentinel: String,
-    pub result: Result<String>,
-}
-
-/// The tunable options `SENTINEL SET` accepts — the ones the panel edits.
-pub const SENTINEL_SET_OPTIONS: [&str; 5] = [
-    "quorum",
-    "down-after-milliseconds",
-    "failover-timeout",
-    "parallel-syncs",
-    "auth-pass",
-];
 
 /// The monitored masters, from the first reachable sentinel.
 pub async fn sentinel_masters(server: &RedisServer) -> Result<Vec<SentinelMaster>> {
@@ -121,6 +64,19 @@ pub async fn sentinel_replicas(server: &RedisServer, master_name: &str) -> Resul
     let mut replicas: Vec<SentinelReplica> = reply.iter().map(parse_replica).collect();
     replicas.sort_by(|a, b| (&a.ip, a.port).cmp(&(&b.ip, b.port)));
     Ok(replicas)
+}
+
+/// The peer sentinels watching `master_name`, from the first reachable sentinel (`SENTINEL SENTINELS`).
+pub async fn sentinel_sentinels(server: &RedisServer, master_name: &str) -> Result<Vec<SentinelPeer>> {
+    let mut conn = first_sentinel(server).await?;
+    let reply: Vec<HashMap<String, String>> = cmd("SENTINEL")
+        .arg("SENTINELS")
+        .arg(master_name)
+        .query_async(&mut conn)
+        .await?;
+    let mut peers: Vec<SentinelPeer> = reply.iter().map(parse_peer).collect();
+    peers.sort_by(|a, b| (&a.ip, a.port).cmp(&(&b.ip, b.port)));
+    Ok(peers)
 }
 
 /// `SENTINEL FAILOVER name` on one sentinel — the quorum runs it.
@@ -198,15 +154,6 @@ pub async fn sentinel_reset(server: &RedisServer, pattern: &str) -> Result<Vec<S
 /// `SENTINEL FLUSHCONFIG` on every sentinel: each rewrites its config file.
 pub async fn sentinel_flushconfig(server: &RedisServer) -> Result<Vec<SentinelReply>> {
     broadcast(server, None, &["FLUSHCONFIG"]).await
-}
-
-/// One line for a notification: `3 sentinels: OK` or the failures named.
-pub fn summarize_replies(replies: &[SentinelReply]) -> (usize, Vec<String>) {
-    let failed: Vec<String> = replies
-        .iter()
-        .filter_map(|r| r.result.as_ref().err().map(|e| format!("{}: {e}", r.sentinel)))
-        .collect();
-    (replies.len(), failed)
 }
 
 async fn first_sentinel(server: &RedisServer) -> Result<MultiplexedConnection> {
@@ -328,6 +275,21 @@ fn parse_replica(map: &HashMap<String, String>) -> SentinelReplica {
     }
 }
 
+/// One `SENTINEL SENTINELS` reply map.
+fn parse_peer(map: &HashMap<String, String>) -> SentinelPeer {
+    let field = |key: &str| map.get(key).cloned().unwrap_or_default();
+    fn number<T: FromStr + Default>(map: &HashMap<String, String>, key: &str) -> T {
+        map.get(key).and_then(|v| v.parse().ok()).unwrap_or_default()
+    }
+    SentinelPeer {
+        name: field("name"),
+        ip: field("ip"),
+        port: number(map, "port"),
+        flags: field("flags"),
+        down_after_ms: number(map, "down-after-milliseconds"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,6 +358,26 @@ mod tests {
         assert_eq!((replica.slave_priority, replica.slave_repl_offset), (100, 4242));
         assert!(replica.is_down());
         assert!(!SentinelReplica::default().is_down());
+    }
+
+    #[test]
+    fn parses_a_peer_sentinels_reply_and_reads_down_flags() {
+        let map: HashMap<String, String> = [
+            ("name", "sentinel-2"),
+            ("ip", "10.0.0.9"),
+            ("port", "26379"),
+            ("flags", "sentinel,o_down"),
+            ("down-after-milliseconds", "5000"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let peer = parse_peer(&map);
+        assert_eq!(peer.name, "sentinel-2");
+        assert_eq!((peer.ip.as_str(), peer.port), ("10.0.0.9", 26379));
+        assert_eq!(peer.down_after_ms, 5000);
+        assert!(peer.is_down());
+        assert!(!SentinelPeer::default().is_down());
     }
 
     #[test]

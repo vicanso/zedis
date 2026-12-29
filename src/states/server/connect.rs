@@ -253,14 +253,10 @@ impl ZedisServerState {
         self.select(server_id, db, cx);
     }
 
-    #[cfg(not(target_family = "wasm"))]
     fn after_topology_loaded(&mut self, cx: &mut Context<Self>) {
         self.note_sentinel_master_choice(cx);
         if self.nodes_description().server_type == "Sentinel" {
             self.start_sentinel_watch(cx);
         }
     }
-
-    #[cfg(target_family = "wasm")]
-    fn after_topology_loaded(&mut self, _cx: &mut Context<Self>) {}
 }

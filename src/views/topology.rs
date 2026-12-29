@@ -42,12 +42,11 @@
 //! the body run through `escalate_dangerous_body` so production-tagged
 //! servers get the escalated warning.
 
-#[cfg(not(target_family = "wasm"))]
-use crate::connection::SentinelMaster;
 use crate::connection::{
     AtomicSlotMigration, CLUSTER_HASH_SLOTS, Capability, ClusterSlotMap, FAILOVER_TIMEOUT_MS, NodeHealth,
-    RebalanceMove, ReplicationRole, ServerCommand, ServerDb, SlotStatMetric, SlotStatRow, cluster_slot_stats, floors,
-    get_server, group_slot_ranges, slots_in_ranges, unassigned_slot_ranges,
+    RebalanceMove, ReplicationRole, SentinelMaster, ServerCommand, ServerDb, SlotStatMetric, SlotStatRow,
+    account_is_read_only_on, cluster_slot_stats, floors, get_server, group_slot_ranges, slots_in_ranges,
+    unassigned_slot_ranges,
 };
 use crate::error::Error;
 use crate::helpers::{
@@ -60,9 +59,7 @@ use crate::states::{
     i18n_common, i18n_hints, i18n_topology, plan_cluster_rebalance_moves, plan_cluster_reshard,
     source_owners_for_slots, update_app_state_and_save_quiet,
 };
-#[cfg(not(target_family = "wasm"))]
-use crate::views::{ZedisSentinelMonitorDialog, ZedisSentinelSetDialog};
-use crate::views::{focus_button, unavailable_chip};
+use crate::views::{ZedisSentinelMonitorDialog, ZedisSentinelSetDialog, focus_button, unavailable_chip};
 use gpui::{Entity, Hsla, SharedString, Subscription, Task, Window, div, prelude::*, px, rems};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
@@ -88,7 +85,6 @@ mod cluster_nodes;
 mod cluster_reshard;
 mod cluster_slots;
 mod replication;
-#[cfg(not(target_family = "wasm"))]
 mod sentinel;
 
 /// Shorten a cluster node id for display (first 8 hex chars).
@@ -303,6 +299,7 @@ impl ZedisTopology {
             _subscriptions: subscriptions,
         };
         this.detect_mode(cx);
+        this.ensure_sentinel_info(cx);
         if this.mode == TopologyMode::Cluster {
             this.ensure_load_poll(cx);
         }
@@ -324,7 +321,6 @@ impl ZedisTopology {
         self.server_state.read(cx).can(Capability::ClusterWrite)
     }
 
-    #[cfg(not(target_family = "wasm"))]
     fn can_sentinel_write(&self, cx: &Context<Self>) -> bool {
         self.server_state.read(cx).can(Capability::SentinelWrite)
     }
@@ -336,7 +332,6 @@ impl ZedisTopology {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.server_state.update(cx, |state, cx| {
             state.refresh_redis_info(cx);
-            #[cfg(not(target_family = "wasm"))]
             if self.mode == TopologyMode::Sentinel {
                 state.load_sentinel_masters(cx);
             }
@@ -436,14 +431,6 @@ impl ZedisTopology {
         }
         col.child(body).into_any_element()
     }
-
-    #[cfg(target_family = "wasm")]
-    pub(super) fn ensure_sentinel_info(&mut self, _cx: &mut Context<Self>) {}
-
-    #[cfg(target_family = "wasm")]
-    pub(super) fn render_sentinel_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        self.render_standalone_body(window, cx)
-    }
 }
 
 /// `host:port` for the REPLICAOF / FAILOVER forms — an IPv6 host may be
@@ -537,10 +524,15 @@ async fn fetch_slot_stats(server_id: String, db: usize, metric: SlotStatMetric) 
 mod tests {
     use super::parse_host_port;
     use super::*;
-    use crate::test_support::init_ui;
-    use gpui::{AnyWindowHandle, TestAppContext, px, size};
+    use crate::connection::{
+        AccessMode, RedisClientDescription, TopologyEntry, TopologyMaster, set_account_read_only_on,
+    };
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
+    use crate::test_support::{init_ui, record_events, take_events};
+    use gpui::{AnyWindowHandle, Role, TestAppContext, px, size};
     use gpui_kit::component::Root;
     use gpui_kit::test::TestWindowExt;
+    use std::collections::HashSet;
 
     /// Whether what `open` puts up is the destructive confirm: an alert with
     /// buttons of its own, whose Return answers Cancel (`ZedisDialog::danger`).
@@ -587,21 +579,18 @@ mod tests {
             }),
             "forget a node"
         );
-        #[cfg(not(target_family = "wasm"))]
-        {
-            assert!(
-                asks_in_the_destructive_shape(cx, handle, &topology, |topology, window, cx| {
-                    topology.open_sentinel_reset_dialog("mymaster".into(), window, cx)
-                }),
-                "reset a master"
-            );
-            assert!(
-                asks_in_the_destructive_shape(cx, handle, &topology, |topology, window, cx| {
-                    topology.open_sentinel_remove_dialog("mymaster".into(), window, cx)
-                }),
-                "remove a master"
-            );
-        }
+        assert!(
+            asks_in_the_destructive_shape(cx, handle, &topology, |topology, window, cx| {
+                topology.open_sentinel_reset_dialog("mymaster".into(), window, cx)
+            }),
+            "reset a master"
+        );
+        assert!(
+            asks_in_the_destructive_shape(cx, handle, &topology, |topology, window, cx| {
+                topology.open_sentinel_remove_dialog("mymaster".into(), window, cx)
+            }),
+            "remove a master"
+        );
     }
 
     #[test]
@@ -619,7 +608,6 @@ mod tests {
 
     #[gpui::test]
     fn load_card_focus_button_activates_by_keyboard_and_scales_rem(cx: &mut TestAppContext) {
-        use crate::helpers::DEFAULT_UI_FONT_SIZE;
         use gpui_kit::component::Theme;
 
         init_ui(cx);
@@ -682,5 +670,150 @@ mod tests {
             );
         })
         .expect("window is open");
+    }
+
+    #[gpui::test]
+    fn sentinel_mode_renders_quorum_in_readonly_and_admin_controls_when_writable(cx: &mut TestAppContext) {
+        struct ResetReadOnlyOnDrop;
+        impl Drop for ResetReadOnlyOnDrop {
+            fn drop(&mut self) {
+                set_account_read_only_on(Default::default());
+            }
+        }
+        let _reset = ResetReadOnlyOnDrop;
+        set_account_read_only_on(Default::default());
+
+        init_ui(cx);
+        let server_state = cx.new(|_| {
+            let mut state = ZedisServerState::new_for_test("snt-topo-readonly-test");
+            state.set_topology_for_test(
+                (1, 2),
+                RedisClientDescription {
+                    server_type: "Sentinel".into(),
+                    topology: vec![TopologyMaster {
+                        master: TopologyEntry {
+                            addr: "10.0.0.1:6379".into(),
+                            role_marker: "●".into(),
+                            annotation: "(mymaster)".into(),
+                            master_name: "mymaster".into(),
+                            ..Default::default()
+                        },
+                        replicas: vec![TopologyEntry {
+                            addr: "10.0.0.2:6380".into(),
+                            role_marker: "↳".into(),
+                            ..Default::default()
+                        }],
+                    }],
+                    sentinel_master_names: vec!["mymaster".into(), "secondary".into()],
+                    ..Default::default()
+                },
+            );
+            state.set_sentinel_masters_for_test(vec![SentinelMaster {
+                name: "mymaster".into(),
+                ip: "10.0.0.1".into(),
+                port: 6379,
+                flags: "master".into(),
+                quorum: 2,
+                num_replicas: 1,
+                num_other_sentinels: 2,
+                down_after_ms: 5000,
+                failover_timeout_ms: 180000,
+                parallel_syncs: 1,
+            }]);
+            state.set_access_mode_for_test(AccessMode::StrictReadOnly);
+            state
+        });
+
+        let mut topology = None;
+        let handle = cx.open_window(size(px(1000.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut view = ZedisTopology::new(server_state.clone(), window, cx);
+                // Prevent background network dial during synthetic UI assertion.
+                view.sentinel_info_requested = true;
+                view
+            });
+            topology = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let topology = topology.expect("topology view");
+        let readonly_banner_text = cx.update(|cx| i18n_topology(cx, "readonly_banner").to_string());
+
+        // Read-only account / ACL user: CKQUORUM, switcher, chips, replica row, and read-only banner render;
+        // admin buttons stay hidden.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("topo-snt-ckquorum-mymaster").visible());
+            assert!(window.find("topo-snt-switch-mymaster").visible());
+            assert!(window.find("topo-snt-switch-secondary").visible());
+            assert!(
+                window
+                    .within("topo-snt-rrow-10.0.0.2:6380")
+                    .find_all_by_role(Role::Label)
+                    .iter()
+                    .any(|l| l.value() == Some("10.0.0.2:6380"))
+            );
+            assert!(
+                window
+                    .within("topo-snt-chips-mymaster")
+                    .find_all_by_role(Role::Label)
+                    .iter()
+                    .any(|l| l.value().is_some_and(|v| v.contains('2')))
+            );
+            let banner = window.find("topo-snt-readonly-banner");
+            assert!(banner.visible());
+            assert_eq!(banner.value(), Some(readonly_banner_text.as_str()));
+            assert!(window.try_find("topo-snt-failover-mymaster").is_none());
+            assert!(window.try_find("topo-snt-settings-mymaster").is_none());
+            assert!(window.try_find("topo-snt-add-master").is_none());
+        })
+        .expect("window open");
+
+        // Bridge read-only account / `:ro` server rule: `PUT /v1/servers/{id}` would 403,
+        // so the master switcher is hidden and `switch_sentinel_master` refuses with a warning,
+        // while read-only `CKQUORUM` remains available.
+        let event_log = record_events(cx, &server_state);
+        set_account_read_only_on(HashSet::from(["snt-topo-readonly-test".to_string()]));
+        cx.update(|cx| {
+            topology.update(cx, |_, cx| cx.notify());
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("topo-snt-ckquorum-mymaster").visible());
+            assert!(window.try_find("topo-snt-switch-mymaster").is_none());
+            assert!(window.try_find("topo-snt-switch-secondary").is_none());
+        })
+        .expect("window open");
+        server_state.update(cx, |s, cx| s.switch_sentinel_master("secondary".into(), cx));
+        let readonly_ops_notice = cx.update(|cx| i18n_topology(cx, "sentinel_ops_readonly"));
+        let events = take_events(&event_log);
+        assert!(
+            events
+                .iter()
+                .any(|e| e == &format!("notice Warning: {readonly_ops_notice}")),
+            "expected readonly warning in {events:?}"
+        );
+        set_account_read_only_on(Default::default());
+
+        // Writable connection: admin buttons and switcher appear, and read-only banner disappears.
+        cx.update(|cx| {
+            server_state.update(cx, |s, _| {
+                s.set_access_mode_for_test(AccessMode::ReadWrite);
+            });
+            topology.update(cx, |_, cx| cx.notify());
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("topo-snt-readonly-banner").is_none());
+            assert!(window.find("topo-snt-switch-mymaster").visible());
+            assert!(window.find("topo-snt-switch-secondary").visible());
+            assert!(window.find("topo-snt-failover-mymaster").visible());
+            assert!(window.find("topo-snt-settings-mymaster").visible());
+            assert!(window.find("topo-snt-reset-mymaster").visible());
+            assert!(window.find("topo-snt-remove-mymaster").visible());
+            assert!(window.find("topo-snt-add-master").visible());
+            assert!(window.find("topo-snt-flushconfig").visible());
+        })
+        .expect("window open");
     }
 }

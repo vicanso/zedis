@@ -166,6 +166,8 @@ fn sentinel_admin_commands_reach_the_sentinels() {
         assert!(masters.len() >= 2, "two monitored masters: {masters:?}");
         let replicas = sentinel_replicas(&server, &master_name).await.expect("replicas");
         assert!(!replicas.is_empty(), "sentinel reports replicas: {replicas:?}");
+        let peers = sentinel_sentinels(&server, &master_name).await.expect("sentinels");
+        assert!(peers.is_empty(), "single sentinel topology reports no other peers");
         let before = masters
             .iter()
             .find(|m| m.name == master_name)

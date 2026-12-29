@@ -65,7 +65,6 @@ pub(super) struct ServerFacts {
 
     /// Sentinel only: the monitored masters as the sentinels describe them
     /// (quorum, timing, down flags) — see `server/sentinel.rs`.
-    #[cfg(not(target_family = "wasm"))]
     sentinel_masters: Vec<SentinelMaster>,
 }
 
@@ -77,7 +76,6 @@ impl ServerFacts {
         self.version = SharedString::default();
         self.nodes = (0, 0);
         self.nodes_description = Arc::new(RedisClientDescription::default());
-        #[cfg(not(target_family = "wasm"))]
         self.sentinel_masters.clear();
     }
 
@@ -199,12 +197,10 @@ impl ServerFacts {
         self.supports_bf
     }
 
-    #[cfg(not(target_family = "wasm"))]
     pub(super) fn sentinel_masters(&self) -> &[SentinelMaster] {
         &self.sentinel_masters
     }
 
-    #[cfg(not(target_family = "wasm"))]
     pub(super) fn set_sentinel_masters(&mut self, masters: Vec<SentinelMaster>) {
         self.sentinel_masters = masters;
     }

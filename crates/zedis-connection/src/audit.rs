@@ -76,7 +76,7 @@ pub fn is_administration_command(name: &str, args: &[String]) -> bool {
             )
         ),
         "SENTINEL" => match sub {
-            Some("SET" | "FAILOVER" | "MONITOR" | "REMOVE" | "RESET") => true,
+            Some("SET" | "FAILOVER" | "MONITOR" | "REMOVE" | "RESET" | "FLUSHCONFIG") => true,
             Some("CONFIG") => args.get(1).is_some_and(|a| a.eq_ignore_ascii_case("SET")),
             _ => false,
         },
@@ -135,10 +135,14 @@ pub fn redact_secrets(name: &str, args: &[String]) -> Vec<String> {
                 mask(&mut out, i + 2);
             }
         }
-        // `SENTINEL SET master auth-pass password`.
+        // `SENTINEL SET master option value [option value …]`: blank `auth-pass`.
         ("SENTINEL", Some("SET")) => {
-            if let Some(i) = position_from(args, 2, "auth-pass") {
-                mask(&mut out, i + 1);
+            let mut i = 2;
+            while i + 1 < out.len() {
+                if args[i].eq_ignore_ascii_case("auth-pass") {
+                    out[i + 1] = MASK.to_string();
+                }
+                i += 2;
             }
         }
         // `SENTINEL CONFIG SET name value [name value …]` (6.2+): the
@@ -282,6 +286,7 @@ mod tests {
             ("BGSAVE", vec![]),
             ("AUTH", vec!["secret"]),
             ("HELLO", vec!["3", "AUTH", "u", "p"]),
+            ("SENTINEL", vec!["FLUSHCONFIG"]),
             ("SENTINEL", vec!["CONFIG", "SET", "resolve-hostnames", "yes"]),
         ] {
             assert!(is_administration_command(name, &args(&rest)), "{name} {rest:?}");
@@ -353,6 +358,11 @@ mod tests {
                 "SENTINEL",
                 &["SET", "m", "auth-pass", "p", "down-after-milliseconds", "5"],
                 &["SET", "m", "auth-pass", "***", "down-after-milliseconds", "5"],
+            ),
+            (
+                "SENTINEL",
+                &["SET", "m", "quorum", "2", "AUTH-PASS", "secret2"],
+                &["SET", "m", "quorum", "2", "AUTH-PASS", "***"],
             ),
             ("SET", &["k", "hunter2"], &["k", "hunter2"]),
         ];

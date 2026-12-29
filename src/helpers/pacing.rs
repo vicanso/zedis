@@ -246,6 +246,12 @@ pub const PAGE_DATA_REFRESH: Duration = Duration::from_secs(60);
 #[cfg(target_family = "wasm")]
 pub const PAGE_DATA_RETRY: Duration = Duration::from_secs(2);
 
+/// How often a browser page connected to a Sentinel deployment refreshes
+/// `SENTINEL MASTERS` and checks for master failovers while the tab is active
+/// (the desktop subscribes to Sentinel Pub/Sub channels instead).
+#[cfg(target_family = "wasm")]
+pub const SENTINEL_TOPOLOGY_REFRESH: Duration = Duration::from_secs(15);
+
 /// How often a paused key-transfer worker polls its pause flag.
 #[cfg(not(target_family = "wasm"))]
 pub const TRANSFER_PAUSE_POLL: Duration = Duration::from_millis(100);

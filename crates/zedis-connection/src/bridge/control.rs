@@ -15,7 +15,9 @@
 //! Session-level bridge control operations (`BridgeControl`): write unlock
 //! windows, sign-out, server diagnostics, and runaway-script kill.
 
-use super::{BridgeError, BridgeWatch, RespCarrier, set_bridge_watch, set_resp_carrier};
+use super::{
+    BridgeError, BridgeSentinel, BridgeWatch, RespCarrier, set_bridge_sentinel, set_bridge_watch, set_resp_carrier,
+};
 use crate::config::RedisServer;
 use crate::diagnosis::DiagReportRow;
 use crate::script_kill::{KillReply, KillTarget};
@@ -59,13 +61,14 @@ pub fn bridge_control() -> Option<Arc<dyn BridgeControl>> {
 }
 
 /// Convenience installer when a single transport (such as `HttpBridgeTransport`)
-/// satisfies [`RespCarrier`], [`BridgeWatch`], and [`BridgeControl`].
+/// satisfies [`RespCarrier`], [`BridgeWatch`], [`BridgeControl`], and [`BridgeSentinel`].
 pub fn set_bridge_transport<T>(transport: Arc<T>)
 where
-    T: RespCarrier + BridgeWatch + BridgeControl,
+    T: RespCarrier + BridgeWatch + BridgeControl + BridgeSentinel,
 {
     set_resp_carrier(transport.clone());
     set_bridge_watch(transport.clone());
+    set_bridge_sentinel(transport.clone());
     set_bridge_control(transport);
 }
 

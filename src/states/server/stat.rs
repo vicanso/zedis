@@ -925,7 +925,6 @@ impl ZedisServerState {
         let changed = self.link.go_offline();
         self.readings.reset_alert_evaluator();
         let alerts_changed = self.sync_active_alerts_snapshot();
-        #[cfg(not(target_family = "wasm"))]
         self.stop_sentinel_watch();
         forget_client(&self.at());
         if changed {

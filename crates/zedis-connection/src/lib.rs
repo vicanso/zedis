@@ -26,6 +26,10 @@ pub mod reply_format;
 pub mod script_kill;
 #[cfg(not(target_family = "wasm"))]
 pub mod sentinel;
+#[cfg(target_family = "wasm")]
+#[path = "sentinel_web.rs"]
+pub mod sentinel;
+mod sentinel_types;
 pub mod sentinel_watch;
 pub mod string;
 pub mod time;
@@ -125,12 +129,12 @@ pub use bridge::{
     BridgeClients, BridgeConn, BridgeControl, BridgeDisposition, BridgeError, BridgeErrorKind, BridgeInvite,
     BridgeInviteKind, BridgeKeyNote, BridgeNewInvite, BridgeOrphans, BridgeOwnAccount, BridgeOwned, BridgeOwnedItem,
     BridgePageData, BridgePageRow, BridgePageSeed, BridgeReply, BridgeRequest, BridgeRole, BridgeScript,
-    BridgeServerStore, BridgeSignup, BridgeStorage, BridgeToken, BridgeTrashEntry, BridgeWatch, DESCRIBED_COMMANDS,
-    PipelineSpec, RespCarrier, WatchBatch, WatchItem, WatchKind, WatchOpened, bridge_accounts, bridge_control,
-    bridge_page_data, bridge_server_store, bridge_storage, bridge_watch, describe_commands, describe_packed_command,
-    diagnose_on_bridge, kill_on_bridge, resp_carrier, set_bridge_accounts, set_bridge_control, set_bridge_page_data,
-    set_bridge_server_store, set_bridge_storage, set_bridge_transport, set_bridge_watch, set_resp_carrier,
-    sign_out_of_bridge, signed_in_to_bridge,
+    BridgeSentinel, BridgeServerStore, BridgeSignup, BridgeStorage, BridgeToken, BridgeTrashEntry, BridgeWatch,
+    DESCRIBED_COMMANDS, PipelineSpec, RespCarrier, WatchBatch, WatchItem, WatchKind, WatchOpened, bridge_accounts,
+    bridge_control, bridge_page_data, bridge_sentinel, bridge_server_store, bridge_storage, bridge_watch,
+    describe_commands, describe_packed_command, diagnose_on_bridge, kill_on_bridge, resp_carrier, set_bridge_accounts,
+    set_bridge_control, set_bridge_page_data, set_bridge_sentinel, set_bridge_server_store, set_bridge_storage,
+    set_bridge_transport, set_bridge_watch, set_resp_carrier, sign_out_of_bridge, signed_in_to_bridge,
 };
 /// What stands in for redis-rs's `Cmd::query_async` / `Pipeline::query_async`
 /// in the browser, where the `aio` feature that provides them cannot be built.
@@ -253,11 +257,10 @@ pub use readable_import::{
 pub use readable_import::{detect_import_format, preview_import_conflicts};
 pub use reply_format::{ReplyFormat, format_exec, format_reply, redis_value_to_json};
 pub use script_kill::{KillOutcome, KillReply, KillTarget, kill_running};
-#[cfg(not(target_family = "wasm"))]
 pub use sentinel::{
-    SENTINEL_SET_OPTIONS, SentinelMaster, SentinelReplica, SentinelReply, sentinel_ckquorum, sentinel_failover,
-    sentinel_flushconfig, sentinel_masters, sentinel_monitor, sentinel_remove, sentinel_replicas, sentinel_reset,
-    sentinel_set, summarize_replies,
+    SENTINEL_SET_OPTIONS, SentinelMaster, SentinelPeer, SentinelReplica, SentinelReply, sentinel_ckquorum,
+    sentinel_failover, sentinel_flushconfig, sentinel_masters, sentinel_monitor, sentinel_remove, sentinel_replicas,
+    sentinel_reset, sentinel_sentinels, sentinel_set, summarize_replies,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use sentinel_watch::SentinelEventSubscription;
@@ -342,9 +345,9 @@ pub use manager::{
     AccessMode, AtomicSlotMigration, CLUSTER_HASH_SLOTS, ClusterSlotMap, CommandLogKind, CommandStat, ExpireCondition,
     FAILOVER_TIMEOUT_MS, HeatMetric, HeatProbe, KeyMemoryUsage, MAX_PUBSUB_CHANNELS, MatchLocation, NodeHealth,
     PubsubChannel, PubsubChannelsSnapshot, REBALANCE_THRESHOLD_PCT, RebalanceMove, RedisClientDescription,
-    SearchableType, SlotMigrationDialect, SlowLogEntry, ValueMatch, ValueSearchRound, ValueSearchSpec,
-    cluster_cancel_slot_migrations, cluster_get_slot_migrations, cluster_migrate_slots, command_log_reset,
-    command_logs, group_slot_ranges, plan_cluster_rebalance, plan_reshard_slots, slots_in_ranges,
+    SearchableType, SlotMigrationDialect, SlowLogEntry, TopologyEntry, TopologyMaster, ValueMatch, ValueSearchRound,
+    ValueSearchSpec, cluster_cancel_slot_migrations, cluster_get_slot_migrations, cluster_migrate_slots,
+    command_log_reset, command_logs, group_slot_ranges, plan_cluster_rebalance, plan_reshard_slots, slots_in_ranges,
     unassigned_slot_ranges,
 };
 pub use search::{

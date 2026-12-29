@@ -18,7 +18,7 @@
 use super::*;
 #[cfg(not(target_family = "wasm"))]
 use crate::async_connection::open_single_client;
-use crate::bridge::{BridgeConn, RespCarrier};
+use crate::bridge::{BridgeConn, RespCarrier, bridge_sentinel};
 #[cfg(target_family = "wasm")]
 use crate::bridge::{BridgeQuery as _, resp_carrier};
 use std::sync::Arc;
@@ -482,6 +482,66 @@ async fn bridge_master_nodes(connection: &RedisAsyncConn) -> Vec<RedisNode> {
             Vec::new()
         }
     }
+}
+
+/// Sentinel topology discovered through [`BridgeSentinel::sentinel_info`]:
+/// active master node (carrying `master_name`), its replicas, and the sorted
+/// list of every master name the sentinel monitors.
+async fn bridge_sentinel_nodes(
+    server_id: &str,
+    config: &RedisServer,
+) -> Option<(Vec<RedisNode>, Vec<RedisNode>, Vec<String>)> {
+    let sentinel = bridge_sentinel()?;
+    let info = sentinel.sentinel_info(server_id.to_string()).await.ok()?;
+    if info.masters.is_empty() {
+        return None;
+    }
+    let mut masters = info.masters;
+    masters.sort_by(|a, b| a.name.cmp(&b.name));
+    let names: Vec<String> = masters.iter().map(|m| m.name.clone()).collect();
+    let wanted = info
+        .chosen_master
+        .as_deref()
+        .or(config.master_name.as_deref())
+        .filter(|n| !n.is_empty());
+    let chosen = match wanted {
+        Some(wanted) => masters.iter().find(|m| m.name == wanted).or_else(|| masters.first())?,
+        None => masters.first()?,
+    };
+    let chosen_name = chosen.name.clone();
+    let mut master_cfg = config.clone();
+    master_cfg.host = chosen.ip.clone();
+    master_cfg.port = chosen.port;
+    let master_node = RedisNode {
+        server: master_cfg,
+        role: NodeRole::Master,
+        master_name: Some(chosen_name.clone()),
+        ..Default::default()
+    };
+    let mut nodes = vec![master_node.clone()];
+    for rep in info.replicas {
+        if rep.ip.is_empty() || rep.port == 0 {
+            continue;
+        }
+        let health = if rep.flags.split(',').any(|f| f == "o_down" || f == "disconnected") {
+            NodeHealth::Failing
+        } else if rep.flags.split(',').any(|f| f == "s_down") {
+            NodeHealth::PossiblyFailing
+        } else {
+            NodeHealth::Ok
+        };
+        let mut rep_cfg = config.clone();
+        rep_cfg.host = rep.ip;
+        rep_cfg.port = rep.port;
+        nodes.push(RedisNode {
+            server: rep_cfg,
+            role: NodeRole::Slave,
+            master_name: Some(chosen_name.clone()),
+            health,
+            ..Default::default()
+        });
+    }
+    Some((nodes, vec![master_node], names))
 }
 
 /// The cluster's full topology (masters, replicas, slot ranges, migrations)
@@ -1024,18 +1084,41 @@ impl ConnectionManager {
         let mut connection = RedisAsyncConn::Bridge(bridge_conn.clone());
         // What kind of server the bridge reached is still answered by
         // commands, so this is the desktop's own detection, unchanged.
-        let server_type = match config.server_type {
+        let mut server_type = match config.server_type {
             Some(pinned) if pinned != SERVER_TYPE_AUTO => pinned.into(),
             _ => detect_server_type_over(&mut connection).await.unwrap_or_else(|e| {
                 info!("server type detection unsupported, using standalone mode: {e:?}");
                 ServerType::Standalone
             }),
         };
+        let mut sentinel_master_names = Vec::new();
         let (mut nodes, mut master_nodes) = if server_type == ServerType::Cluster {
             bridge_cluster_nodes(&connection, config).await
+        } else if server_type == ServerType::Sentinel {
+            if let Some((all_nodes, masters, names)) = bridge_sentinel_nodes(server_id, config).await {
+                sentinel_master_names = names;
+                (all_nodes, masters)
+            } else {
+                let masters = bridge_master_nodes(&connection).await;
+                (masters.clone(), masters)
+            }
         } else {
             let masters = bridge_master_nodes(&connection).await;
-            (masters.clone(), masters)
+            let looks_like_auto_sentinel = matches!(config.server_type, None | Some(SERVER_TYPE_AUTO))
+                && (config.master_name.as_deref().is_some_and(|n| !n.is_empty())
+                    || config.has_sentinel_credentials()
+                    || masters
+                        .first()
+                        .is_some_and(|m| m.host_port() != format_host_port(&config.host, config.port)));
+            if looks_like_auto_sentinel
+                && let Some((all_nodes, snt_masters, names)) = bridge_sentinel_nodes(server_id, config).await
+            {
+                server_type = ServerType::Sentinel;
+                sentinel_master_names = names;
+                (all_nodes, snt_masters)
+            } else {
+                (masters.clone(), masters)
+            }
         };
         if master_nodes.is_empty() {
             // The fan-out did not answer; keep the entry itself so the client
@@ -1054,9 +1137,7 @@ impl ConnectionManager {
             server_type,
             nodes,
             master_nodes,
-            // Sentinel administration dials the sentinels themselves, which
-            // is server-side work the web build does not offer.
-            sentinel_master_names: Vec::new(),
+            sentinel_master_names,
             #[cfg(not(target_family = "wasm"))]
             rclient: RClient::Bridge(bridge_conn),
         })

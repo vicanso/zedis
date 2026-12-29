@@ -1325,3 +1325,29 @@ why the first build of this coloured the Lua editors and none of the values.
 This replaces the earlier position that the browser has no highlighting and
 that only a hand-written tokenizer could change it: this is the same
 library's highlighter, and the desktop has the colours it gives.
+
+## Amended 2026-12-30 — Sentinel administration on the bridge, and why script viewers stay out
+
+**Sentinel administration runs on the bridge.** Like `SCRIPT KILL` and
+connection diagnostics, `SENTINEL …` commands never travel on the pooled
+client over `/v1/exec` — that connection talks to the data master the
+sentinels announced, where `SENTINEL` is an unknown command. The bridge
+exposes `/v1/servers/{id}/sentinel/{info,masters,replicas,sentinels,ckquorum,failover,monitor,set,remove,reset,flushconfig}`
+and dials the entry's Sentinel seeds and discovered peers directly through
+`zedis_connection::sentinel::*`; `sentinel_web.rs` mirrors the native module's
+public signatures over `BridgeSentinel`, and the browser refreshes Sentinel
+topology on a `pacing.rs` interval instead of holding a Sentinel Pub/Sub
+socket. Reads (`info`, `masters`, `replicas`, `sentinels`, `ckquorum`) are
+observation and open to read-only accounts that can see the entry. Writes
+(`failover`, `monitor`, `set`, `remove`, `reset`, `flushconfig`) require write
+access on the entry (`refuse_read_only_on`), enforce the entry's Prod /
+write-lock window or confirmation answer (ADR 14, the same rule as `MONITOR`),
+validate `SENTINEL SET` option names against `SENTINEL_SET_OPTIONS`, and
+record redacted audit lines (`auth-pass` masked as `***`).
+
+**Script viewers (Custom Decoder) stay desktop-only.** Unlike Protobuf
+schemas — which compile and run in memory inside WebAssembly — a Custom
+Decoder executes user-configured shell commands (`sh -c` / `cmd /C`). Running
+account-supplied commands on `zedis-bridge` would turn the bridge host into a
+remote command execution surface with access to its network and stored
+`master.key`, so script viewers are deliberately excluded from the web build.

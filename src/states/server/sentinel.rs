@@ -29,45 +29,44 @@
 //! `TopologyEntry::master_name` carries it from the parse layer.
 
 use crate::connection::{
-    Capability, SentinelMaster, SentinelReply, get_server, get_servers, save_servers, sentinel_ckquorum,
-    sentinel_failover, sentinel_flushconfig, sentinel_masters, sentinel_monitor, sentinel_remove, sentinel_reset,
-    sentinel_set, summarize_replies,
+    Capability, SentinelMaster, SentinelReply, ServerDb, account_is_read_only_on, forget_client, get_server,
+    get_servers, save_servers, sentinel_ckquorum, sentinel_failover, sentinel_flushconfig, sentinel_masters,
+    sentinel_monitor, sentinel_remove, sentinel_reset, sentinel_set, server_summary, summarize_replies,
 };
 #[cfg(not(target_family = "wasm"))]
-use crate::connection::{SentinelEvent, SentinelEventSubscription, ServerDb, forget_client, server_summary};
-#[cfg(not(target_family = "wasm"))]
-use crate::states::i18n_status_bar;
-use crate::states::{GlobalEvent, ServerEvent, ServerTask, ZedisGlobalStore, ZedisServerState, i18n_topology};
-#[cfg(not(target_family = "wasm"))]
-use gpui::Task;
-use gpui::{SharedString, prelude::*};
+use crate::connection::{SentinelEvent, SentinelEventSubscription};
+use crate::error::Error;
+#[cfg(target_family = "wasm")]
+use crate::helpers::pacing::SENTINEL_TOPOLOGY_REFRESH;
+use crate::states::{
+    GlobalEvent, ServerEvent, ServerTask, ZedisGlobalStore, ZedisServerState, i18n_status_bar, i18n_topology,
+};
+use gpui::{SharedString, Task, prelude::*};
 use rust_i18n::t;
-#[cfg(not(target_family = "wasm"))]
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 #[cfg(not(target_family = "wasm"))]
 use std::time::Duration;
-use tracing::error;
 #[cfg(not(target_family = "wasm"))]
-use tracing::{debug, info, warn};
+use tracing::debug;
+use tracing::{error, info, warn};
+#[cfg(any(target_family = "wasm", test))]
+use zedis_core::string::format_host_port;
 
-#[cfg(not(target_family = "wasm"))]
 #[derive(Clone)]
 pub(super) struct SentinelWatchHandle {
     _task: Arc<Task<()>>,
     stop: Arc<AtomicBool>,
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl std::fmt::Debug for SentinelWatchHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SentinelWatchHandle").finish_non_exhaustive()
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl SentinelWatchHandle {
     fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -332,10 +331,14 @@ impl ZedisServerState {
     /// is written into the saved connection, the pooled client dropped, and
     /// the server reloaded on the new master.
     pub fn switch_sentinel_master(&mut self, master_name: SharedString, cx: &mut Context<Self>) {
+        if account_is_read_only_on(&self.server_id) {
+            self.emit_warning_notification(i18n_topology(cx, "sentinel_ops_readonly"), cx);
+            return;
+        }
         let server_id = self.server_id.clone();
         let name = master_name.to_string();
         cx.spawn(async move |handle, cx| {
-            let saved: Result<(), crate::error::Error> = cx
+            let saved: Result<(), Error> = cx
                 .background_spawn({
                     let server_id = server_id.clone();
                     async move {
@@ -393,7 +396,7 @@ impl ZedisServerState {
         self.emit_warning_notification(message.to_string().into(), cx);
     }
 
-    /// Stops any active Sentinel Pub/Sub event listener.
+    /// Stops any active Sentinel failover watcher.
     pub(super) fn stop_sentinel_watch(&mut self) {
         if let Some(handle) = self.sentinel_watch.take() {
             handle.stop();
@@ -402,6 +405,7 @@ impl ZedisServerState {
 
     /// Subscribes to `+switch-master` / `+sdown` / `+odown` on the Sentinel
     /// node so failovers evict the stale master pool and refresh topology at once.
+    #[cfg(not(target_family = "wasm"))]
     pub(super) fn start_sentinel_watch(&mut self, cx: &mut Context<Self>) {
         self.stop_sentinel_watch();
         if self.server_id.is_empty() || self.link.manually_offline {
@@ -460,6 +464,111 @@ impl ZedisServerState {
         });
     }
 
+    /// In the browser there is no Sentinel Pub/Sub watch: refresh
+    /// `SENTINEL MASTERS` on a `pacing.rs` interval while the tab is active,
+    /// evicting the pooled client and reloading topology if the active master
+    /// or monitored master set changed.
+    #[cfg(target_family = "wasm")]
+    pub(super) fn start_sentinel_watch(&mut self, cx: &mut Context<Self>) {
+        self.stop_sentinel_watch();
+        if self.server_id.is_empty() || self.link.manually_offline {
+            return;
+        }
+        let server_id = self.server_id.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let task = cx.spawn(async move |handle, cx| {
+            while !stop_flag.load(Ordering::Relaxed) {
+                cx.background_executor().timer(SENTINEL_TOPOLOGY_REFRESH).await;
+                if stop_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Ok(poll_server) = handle.update(cx, |this, _| {
+                    if this.server_id != server_id {
+                        return Err(());
+                    }
+                    if this.is_background() || this.link.manually_offline {
+                        return Ok(None);
+                    }
+                    Ok(get_server(server_id.as_ref()).ok())
+                }) else {
+                    return;
+                };
+                let server = match poll_server {
+                    Err(()) => return,
+                    Ok(None) => continue,
+                    Ok(Some(server)) => server,
+                };
+                let Ok(masters) = sentinel_masters(&server).await else {
+                    continue;
+                };
+                if stop_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                let still_alive = handle
+                    .update(cx, |this, cx| {
+                        this.apply_polled_sentinel_masters(&server_id, masters, cx)
+                    })
+                    .unwrap_or(false);
+                if !still_alive {
+                    return;
+                }
+            }
+        });
+        self.sentinel_watch = Some(SentinelWatchHandle {
+            _task: Arc::new(task),
+            stop,
+        });
+    }
+
+    #[cfg(any(target_family = "wasm", test))]
+    pub(crate) fn apply_polled_sentinel_masters(
+        &mut self,
+        expected_server_id: &SharedString,
+        masters: Vec<SentinelMaster>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if &self.server_id != expected_server_id || self.link.manually_offline {
+            return false;
+        }
+        let desc = self.facts.nodes_description();
+        if let Some(current) = desc.topology.first()
+            && !current.master.master_name.is_empty()
+            && !current.master.addr.is_empty()
+            && let Some(polled) = masters.iter().find(|m| m.name == current.master.master_name)
+        {
+            let new_addr = format_host_port(&polled.ip, polled.port);
+            if new_addr != current.master.addr {
+                info!(
+                    server_id = self.server_id.as_str(),
+                    master_name = current.master.master_name,
+                    old_addr = current.master.addr,
+                    new_addr,
+                    "sentinel master switch observed on poll; refreshing pool and topology"
+                );
+                forget_client(&self.at());
+                if self.link.link_notice_due() {
+                    self.emit_warning_notification(i18n_status_bar(cx, "conn_master_changed"), cx);
+                }
+                self.refresh_sentinel_failover(cx);
+                return true;
+            }
+        }
+        let new_names: Vec<String> = masters.iter().map(|m| m.name.clone()).collect();
+        if !desc.sentinel_master_names.is_empty() && new_names != desc.sentinel_master_names {
+            forget_client(&self.at());
+            self.refresh_sentinel_failover(cx);
+            return true;
+        }
+        if self.facts.sentinel_masters() != masters.as_slice() {
+            self.facts.set_sentinel_masters(masters);
+            cx.emit(ServerEvent::SentinelInfoUpdated);
+            cx.notify();
+        }
+        true
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn handle_sentinel_event(
         &mut self,
         expected_server_id: &SharedString,
@@ -538,6 +647,98 @@ impl ZedisServerState {
                 }
             },
             cx,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::{
+        RedisClientDescription, RedisServer, SERVER_TYPE_SENTINEL, ScriptedRespCarrier, TopologyEntry, TopologyMaster,
+        register_test_server,
+    };
+    use crate::test_support::{init_ui, record_events, take_events};
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn polled_sentinel_masters_update_facts_and_trigger_failover_notice_on_master_switch(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let carrier = ScriptedRespCarrier::standalone("7.2.4").with_server_type(SERVER_TYPE_SENTINEL);
+        let guard = register_test_server(
+            RedisServer {
+                name: "snt".into(),
+                host: "127.0.0.1".into(),
+                port: 26379,
+                server_type: Some(SERVER_TYPE_SENTINEL),
+                ..Default::default()
+            },
+            carrier,
+        );
+        let sid: SharedString = guard.server_id().to_string().into();
+        let state = cx.new(|_| {
+            let mut s = ZedisServerState::new_for_test(sid.clone());
+            s.facts.set_topology(
+                (1, 2),
+                RedisClientDescription {
+                    server_type: "Sentinel".into(),
+                    topology: vec![TopologyMaster {
+                        master: TopologyEntry {
+                            addr: "10.0.0.1:6379".into(),
+                            role_marker: "●".into(),
+                            annotation: "(mymaster)".into(),
+                            master_name: "mymaster".into(),
+                            ..Default::default()
+                        },
+                        replicas: Vec::new(),
+                    }],
+                    sentinel_master_names: vec!["mymaster".into()],
+                    ..Default::default()
+                },
+            );
+            s
+        });
+
+        let log = record_events(cx, &state);
+        let initial = SentinelMaster {
+            name: "mymaster".into(),
+            ip: "10.0.0.1".into(),
+            port: 6379,
+            flags: "master".into(),
+            quorum: 2,
+            ..Default::default()
+        };
+        state.update(cx, |s, cx| {
+            assert!(s.apply_polled_sentinel_masters(&sid, vec![initial.clone()], cx));
+            assert_eq!(s.sentinel_masters(), std::slice::from_ref(&initial));
+        });
+        let events = take_events(&log);
+        assert!(
+            events.iter().any(|e| e == "SentinelInfoUpdated"),
+            "first poll updates facts: {events:?}"
+        );
+
+        // Unchanged poll emits nothing.
+        state.update(cx, |s, cx| {
+            assert!(s.apply_polled_sentinel_masters(&sid, vec![initial.clone()], cx));
+        });
+        assert!(take_events(&log).is_empty(), "unchanged poll stays quiet");
+
+        // Active master address changed -> failover notice + pool refresh.
+        let switched = SentinelMaster {
+            ip: "10.0.0.2".into(),
+            ..initial
+        };
+        state.update(cx, |s, cx| {
+            assert!(s.apply_polled_sentinel_masters(&sid, vec![switched], cx));
+        });
+        let events = take_events(&log);
+        let expected_notice = cx.update(|cx| i18n_status_bar(cx, "conn_master_changed"));
+        assert!(
+            events
+                .iter()
+                .any(|e| e == &format!("notice Warning: {expected_notice}")),
+            "expected master switch warning in {events:?}"
         );
     }
 }

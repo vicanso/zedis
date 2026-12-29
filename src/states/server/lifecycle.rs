@@ -120,7 +120,6 @@ impl ZedisServerState {
         // a meaningless all-changed diff on the next server.
         self.info_snapshot = None;
         self.pending_keyspace_prefix = None;
-        #[cfg(not(target_family = "wasm"))]
         self.stop_sentinel_watch();
         if !prev_server_id.is_empty() && alerts::get_active_alerts_snapshot().remove_server(prev_server_id.as_ref()) {
             Self::emit_alerts_updated(cx);

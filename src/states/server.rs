@@ -12,15 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(not(target_family = "wasm"))]
-use crate::connection::SentinelMaster;
 use crate::connection::floors::{self, Floor};
 #[cfg(test)]
 use crate::connection::invalidate_server_features;
 use crate::connection::{
     AccessMode, Capability, CommandStatus, DEFAULT_KEY_SCAN_COUNT, MAX_KEY_SCAN_COUNT, MIN_KEY_SCAN_COUNT, PauseMode,
-    RedisClientDescription, ServerCommand, ServerDb, ServerFeatures, ServerSummary, SlowLogEntry, get_server,
-    get_server_features, is_zedis_client_name, server_summary,
+    RedisClientDescription, SentinelMaster, ServerCommand, ServerDb, ServerFeatures, ServerSummary, SlowLogEntry,
+    get_server, get_server_features, is_zedis_client_name, server_summary,
 };
 use crate::db::get_search_history_manager;
 use crate::error::{ConnectionErrorKind, Error};
@@ -86,7 +84,6 @@ pub mod replication;
 pub mod report;
 mod scan;
 pub mod script_kill;
-#[cfg(not(target_family = "wasm"))]
 pub mod sentinel;
 pub mod set;
 pub mod stat;
@@ -159,8 +156,7 @@ pub struct ZedisServerState {
     /// Recent error messages (limited to MAX_ERROR_MESSAGES)
     error_messages: Arc<RwLock<Vec<ErrorMessage>>>,
 
-    /// Active Sentinel Pub/Sub failover watcher (desktop only).
-    #[cfg(not(target_family = "wasm"))]
+    /// Active Sentinel failover watcher (Pub/Sub on desktop, paced poll on web).
     sentinel_watch: Option<sentinel::SentinelWatchHandle>,
 }
 
@@ -290,6 +286,21 @@ impl ZedisServerState {
     /// Why `command` is unusable here, if it is.
     pub fn command_block(&self, command: ServerCommand) -> Option<CommandStatus> {
         self.facts.command_block(command)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_topology_for_test(&mut self, nodes: (usize, usize), description: RedisClientDescription) {
+        self.facts.set_topology(nodes, description);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_sentinel_masters_for_test(&mut self, masters: Vec<SentinelMaster>) {
+        self.facts.set_sentinel_masters(masters);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_access_mode_for_test(&mut self, mode: AccessMode) {
+        self.lock.set_access_mode(mode);
     }
 
     #[cfg(test)]

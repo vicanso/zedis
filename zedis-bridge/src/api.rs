@@ -63,6 +63,7 @@ use zedis_connection::{
 mod commands;
 mod entries;
 mod page;
+mod sentinel;
 mod sign_in;
 mod status;
 mod storage;
@@ -196,7 +197,8 @@ pub fn router(state: AppState) -> Router {
             &at("/v1/mcp"),
             post(mcp::post).get(mcp::not_allowed).delete(mcp::not_allowed),
         );
-    // Registration and administration, and the page's own data (ADR 17).
+    // Sentinel administration, registration/administration, and the page's own data (ADR 17).
+    let router = sentinel::routes(router, &at);
     let router = account_api::routes(router, &at);
     page_data::routes(router, &at)
         // On the API routes only — the page's files need no login.

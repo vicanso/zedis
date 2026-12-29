@@ -42,6 +42,7 @@ mod batch;
 mod carrier;
 mod control;
 mod page_data;
+mod sentinel;
 mod storage;
 #[cfg(not(target_family = "wasm"))]
 pub mod test_carrier;
@@ -67,6 +68,7 @@ pub use control::{
 pub use page_data::{
     BridgeKeyNote, BridgePageData, BridgePageRow, BridgePageSeed, BridgeScript, bridge_page_data, set_bridge_page_data,
 };
+pub use sentinel::{BridgeSentinel, bridge_sentinel, set_bridge_sentinel};
 pub use storage::{
     BridgeServerStore, BridgeStorage, BridgeTrashEntry, bridge_server_store, bridge_storage, set_bridge_server_store,
     set_bridge_storage,
