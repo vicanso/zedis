@@ -21,7 +21,7 @@ use super::super::{Result, ServerEvent, ServerTask, ZedisServerState};
 use super::{
     DataFormat, RedisBytesValue, RedisValueData, RedisValueStatus, ViewMode, WrapperLayer, set_session_view_as,
 };
-use crate::connection::{StringWrite, json_merge, json_set, string_set};
+use crate::connection::{CasBaseline, StringWrite, json_merge, json_set, string_set};
 use crate::db::ViewAsRuleManager;
 use crate::states::{ZedisGlobalStore, i18n_editor};
 use bytes::Bytes;
@@ -251,11 +251,11 @@ impl ZedisServerState {
     /// asynchronously persists it to Redis. If the save fails, the original
     /// value is restored.
     ///
-    /// On servers with `SET … IFEQ` (Redis 8.4+ / Valkey 8.1+) the write is
-    /// a compare-and-set against the bytes that were loaded: a concurrent
-    /// writer's change is never silently clobbered. A refused save reloads
-    /// the winner's value and emits [`ServerEvent::ValueSaveConflict`] so
-    /// the editor can offer an explicit overwrite.
+    /// On servers with `SET … IFEQ` (Redis 8.4+ / Valkey 8.1+) or `SET … IFDEQ`
+    /// (Redis 8.4+ for payloads ≥ 64 KiB), the write is a compare-and-set
+    /// against the value that was loaded: a concurrent writer's change is never
+    /// silently clobbered. A refused save reloads the winner's value and emits
+    /// [`ServerEvent::ValueSaveConflict`] so the editor can offer an explicit overwrite.
     pub fn update_value(&mut self, key: SharedString, new_value: SharedString, cx: &mut Context<Self>) {
         let at = self.at();
         let epoch = self.open.value_epoch;
@@ -311,6 +311,7 @@ impl ZedisServerState {
         }
 
         cx.notify();
+        let supports_ifdeq = self.supports_set_ifdeq();
         let cas_baseline = original_bytes_value.bytes.clone();
         let draft = prepared.wire_bytes.clone();
         let wire_bytes = prepared.wire_bytes;
@@ -333,7 +334,8 @@ impl ZedisServerState {
                     }
                     return Ok(StringWrite::Saved(None));
                 }
-                Ok(string_set(&at, key.as_str(), wire_bytes.as_ref(), ttl, Some(cas_baseline.as_ref())).await?)
+                let cas = CasBaseline::for_payload(cas_baseline.as_ref(), supports_ifdeq);
+                Ok(string_set(&at, key.as_str(), wire_bytes.as_ref(), ttl, Some(cas)).await?)
             },
             move |this, result, cx| {
                 this.finish_string_save(result, save, cx);
@@ -401,7 +403,7 @@ impl ZedisServerState {
     /// performs a full `SET` with the raw byte payload. Used by the bytes
     /// editor's hex write mode where the value isn't guaranteed UTF-8.
     ///
-    /// `force` skips the `SET … IFEQ` compare-and-set guard — the
+    /// `force` skips the `SET … IFEQ` / `SET … IFDEQ` compare-and-set guard — the
     /// save-conflict dialog's explicit "overwrite anyway" re-dispatch.
     pub fn update_value_bytes(&mut self, key: SharedString, new_bytes: Vec<u8>, force: bool, cx: &mut Context<Self>) {
         let at = self.at();
@@ -437,6 +439,7 @@ impl ZedisServerState {
         })));
 
         cx.notify();
+        let supports_ifdeq = self.supports_set_ifdeq();
         let cas_baseline = original_bytes_value.bytes.clone();
         let save = StringSave {
             epoch,
@@ -451,8 +454,8 @@ impl ZedisServerState {
             move || async move {
                 // `force` is the user saving again over a refused CAS: the
                 // guard is then deliberately not sent.
-                let cas_baseline = (!force).then_some(cas_baseline);
-                Ok(string_set(&at, key.as_str(), &new_bytes, ttl, cas_baseline.as_deref()).await?)
+                let cas_baseline = (!force).then(|| CasBaseline::for_payload(cas_baseline.as_ref(), supports_ifdeq));
+                Ok(string_set(&at, key.as_str(), &new_bytes, ttl, cas_baseline).await?)
             },
             move |this, result, cx| {
                 this.finish_string_save(result, save, cx);

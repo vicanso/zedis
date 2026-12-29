@@ -139,9 +139,61 @@ pub async fn json_get(at: &ServerDb, key: &str) -> Result<String> {
 pub enum StringWrite {
     /// Written, with the fresh `MEMORY USAGE` where the server answered one.
     Saved(Option<u64>),
-    /// `SET … IFEQ` answered nil: the value on the server is no longer the
-    /// one this client loaded, so nothing was written.
+    /// `SET … IFEQ` / `SET … IFDEQ` answered nil: the value on the server is no
+    /// longer the one this client loaded, so nothing was written.
     Conflict,
+}
+
+/// Minimum baseline size in bytes where CAS writes switch from `SET … IFEQ
+/// <bytes>` to `SET … IFDEQ <xxh3-64 hex>` on Redis 8.4+ ([`floors::SET_IFDEQ`]).
+pub const LARGE_CAS_DIGEST_THRESHOLD: usize = 64 * 1024;
+
+/// Compare-and-set predicate passed to [`string_set`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CasBaseline<'a> {
+    /// Raw baseline bytes: sends `SET … IFEQ <bytes>`, or automatically
+    /// switches to `SET … IFDEQ <digest>` when `bytes.len() >=
+    /// LARGE_CAS_DIGEST_THRESHOLD` on Redis 8.4+.
+    Bytes(&'a [u8]),
+    /// Precomputed lowercase 16-hex XXH3-64 digest (`SET … IFDEQ <digest>`).
+    Digest(String),
+}
+
+impl<'a> CasBaseline<'a> {
+    /// Selects `Digest` when `supports_ifdeq` is true and `bytes.len() >=
+    /// LARGE_CAS_DIGEST_THRESHOLD`; otherwise keeps `Bytes`.
+    pub fn for_payload(bytes: &'a [u8], supports_ifdeq: bool) -> Self {
+        if supports_ifdeq && bytes.len() >= LARGE_CAS_DIGEST_THRESHOLD {
+            Self::Digest(zedis_core::value_digest(bytes))
+        } else {
+            Self::Bytes(bytes)
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CasGuard<'a> {
+    Bytes(&'a [u8]),
+    Digest(String),
+}
+
+fn resolve_cas_guard<'a>(
+    supports_ifeq: bool,
+    supports_ifdeq: bool,
+    baseline: Option<CasBaseline<'a>>,
+) -> Option<CasGuard<'a>> {
+    match baseline? {
+        CasBaseline::Digest(digest) => supports_ifdeq.then_some(CasGuard::Digest(digest)),
+        CasBaseline::Bytes(bytes) => {
+            if supports_ifdeq && bytes.len() >= LARGE_CAS_DIGEST_THRESHOLD {
+                Some(CasGuard::Digest(zedis_core::value_digest(bytes)))
+            } else if supports_ifeq {
+                Some(CasGuard::Bytes(bytes))
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// `SET key value`, the way the editor saves.
@@ -149,16 +201,18 @@ pub enum StringWrite {
 /// The TTL is kept: `KEEPTTL` where the server has it (Redis 6.0) and can be
 /// trusted with it (`RedisClient::keeps_ttl_on_set` — Garnet answers OK and
 /// drops the key), else `PX ttl_ms` re-applied by hand — a `SET` without
-/// either would drop the expiry. `cas_baseline` is the bytes the editor loaded: where the server
-/// offers `IFEQ` (`floors::SET_IFEQ`) the write is refused rather than
-/// clobbering a concurrent writer's change, and where it does not, the
-/// baseline is simply not sent — the same write, without the guard.
+/// either would drop the expiry. `cas_baseline` is the baseline loaded by the
+/// editor: on Redis 8.4+ ([`floors::SET_IFDEQ`]) baselines at or above
+/// [`LARGE_CAS_DIGEST_THRESHOLD`] (64 KiB) or explicit [`CasBaseline::Digest`]
+/// values send `SET … IFDEQ <16-hex digest>` instead of echoing the full old
+/// payload; on Valkey 8.1+ and smaller Redis 8.4+ payloads it sends `SET … IFEQ
+/// <bytes>` ([`floors::SET_IFEQ`]); on older servers the guard is omitted.
 pub async fn string_set(
     at: &ServerDb,
     key: &str,
     value: &[u8],
     ttl_ms: i64,
-    cas_baseline: Option<&[u8]>,
+    cas_baseline: Option<CasBaseline<'_>>,
 ) -> Result<StringWrite> {
     let client = at.client().await?;
     let mut conn = client.connection();
@@ -169,12 +223,18 @@ pub async fn string_set(
     } else if ttl_ms > 0 {
         c.arg("PX").arg(ttl_ms);
     }
-    let cas = cas_baseline.filter(|_| client.supports_set_ifeq());
-    if let Some(baseline) = cas {
-        c.arg("IFEQ").arg(baseline);
+    let guard = resolve_cas_guard(client.supports_set_ifeq(), client.supports_set_ifdeq(), cas_baseline);
+    match &guard {
+        Some(CasGuard::Bytes(baseline)) => {
+            c.arg("IFEQ").arg(*baseline);
+        }
+        Some(CasGuard::Digest(digest)) => {
+            c.arg("IFDEQ").arg(digest.as_str());
+        }
+        None => {}
     }
     let reply: Value = c.query_async(&mut conn).await?;
-    if cas.is_some() && matches!(reply, Value::Nil) {
+    if guard.is_some() && matches!(reply, Value::Nil) {
         return Ok(StringWrite::Conflict);
     }
     // The fresh size for the header. A server that refuses `MEMORY USAGE`
@@ -275,7 +335,7 @@ pub async fn json_set(at: &ServerDb, key: &str, document: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bytes_lcs, parse_digest_reply};
+    use super::{CasBaseline, CasGuard, LARGE_CAS_DIGEST_THRESHOLD, bytes_lcs, parse_digest_reply, resolve_cas_guard};
     use redis::Value;
 
     #[test]
@@ -284,6 +344,47 @@ mod tests {
         assert_eq!(bytes_lcs(b"", b"nonempty"), b"");
         assert_eq!(bytes_lcs(b"abc", b"xyz"), b"");
         assert_eq!(bytes_lcs(b"identical", b"identical"), b"identical");
+    }
+
+    #[test]
+    fn resolve_cas_guard_picks_ifdeq_only_when_supported_and_large_or_explicit() {
+        let small = vec![b'a'; LARGE_CAS_DIGEST_THRESHOLD - 1];
+        let large = vec![b'a'; LARGE_CAS_DIGEST_THRESHOLD];
+        let expected_digest = zedis_core::value_digest(&large);
+
+        assert_eq!(
+            CasBaseline::for_payload(&small, true),
+            CasBaseline::Bytes(small.as_slice())
+        );
+        assert_eq!(
+            CasBaseline::for_payload(&large, true),
+            CasBaseline::Digest(expected_digest.clone())
+        );
+        assert_eq!(
+            CasBaseline::for_payload(&large, false),
+            CasBaseline::Bytes(large.as_slice())
+        );
+
+        // Redis 8.4+: small uses IFEQ, >= 64 KiB switches to IFDEQ.
+        assert_eq!(
+            resolve_cas_guard(true, true, Some(CasBaseline::Bytes(&small))),
+            Some(CasGuard::Bytes(&small))
+        );
+        assert_eq!(
+            resolve_cas_guard(true, true, Some(CasBaseline::Bytes(&large))),
+            Some(CasGuard::Digest(expected_digest.clone()))
+        );
+        // Valkey 8.1+: supports IFEQ only, never IFDEQ regardless of payload size.
+        assert_eq!(
+            resolve_cas_guard(true, false, Some(CasBaseline::Bytes(&large))),
+            Some(CasGuard::Bytes(&large))
+        );
+        assert_eq!(
+            resolve_cas_guard(true, false, Some(CasBaseline::Digest(expected_digest.clone()))),
+            None
+        );
+        // Pre-CAS servers omit the guard completely.
+        assert_eq!(resolve_cas_guard(false, false, Some(CasBaseline::Bytes(&large))), None);
     }
 
     #[test]

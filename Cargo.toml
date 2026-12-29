@@ -378,6 +378,7 @@ uuid = { version = "1.30.0", features = ["v7"] }
 # everywhere. Native-only files (the updater, the file logger) keep std.
 web-time = "1.1.0"
 webpki-roots = "1.0.12"
+xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
 # Codec & compression crates shared between `zedis-core` and root app/tests:
 brotli-decompressor = "6.4.2"
 flate2 = "1.1.11"

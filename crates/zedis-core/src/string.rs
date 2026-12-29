@@ -444,6 +444,12 @@ mod host_port_tests {
     }
 }
 
+/// Computes the lowercase 16-hex XXH3-64 digest of `bytes`, matching Redis 8.4+
+/// `DIGEST` and `SET … IFDEQ` / `DELEX … IFDEQ` wire format.
+pub fn value_digest(bytes: &[u8]) -> String {
+    format!("{:016x}", xxhash_rust::xxh3::xxh3_64(bytes))
+}
+
 #[cfg(test)]
 mod natural_cmp_tests {
     use super::{char_display_width, display_width, natural_cmp};
@@ -525,5 +531,16 @@ mod natural_cmp_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn value_digest_emits_lowercase_16_hex_xxh3_64() {
+        assert_eq!(super::value_digest(b"hello"), "9555e8555c62dcfd");
+        for sample in [&b""[..], &b"\x00\x80\xff\x01\xfe"[..]] {
+            let digest = super::value_digest(sample);
+            assert_eq!(digest.len(), 16);
+            assert!(digest.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        }
+        assert_ne!(super::value_digest(b"\x80\x01"), super::value_digest(b"\x81\x01"));
     }
 }

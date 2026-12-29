@@ -12,6 +12,7 @@ Zedis treats the two as what they are: one wire protocol, two release lines that
 | Multiple databases in cluster mode | — | 9.0 |
 | Hash field TTL (`HEXPIRE`, `HSETEX`, `HTTL`…) | 7.4 | 9.0 |
 | `SET … IFEQ` | 8.4 | 8.1 |
+| `SET … IFDEQ` (digest compare-and-set for strings ≥ 64 KiB) | 8.4 | — |
 | `CLIENT KILL … MAXAGE` | 7.4 | 8.0 |
 | `SCRIPT SHOW` — the source behind an `EVALSHA` in the slow log | — | 8.0 |
 | Availability zone per node (`availability-zone`, on the topology page) | — | 8.1 |

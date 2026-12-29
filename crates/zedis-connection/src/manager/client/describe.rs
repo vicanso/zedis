@@ -390,6 +390,11 @@ impl RedisClient {
         self.supports(floors::SET_IFEQ)
     }
 
+    /// `SET … IFDEQ` digest compare-and-set — see [`floors::SET_IFDEQ`].
+    pub fn supports_set_ifdeq(&self) -> bool {
+        self.supports(floors::SET_IFDEQ)
+    }
+
     /// `DIGEST key` — see [`floors::DIGEST`].
     pub fn supports_digest(&self) -> bool {
         self.supports(floors::DIGEST)

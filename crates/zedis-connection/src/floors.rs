@@ -173,6 +173,8 @@ pub const STREAM_NACK: Floor = Floor::redis_only("8.8.0");
 pub const STREAM_CREATE_CONSUMER: Floor = Floor::since_fork("6.2.0");
 /// `SET … IFEQ` compare-and-set (Redis 8.4; Valkey 8.1, valkey-io/valkey#1324).
 pub const SET_IFEQ: Floor = Floor::both("8.4.0", "8.1.0");
+/// `SET … IFDEQ` digest compare-and-set for large strings (Redis 8.4; not in Valkey, which has `IFEQ`/`IFNE` only).
+pub const SET_IFDEQ: Floor = Floor::redis_only("8.4.0");
 /// `DIGEST key` — 64-bit XXH3 string digest (Redis 8.4; not in Valkey, which only has `ACL DIGEST`).
 pub const DIGEST: Floor = Floor::redis_only("8.4.0");
 /// `HOTKEYS START / GET / STOP / RESET` (Redis 8.6; not in Valkey).
@@ -366,6 +368,7 @@ mod tests {
     #[test]
     fn redis_only_features_never_clear_on_valkey() {
         for floor in [
+            SET_IFDEQ,
             DIGEST,
             INFO_KEYSIZES,
             REDIS8_ACL_CATEGORIES,
@@ -389,9 +392,11 @@ mod tests {
 
     #[test]
     fn digest_requires_redis_8_4_and_never_valkey() {
-        assert!(!DIGEST.met_by(false, &v("8.2.0")));
-        assert!(DIGEST.met_by(false, &v("8.4.0")));
-        assert!(!DIGEST.met_by(true, &v("8.4.0")));
+        for floor in [DIGEST, SET_IFDEQ] {
+            assert!(!floor.met_by(false, &v("8.2.0")));
+            assert!(floor.met_by(false, &v("8.4.0")));
+            assert!(!floor.met_by(true, &v("8.4.0")));
+        }
     }
 
     #[test]

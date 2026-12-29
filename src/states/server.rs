@@ -540,6 +540,12 @@ impl ZedisServerState {
         self.supports(floors::EXPIRE_CONDITIONS)
     }
 
+    /// `SET … IFDEQ` digest compare-and-set for large strings — Redis 8.4+,
+    /// never Valkey; see [`floors::SET_IFDEQ`].
+    pub fn supports_set_ifdeq(&self) -> bool {
+        self.supports(floors::SET_IFDEQ)
+    }
+
     /// Whether `view` is available in this build and supported by the
     /// connected server's probed command set, module flags, topology, and version floor.
     pub fn supports_view(&self, view: ServerView) -> bool {

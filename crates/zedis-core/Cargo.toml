@@ -29,6 +29,7 @@ serde_json_path = { workspace = true }
 simdutf8 = { workspace = true }
 snap = { workspace = true }
 web-time = { workspace = true }
+xxhash-rust = { workspace = true }
 yaml-rust2 = "0.13.0"
 
 # The config-directory helpers (`fs`). A browser has no home directory and

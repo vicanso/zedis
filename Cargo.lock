@@ -12468,6 +12468,7 @@ dependencies = [
  "snap",
  "web-sys",
  "web-time",
+ "xxhash-rust",
  "yaml-rust2",
 ]
 

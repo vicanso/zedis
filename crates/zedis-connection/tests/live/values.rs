@@ -862,13 +862,13 @@ pub(super) async fn collections_page_and_write_through_their_operations(id: Stri
     assert!((1..=120).contains(&ttl), "the save must not drop the expiry: {ttl}");
     if supports(&id, floors::SET_IFEQ).await {
         assert!(matches!(
-            string_set(&at, &string, b"third", 0, Some(b"second"))
+            string_set(&at, &string, b"third", 0, Some(CasBaseline::Bytes(b"second")))
                 .await
                 .expect("cas"),
             StringWrite::Saved(_)
         ));
         assert_eq!(
-            string_set(&at, &string, b"fourth", 0, Some(b"second"))
+            string_set(&at, &string, b"fourth", 0, Some(CasBaseline::Bytes(b"second")))
                 .await
                 .expect("cas"),
             StringWrite::Conflict,
@@ -1792,5 +1792,113 @@ fn standalone_stream_idmp_and_xcfgset() {
         );
 
         cmd("DEL").arg(&key).exec_async(&mut c).await.expect("cleanup");
+    });
+}
+
+/// Redis 8.4+ `SET … IFDEQ`: local `value_digest` matches server `DIGEST` for
+/// UTF-8, binary, and `>= 64 KiB` payloads; `string_set` writes when the
+/// digest matches, returns `Conflict` when stale, and switches large
+/// baselines (`>= LARGE_CAS_DIGEST_THRESHOLD`) to `IFDEQ` automatically.
+#[test]
+#[ignore]
+fn standalone_set_ifdeq_matches_server_digest_and_guards_large_cas() {
+    smol::block_on(async {
+        let id = register(server("it-ifdeq", standalone())).await;
+        if !supports(&id, floors::SET_IFDEQ).await {
+            eprintln!("skipped: SET ... IFDEQ requires Redis 8.4+");
+            return;
+        }
+        let at = ServerDb::new(&id, 0);
+        let mut c = conn(&id, 0).await;
+
+        let text_key = unique("ifdeq-text");
+        let bin_key = unique("ifdeq-bin");
+        let large_key = unique("ifdeq-large");
+
+        let binary_payload: &[u8] = b"\x00\x80\xff\x01\xfehello";
+        let large_old = vec![b'x'; LARGE_CAS_DIGEST_THRESHOLD + 256];
+        let large_new = vec![b'y'; LARGE_CAS_DIGEST_THRESHOLD + 128];
+
+        string_set(&at, &text_key, b"hello", 0, None).await.expect("seed text");
+        string_set(&at, &bin_key, binary_payload, 0, None)
+            .await
+            .expect("seed bin");
+        string_set(&at, &large_key, &large_old, 0, None)
+            .await
+            .expect("seed large");
+        cmd("EXPIRE")
+            .arg(&text_key)
+            .arg(120)
+            .exec_async(&mut c)
+            .await
+            .expect("expire");
+
+        let server_digests = string_digests(&at, &[text_key.clone(), bin_key.clone(), large_key.clone()])
+            .await
+            .expect("server digests");
+        assert_eq!(server_digests[0].as_deref(), Some(value_digest(b"hello").as_str()));
+        assert_eq!(
+            server_digests[1].as_deref(),
+            Some(value_digest(binary_payload).as_str())
+        );
+        assert_eq!(server_digests[2].as_deref(), Some(value_digest(&large_old).as_str()));
+
+        // Explicit CasBaseline::Digest: matching digest writes and keeps TTL; stale digest conflicts.
+        assert!(matches!(
+            string_set(
+                &at,
+                &text_key,
+                b"world",
+                120_000,
+                Some(CasBaseline::Digest(value_digest(b"hello")))
+            )
+            .await
+            .expect("ifdeq hit"),
+            StringWrite::Saved(_)
+        ));
+        let ttl: i64 = cmd("TTL").arg(&text_key).query_async(&mut c).await.expect("ttl");
+        assert!((1..=120).contains(&ttl), "ttl preserved: {ttl}");
+        assert_eq!(
+            string_set(
+                &at,
+                &text_key,
+                b"clobber",
+                0,
+                Some(CasBaseline::Digest(value_digest(b"hello")))
+            )
+            .await
+            .expect("ifdeq miss"),
+            StringWrite::Conflict
+        );
+        assert_eq!(string_get(&at, &text_key).await.expect("get"), b"world");
+
+        // Large payload (>= 64 KiB) via CasBaseline::for_payload / Bytes switches to IFDEQ cleanly.
+        let large_cas = CasBaseline::for_payload(&large_old, true);
+        assert!(matches!(large_cas, CasBaseline::Digest(_)));
+        assert!(matches!(
+            string_set(&at, &large_key, &large_new, 0, Some(CasBaseline::Bytes(&large_old)))
+                .await
+                .expect("large cas hit"),
+            StringWrite::Saved(_)
+        ));
+        assert_eq!(
+            string_set(
+                &at,
+                &large_key,
+                b"clobber-large",
+                0,
+                Some(CasBaseline::Bytes(&large_old))
+            )
+            .await
+            .expect("large cas stale"),
+            StringWrite::Conflict
+        );
+        assert_eq!(string_get(&at, &large_key).await.expect("get large"), large_new);
+
+        cmd("DEL")
+            .arg(&[&text_key, &bin_key, &large_key])
+            .exec_async(&mut c)
+            .await
+            .expect("cleanup");
     });
 }

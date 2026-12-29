@@ -284,8 +284,8 @@ pub use stream_ops::{
 };
 pub use stream_tail::{StreamGroupTailSpec, StreamTail, StreamTailEntry};
 pub use string_ops::{
-    StringWrite, json_get, json_merge, json_set, string_digests, string_get, string_lcs, string_prefix, string_range,
-    string_set,
+    CasBaseline, LARGE_CAS_DIGEST_THRESHOLD, StringWrite, json_get, json_merge, json_set, string_digests, string_get,
+    string_lcs, string_prefix, string_range, string_set,
 };
 /// A held socket the server pushes on — Pub/Sub, `MONITOR`. The page cannot
 /// hold one: there the bridge does, and the same types poll it (ADR 9,

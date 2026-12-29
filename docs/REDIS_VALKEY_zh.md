@@ -12,6 +12,7 @@ Zedis 如实对待这两者：协议是同一套，版本线却有两条，从 7
 | 集群模式下的多数据库 | — | 9.0 |
 | Hash 字段 TTL（`HEXPIRE`、`HSETEX`、`HTTL`…） | 7.4 | 9.0 |
 | `SET … IFEQ` | 8.4 | 8.1 |
+| `SET … IFDEQ`（≥ 64 KiB 大字符串的摘要先比较再写入） | 8.4 | — |
 | `CLIENT KILL … MAXAGE` | 7.4 | 8.0 |
 | `SCRIPT SHOW` —— 慢日志里 `EVALSHA` 背后的脚本源码 | — | 8.0 |
 | 每个节点的可用区（`availability-zone`，拓扑页显示） | — | 8.1 |

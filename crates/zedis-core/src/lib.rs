@@ -60,6 +60,7 @@ pub mod validate;
 
 pub use duration::{DurationParseError, format_human_duration, parse_human_duration};
 pub use scan_pace::{ADAPTIVE_SCAN_INITIAL_COUNT, ADAPTIVE_SCAN_MIN_COUNT, AdaptiveScanCount};
+pub use string::value_digest;
 
 /// Auto-load cap for whole-payload value types (String / RedisJSON) and
 /// persisted key timeline snapshots.
