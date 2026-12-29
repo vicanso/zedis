@@ -891,6 +891,13 @@ preview_decoded = "デコード"
 preview_hex = "16 進"
 preview_format = "検出: %{format}"
 view_as_format = "表示形式: %{format}"
+edit_raw = "Raw"
+edit_raw_tooltip = "デコード後の値ではなく保存されている生バイトを編集します"
+raw_edit_notice = "保存されている生バイトを編集中"
+script_save_notice = "保存時にカスタムスクリプトでエンコードされます"
+switch_raw_unsaved_title = "未保存の編集を破棄しますか？"
+switch_raw_unsaved_body = "モードを切り替えると現在の入力内容が置き換わり、未保存の変更が破棄されます。"
+switch_raw_confirm = "切り替え"
 
 [settings]
 http_proxy = "HTTP プロキシ"

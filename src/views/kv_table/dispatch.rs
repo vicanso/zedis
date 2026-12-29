@@ -353,14 +353,54 @@ impl ZedisKvTable {
         true
     }
 
-    pub(super) fn dispatch_update_value(&self, row_ix: usize, values: Vec<SharedString>, cx: &mut App) -> bool {
+    pub(super) fn element_value_from_submitted<'a>(&self, values: &'a [SharedString]) -> Option<&'a SharedString> {
+        match self.projection.key_type() {
+            KeyType::Hash => values.get(1),
+            KeyType::List | KeyType::Set | KeyType::Zset => values.first(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn validate_update_companions(&self, row_ix: usize, values: &[SharedString], cx: &mut App) -> bool {
         let Some(real_ix) = self.projection.real_index(row_ix) else {
             return true;
         };
         match self.projection.key_type() {
-            KeyType::Hash => self.update_hash_row(real_ix, values, cx),
+            KeyType::Hash => self.parse_hash_row_companions(real_ix, values, cx).is_some(),
+            KeyType::Zset => values
+                .get(1)
+                .is_none_or(|score| self.parse_zset_update_parts(real_ix, score, None, cx).is_some()),
+            _ => true,
+        }
+    }
+
+    pub(super) fn dispatch_update_encoded_value(
+        &self,
+        row_ix: usize,
+        values: &[SharedString],
+        wire_bytes: Bytes,
+        cx: &mut App,
+    ) -> bool {
+        self.dispatch_update_row_with_bytes(row_ix, values, Some(wire_bytes), cx)
+    }
+
+    pub(super) fn dispatch_update_value(&self, row_ix: usize, values: Vec<SharedString>, cx: &mut App) -> bool {
+        self.dispatch_update_row_with_bytes(row_ix, &values, None, cx)
+    }
+
+    fn dispatch_update_row_with_bytes(
+        &self,
+        row_ix: usize,
+        values: &[SharedString],
+        encoded_bytes: Option<Bytes>,
+        cx: &mut App,
+    ) -> bool {
+        let Some(real_ix) = self.projection.real_index(row_ix) else {
+            return true;
+        };
+        match self.projection.key_type() {
+            KeyType::Hash => self.update_hash_row(real_ix, values, encoded_bytes, cx),
             KeyType::List => {
-                let Some(new_text) = values.first() else { return true };
                 let Some(original) = self
                     .projection
                     .value()
@@ -369,8 +409,7 @@ impl ZedisKvTable {
                 else {
                     return true;
                 };
-                let Ok(new_bytes) = original.bytes_from_edit(new_text) else {
-                    self.emit_input_error(i18n_kv_table(cx, "hex_invalid"), cx);
+                let Some(new_bytes) = self.resolve_element_bytes(&original, values.first(), encoded_bytes, cx) else {
                     return false;
                 };
                 self.server_state.update(cx, |state, cx| {
@@ -379,7 +418,6 @@ impl ZedisKvTable {
                 true
             }
             KeyType::Set => {
-                let Some(new_text) = values.first() else { return true };
                 let Some(old_value) = self
                     .projection
                     .value()
@@ -388,71 +426,135 @@ impl ZedisKvTable {
                 else {
                     return true;
                 };
-                let Ok(new_bytes) = old_value.bytes_from_edit(new_text) else {
-                    self.emit_input_error(i18n_kv_table(cx, "hex_invalid"), cx);
+                let Some(new_bytes) = self.resolve_element_bytes(&old_value, values.first(), encoded_bytes, cx) else {
                     return false;
                 };
                 self.server_state
                     .update(cx, |state, cx| state.update_set_value(old_value, new_bytes, cx));
                 true
             }
-            KeyType::Zset => self.update_zset_row(real_ix, values, cx),
+            KeyType::Zset => self.update_zset_row(real_ix, values, encoded_bytes, cx),
             _ => true,
         }
     }
 
-    fn update_hash_row(&self, real_ix: usize, values: Vec<SharedString>, cx: &mut App) -> bool {
-        let (Some(field), Some(value)) = (values.first(), values.get(1)) else {
-            return true;
+    fn resolve_element_bytes(
+        &self,
+        original: &KvElement,
+        edited: Option<&SharedString>,
+        encoded_bytes: Option<Bytes>,
+        cx: &mut App,
+    ) -> Option<Bytes> {
+        if let Some(bytes) = encoded_bytes {
+            return Some(bytes);
+        }
+        let edited = edited?;
+        let Ok(bytes) = original.bytes_from_edit(edited) else {
+            self.emit_input_error(i18n_kv_table(cx, "hex_invalid"), cx);
+            return None;
         };
-        let Some(hash) = self.projection.value().hash_value() else {
-            return true;
-        };
-        let Some((old_field, old_value)) = hash.values().get(real_ix).cloned() else {
-            return true;
-        };
+        Some(bytes)
+    }
+
+    fn parse_hash_row_companions(
+        &self,
+        real_ix: usize,
+        values: &[SharedString],
+        cx: &mut App,
+    ) -> Option<(KvElement, KvElement, Bytes, Option<i64>)> {
+        let field = values.first()?;
+        let hash = self.projection.value().hash_value()?;
+        let (old_field, old_value) = hash.values().get(real_ix).cloned()?;
         let old_secs = hash.field_ttls.get(old_field.text()).copied();
         let ttl = match values.get(2).map(|text| field_ttl_input(text)) {
             None => None,
             Some(Err(())) => {
                 self.emit_input_error(i18n_kv_table(cx, "field_ttl_invalid"), cx);
-                return false;
+                return None;
             }
             Some(Ok(None)) => old_secs.map(|_| -1),
             Some(Ok(Some(secs))) => (Some(secs) != old_secs).then_some(secs),
         };
-        let (Ok(field), Ok(value)) = (old_field.bytes_from_edit(field), old_value.bytes_from_edit(value)) else {
+        let Ok(field_bytes) = old_field.bytes_from_edit(field) else {
             self.emit_input_error(i18n_kv_table(cx, "hex_invalid"), cx);
-            return false;
+            return None;
+        };
+        Some((old_field, old_value, field_bytes, ttl))
+    }
+
+    fn update_hash_row(
+        &self,
+        real_ix: usize,
+        values: &[SharedString],
+        encoded_bytes: Option<Bytes>,
+        cx: &mut App,
+    ) -> bool {
+        let Some((old_field, old_value, field_bytes, ttl)) = self.parse_hash_row_companions(real_ix, values, cx) else {
+            return values.is_empty()
+                || self
+                    .projection
+                    .value()
+                    .hash_value()
+                    .and_then(|h| h.values().get(real_ix))
+                    .is_none();
+        };
+        let has_encoded = encoded_bytes.is_some();
+        let Some(value_bytes) = self.resolve_element_bytes(&old_value, values.get(1), encoded_bytes, cx) else {
+            return values.get(1).is_none() && !has_encoded;
         };
         self.server_state.update(cx, |state, cx| {
-            state.update_hash_value(old_field, field, value, ttl, cx);
+            state.update_hash_value(old_field, field_bytes, value_bytes, ttl, cx);
         });
         true
     }
 
-    fn update_zset_row(&self, real_ix: usize, values: Vec<SharedString>, cx: &mut App) -> bool {
-        let (Some(member), Some(score_str)) = (values.first(), values.get(1)) else {
-            return true;
-        };
-        let Some(original_member) = self
+    fn parse_zset_update_parts(
+        &self,
+        real_ix: usize,
+        score_str: &SharedString,
+        member_input: Option<(&SharedString, Option<Bytes>)>,
+        cx: &mut App,
+    ) -> Option<(KvElement, Bytes, f64)> {
+        let original_member = self
             .projection
             .value()
             .zset_value()
-            .and_then(|z| z.values().get(real_ix).map(|(m, _)| m.clone()))
-        else {
-            return true;
-        };
+            .and_then(|z| z.values().get(real_ix).map(|(m, _)| m.clone()))?;
         let Some(score) = parse_score(score_str) else {
             self.emit_input_error(i18n_kv_table(cx, "score_invalid"), cx);
-            return false;
+            return None;
         };
-        let Ok(member) = original_member.bytes_from_edit(member) else {
-            self.emit_input_error(i18n_kv_table(cx, "hex_invalid"), cx);
-            return false;
+        let member_bytes = match member_input {
+            Some((edited, encoded_bytes)) => {
+                self.resolve_element_bytes(&original_member, Some(edited), encoded_bytes, cx)?
+            }
+            None => original_member.raw().clone(),
+        };
+        Some((original_member, member_bytes, score))
+    }
+
+    fn update_zset_row(
+        &self,
+        real_ix: usize,
+        values: &[SharedString],
+        encoded_bytes: Option<Bytes>,
+        cx: &mut App,
+    ) -> bool {
+        let (Some(member), Some(score_str)) = (values.first(), values.get(1)) else {
+            return true;
+        };
+        let Some((original_member, member_bytes, score)) =
+            self.parse_zset_update_parts(real_ix, score_str, Some((member, encoded_bytes)), cx)
+        else {
+            return self
+                .projection
+                .value()
+                .zset_value()
+                .and_then(|z| z.values().get(real_ix))
+                .is_none();
         };
         self.server_state.update(cx, |state, cx| {
-            state.update_zset_value(original_member, member, score, cx);
+            state.update_zset_value(original_member, member_bytes, score, cx);
         });
         true
     }

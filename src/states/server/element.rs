@@ -15,7 +15,7 @@
 //! One element of a collection — a hash field or value, a list item, a set
 //! or sorted-set member — holding both stored Redis bytes and cell summary text.
 
-use super::string::{ConfiguredViewer, into_decoded_view};
+use super::string::{ConfiguredViewer, into_decoded_view, is_wrapper_editable, script_viewer_has_encoder};
 use super::value::{DataFormat, DecodedView};
 use crate::db::ViewAsRuleManager;
 use bytes::Bytes;
@@ -74,14 +74,28 @@ impl KvElement {
         ) && !self.format.is_image()
     }
 
-    /// What the edit form starts from: the text itself, or a hex dump of a
-    /// binary element.
+    /// What the edit form starts from in raw mode: the text itself, or a hex
+    /// dump of a binary element.
     pub fn edit_text(&self) -> SharedString {
         if self.is_binary() {
             bytes_to_hex_text(&self.raw, EDIT_HEX_BYTES_PER_ROW).into()
         } else {
             SharedString::new(String::from_utf8_lossy(&self.raw))
         }
+    }
+
+    /// Stored bytes formatted for editing (raw UTF-8 text or hex dump).
+    pub fn raw_edit_text(&self) -> SharedString {
+        self.edit_text()
+    }
+
+    /// Edit field seed for `detail`: decoded text when `detail` supports
+    /// write-back and `raw_mode` is `false`, otherwise [`Self::raw_edit_text`].
+    pub fn edit_text_for_detail(&self, detail: Option<&DecodedView>, raw_mode: bool) -> SharedString {
+        if !raw_mode && let Some(decoded) = detail.and_then(DecodedView::decoded_edit_text) {
+            return decoded.clone();
+        }
+        self.raw_edit_text()
     }
 
     /// The bytes an edited form value means: parsed hex when this element
@@ -123,13 +137,26 @@ impl KvElement {
             key,
             allow_script,
         };
-        into_decoded_view(decode_value(
+        let mut view = into_decoded_view(decode_value(
             &self.raw,
             effective_view_as,
             max_truncate_length,
             true,
             &viewer,
-        ))
+        ));
+        view.wrapper_editable = is_wrapper_editable(
+            effective_view_as,
+            view.view_as_error.as_ref(),
+            view.truncated,
+            &view.layers,
+            view.inner_format,
+        );
+        view.script_editable = allow_script
+            && effective_view_as == DecodeFormat::Auto
+            && view.format == DataFormat::Script
+            && view.viewer_failure.is_none()
+            && script_viewer_has_encoder(server_id, key);
+        view
     }
 }
 
@@ -280,7 +307,38 @@ mod tests {
         let detail = el.decode_detail("srv-elem-script", "hash:custom:1", None, true, 1000);
         assert_eq!(detail.format, DataFormat::Script);
         assert_eq!(detail.text.as_deref().map(str::trim), Some("script:hello"));
+        assert!(!detail.script_editable);
 
         let _ = ScriptManager::delete(script_id);
+    }
+
+    #[test]
+    fn detail_marks_exact_inverse_wrappers_editable_while_keeping_overrides_and_serialization_readonly() {
+        use zedis_core::codec::{WrapperLayer, encode_layers};
+
+        let gz_json = encode_layers(&[WrapperLayer::Gzip], br#"{"k":1}"#).expect("gz json");
+        let el = KvElement::from_raw(Bytes::from(gz_json));
+        let auto = el.decode_detail("srv-elem-wrap", "hash:wrap:1", None, true, 1000);
+        assert!(auto.wrapper_editable);
+        assert!(auto.is_decoded_editable());
+        assert_eq!(auto.layers, vec![WrapperLayer::Gzip]);
+        assert_eq!(el.edit_text_for_detail(Some(&auto), false).as_ref(), "{\n  \"k\": 1\n}");
+        assert_eq!(el.edit_text_for_detail(Some(&auto), true), el.raw_edit_text());
+
+        let manual = el.decode_detail("srv-elem-wrap", "hash:wrap:1", Some(DecodeFormat::Gzip), true, 1000);
+        assert!(!manual.wrapper_editable);
+
+        let long_json = format!(r#"{{"payload":"{}"}}"#, "a".repeat(200));
+        let gz_clipped = encode_layers(&[WrapperLayer::Gzip], long_json.as_bytes()).expect("gz clipped");
+        let clipped_el = KvElement::from_raw(Bytes::from(gz_clipped));
+        let truncated = clipped_el.decode_detail("srv-elem-wrap", "hash:wrap:1", None, true, 64);
+        assert!(truncated.truncated);
+        assert!(!truncated.wrapper_editable);
+
+        let packed = rmp_serde::to_vec(&serde_json::json!({"ok": true})).expect("msgpack");
+        let gz_mp = encode_layers(&[WrapperLayer::Gzip], &packed).expect("gz mp");
+        let mp_el = KvElement::from_raw(Bytes::from(gz_mp));
+        let mp_detail = mp_el.decode_detail("srv-elem-wrap", "hash:wrap:1", None, true, 1000);
+        assert!(!mp_detail.wrapper_editable);
     }
 }

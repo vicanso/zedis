@@ -891,6 +891,13 @@ preview_decoded = "Décodé"
 preview_hex = "Hex"
 preview_format = "Détecté : %{format}"
 view_as_format = "Afficher en : %{format}"
+edit_raw = "Brut"
+edit_raw_tooltip = "Modifier les octets bruts stockés plutôt que la valeur décodée"
+raw_edit_notice = "Modification des octets bruts stockés"
+script_save_notice = "Encodé par le script personnalisé lors de l’enregistrement"
+switch_raw_unsaved_title = "Abandonner les modifications non enregistrées ?"
+switch_raw_unsaved_body = "Le changement de mode remplace le texte actuel du champ et annule votre modification en cours."
+switch_raw_confirm = "Basculer"
 
 [settings]
 http_proxy = "Proxy HTTP"

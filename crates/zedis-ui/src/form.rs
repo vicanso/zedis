@@ -644,6 +644,13 @@ impl ZedisForm {
         cx.notify();
     }
 
+    /// Update the form's in-flight processing state so async submit flows can
+    /// re-enable actions after a background error.
+    pub fn set_processing(&mut self, processing: bool, cx: &mut Context<Self>) {
+        self.is_processing = processing;
+        cx.notify();
+    }
+
     /// Set the value of a static field by name.
     pub fn set_field_value(
         &mut self,

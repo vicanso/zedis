@@ -19,7 +19,12 @@ use super::super::dispatch::{STREAM_IDMP_IID_FIELD, STREAM_IDMP_MODE_FIELD, STRE
 use super::super::*;
 use super::PreviewMode;
 use crate::connection::floors;
+#[cfg(not(target_family = "wasm"))]
+use crate::db::ScriptManager;
 use crate::states::i18n_stream_editor;
+
+pub(in crate::views::kv_table) const KV_EDIT_NOTICE_ID: &str = "kv-decoded-edit-notice";
+pub(in crate::views::kv_table) const KV_EDIT_RAW_TOGGLE_ID: &str = "kv-edit-raw-toggle";
 
 struct ColumnFieldContext<'a> {
     is_adding: bool,
@@ -28,6 +33,7 @@ struct ColumnFieldContext<'a> {
     first: &'a mut bool,
     pair_companion: Option<SharedString>,
     font_scale: f32,
+    seed_values: &'a IndexMap<SharedString, SharedString>,
 }
 
 impl ZedisKvTable {
@@ -91,13 +97,269 @@ impl ZedisKvTable {
                 }
                 values.push(value);
             }
-            if !self.dispatch_update_value(row_ix, values, cx) {
-                return false;
-            }
+            return self.submit_row_update(row_ix, values, cx);
         }
         self.editor_form = None;
         self.edit_row = None;
         true
+    }
+
+    fn submit_row_update(&mut self, row_ix: usize, values: Vec<SharedString>, cx: &mut Context<Self>) -> bool {
+        if !self.edit_raw_mode
+            && let Some(detail) = self.edit_element_detail.as_ref().filter(|d| d.is_decoded_editable())
+        {
+            if !self.validate_update_companions(row_ix, &values, cx) {
+                return false;
+            }
+            let Some(edited) = self.element_value_from_submitted(&values).cloned() else {
+                return true;
+            };
+            if detail.wrapper_editable {
+                return self.submit_wrapper_row_update(row_ix, &values, edited.as_ref(), cx);
+            }
+            if detail.script_editable {
+                return self.spawn_script_element_save(row_ix, values, edited.to_string(), cx);
+            }
+        }
+        if !self.dispatch_update_value(row_ix, values, cx) {
+            return false;
+        }
+        self.editor_form = None;
+        self.edit_row = None;
+        true
+    }
+
+    fn submit_wrapper_row_update(
+        &mut self,
+        row_ix: usize,
+        values: &[SharedString],
+        edited: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (Some(element), Some(detail)) = (&self.edit_element, &self.edit_element_detail) else {
+            return false;
+        };
+        let (server_id, key) = {
+            let state = self.server_state.read(cx);
+            (state.server_id().to_string(), state.key().unwrap_or_default())
+        };
+        let max_truncate_length = cx.global::<ZedisGlobalStore>().read(cx).max_truncate_length();
+        let ctx = WrapperEncodeContext {
+            server_id: &server_id,
+            key: key.as_ref(),
+            stored_bytes: element.raw().as_ref(),
+            layers: &detail.layers,
+            inner_format: detail.inner_format,
+            max_truncate_length,
+        };
+        match encode_and_verify_wrapper(ctx, edited) {
+            Ok(saved) => {
+                if !self.dispatch_update_encoded_value(row_ix, values, saved.wire_bytes, cx) {
+                    return false;
+                }
+                self.editor_form = None;
+                self.edit_row = None;
+                true
+            }
+            Err(_) => {
+                self.server_state.update(cx, |state, cx| {
+                    state.emit_error_notification(i18n_editor(cx, "wrapper_verify_failed"), cx);
+                });
+                false
+            }
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn spawn_script_element_save(
+        &mut self,
+        row_ix: usize,
+        values: Vec<SharedString>,
+        edited_value: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (server_id, key) = {
+            let state = self.server_state.read(cx);
+            (
+                state.server_id().to_string(),
+                state.key().map(|k| k.to_string()).unwrap_or_default(),
+            )
+        };
+        self.edit_encode_seq = self.edit_encode_seq.wrapping_add(1);
+        let seq = self.edit_encode_seq;
+        self.edit_encode_task = Some(cx.spawn(async move |this, cx| {
+            let encoded = cx
+                .background_spawn(async move { ScriptManager::encode_for_key(&server_id, &key, &edited_value) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.edit_encode_seq != seq || this.edit_row != Some(row_ix) {
+                    return;
+                }
+                this.edit_encode_task = None;
+                match encoded {
+                    Ok(bytes) => {
+                        if this.dispatch_update_encoded_value(row_ix, &values, Bytes::from(bytes), cx) {
+                            this.editor_form = None;
+                            this.edit_row = None;
+                        } else if let Some(form) = &this.editor_form {
+                            form.update(cx, |form, cx| form.set_processing(false, cx));
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.server_state.update(cx, |state, cx| {
+                            state.emit_error_notification(err.to_string().into(), cx);
+                        });
+                        if let Some(form) = &this.editor_form {
+                            form.update(cx, |form, cx| form.set_processing(false, cx));
+                        }
+                    }
+                }
+            });
+        }));
+        true
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn spawn_script_element_save(
+        &mut self,
+        _row_ix: usize,
+        _values: Vec<SharedString>,
+        _edited_value: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.server_state.update(cx, |state, cx| {
+            state.emit_error_notification("Script viewers are not supported in the browser".into(), cx);
+        });
+        false
+    }
+
+    fn can_edit_decoded(&self) -> bool {
+        !self.is_adding_row()
+            && self.mode.contains(KvTableMode::UPDATE)
+            && !self.projection.spec().readonly_on_edit
+            && Capability::MutateContainer.allowed(self.readonly)
+            && self
+                .edit_element_detail
+                .as_ref()
+                .is_some_and(DecodedView::is_decoded_editable)
+    }
+
+    fn decoded_seed_values(&self) -> IndexMap<SharedString, SharedString> {
+        let mut seed = self.original_values.clone();
+        if !self.edit_raw_mode
+            && self.can_edit_decoded()
+            && let Some(col) = &self.edit_element_column
+            && let Some(decoded) = self
+                .edit_element_detail
+                .as_ref()
+                .and_then(DecodedView::decoded_edit_text)
+        {
+            seed.insert(col.clone(), decoded.clone());
+        }
+        seed
+    }
+
+    fn toggle_edit_raw_mode(&mut self, next_raw: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit_raw_mode == next_raw || self.edit_encode_task.is_some() {
+            return;
+        }
+        let (Some(element), Some(detail), Some(col), Some(form)) = (
+            self.edit_element.as_ref(),
+            self.edit_element_detail.as_ref(),
+            self.edit_element_column.as_ref(),
+            self.editor_form.as_ref(),
+        ) else {
+            return;
+        };
+        let baseline = element.edit_text_for_detail(Some(detail), self.edit_raw_mode);
+        let current = form.read(cx).get_field_value(col, cx);
+        if current == baseline {
+            self.apply_raw_mode_switch(next_raw, window, cx);
+            return;
+        }
+        let kv_table = cx.entity().clone();
+        ZedisDialog::new_alert(
+            i18n_kv_table(cx, "switch_raw_unsaved_title"),
+            i18n_kv_table(cx, "switch_raw_unsaved_body"),
+        )
+        .ok_text(i18n_kv_table(cx, "switch_raw_confirm"))
+        .cancel_text(i18n_kv_table(cx, "cancel"))
+        .on_ok(move |_, window, cx| {
+            kv_table.update(cx, |this, cx| {
+                this.apply_raw_mode_switch(next_raw, window, cx);
+            });
+            true
+        })
+        .open(window, cx);
+    }
+
+    fn apply_raw_mode_switch(&mut self, next_raw: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit_encode_task.is_some() {
+            return;
+        }
+        let (Some(element), Some(detail), Some(col), Some(form)) = (
+            self.edit_element.as_ref(),
+            self.edit_element_detail.as_ref(),
+            self.edit_element_column.as_ref(),
+            self.editor_form.as_ref(),
+        ) else {
+            return;
+        };
+        self.edit_raw_mode = next_raw;
+        let next_value = element.edit_text_for_detail(Some(detail), next_raw);
+        form.update(cx, |form, cx| {
+            form.set_field_value(col.as_ref(), next_value, window, cx)
+        });
+        cx.notify();
+    }
+
+    fn render_decoded_edit_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let detail = self.edit_element_detail.as_ref();
+        let notice: SharedString = if self.edit_raw_mode {
+            i18n_kv_table(cx, "raw_edit_notice")
+        } else if let Some(d) = detail.filter(|d| d.wrapper_editable) {
+            let chain = format_wrapper_save_chain(&d.layers, d.inner_format);
+            let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
+            t!("editor.wrapper_save_notice", chain = chain, locale = locale)
+                .to_string()
+                .into()
+        } else {
+            i18n_kv_table(cx, "script_save_notice")
+        };
+        h_flex()
+            .id(KV_EDIT_NOTICE_ID)
+            .test_support()
+            .w_full()
+            .mb_2()
+            .pb_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                Label::new(notice)
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(muted)
+                    .whitespace_normal(),
+            )
+            .child(
+                Switch::new(KV_EDIT_RAW_TOGGLE_ID)
+                    .small()
+                    .checked(self.edit_raw_mode)
+                    .disabled(self.edit_encode_task.is_some())
+                    .label(i18n_kv_table(cx, "edit_raw"))
+                    .label_side(Side::Left)
+                    .tooltip(i18n_kv_table(cx, "edit_raw_tooltip"))
+                    .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                        this.toggle_edit_raw_mode(*checked, window, cx);
+                    })),
+            )
     }
 
     /// The entry panel: the decoded preview, when the element has one, above
@@ -118,18 +380,22 @@ impl ZedisKvTable {
             self.inspected_element()
                 .map(|element| self.render_element_view_as_strip(element, cx).into_any_element())
         };
+        let edit_bar = self
+            .can_edit_decoded()
+            .then(|| self.render_decoded_edit_bar(cx).into_any_element());
         v_flex()
             .size_full()
             .children(preview)
+            .children(edit_bar)
             .child(v_flex().flex_1().min_h_0().w_full().child(form))
     }
 
     fn edit_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<ZedisForm> {
         if let Some(form) = &self.editor_form {
             if std::mem::take(&mut self.values_should_fill) {
-                let original_values = &self.original_values;
+                let seed_values = self.decoded_seed_values();
                 form.update(cx, move |form, cx| {
-                    form.reset_form(original_values, window, cx);
+                    form.reset_form(&seed_values, window, cx);
                 });
             }
             return form.clone();
@@ -180,6 +446,7 @@ impl ZedisKvTable {
                     .map(|c| c.name.clone())
             })
             .flatten();
+        let seed_values = self.decoded_seed_values();
         for column in &self.columns {
             if let Some(field) = self.build_column_form_field(
                 column,
@@ -190,6 +457,7 @@ impl ZedisKvTable {
                     first: &mut first,
                     pair_companion: pair_companion.clone(),
                     font_scale,
+                    seed_values: &seed_values,
                 },
             ) {
                 fields.push(field);
@@ -220,7 +488,7 @@ impl ZedisKvTable {
         if column.column_type != KvTableColumnType::Value {
             return None;
         }
-        let value = self.original_values.get(&column.name);
+        let value = ctx.seed_values.get(&column.name);
         if ctx.readonly_on_edit && value.map(|item| item.is_empty()).unwrap_or(true) {
             return None;
         }

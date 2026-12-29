@@ -156,7 +156,7 @@ impl ZedisKvTable {
 
         if !use_background {
             let detail = element.decode_detail(server_id, key, view_as_override, allow_script, max_truncate_length);
-            self.apply_decoded_detail(&element, detail, from_view_as_change, json_view);
+            self.apply_decoded_detail(&element, detail, from_view_as_change, json_view, cx);
             return;
         }
 
@@ -170,7 +170,7 @@ impl ZedisKvTable {
             text: Some(i18n_common(cx, "loading")),
             ..Default::default()
         };
-        self.apply_decoded_detail(&element, placeholder, from_view_as_change, json_view);
+        self.apply_decoded_detail(&element, placeholder, from_view_as_change, json_view, cx);
 
         let seq = self.edit_decode_seq;
         let server_id = server_id.to_string();
@@ -189,7 +189,7 @@ impl ZedisKvTable {
                     return;
                 };
                 let json_view = cx.global::<ZedisGlobalStore>().read(cx).json_view();
-                this.apply_decoded_detail(&current, detail, from_view_as_change, json_view);
+                this.apply_decoded_detail(&current, detail, from_view_as_change, json_view, cx);
                 cx.notify();
             });
         }));
@@ -201,6 +201,7 @@ impl ZedisKvTable {
         detail: DecodedView,
         from_view_as_change: bool,
         json_view: JsonView,
+        cx: &mut Context<Self>,
     ) {
         let has_override = self.edit_element_view_as != DecodeFormat::Auto;
         let decodable = is_detail_decodable(element, &detail, has_override);
@@ -216,6 +217,44 @@ impl ZedisKvTable {
         } else {
             opening_preview(decodable, self.edit_element_json, json_view)
         };
+        let prev_decoded = self
+            .edit_element_detail
+            .as_ref()
+            .and_then(DecodedView::decoded_edit_text)
+            .cloned();
+        let can_write_form = self.mode.contains(KvTableMode::UPDATE)
+            && !self.projection.spec().readonly_on_edit
+            && Capability::MutateContainer.allowed(self.readonly);
+        let next_field_text = if let Some(decoded_text) = detail.decoded_edit_text().cloned() {
+            (!self.edit_raw_mode
+                && self
+                    .editor_form
+                    .as_ref()
+                    .zip(self.edit_element_column.as_ref())
+                    .is_some_and(|(form, col)| form.read(cx).get_field_value(col, cx) == element.raw_edit_text()))
+            .then_some(decoded_text)
+        } else {
+            let restore_raw = (!self.edit_raw_mode
+                && prev_decoded.is_some_and(|prev| {
+                    self.editor_form
+                        .as_ref()
+                        .zip(self.edit_element_column.as_ref())
+                        .is_some_and(|(form, col)| form.read(cx).get_field_value(col, cx) == prev)
+                }))
+            .then(|| element.raw_edit_text());
+            self.edit_raw_mode = false;
+            restore_raw
+        };
+        if can_write_form
+            && let Some(next_text) = next_field_text
+            && let (Some(form), Some(column)) = (&self.editor_form, &self.edit_element_column)
+        {
+            let column = column.clone();
+            form.update(cx, |form, cx| {
+                form.schedule_field_update(column, next_text);
+                cx.notify();
+            });
+        }
         self.edit_element_detail = Some(detail);
         self.json_tree_stale = true;
     }

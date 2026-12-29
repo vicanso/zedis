@@ -136,6 +136,6 @@ pub use server::stat::{
 };
 pub use server::string::detect_and_decode;
 pub(crate) use server::string::{ConfiguredViewer, has_script_viewer, into_decoded_view};
-pub(crate) use server::value::json_merge_diff;
 pub use server::value::*;
+pub(crate) use server::value::{WrapperEncodeContext, encode_and_verify_wrapper, json_merge_diff};
 pub use session::*;

@@ -891,6 +891,13 @@ preview_decoded = "Декодировано"
 preview_hex = "Hex"
 preview_format = "Распознано: %{format}"
 view_as_format = "Показать как: %{format}"
+edit_raw = "Исходные"
+edit_raw_tooltip = "Редактировать исходные хранимые байты вместо декодированного значения"
+raw_edit_notice = "Редактирование исходных байтов"
+script_save_notice = "Кодируется пользовательским скриптом при сохранении"
+switch_raw_unsaved_title = "Отменить несохранённые изменения?"
+switch_raw_unsaved_body = "Переключение режима заменит текущее содержимое поля и отменит несохранённую правку."
+switch_raw_confirm = "Переключить"
 
 [settings]
 http_proxy = "HTTP-прокси"

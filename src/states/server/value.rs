@@ -40,7 +40,7 @@ pub use format::{
 use gpui::SharedString;
 use jiff::{SignedDuration, Timestamp};
 pub use key_type::{KeyType, ModuleTypeId, intern_module_type};
-pub(crate) use save::json_merge_diff;
+pub(crate) use save::{WrapperEncodeContext, encode_and_verify_wrapper, json_merge_diff};
 use std::sync::Arc;
 pub use zedis_core::MAX_INLINE_VALUE_SIZE;
 

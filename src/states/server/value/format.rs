@@ -125,6 +125,8 @@ pub struct DecodedView {
     pub layers: Vec<WrapperLayer>,
     pub inner_format: DataFormat,
     pub truncated: bool,
+    pub wrapper_editable: bool,
+    pub script_editable: bool,
 }
 
 impl DecodedView {
@@ -134,6 +136,18 @@ impl DecodedView {
 
     pub fn is_custom_viewer(&self) -> bool {
         self.viewer_hit.is_some() || matches!(self.format, DataFormat::Script | DataFormat::Protobuf)
+    }
+
+    /// True when the decoded text can be edited and written back cleanly via an
+    /// exact-inverse wrapper chain or a configured desktop script encoder.
+    pub fn is_decoded_editable(&self) -> bool {
+        self.wrapper_editable || self.script_editable
+    }
+
+    /// Returns the decoded text used to seed edit fields when [`Self::is_decoded_editable`]
+    /// holds.
+    pub fn decoded_edit_text(&self) -> Option<&SharedString> {
+        self.is_decoded_editable().then_some(self.text.as_ref()).flatten()
     }
 }
 

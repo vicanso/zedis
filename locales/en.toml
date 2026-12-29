@@ -891,6 +891,13 @@ preview_decoded = "Decoded"
 preview_hex = "Hex"
 preview_format = "Detected: %{format}"
 view_as_format = "View as: %{format}"
+edit_raw = "Raw"
+edit_raw_tooltip = "Edit the raw stored bytes instead of the decoded value"
+raw_edit_notice = "Editing raw stored bytes"
+script_save_notice = "Encoded by custom script on save"
+switch_raw_unsaved_title = "Discard unsaved edits?"
+switch_raw_unsaved_body = "Switching mode replaces the current field text and discards your unsaved edit."
+switch_raw_confirm = "Switch"
 
 [settings]
 http_proxy = "HTTP proxy"

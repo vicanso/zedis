@@ -890,6 +890,13 @@ preview_decoded = "解码"
 preview_hex = "十六进制"
 preview_format = "识别为：%{format}"
 view_as_format = "解析格式：%{format}"
+edit_raw = "原始"
+edit_raw_tooltip = "编辑底层原始存储字节，而非解码后的文本"
+raw_edit_notice = "正在编辑原始存储字节"
+script_save_notice = "保存时将通过自定义脚本编码回写"
+switch_raw_unsaved_title = "放弃未保存的修改？"
+switch_raw_unsaved_body = "切换模式会替换当前输入框内容并丢弃未保存的编辑。"
+switch_raw_confirm = "切换"
 
 [settings]
 http_proxy = "HTTP 代理"

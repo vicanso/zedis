@@ -28,9 +28,9 @@ use crate::{
     helpers::{EditorAction, KeyOpAction, KvTableAction, build_csv, hot_key_label, humanize_keystroke},
     states::{
         DataFormat, DecodedView, GlobalEvent, JsonView, KeyType, KvElement, RowDensity, ServerEvent, ViewerKind,
-        ZedisGlobalStore, ZedisServerState, has_script_viewer, i18n_common, i18n_editor, i18n_key_ops, i18n_key_tree,
-        i18n_kv_table, i18n_list_editor, i18n_zset_editor, session_element_view_as, set_session_element_view_as,
-        soft_wrap_fits, update_session_and_save_quiet_debounced,
+        WrapperEncodeContext, ZedisGlobalStore, ZedisServerState, encode_and_verify_wrapper, has_script_viewer,
+        i18n_common, i18n_editor, i18n_key_ops, i18n_key_tree, i18n_kv_table, i18n_list_editor, i18n_zset_editor,
+        session_element_view_as, set_session_element_view_as, soft_wrap_fits, update_session_and_save_quiet_debounced,
     },
     views::{
         JsonTreeEvent, JsonTreeTarget, ZedisJsonTree, export_to_file, key_op_title_key, open_key_op_dialog,
@@ -39,6 +39,7 @@ use crate::{
         value_preview::{ReadonlyPreviewEditor, render_decoded_image_box},
     },
 };
+use bytes::Bytes;
 use gpui::{
     AnyElement, App, Bounds, Entity, FocusHandle, Focusable, Pixels, SharedString, Subscription, Task, WeakEntity,
     Window, canvas, div, prelude::*, px,
@@ -49,12 +50,13 @@ use gpui_kit::component::alert::Alert;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, Selectable, Sizable, WindowExt,
+    ActiveTheme, Disableable, Icon, Selectable, Side, Sizable, WindowExt,
     button::{Button, ButtonGroup, ButtonVariants},
     h_flex,
     input::{Editor, Escape, Input, InputEvent, InputState},
     label::Label,
     resizable::{ResizableState, h_resizable, resizable_panel},
+    switch::Switch,
     table::{DataTable, TableDelegate, TableEvent, TableState},
     v_flex,
 };
@@ -65,7 +67,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use tracing::info;
-use zedis_core::codec::DecodeFormat;
+use zedis_core::codec::{DecodeFormat, format_wrapper_save_chain};
 use zedis_core::json::numbers_survive_round_trip;
 use zedis_ui::{
     ZedisDialog, ZedisForm, ZedisFormField, ZedisFormFieldType, ZedisFormOptions, decode_extra_pair_key,
@@ -116,6 +118,9 @@ pub struct ZedisKvTable {
     edit_element_detail: Option<DecodedView>,
     edit_decode_seq: u64,
     edit_decode_task: Option<Task<()>>,
+    edit_encode_seq: u64,
+    edit_encode_task: Option<Task<()>>,
+    edit_raw_mode: bool,
     edit_element_id: Option<SharedString>,
     edit_element_view_as_override: Option<DecodeFormat>,
     edit_element_view_as: DecodeFormat,
@@ -434,6 +439,9 @@ impl ZedisKvTable {
             edit_element_detail: None,
             edit_decode_seq: 0,
             edit_decode_task: None,
+            edit_encode_seq: 0,
+            edit_encode_task: None,
+            edit_raw_mode: false,
             edit_element_id: None,
             edit_element_view_as_override: None,
             edit_element_view_as: DecodeFormat::Auto,

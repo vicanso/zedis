@@ -23,7 +23,7 @@ pub(super) use detail::PreviewMode;
 #[cfg(test)]
 pub(super) use detail::{element_json_document, opening_preview, preview_modes, tree_editable};
 #[cfg(test)]
-pub(super) use form::build_kv_add_batches;
+pub(super) use form::{KV_EDIT_NOTICE_ID, KV_EDIT_RAW_TOGGLE_ID, build_kv_add_batches};
 
 /// Whether a row still holds `original` — the value-column texts an editor
 /// captured when it opened — given how to read the row's cell for a column
@@ -51,6 +51,9 @@ impl ZedisKvTable {
     pub(super) fn close_row_editor(&mut self) {
         self.edit_decode_seq = self.edit_decode_seq.wrapping_add(1);
         self.edit_decode_task = None;
+        self.edit_encode_seq = self.edit_encode_seq.wrapping_add(1);
+        self.edit_encode_task = None;
+        self.edit_raw_mode = false;
         self.edit_row = None;
         self.editor_form = None;
         self.edit_element = None;
@@ -102,6 +105,9 @@ impl ZedisKvTable {
             self.values_should_fill = true;
         }
         self.edit_row = Some(row_ix);
+        self.edit_encode_seq = self.edit_encode_seq.wrapping_add(1);
+        self.edit_encode_task = None;
+        self.edit_raw_mode = false;
         self.original_values.clear();
         for (index, column) in self.columns.iter().enumerate() {
             if column.column_type != KvTableColumnType::Value {

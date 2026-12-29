@@ -17,7 +17,8 @@ use super::dispatch::{
     parse_stream_add_submission,
 };
 use super::entry_panel::{
-    PreviewMode, build_kv_add_batches, element_json_document, opening_preview, preview_modes, row_holds, tree_editable,
+    KV_EDIT_NOTICE_ID, KV_EDIT_RAW_TOGGLE_ID, PreviewMode, build_kv_add_batches, element_json_document,
+    opening_preview, preview_modes, row_holds, tree_editable,
 };
 use super::layout::{
     DATA_COLUMN_MIN_WIDTH, ENTRY_PANEL_MIN_WIDTH, PanelSplit, TABLE_MIN_WIDTH, entry_panel_split, fit_columns,
@@ -25,14 +26,16 @@ use super::layout::{
 use super::operations::STREAM_DELETE_POLICY_SELECT_ID;
 use super::toolbar::KV_TABLE_LOADED_ONLY_ID;
 use super::{DecodeFormat, JsonView, KeyType, ZedisKvTable};
-use crate::components::{KvTableColumn, KvTableMode, with_leading_columns};
+use crate::components::{
+    KvTableColumn, KvTableMode, hash_columns, single_value_columns, with_leading_columns, zset_columns,
+};
 use crate::connection::{
     RedisServer, ScriptedRespCarrier, StreamIdmpOption, register_test_server, resp_array, resp_bulk,
 };
 use crate::helpers::{DEFAULT_UI_FONT_SIZE, new_hot_keys};
 use crate::states::{
     DataFormat, KvElement, PagedCollection, RedisHashValue, RedisListValue, RedisValue, RedisValueData, RowDensity,
-    ServerEvent, ZedisGlobalStore, ZedisServerState, i18n_stream_editor,
+    ServerEvent, ZedisGlobalStore, ZedisServerState, i18n_kv_table, i18n_stream_editor,
 };
 use crate::test_support::{init_ui, record_events, take_events};
 use gpui::{
@@ -51,6 +54,7 @@ use std::collections::HashMap;
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::{Duration, Instant as WallInstant};
+use zedis_core::codec::{NoopViewer, WrapperLayer, decode_value, encode_layers, peel_inner_bytes};
 use zedis_ui::ZedisFormFieldType;
 
 fn hash_value(rows: Vec<(KvElement, KvElement)>) -> RedisValue {
@@ -1964,4 +1968,678 @@ async fn stream_delete_with_acked_and_delref_policies_handle_retained_single_and
         !clean_events.iter().any(|e| e.starts_with("notice Warning:")),
         "clean delete must not warn: {clean_events:?}"
     );
+}
+
+fn setup_collection_table(
+    cx: &mut TestAppContext,
+    carrier: &Arc<ScriptedRespCarrier>,
+    key: &str,
+    build_columns: impl FnOnce(&gpui::App) -> Vec<KvTableColumn>,
+    is_loaded: impl Fn(&RedisValue) -> bool,
+) -> (
+    crate::connection::TestServerGuard,
+    AnyWindowHandle,
+    Entity<ZedisServerState>,
+    Entity<ZedisKvTable>,
+) {
+    carrier.on_command(&["DBSIZE"], b":1\r\n".to_vec());
+    carrier.on_command(
+        &["SCAN"],
+        resp_array(&[&resp_bulk(b"0"), &resp_array(&[&resp_bulk(key.as_bytes())])]),
+    );
+    carrier.on_command(&["TTL", key], b":-1\r\n".to_vec());
+
+    let guard = register_test_server(
+        RedisServer {
+            port: stream_unused_port(),
+            ..Default::default()
+        },
+        carrier.clone(),
+    );
+    let server_id: SharedString = guard.server_id().to_string().into();
+    let server_state = cx.new(|_| ZedisServerState::default());
+    server_state.update(cx, |state, cx| state.select(server_id, 0, cx));
+    wait_until_stream(cx, |cx| {
+        server_state.read_with(cx, |s, _| {
+            !s.version().is_empty() && !s.is_busy() && !s.scanning() && s.features().probed
+        })
+    });
+
+    server_state.update(cx, |state, cx| state.select_key(key.to_string().into(), cx));
+    wait_until_stream(cx, |cx| {
+        server_state.read_with(cx, |s, _| s.value().is_some_and(&is_loaded))
+    });
+
+    let cols = cx.read(build_columns);
+    let mut table_slot = None;
+    let handle: AnyWindowHandle = cx
+        .open_window(size(px(1100.), px(700.)), |window, cx| {
+            let table = cx.new(|cx| ZedisKvTable::new(cols, server_state.clone(), window, cx));
+            table_slot = Some(table.clone());
+            Root::new(table, window, cx)
+        })
+        .into();
+    cx.run_until_parked();
+    (
+        guard,
+        handle,
+        server_state,
+        table_slot.expect("collection table opened"),
+    )
+}
+
+fn select_row_and_render(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    table: &Entity<ZedisKvTable>,
+    row_ix: usize,
+) {
+    table.update(cx, |table, cx| table.handle_select_row(row_ix, cx));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("render selected row");
+}
+
+fn submit_edit_form(cx: &mut TestAppContext, handle: AnyWindowHandle, table: &Entity<ZedisKvTable>, value: &str) {
+    cx.update_window(handle, |_, window, cx| {
+        let form = table.read(cx).editor_form.clone().expect("edit form open");
+        let col = table.read(cx).edit_element_column.clone().expect("edit column");
+        form.update(cx, |form, cx| {
+            form.set_field_value(&col, value.to_string(), window, cx);
+            form.submit(window, cx);
+        });
+    })
+    .expect("submit edit form");
+}
+
+#[gpui::test]
+fn entry_panel_saves_gzip_json_hash_preserving_field_and_raw_toggle(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+    let key = "hash:wrap:save";
+    let gz = encode_layers(&[WrapperLayer::Gzip], br#"{"a":1}"#).expect("gz json");
+    let carrier = ScriptedRespCarrier::standalone("8.6.1");
+    carrier.on_command(&["TYPE", key], b"+hash\r\n".to_vec());
+    carrier.on_command(&["HLEN", key], b":1\r\n".to_vec());
+    carrier.on_command(
+        &["HSCAN", key],
+        resp_array(&[&resp_bulk(b"0"), &resp_array(&[&resp_bulk(b"f1"), &resp_bulk(&gz)])]),
+    );
+    carrier.on_command(&["HEXISTS", key], b":1\r\n".to_vec());
+    carrier.on_command(&["HSETEX", key], b":1\r\n".to_vec());
+
+    let (_guard, handle, server_state, table) = setup_collection_table(
+        cx,
+        &carrier,
+        key,
+        |cx| hash_columns(false, cx),
+        |v| v.hash_value().is_some_and(|h| h.values().len() == 1),
+    );
+    select_row_and_render(cx, handle, &table, 0);
+
+    let raw_hex = table.read_with(cx, |t, cx| {
+        let form = t.editor_form.as_ref().expect("form").read(cx);
+        assert_eq!(form.get_field_value("Field", cx).as_ref(), "f1");
+        assert_eq!(form.get_field_value("Value", cx).as_ref(), "{\n  \"a\": 1\n}");
+        t.edit_element.as_ref().expect("element").raw_edit_text()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find(KV_EDIT_NOTICE_ID).visible());
+        assert_eq!(window.find(KV_EDIT_RAW_TOGGLE_ID).checked(), Some(false));
+        let notice = t!(
+            "editor.wrapper_save_notice",
+            chain = "gzip → JSON",
+            locale = cx.global::<ZedisGlobalStore>().read(cx).locale()
+        )
+        .to_string();
+        assert!(texts(window).iter().any(|t| t.text() == notice));
+    })
+    .expect("inspect decoded edit bar");
+
+    // Unmodified Raw toggle switches cleanly back and forth between hex and decoded text.
+    cx.update_window(handle, |_, window, cx| window.click(KV_EDIT_RAW_TOGGLE_ID, cx))
+        .expect("toggle raw on");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(KV_EDIT_RAW_TOGGLE_ID).checked(), Some(true));
+        let raw_notice = i18n_kv_table(cx, "raw_edit_notice").to_string();
+        assert!(texts(window).iter().any(|t| t.text() == raw_notice));
+    })
+    .expect("verify raw mode notice");
+    table.read_with(cx, |t, cx| {
+        assert_eq!(
+            t.editor_form
+                .as_ref()
+                .expect("form")
+                .read(cx)
+                .get_field_value("Value", cx),
+            raw_hex
+        );
+    });
+
+    cx.update_window(handle, |_, window, cx| window.click(KV_EDIT_RAW_TOGGLE_ID, cx))
+        .expect("toggle raw off");
+    cx.run_until_parked();
+    table.read_with(cx, |t, cx| {
+        assert_eq!(
+            t.editor_form
+                .as_ref()
+                .expect("form")
+                .read(cx)
+                .get_field_value("Value", cx)
+                .as_ref(),
+            "{\n  \"a\": 1\n}"
+        );
+    });
+
+    // Dark theme + 20px font keep the edit bar visible cleanly.
+    cx.update(|cx| {
+        Theme::change(ThemeMode::Dark, None, cx);
+        Theme::update(cx, |t| t.font_size = px(20.));
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.set_rem_size(px(20.));
+        window.render_frame(cx);
+        assert!(window.find(KV_EDIT_NOTICE_ID).visible());
+        assert!(window.find(KV_EDIT_RAW_TOGGLE_ID).visible());
+    })
+    .expect("dark 20px font check");
+
+    // Modified draft prompts before discarding on Raw toggle; Cancel preserves draft.
+    cx.update_window(handle, |_, window, cx| {
+        let form = table.read(cx).editor_form.clone().expect("form");
+        form.update(cx, |f, cx| f.set_field_value("Value", "{\"a\":2}", window, cx));
+        window.click(KV_EDIT_RAW_TOGGLE_ID, cx);
+    })
+    .expect("toggle raw with unsaved draft");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        window.click("cancel", cx);
+        assert!(!window.has_active_dialog(cx));
+        assert_eq!(window.find(KV_EDIT_RAW_TOGGLE_ID).checked(), Some(false));
+    })
+    .expect("cancel raw switch");
+
+    // Save edited JSON -> re-encoded gzip + compact JSON layout sent via HSETEX.
+    submit_edit_form(cx, handle, &table, "{\n  \"a\": 2,\n  \"ok\": true\n}");
+    wait_until_stream(cx, |_| count_stream_commands(&carrier, "HSETEX") == 1);
+
+    let saved_raw = server_state.read_with(cx, |s, _| {
+        s.value().and_then(|v| v.hash_value()).expect("hash").values()[0]
+            .1
+            .raw()
+            .clone()
+    });
+    let decoded = decode_value(&saved_raw, DecodeFormat::Auto, 1000, true, &NoopViewer);
+    assert_eq!(decoded.layers, vec![WrapperLayer::Gzip]);
+    assert_eq!(decoded.inner_format, DataFormat::Json);
+    assert_eq!(
+        peel_inner_bytes(&saved_raw, &[WrapperLayer::Gzip]).as_deref(),
+        Some(br#"{"a":2,"ok":true}"#.as_slice())
+    );
+}
+
+#[gpui::test]
+fn entry_panel_saves_gzip_json_list_item_and_raw_hex_bytes_when_raw_enabled(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+    let key = "list:wrap:save";
+    let gz = encode_layers(&[WrapperLayer::Gzip], br#"{"item":1}"#).expect("gz list json");
+    let carrier = ScriptedRespCarrier::standalone("8.6.1");
+    carrier.on_command(&["TYPE", key], b"+list\r\n".to_vec());
+    carrier.on_command(&["LLEN", key], b":1\r\n".to_vec());
+    carrier.on_command(&["LRANGE", key], resp_array(&[&resp_bulk(&gz)]));
+    carrier.on_command(&["LINDEX", key], resp_bulk(&gz));
+    carrier.on_command(&["LSET", key], b"+OK\r\n".to_vec());
+
+    let (_guard, handle, server_state, table) = setup_collection_table(cx, &carrier, key, single_value_columns, |v| {
+        v.list_value().is_some_and(|l| l.values().len() == 1)
+    });
+    select_row_and_render(cx, handle, &table, 0);
+
+    submit_edit_form(cx, handle, &table, "{\n  \"item\": 9\n}");
+    wait_until_stream(cx, |_| count_stream_commands(&carrier, "LSET") == 1);
+    let after_wrapped = server_state.read_with(cx, |s, _| {
+        s.value().and_then(|v| v.list_value()).expect("list").values()[0]
+            .raw()
+            .clone()
+    });
+    assert_eq!(
+        peel_inner_bytes(&after_wrapped, &[WrapperLayer::Gzip]).as_deref(),
+        Some(br#"{"item":9}"#.as_slice())
+    );
+
+    // Reopen, switch to Raw, save raw hex bytes `{"raw":1}` directly without gzip.
+    carrier.on_command(&["LINDEX", key], resp_bulk(&after_wrapped));
+    select_row_and_render(cx, handle, &table, 0);
+    cx.update_window(handle, |_, window, cx| window.click(KV_EDIT_RAW_TOGGLE_ID, cx))
+        .expect("switch list item to raw");
+    cx.run_until_parked();
+    submit_edit_form(cx, handle, &table, "7b 22 72 61 77 22 3a 31 7d");
+    wait_until_stream(cx, |_| count_stream_commands(&carrier, "LSET") == 2);
+
+    let after_raw = server_state.read_with(cx, |s, _| {
+        s.value().and_then(|v| v.list_value()).expect("list").values()[0]
+            .raw()
+            .clone()
+    });
+    assert_eq!(after_raw.as_ref(), br#"{"raw":1}"#);
+}
+
+#[gpui::test]
+fn entry_panel_keeps_zset_score_raw_while_saving_base64_gzip_member(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+    let key = "zset:wrap:save";
+    let layers = [
+        WrapperLayer::Base64 {
+            url_safe: false,
+            padded: true,
+        },
+        WrapperLayer::Gzip,
+    ];
+    let encoded_member = encode_layers(&layers, b"member-v1").expect("b64 gz member");
+    let carrier = ScriptedRespCarrier::standalone("8.6.1");
+    carrier.on_command(&["TYPE", key], b"+zset\r\n".to_vec());
+    carrier.on_command(&["ZCARD", key], b":1\r\n".to_vec());
+    carrier.on_command(
+        &["ZRANGE", key],
+        resp_array(&[&resp_bulk(&encoded_member), &resp_bulk(b"42.5")]),
+    );
+    carrier.on_command(&["ZREM", key], b":1\r\n".to_vec());
+    carrier.on_command(&["ZADD", key], b":1\r\n".to_vec());
+
+    let (_guard, handle, server_state, table) = setup_collection_table(cx, &carrier, key, zset_columns, |v| {
+        v.zset_value().is_some_and(|z| z.values().len() == 1)
+    });
+    select_row_and_render(cx, handle, &table, 0);
+
+    table.read_with(cx, |t, cx| {
+        let form = t.editor_form.as_ref().expect("form").read(cx);
+        assert_eq!(form.get_field_value("Value", cx).as_ref(), "member-v1");
+        assert_eq!(form.get_field_value("Score", cx).as_ref(), "42.5");
+    });
+    cx.update_window(handle, |_, window, cx| {
+        let form = table.read(cx).editor_form.clone().expect("form");
+        form.update(cx, |f, cx| {
+            f.set_field_value("Value", "member-v2", window, cx);
+            f.set_field_value("Score", "99", window, cx);
+            f.submit(window, cx);
+        });
+    })
+    .expect("submit wrapped zset member and raw score");
+    wait_until_stream(cx, |_| count_stream_commands(&carrier, "ZADD") == 1);
+
+    let (saved_member, saved_score) = server_state.read_with(cx, |s, _| {
+        let (m, score) = &s.value().and_then(|v| v.zset_value()).expect("zset").values()[0];
+        (m.raw().clone(), *score)
+    });
+    assert_eq!(saved_score, 99.0);
+    assert_eq!(
+        peel_inner_bytes(&saved_member, &layers).as_deref(),
+        Some(b"member-v2".as_slice())
+    );
+}
+
+#[cfg(all(not(target_family = "wasm"), not(target_os = "windows")))]
+#[gpui::test]
+fn entry_panel_runs_desktop_script_encode_round_trip_and_aborts_on_failure(cx: &mut TestAppContext) {
+    use crate::db::{MatchMode, ScriptConfig, ScriptManager};
+
+    init_ui(cx);
+    cx.executor().allow_parking();
+    let key = "hash:script:save";
+    let script_id = "test-kv-script-encode";
+    let carrier = ScriptedRespCarrier::standalone("8.6.1");
+    carrier.on_command(&["TYPE", key], b"+hash\r\n".to_vec());
+    carrier.on_command(&["HLEN", key], b":1\r\n".to_vec());
+    carrier.on_command(
+        &["HSCAN", key],
+        resp_array(&[
+            &resp_bulk(b"0"),
+            &resp_array(&[&resp_bulk(b"f1"), &resp_bulk(b"ENC:hello")]),
+        ]),
+    );
+    carrier.on_command(&["HEXISTS", key], b":1\r\n".to_vec());
+    carrier.on_command(&["HSETEX", key], b":1\r\n".to_vec());
+
+    let guard = register_test_server(
+        RedisServer {
+            port: stream_unused_port(),
+            ..Default::default()
+        },
+        carrier.clone(),
+    );
+    ScriptManager::upsert(
+        script_id,
+        ScriptConfig {
+            server_id: guard.server_id().to_string(),
+            name: "enc-prefix".to_string(),
+            shell_command: "v=$(cat {RAW_FILE}); printf '%s' \"${v#ENC:}\"".to_string(),
+            encode_command:
+                "v={VALUE}; if [ \"$v\" = FAIL ]; then echo bad-payload >&2; exit 2; fi; printf 'ENC:%s' \"$v\""
+                    .to_string(),
+            match_pattern: "hash:script:".to_string(),
+            mode: MatchMode::Prefix,
+        },
+    )
+    .expect("upsert script");
+
+    carrier.on_command(&["DBSIZE"], b":1\r\n".to_vec());
+    carrier.on_command(
+        &["SCAN"],
+        resp_array(&[&resp_bulk(b"0"), &resp_array(&[&resp_bulk(key.as_bytes())])]),
+    );
+    carrier.on_command(&["TTL", key], b":-1\r\n".to_vec());
+
+    let server_id: SharedString = guard.server_id().to_string().into();
+    let server_state = cx.new(|_| ZedisServerState::default());
+    server_state.update(cx, |state, cx| state.select(server_id, 0, cx));
+    wait_until_stream(cx, |cx| {
+        server_state.read_with(cx, |s, _| {
+            !s.version().is_empty() && !s.is_busy() && !s.scanning() && s.features().probed
+        })
+    });
+    server_state.update(cx, |state, cx| state.select_key(key.into(), cx));
+    wait_until_stream(cx, |cx| {
+        server_state.read_with(cx, |s, _| s.value().and_then(|v| v.hash_value()).is_some())
+    });
+
+    let mut table_slot = None;
+    let handle: AnyWindowHandle = cx
+        .open_window(size(px(1100.), px(700.)), |window, cx| {
+            let cols = hash_columns(false, cx);
+            let table = cx.new(|cx| ZedisKvTable::new(cols, server_state.clone(), window, cx));
+            table_slot = Some(table.clone());
+            Root::new(table, window, cx)
+        })
+        .into();
+    let table = table_slot.expect("table opened");
+    let log = record_events(cx, &server_state);
+
+    table.update(cx, |t, cx| t.handle_select_row(0, cx));
+    wait_until_stream(cx, |cx| {
+        table.read_with(cx, |t, _| {
+            t.edit_element_detail
+                .as_ref()
+                .is_some_and(|d| d.script_editable && d.text.as_deref() == Some("hello"))
+        })
+    });
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("render decoded script value");
+    table.read_with(cx, |t, cx| {
+        let form = t.editor_form.as_ref().expect("form").read(cx);
+        assert_eq!(form.get_field_value("Value", cx).as_ref(), "hello");
+    });
+
+    // 1) Failing encode_command aborts write, emits error notice, and keeps draft open.
+    let _ = take_events(&log);
+    submit_edit_form(cx, handle, &table, "FAIL");
+    wait_until_stream(cx, |cx| {
+        table.read_with(cx, |t, cx| {
+            t.editor_form.as_ref().is_some_and(|f| !f.read(cx).is_processing)
+        })
+    });
+    assert_eq!(count_stream_commands(&carrier, "HSETEX"), 0);
+    assert_eq!(count_stream_commands(&carrier, "HSET"), 0);
+    let err_events = take_events(&log);
+    assert!(
+        err_events
+            .iter()
+            .any(|e| e.starts_with("notice Error:") && e.contains("bad-payload")),
+        "expected script error in {err_events:?}"
+    );
+    table.read_with(cx, |t, cx| {
+        assert_eq!(
+            t.editor_form
+                .as_ref()
+                .expect("form stays open")
+                .read(cx)
+                .get_field_value("Value", cx)
+                .as_ref(),
+            "FAIL"
+        );
+    });
+
+    // 2) Successful encode_command writes `ENC:world` via HSETEX.
+    submit_edit_form(cx, handle, &table, "world");
+    wait_until_stream(cx, |_| count_stream_commands(&carrier, "HSETEX") == 1);
+    let hsetex = carrier
+        .recorded_commands()
+        .into_iter()
+        .find(|args| args.first().map(String::as_str) == Some("HSETEX"))
+        .expect("HSETEX recorded");
+    assert_eq!(hsetex, vec!["HSETEX", key, "KEEPTTL", "FIELDS", "1", "f1", "ENC:world"]);
+
+    let _ = ScriptManager::delete(script_id);
+}
+
+#[gpui::test]
+fn entry_panel_view_as_override_restores_raw_and_returning_to_auto_restores_decoded(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+    let key = "hash:view_as:1";
+    let gz = encode_layers(&[WrapperLayer::Gzip], br#"{"a":1}"#).expect("gz json");
+    let carrier = ScriptedRespCarrier::standalone("8.6.1");
+    carrier.on_command(&["TYPE", key], b"+hash\r\n".to_vec());
+    carrier.on_command(&["HLEN", key], b":1\r\n".to_vec());
+    carrier.on_command(
+        &["HSCAN", key],
+        resp_array(&[&resp_bulk(b"0"), &resp_array(&[&resp_bulk(b"f1"), &resp_bulk(&gz)])]),
+    );
+
+    let (_guard, handle, _server_state, table) = setup_collection_table(
+        cx,
+        &carrier,
+        key,
+        |cx| hash_columns(false, cx),
+        |v| v.hash_value().is_some_and(|h| h.values().len() == 1),
+    );
+    select_row_and_render(cx, handle, &table, 0);
+
+    let raw_hex = table.read_with(cx, |t, cx| {
+        let form = t.editor_form.as_ref().expect("form").read(cx);
+        assert_eq!(form.get_field_value("Value", cx).as_ref(), "{\n  \"a\": 1\n}");
+        t.edit_element.as_ref().expect("element").raw_edit_text()
+    });
+
+    // Switching "View as" away from Auto hides the decoded-edit bar and restores raw text.
+    table.update(cx, |t, cx| t.set_element_view_as(DecodeFormat::Gzip, cx));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(KV_EDIT_NOTICE_ID).is_none());
+        assert!(window.try_find(KV_EDIT_RAW_TOGGLE_ID).is_none());
+    })
+    .expect("override hides bar");
+    table.read_with(cx, |t, cx| {
+        assert_eq!(
+            t.editor_form
+                .as_ref()
+                .expect("form")
+                .read(cx)
+                .get_field_value("Value", cx),
+            raw_hex
+        );
+    });
+
+    // Returning to Auto restores the decoded value and edit bar.
+    table.update(cx, |t, cx| t.set_element_view_as(DecodeFormat::Auto, cx));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(KV_EDIT_NOTICE_ID).is_some());
+        assert_eq!(window.find(KV_EDIT_RAW_TOGGLE_ID).checked(), Some(false));
+    })
+    .expect("auto restores bar");
+    table.read_with(cx, |t, cx| {
+        assert_eq!(
+            t.editor_form
+                .as_ref()
+                .expect("form")
+                .read(cx)
+                .get_field_value("Value", cx)
+                .as_ref(),
+            "{\n  \"a\": 1\n}"
+        );
+    });
+
+    // Toggling Raw ON -> switching to override -> returning to Auto resets Raw mode cleanly.
+    cx.update_window(handle, |_, window, cx| window.click(KV_EDIT_RAW_TOGGLE_ID, cx))
+        .expect("toggle raw on");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(KV_EDIT_RAW_TOGGLE_ID).checked(), Some(true));
+    })
+    .expect("raw toggle checked");
+
+    table.update(cx, |t, cx| t.set_element_view_as(DecodeFormat::Gzip, cx));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("render override after raw");
+
+    table.update(cx, |t, cx| t.set_element_view_as(DecodeFormat::Auto, cx));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(KV_EDIT_RAW_TOGGLE_ID).checked(), Some(false));
+    })
+    .expect("auto resets raw toggle");
+    table.read_with(cx, |t, cx| {
+        assert_eq!(
+            t.editor_form
+                .as_ref()
+                .expect("form")
+                .read(cx)
+                .get_field_value("Value", cx)
+                .as_ref(),
+            "{\n  \"a\": 1\n}"
+        );
+    });
+
+    // Unsaved draft is preserved rather than overwritten when switching "View as" to an override.
+    cx.update_window(handle, |_, window, cx| {
+        let form = table.read(cx).editor_form.clone().expect("form");
+        form.update(cx, |f, cx| f.set_field_value("Value", "{\"a\":99}", window, cx));
+    })
+    .expect("edit draft");
+    table.update(cx, |t, cx| t.set_element_view_as(DecodeFormat::Gzip, cx));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("render override with dirty draft");
+    table.read_with(cx, |t, cx| {
+        assert_eq!(
+            t.editor_form
+                .as_ref()
+                .expect("form")
+                .read(cx)
+                .get_field_value("Value", cx)
+                .as_ref(),
+            "{\"a\":99}"
+        );
+    });
+}
+
+#[cfg(all(not(target_family = "wasm"), not(target_os = "windows")))]
+#[gpui::test]
+fn entry_panel_locks_raw_toggle_while_script_encode_is_in_flight(cx: &mut TestAppContext) {
+    use crate::db::{MatchMode, ScriptConfig, ScriptManager};
+
+    init_ui(cx);
+    cx.executor().allow_parking();
+    let key = "hash:scriptlock:1";
+    let script_id = "test-kv-script-lock";
+    let carrier = ScriptedRespCarrier::standalone("8.6.1");
+    carrier.on_command(&["TYPE", key], b"+hash\r\n".to_vec());
+    carrier.on_command(&["HLEN", key], b":1\r\n".to_vec());
+    carrier.on_command(
+        &["HSCAN", key],
+        resp_array(&[
+            &resp_bulk(b"0"),
+            &resp_array(&[&resp_bulk(b"f1"), &resp_bulk(b"ENC:hello")]),
+        ]),
+    );
+    carrier.on_command(&["HEXISTS", key], b":1\r\n".to_vec());
+    carrier.on_command(&["HSETEX", key], b":1\r\n".to_vec());
+
+    let guard = register_test_server(
+        RedisServer {
+            port: stream_unused_port(),
+            ..Default::default()
+        },
+        carrier.clone(),
+    );
+    ScriptManager::upsert(
+        script_id,
+        ScriptConfig {
+            server_id: guard.server_id().to_string(),
+            name: "enc-slow".to_string(),
+            shell_command: "v=$(cat {RAW_FILE}); printf '%s' \"${v#ENC:}\"".to_string(),
+            encode_command: "sleep 0.2; printf 'ENC:%s' \"{VALUE}\"".to_string(),
+            match_pattern: "hash:scriptlock:".to_string(),
+            mode: MatchMode::Prefix,
+        },
+    )
+    .expect("upsert script");
+
+    carrier.on_command(&["DBSIZE"], b":1\r\n".to_vec());
+    carrier.on_command(
+        &["SCAN"],
+        resp_array(&[&resp_bulk(b"0"), &resp_array(&[&resp_bulk(key.as_bytes())])]),
+    );
+    carrier.on_command(&["TTL", key], b":-1\r\n".to_vec());
+
+    let server_id: SharedString = guard.server_id().to_string().into();
+    let server_state = cx.new(|_| ZedisServerState::default());
+    server_state.update(cx, |state, cx| state.select(server_id, 0, cx));
+    wait_until_stream(cx, |cx| {
+        server_state.read_with(cx, |s, _| {
+            !s.version().is_empty() && !s.is_busy() && !s.scanning() && s.features().probed
+        })
+    });
+    server_state.update(cx, |state, cx| state.select_key(key.into(), cx));
+    wait_until_stream(cx, |cx| {
+        server_state.read_with(cx, |s, _| s.value().and_then(|v| v.hash_value()).is_some())
+    });
+
+    let mut table_slot = None;
+    let handle: AnyWindowHandle = cx
+        .open_window(size(px(1100.), px(700.)), |window, cx| {
+            let cols = hash_columns(false, cx);
+            let table = cx.new(|cx| ZedisKvTable::new(cols, server_state.clone(), window, cx));
+            table_slot = Some(table.clone());
+            Root::new(table, window, cx)
+        })
+        .into();
+    let table = table_slot.expect("table opened");
+
+    table.update(cx, |t, cx| t.handle_select_row(0, cx));
+    wait_until_stream(cx, |cx| {
+        table.read_with(cx, |t, _| {
+            t.edit_element_detail
+                .as_ref()
+                .is_some_and(|d| d.script_editable && d.text.as_deref() == Some("hello"))
+        })
+    });
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("render decoded script value");
+
+    submit_edit_form(cx, handle, &table, "world");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(table.read(cx).edit_encode_task.is_some(), "encode should be in flight");
+        assert_eq!(window.find(KV_EDIT_RAW_TOGGLE_ID).disabled(), Some(true));
+        window.click(KV_EDIT_RAW_TOGGLE_ID, cx);
+        assert!(!table.read(cx).edit_raw_mode);
+        assert!(!window.has_active_dialog(cx));
+    })
+    .expect("raw switch stays locked while encode is in flight");
+
+    wait_until_stream(cx, |_| count_stream_commands(&carrier, "HSETEX") == 1);
+    let _ = ScriptManager::delete(script_id);
 }

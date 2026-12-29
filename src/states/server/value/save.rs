@@ -90,23 +90,23 @@ struct StringSave {
     original_bytes_value: Arc<RedisBytesValue>,
 }
 
-struct WrapperEncodeContext<'a> {
-    server_id: &'a str,
-    key: &'a str,
-    stored_bytes: &'a [u8],
-    layers: &'a [WrapperLayer],
-    inner_format: DataFormat,
-    max_truncate_length: usize,
+pub(crate) struct WrapperEncodeContext<'a> {
+    pub(crate) server_id: &'a str,
+    pub(crate) key: &'a str,
+    pub(crate) stored_bytes: &'a [u8],
+    pub(crate) layers: &'a [WrapperLayer],
+    pub(crate) inner_format: DataFormat,
+    pub(crate) max_truncate_length: usize,
 }
 
-struct WrapperSavePayload {
-    wire_bytes: Bytes,
+pub(crate) struct WrapperSavePayload {
+    pub(crate) wire_bytes: Bytes,
     display_text: SharedString,
     inner_format: DataFormat,
     mime: Option<SharedString>,
 }
 
-fn encode_and_verify_wrapper(
+pub(crate) fn encode_and_verify_wrapper(
     ctx: WrapperEncodeContext<'_>,
     edited: &str,
 ) -> std::result::Result<WrapperSavePayload, String> {

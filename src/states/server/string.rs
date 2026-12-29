@@ -15,7 +15,7 @@
 //! String-value loading and GUI adapter connecting [`zedis_core::codec`] to
 //! [`ProtoManager`], desktop [`ScriptManager`], and configured display timezones.
 
-use super::value::{DataFormat, DecodedView, RedisBytesValue, ViewMode, ViewerFailure, ViewerKind};
+use super::value::{DataFormat, DecodedView, RedisBytesValue, ViewMode, ViewerFailure, ViewerKind, WrapperLayer};
 #[cfg(not(target_family = "wasm"))]
 use crate::db::ScriptManager;
 use crate::db::{ProtoManager, ViewAsRuleManager};
@@ -119,6 +119,23 @@ pub(crate) fn has_script_viewer(_server_id: &str, _key: &str) -> bool {
     false
 }
 
+/// Returns `true` when auto-detected wrappers are exact-inverse encodable,
+/// untruncated, and wrap UTF-8 text (ADR 8 amendment).
+pub(crate) fn is_wrapper_editable(
+    effective: DecodeFormat,
+    view_as_error: Option<&SharedString>,
+    truncated: bool,
+    layers: &[WrapperLayer],
+    inner_format: DataFormat,
+) -> bool {
+    effective == DecodeFormat::Auto
+        && view_as_error.is_none()
+        && !truncated
+        && !layers.is_empty()
+        && layers.iter().all(layer_is_encodable)
+        && inner_format.is_utf8_text()
+}
+
 /// Converts a core [`DecodedValue`] into GUI [`DecodedView`], formatting Unix
 /// timestamps using the user's configured local/UTC display zone.
 pub(crate) fn into_decoded_view(decoded: DecodedValue) -> DecodedView {
@@ -141,6 +158,8 @@ pub(crate) fn into_decoded_view(decoded: DecodedValue) -> DecodedView {
         layers: decoded.layers,
         inner_format: decoded.inner_format,
         truncated: decoded.truncated,
+        wrapper_editable: false,
+        script_editable: false,
     }
 }
 
@@ -225,12 +244,13 @@ impl RedisBytesValue {
         self.script_editable = effective == DecodeFormat::Auto
             && self.format == DataFormat::Script
             && script_viewer_has_encoder(server_id, key);
-        self.wrapper_editable = effective == DecodeFormat::Auto
-            && self.view_as_error.is_none()
-            && !view.truncated
-            && !self.wrapper_layers.is_empty()
-            && self.wrapper_layers.iter().all(layer_is_encodable)
-            && self.inner_format.is_utf8_text();
+        self.wrapper_editable = is_wrapper_editable(
+            effective,
+            self.view_as_error.as_ref(),
+            view.truncated,
+            &self.wrapper_layers,
+            self.inner_format,
+        );
     }
 
     /// Decodes a historical byte snapshot when `self` is in `Auto`

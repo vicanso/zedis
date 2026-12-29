@@ -28,8 +28,8 @@ Zedis includes built-in decoders for MessagePack, Protobuf (with schema or schem
   6. **Text / pretty-printed JSON** fallback
 - **Collection elements (`Hash`, `List`, `Set`, `Sorted Set`)**:
   - **Table cells** stay fast and run only Zedis's built-in decoders (never spawning external scripts per row/cell).
-  - **Element detail panel** (when inspecting a single row/member on desktop): if a custom decoder rule's `Match pattern` matches the collection key name, Zedis runs **Shell command** on that element's raw bytes and displays the read-only `script` preview (with JSON highlighting / Tree view when output is JSON, falling back to native decoding on error or timeout). Selecting a manual **View as** format overrides the custom script for that element during the session.
-- **Read-only by default**: Without an **Encode command**, the decoded result is a read-only preview (the badge displays `script`; edit raw bytes in **Hex** mode if needed). Adding an **Encode command** unlocks editing and write-back directly from the String value editor.
+  - **Element detail panel** (when inspecting a single row/member on desktop): if a custom decoder rule's `Match pattern` matches the collection key name, Zedis runs **Shell command** on that element's raw bytes and displays the `script` preview (with JSON highlighting / Tree view when output is JSON, falling back to native decoding on error or timeout). Selecting a manual **View as** format overrides the custom script for that element during the session.
+- **Read-only by default**: Without an **Encode command**, the decoded result is a read-only preview (the badge displays `script`; edit raw bytes in **Hex** mode for Strings or via the **Raw** toggle in the element panel). Adding an **Encode command** unlocks decoded editing and write-back both from the String value editor and from the **Hash / List / Set / Sorted Set** element edit form (while Hash field names and ZSet scores stay raw, and the **Raw** toggle switches back to stored bytes anytime).
 
 ---
 
@@ -91,11 +91,11 @@ Because a custom decoder triggers automatically when you open a matching key, bo
 
 When **Encode command** is filled in:
 
-1. Opening a matching String key decodes it via **Shell command** and unlocks the value editor for editing.
-2. When you click **Save**, Zedis runs **Encode command**, passing the **edited UTF-8 text** as `{RAW_FILE}` / `{VALUE}` (and the key name as `{KEY}`).
-3. Zedis reads the encoder's **raw `stdout` bytes** (binary-safe — it does not re-encode stdout as text) and writes them to Redis via `SET`.
-4. Zedis then re-runs **Shell command** on the newly written bytes so the editor reflects the canonical decoded view.
-5. If **Encode command** exits non-zero or times out, Zedis shows an error notification and **aborts the `SET`**, leaving Redis untouched.
+1. Opening a matching String key — or selecting a row/member in a matching **Hash / List / Set / Sorted Set** key on desktop — decodes it via **Shell command** and unlocks decoded editing (in the collection element panel, the form seeds the decoded value/member while Hash field names and ZSet scores stay raw, and a **Raw** switch lets you edit the stored bytes instead).
+2. When you click **Save** (or **Update** in the element panel), Zedis runs **Encode command** in the background, passing the **edited UTF-8 text** as `{RAW_FILE}` / `{VALUE}` (and the key name as `{KEY}`).
+3. Zedis reads the encoder's **raw `stdout` bytes** (binary-safe — it does not re-encode stdout as text) and writes them back to Redis (`SET` for Strings, `HSET` / `LSET` / `SREM`+`SADD` / `ZREM`+`ZADD` for collection elements).
+4. For String keys, Zedis re-runs **Shell command** on the newly written bytes so the editor reflects the canonical decoded view.
+5. If **Encode command** exits non-zero or times out, Zedis shows an error notification and **aborts the Redis write**, keeping your draft open and leaving Redis untouched.
 
 ---
 

@@ -891,6 +891,13 @@ preview_decoded = "Dekodiert"
 preview_hex = "Hex"
 preview_format = "Erkannt: %{format}"
 view_as_format = "Anzeigen als: %{format}"
+edit_raw = "Rohdaten"
+edit_raw_tooltip = "Gespeicherte Rohbytes statt des dekodierten Werts bearbeiten"
+raw_edit_notice = "Rohbytes werden direkt bearbeitet"
+script_save_notice = "Wird beim Speichern per benutzerdefiniertem Skript kodiert"
+switch_raw_unsaved_title = "Ungespeicherte Änderungen verwerfen?"
+switch_raw_unsaved_body = "Beim Umschalten wird der aktuelle Feldinhalt ersetzt und Ihre ungespeicherte Bearbeitung verworfen."
+switch_raw_confirm = "Umschalten"
 
 [settings]
 http_proxy = "HTTP-Proxy"

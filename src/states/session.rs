@@ -21,16 +21,14 @@ use crate::helpers::{LoadedConfig, load_config_with_recovery, write_file_atomic}
 #[cfg(target_family = "wasm")]
 use crate::states::page_account;
 use arc_swap::ArcSwap;
-use futures::lock::Mutex as AsyncMutex;
 use gpui::{Action, App, AppContext};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::Arc;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::{fmt, str};
 #[cfg(not(target_family = "wasm"))]
 use tracing::debug;
@@ -139,7 +137,7 @@ static SESSION_OPTION_MAP: LazyLock<ArcSwap<HashMap<String, SessionOption>>> =
 static SESSION_LOADED: AtomicBool = AtomicBool::new(false);
 
 /// Held while `redis-sessions.toml` is written, so saves reach the file in turn.
-static SESSION_FILE_WRITE: AsyncMutex<()> = AsyncMutex::new(());
+static SESSION_FILE_WRITE: Mutex<()> = Mutex::new(());
 
 fn get_session_options() -> Result<Arc<HashMap<String, SessionOption>>> {
     if !SESSION_LOADED.load(Ordering::Acquire) {
@@ -182,7 +180,9 @@ pub fn save_session_option(id: &str, mut option: SessionOption, cx: &App) {
                 next.insert(id.clone(), option.clone());
                 next
             });
-            let _turn = SESSION_FILE_WRITE.lock().await;
+            let _turn = SESSION_FILE_WRITE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let options: Vec<SessionOption> = SESSION_OPTION_MAP.load().values().cloned().collect();
             let path = session_config_path()?;
             let value = toml::to_string(&SessionOptions { options })?;
