@@ -92,3 +92,14 @@ log: a question per key across a prefix is not a question anyone answers.
 The live test `standalone_copy_preflight_says_what_a_copy_would_leave_behind`
 runs one-flavor in the matrix (a same-server copy is restorable and loses
 nothing) and both flavors by hand with `ZEDIS_IT_FOREIGN`.
+
+## Amended 2026-12 — hash-field TTLs travel when both sides support them
+
+When both the source and target servers support `floors::HASH_FIELD_TTL`
+(Redis 7.4+ / Valkey 9.0+), logical copy no longer discards per-field
+expiries: `copy_hash` fetches absolute millisecond expirations with
+`HPEXPIRETIME`, skips any field whose positive expiry has already passed
+(`<= now_ms`), writes the live fields with `HSET`, and applies positive
+expirations with batched/pipelined `HPEXPIREAT`. `copy_preflight` reports
+`CopyLoss::FieldTtls` only when the source supports field TTLs and the target
+does not.

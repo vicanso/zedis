@@ -73,3 +73,24 @@ pub fn now_unix_secs() -> i64 {
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }
+
+/// Current wall-clock time as Unix milliseconds (portable across native and wasm).
+pub fn now_unix_millis() -> i64 {
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{now_unix_millis, now_unix_secs};
+
+    #[test]
+    fn wall_clock_helpers_are_positive_and_consistent() {
+        let secs = now_unix_secs();
+        let millis = now_unix_millis();
+        assert!(secs > 0);
+        assert!(millis >= secs * 1_000);
+    }
+}

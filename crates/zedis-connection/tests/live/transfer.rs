@@ -1158,13 +1158,20 @@ fn standalone_copy_preflight_says_what_a_copy_would_leave_behind() {
             assert!(plain_check.losses.is_empty(), "a string loses nothing");
             assert_eq!(stream_check.losses, [CopyLoss::ConsumerGroups(2)]);
             if field_ttls {
-                assert_eq!(
-                    hash_check.losses,
-                    [CopyLoss::FieldTtls {
-                        count: 1,
-                        all_checked: true
-                    }]
-                );
+                if supports(&far, floors::HASH_FIELD_TTL).await {
+                    assert!(
+                        hash_check.losses.is_empty(),
+                        "both sides support hash-field TTLs: {hash_check:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        hash_check.losses,
+                        [CopyLoss::FieldTtls {
+                            count: 1,
+                            all_checked: true
+                        }]
+                    );
+                }
             }
         } else {
             assert!(stream_check.losses.is_empty() && hash_check.losses.is_empty());
@@ -1633,5 +1640,208 @@ fn cluster_string_digests_routes_across_slots() {
         for k in &keys {
             cmd("DEL").arg(k).exec_async(&mut c).await.expect("del");
         }
+    });
+}
+
+/// Logical copy between databases on Redis 7.4+ / Valkey 9.0+ preserves
+/// per-field hash TTLs (`HPEXPIRETIME` -> `HPEXPIREAT`) alongside persistent
+/// fields (`-1`) and key-level TTLs, including hashes spanning >500 fields.
+#[test]
+#[ignore]
+fn standalone_logical_copy_preserves_hash_field_ttls() {
+    smol::block_on(async {
+        let id = register(server("it-hash-field-ttl-copy", standalone())).await;
+        if !supports(&id, floors::HASH_FIELD_TTL).await {
+            eprintln!("skipped: hash-field TTL logical copy requires Redis 7.4+ or Valkey 9.0+");
+            return;
+        }
+        let src = ServerDb::new(&id, 0);
+        let dst = ServerDb::new(&id, 1);
+        let mut c0 = conn(&id, 0).await;
+        let mut c1 = conn(&id, 1).await;
+
+        let key = unique("logical-hash-fttl");
+        let mut hset = cmd("HSET");
+        hset.arg(&key)
+            .arg("f1")
+            .arg("v1")
+            .arg("f2")
+            .arg("v2")
+            .arg("f3")
+            .arg("v3")
+            .arg("persist")
+            .arg("keep");
+        for i in 0..520 {
+            hset.arg(format!("bulk:{i}")).arg(format!("val:{i}"));
+        }
+        hset.exec_async(&mut c0).await.expect("hset");
+        cmd("HEXPIRE")
+            .arg(&key)
+            .arg(120)
+            .arg("FIELDS")
+            .arg(2)
+            .arg("f1")
+            .arg("f2")
+            .exec_async(&mut c0)
+            .await
+            .expect("hexpire f1 f2");
+        cmd("HEXPIRE")
+            .arg(&key)
+            .arg(300)
+            .arg("FIELDS")
+            .arg(1)
+            .arg("f3")
+            .exec_async(&mut c0)
+            .await
+            .expect("hexpire f3");
+        cmd("PEXPIRE")
+            .arg(&key)
+            .arg(600_000)
+            .exec_async(&mut c0)
+            .await
+            .expect("pexpire key");
+
+        // Direct HPEXPIRETIME verification before copy: > 0 for TTL fields, -1 for
+        // persistent, -2 for missing field, plus > 500-field chunking.
+        let mut queried_fields: Vec<Vec<u8>> = vec![
+            b"f1".to_vec(),
+            b"f2".to_vec(),
+            b"f3".to_vec(),
+            b"persist".to_vec(),
+            b"missing".to_vec(),
+        ];
+        for i in 0..520 {
+            queried_fields.push(format!("bulk:{i}").into_bytes());
+        }
+        let queried_refs: Vec<&[u8]> = queried_fields.iter().map(Vec::as_slice).collect();
+        let src_expiries = hash_field_expire_times_ms(&src, &key, &queried_refs)
+            .await
+            .expect("hpexpiretime");
+        assert_eq!(src_expiries.len(), queried_refs.len());
+        assert!(src_expiries[0] > 0 && src_expiries[1] > 0 && src_expiries[2] > 0);
+        assert_eq!(src_expiries[3], -1);
+        assert_eq!(src_expiries[4], -2);
+        assert!(src_expiries[5..].iter().all(|&ms| ms == -1));
+
+        let key_pttl: i64 = cmd("PTTL").arg(&key).query_async(&mut c0).await.expect("pttl");
+        let status = copy_key_logically(&src, &dst, key.as_bytes(), key_pttl, ConflictMode::Skip)
+            .await
+            .expect("copy_key_logically");
+        assert_eq!(status, RestoreStatus::Recreated);
+
+        let dst_fields: HashMap<String, String> = cmd("HGETALL").arg(&key).query_async(&mut c1).await.expect("hgetall");
+        assert_eq!(dst_fields.len(), 524);
+        assert_eq!(dst_fields.get("f1").map(String::as_str), Some("v1"));
+        assert_eq!(dst_fields.get("f2").map(String::as_str), Some("v2"));
+        assert_eq!(dst_fields.get("f3").map(String::as_str), Some("v3"));
+        assert_eq!(dst_fields.get("persist").map(String::as_str), Some("keep"));
+
+        let dst_pttl: i64 = cmd("PTTL").arg(&key).query_async(&mut c1).await.expect("dst pttl");
+        assert!((1..=600_000).contains(&dst_pttl), "key TTL kept: {dst_pttl}");
+
+        let check_fields = [b"f1".as_slice(), b"f2", b"f3", b"persist"];
+        let src_hpttl: Vec<i64> = cmd("HPTTL")
+            .arg(&key)
+            .arg("FIELDS")
+            .arg(check_fields.len())
+            .arg(&check_fields)
+            .query_async(&mut c0)
+            .await
+            .expect("src hpttl");
+        let dst_hpttl: Vec<i64> = cmd("HPTTL")
+            .arg(&key)
+            .arg("FIELDS")
+            .arg(check_fields.len())
+            .arg(&check_fields)
+            .query_async(&mut c1)
+            .await
+            .expect("dst hpttl");
+        for idx in 0..3 {
+            let diff = (src_hpttl[idx] - dst_hpttl[idx]).abs();
+            assert!(
+                dst_hpttl[idx] > 0 && diff <= 1_000,
+                "field {idx} HPTTL mismatch: src={}, dst={}",
+                src_hpttl[idx],
+                dst_hpttl[idx]
+            );
+        }
+        assert_eq!(dst_hpttl[3], -1, "persistent field must keep -1");
+
+        // Direct hash_field_pexpire_at round-trip test with distinct & shared timestamps.
+        let now_ms = zedis_core::now_unix_millis();
+        hash_field_pexpire_at(
+            &dst,
+            &key,
+            &[(b"bulk:0", now_ms + 90_000), (b"bulk:1", now_ms + 90_000)],
+        )
+        .await
+        .expect("hash_field_pexpire_at");
+        let bulk_hpttl: Vec<i64> = cmd("HPTTL")
+            .arg(&key)
+            .arg("FIELDS")
+            .arg(2)
+            .arg("bulk:0")
+            .arg("bulk:1")
+            .query_async(&mut c1)
+            .await
+            .expect("bulk hpttl");
+        assert!(
+            bulk_hpttl.iter().all(|&ms| (60_000..=95_000).contains(&ms)),
+            "bulk HPEXPIREAT mismatch: {bulk_hpttl:?}"
+        );
+
+        cmd("DEL").arg(&key).exec_async(&mut c0).await.expect("del c0");
+        cmd("DEL").arg(&key).exec_async(&mut c1).await.expect("del c1");
+    });
+}
+
+/// Cluster routing for `hash_field_expire_times_ms` and `hash_field_pexpire_at`
+/// across >500-field batches on a single hash slot.
+#[test]
+#[ignore]
+fn cluster_hash_field_pexpire_at_routes_chunked_batches() {
+    smol::block_on(async {
+        let addr = skip_unless!("ZEDIS_IT_CLUSTER");
+        let id = register(protected_server("it-cluster-hash-fttl", addr)).await;
+        if !supports(&id, floors::HASH_FIELD_TTL).await {
+            eprintln!("skipped: cluster hash-field TTL requires Redis 7.4+ or Valkey 9.0+");
+            return;
+        }
+        let at = ServerDb::new(&id, 0);
+        let mut c = conn(&id, 0).await;
+        let key = unique("cluster-hash-fttl");
+
+        let mut hset = cmd("HSET");
+        hset.arg(&key);
+        let field_names: Vec<String> = (0..520).map(|i| format!("f:{i}")).collect();
+        for name in &field_names {
+            hset.arg(name).arg("v");
+        }
+        hset.exec_async(&mut c).await.expect("cluster hset");
+
+        let now_ms = zedis_core::now_unix_millis();
+        let expiries: Vec<(&[u8], i64)> = field_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                (
+                    name.as_bytes(),
+                    if i < 260 { now_ms + 90_000 } else { now_ms + 180_000 },
+                )
+            })
+            .collect();
+        hash_field_pexpire_at(&at, &key, &expiries)
+            .await
+            .expect("cluster hash_field_pexpire_at");
+
+        let field_refs: Vec<&[u8]> = field_names.iter().map(|s| s.as_bytes()).collect();
+        let got = hash_field_expire_times_ms(&at, &key, &field_refs)
+            .await
+            .expect("cluster hash_field_expire_times_ms");
+        assert_eq!(got.len(), 520);
+        assert!(got[..260].iter().all(|&ms| (ms - (now_ms + 90_000)).abs() <= 2_000));
+        assert!(got[260..].iter().all(|&ms| (ms - (now_ms + 180_000)).abs() <= 2_000));
+
+        cmd("DEL").arg(&key).exec_async(&mut c).await.expect("cluster del");
     });
 }

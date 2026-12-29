@@ -100,6 +100,8 @@ const GATED: &[(&str, &str)] = &[
         "HEXPIRE",
         "floors::HASH_FIELD_TTL — the editor has no TTL column below it",
     ),
+    ("HPEXPIREAT", "floors::HASH_FIELD_TTL"),
+    ("HPEXPIRETIME", "floors::HASH_FIELD_TTL"),
     ("HTTL", "floors::HASH_FIELD_TTL"),
     (
         "HPERSIST",

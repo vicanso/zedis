@@ -64,6 +64,7 @@ const WRITES: &[&str] = &[
     "HEXPIRE",
     "HINCRBY",
     "HPERSIST",
+    "HPEXPIREAT",
     "HSET",
     "HSETEX",
     "INCRBY",

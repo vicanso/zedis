@@ -27,9 +27,12 @@
 //!
 //! What it cannot carry, and says so: a module type other than JSON (a
 //! Bloom filter, a time series, a vector set have no portable read), a
-//! stream's consumer groups and a hash's per-field TTLs. A stream keeps its
-//! entries, its next id (`XSETID`) and its existence when it has no entry —
-//! an empty stream is a key of its own, unlike an empty hash or list.
+//! stream's consumer groups, and a hash's per-field TTLs when the target
+//! does not support [`floors::HASH_FIELD_TTL`] (when both source and target
+//! do, per-field expirations are read with `HPEXPIRETIME` and re-applied
+//! with `HPEXPIREAT`). A stream keeps its entries, its next id (`XSETID`)
+//! and its existence when it has no entry — an empty stream is a key of its
+//! own, unlike an empty hash or list.
 
 use super::conn::RedisAsyncConn;
 #[cfg(target_family = "wasm")]
@@ -37,6 +40,7 @@ use crate::bridge::{BridgePipeline as _, BridgeQuery as _};
 use crate::dump_restore::{ConflictMode, DumpEntry, RestoreStatus, dump_keys_chunk, restore_keys_chunk};
 use crate::error::Error;
 use crate::floors;
+use crate::hash_fields::{hash_field_expire_times_ms_conn, hash_field_pexpire_at_conn};
 use crate::reply;
 use crate::server_db::ServerDb;
 use futures::future::try_join_all;
@@ -46,6 +50,12 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Elements read and written per round trip.
 const BATCH: usize = 500;
+
+#[derive(Debug, Clone, Copy)]
+struct CopyCaps {
+    array: bool,
+    hash_field_ttl: bool,
+}
 
 /// Whether a `RESTORE` refusal says the payload is another server's — the
 /// one refusal a copy by commands can get past.
@@ -74,24 +84,18 @@ pub async fn restore_or_recreate_chunk(
     }
     let source_client = src.client().await?;
     let target_client = dst.client().await?;
-    let supports_array = source_client.supports(floors::ARRAY) && target_client.supports(floors::ARRAY);
+    let caps = CopyCaps {
+        array: source_client.supports(floors::ARRAY) && target_client.supports(floors::ARRAY),
+        hash_field_ttl: source_client.supports(floors::HASH_FIELD_TTL)
+            && target_client.supports(floors::HASH_FIELD_TTL),
+    };
     let source = source_client.connection();
     let target = target_client.connection();
     let copies = foreign.iter().map(|&index| {
         let mut source = source.clone();
         let mut target = target.clone();
         let entry = &entries[index];
-        async move {
-            copy_one(
-                &mut source,
-                &mut target,
-                &entry.key,
-                entry.pttl_ms,
-                conflict,
-                supports_array,
-            )
-            .await
-        }
+        async move { copy_one(&mut source, &mut target, &entry.key, entry.pttl_ms, conflict, caps).await }
     });
     let recreated = try_join_all(copies).await?;
     for (index, status) in foreign.into_iter().zip(recreated) {
@@ -111,10 +115,14 @@ pub async fn copy_key_logically(
 ) -> Result<RestoreStatus> {
     let source_client = src.client().await?;
     let target_client = dst.client().await?;
-    let supports_array = source_client.supports(floors::ARRAY) && target_client.supports(floors::ARRAY);
+    let caps = CopyCaps {
+        array: source_client.supports(floors::ARRAY) && target_client.supports(floors::ARRAY),
+        hash_field_ttl: source_client.supports(floors::HASH_FIELD_TTL)
+            && target_client.supports(floors::HASH_FIELD_TTL),
+    };
     let mut source = source_client.connection();
     let mut target = target_client.connection();
-    copy_one(&mut source, &mut target, key, pttl_ms, conflict, supports_array).await
+    copy_one(&mut source, &mut target, key, pttl_ms, conflict, caps).await
 }
 
 /// How many of a hash's fields the field-TTL check reads before it stops
@@ -186,13 +194,9 @@ pub async fn copy_preflight(src: &ServerDb, dst: &ServerDb, key: &str) -> Result
     let losses = if recreated {
         let mut source = src.connection().await?;
         let supports_array = source_client.supports(floors::ARRAY) && target_client.supports(floors::ARRAY);
-        what_stays_behind(
-            &mut source,
-            key.as_bytes(),
-            source_client.supports(floors::HASH_FIELD_TTL),
-            supports_array,
-        )
-        .await?
+        let loses_field_ttls =
+            source_client.supports(floors::HASH_FIELD_TTL) && !target_client.supports(floors::HASH_FIELD_TTL);
+        what_stays_behind(&mut source, key.as_bytes(), loses_field_ttls, supports_array).await?
     } else {
         Vec::new()
     };
@@ -297,7 +301,7 @@ async fn copy_one(
     key: &[u8],
     pttl_ms: i64,
     conflict: ConflictMode,
-    supports_array: bool,
+    caps: CopyCaps,
 ) -> Result<RestoreStatus> {
     let kind: String = cmd("TYPE").arg(key).query_async(src).await?;
     if kind == "none" {
@@ -306,7 +310,7 @@ async fn copy_one(
     // Decided before the target is touched: an overwrite that deleted the
     // target's key first and only then found the type cannot be re-created
     // lost that key and wrote nothing in its place.
-    if !RECREATABLE.contains(&kind.as_str()) || (kind == "array" && !supports_array) {
+    if !RECREATABLE.contains(&kind.as_str()) || (kind == "array" && !caps.array) {
         return Ok(RestoreStatus::Failed(format!(
             "the target does not read this server's DUMP payloads, and a {kind} key cannot be re-created by commands"
         )));
@@ -327,7 +331,7 @@ async fn copy_one(
     }
     let carried = match kind.as_str() {
         "string" => copy_string(src, dst, key).await,
-        "hash" => copy_hash(src, dst, key).await,
+        "hash" => copy_hash(src, dst, key, caps.hash_field_ttl).await,
         "list" => copy_list(src, dst, key).await,
         "set" => copy_set(src, dst, key).await,
         "zset" => copy_zset(src, dst, key).await,
@@ -351,9 +355,57 @@ async fn copy_string(src: &mut RedisAsyncConn, dst: &mut RedisAsyncConn, key: &[
     Ok(cmd("SET").arg(key).arg(value).exec_async(dst).await?)
 }
 
+struct HashCopyChunk<'a> {
+    to_write: Vec<(&'a [u8], &'a [u8])>,
+    to_expire: Vec<(&'a [u8], i64)>,
+}
+
+/// Partition one `HSCAN` page against its `HPEXPIRETIME` answers and `now_ms`:
+/// persistent fields (`-1`) and fields with a future expiry (`> now_ms`) are
+/// written (`to_write`), future expiries are collected for `HPEXPIREAT`
+/// (`to_expire`), and already-expired (`0 < ms <= now_ms`) or gone (`-2`)
+/// fields are skipped so they are not written to the target.
+fn partition_hash_chunk<'a>(pairs: &[(&'a [u8], &'a [u8])], expire_times: &[i64], now_ms: i64) -> HashCopyChunk<'a> {
+    let mut to_write = Vec::with_capacity(pairs.len());
+    let mut to_expire = Vec::new();
+    for (idx, &(field, value)) in pairs.iter().enumerate() {
+        let expire_ms = expire_times.get(idx).copied().unwrap_or(-1);
+        match expire_ms {
+            -1 => to_write.push((field, value)),
+            ms if ms > 0 && ms > now_ms => {
+                to_write.push((field, value));
+                to_expire.push((field, ms));
+            }
+            _ => {}
+        }
+    }
+    HashCopyChunk { to_write, to_expire }
+}
+
+async fn write_hash_chunk(dst: &mut RedisAsyncConn, key: &[u8], pairs: &[(&[u8], &[u8])]) -> Result<()> {
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let mut write = cmd("HSET");
+    write.arg(key);
+    for &(field, value) in pairs {
+        write.arg(field).arg(value);
+    }
+    write.exec_async(dst).await?;
+    Ok(())
+}
+
 /// `HSCAN` pages into `HSET` pages: the field and value words come flat,
-/// which is the shape `HSET` takes.
-async fn copy_hash(src: &mut RedisAsyncConn, dst: &mut RedisAsyncConn, key: &[u8]) -> Result<()> {
+/// which is the shape `HSET` takes. When both servers support
+/// [`floors::HASH_FIELD_TTL`], each page also reads `HPEXPIRETIME`, drops any
+/// field whose expiry has already passed, and re-applies positive expiries
+/// via `HPEXPIREAT` after writing the fields.
+async fn copy_hash(
+    src: &mut RedisAsyncConn,
+    dst: &mut RedisAsyncConn,
+    key: &[u8],
+    preserve_field_ttls: bool,
+) -> Result<()> {
     let mut cursor: u64 = 0;
     loop {
         let (next, flat): (u64, Vec<Vec<u8>>) = cmd("HSCAN")
@@ -364,12 +416,22 @@ async fn copy_hash(src: &mut RedisAsyncConn, dst: &mut RedisAsyncConn, key: &[u8
             .query_async(src)
             .await?;
         if !flat.is_empty() {
-            let mut write = cmd("HSET");
-            write.arg(key);
-            for word in &flat {
-                write.arg(word.as_slice());
+            let pairs: Vec<(&[u8], &[u8])> = flat
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[f, v]| (f.as_slice(), v.as_slice()))
+                .collect();
+            if preserve_field_ttls {
+                let fields: Vec<&[u8]> = pairs.iter().map(|(f, _)| *f).collect();
+                let expire_times = hash_field_expire_times_ms_conn(src, key, &fields).await?;
+                let now_ms = zedis_core::now_unix_millis();
+                let chunk = partition_hash_chunk(&pairs, &expire_times, now_ms);
+                write_hash_chunk(dst, key, &chunk.to_write).await?;
+                hash_field_pexpire_at_conn(dst, key, &chunk.to_expire).await?;
+            } else {
+                write_hash_chunk(dst, key, &pairs).await?;
             }
-            write.exec_async(dst).await?;
         }
         if next == 0 {
             return Ok(());
@@ -596,5 +658,180 @@ mod tests {
             .collect();
         assert_eq!(fields, vec![b"f".to_vec(), b"7".to_vec()]);
         assert!(items(Value::Nil).is_empty());
+    }
+
+    #[test]
+    fn partition_hash_chunk_skips_expired_and_missing_and_keeps_persistent_and_future() {
+        let now_ms = 1_000_000;
+        let pairs: Vec<(&[u8], &[u8])> = vec![
+            (b"future", b"v1"),
+            (b"persist", b"v2"),
+            (b"expired_exact", b"v3"),
+            (b"expired_past", b"v4"),
+            (b"gone", b"v5"),
+        ];
+        let expire_times = [1_060_000, -1, 1_000_000, 999_999, -2];
+        let chunk = partition_hash_chunk(&pairs, &expire_times, now_ms);
+        assert_eq!(
+            chunk.to_write,
+            vec![(b"future".as_slice(), b"v1".as_slice()), (b"persist", b"v2")]
+        );
+        assert_eq!(chunk.to_expire, vec![(b"future".as_slice(), 1_060_000)]);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn preflight_and_logical_copy_preserve_field_ttls_only_when_both_support_them() {
+        use crate::config::RedisServer;
+        use crate::{ScriptedRespCarrier, register_test_server, resp_array, resp_bulk};
+        use futures::executor::block_on;
+
+        let future_ms = zedis_core::now_unix_millis() + 120_000;
+        let past_ms = zedis_core::now_unix_millis() - 5_000;
+
+        // 1. Source (Redis 8.6.1) + Target (Valkey 9.0.0): both support HASH_FIELD_TTL.
+        let src_carrier = ScriptedRespCarrier::standalone("8.6.1");
+        let dst_valkey9 = ScriptedRespCarrier::standalone("7.2.4");
+        dst_valkey9.on_command(
+            &["INFO"],
+            resp_bulk(
+                b"# Server\r\nvalkey_version:9.0.0\r\nredis_version:7.2.4\r\n# Clients\r\nconnected_clients:1\r\n# Memory\r\nused_memory:1024\r\n# Stats\r\ninstantaneous_ops_per_sec:0\r\n# Replication\r\nrole:master\r\n# Keyspace\r\n",
+            ),
+        );
+        src_carrier.on_command(&["PTTL", "h:ttl"], b":-1\r\n".to_vec());
+        src_carrier.on_command(&["TYPE", "h:ttl"], b"+hash\r\n".to_vec());
+        src_carrier.on_command(&["DUMP", "h:ttl"], resp_bulk(b"fake-rdb"));
+        dst_valkey9.on_command(
+            &["RESTORE"],
+            b"-ERR DUMP payload version or checksum are wrong\r\n".to_vec(),
+        );
+        dst_valkey9.on_command(&["EXISTS", "h:ttl"], b":0\r\n".to_vec());
+        src_carrier.on_command(
+            &["HSCAN", "h:ttl"],
+            resp_array(&[
+                resp_bulk(b"0").as_slice(),
+                resp_array(&[
+                    resp_bulk(b"f_ttl").as_slice(),
+                    resp_bulk(b"v1").as_slice(),
+                    resp_bulk(b"f_persist").as_slice(),
+                    resp_bulk(b"v2").as_slice(),
+                    resp_bulk(b"f_expired").as_slice(),
+                    resp_bulk(b"v3").as_slice(),
+                ])
+                .as_slice(),
+            ]),
+        );
+        src_carrier.on_command(
+            &["HPEXPIRETIME", "h:ttl"],
+            resp_array(&[
+                format!(":{future_ms}\r\n").as_bytes(),
+                b":-1\r\n",
+                format!(":{past_ms}\r\n").as_bytes(),
+            ]),
+        );
+        dst_valkey9.on_command(&["HSET", "h:ttl"], b":2\r\n".to_vec());
+        dst_valkey9.on_command(&["HPEXPIREAT", "h:ttl"], resp_array(&[b":1\r\n"]));
+
+        let src_guard = register_test_server(RedisServer::default(), src_carrier.clone());
+        let dst_guard = register_test_server(RedisServer::default(), dst_valkey9.clone());
+        let src_db = ServerDb::new(src_guard.server_id(), 0);
+        let dst_db = ServerDb::new(dst_guard.server_id(), 0);
+
+        let preflight = block_on(copy_preflight(&src_db, &dst_db, "h:ttl"))
+            .expect("preflight")
+            .expect("present");
+        assert!(preflight.recreated);
+        assert!(
+            preflight.losses.is_empty(),
+            "no FieldTtls loss when both sides support HASH_FIELD_TTL: {:?}",
+            preflight.losses
+        );
+
+        let status =
+            block_on(copy_key_logically(&src_db, &dst_db, b"h:ttl", -1, ConflictMode::Skip)).expect("logical copy");
+        assert_eq!(status, RestoreStatus::Recreated);
+
+        let dst_cmds = dst_valkey9.recorded_commands();
+        let hset = dst_cmds
+            .iter()
+            .find(|args| args.first().map(String::as_str) == Some("HSET"))
+            .expect("HSET recorded");
+        assert_eq!(
+            hset,
+            &vec![
+                "HSET".to_string(),
+                "h:ttl".to_string(),
+                "f_ttl".to_string(),
+                "v1".to_string(),
+                "f_persist".to_string(),
+                "v2".to_string(),
+            ],
+            "already-expired field must be skipped, not written"
+        );
+        let hpexpireat = dst_cmds
+            .iter()
+            .find(|args| args.first().map(String::as_str) == Some("HPEXPIREAT"))
+            .expect("HPEXPIREAT recorded");
+        assert_eq!(
+            hpexpireat,
+            &vec![
+                "HPEXPIREAT".to_string(),
+                "h:ttl".to_string(),
+                future_ms.to_string(),
+                "FIELDS".to_string(),
+                "1".to_string(),
+                "f_ttl".to_string(),
+            ]
+        );
+
+        // 2. Target (Valkey 8.0.0) lacks HASH_FIELD_TTL: preflight reports FieldTtls
+        //    loss and logical copy skips HPEXPIRETIME/HPEXPIREAT.
+        let dst_valkey8 = ScriptedRespCarrier::standalone("7.2.4");
+        dst_valkey8.on_command(
+            &["INFO"],
+            resp_bulk(
+                b"# Server\r\nvalkey_version:8.0.0\r\nredis_version:7.2.4\r\n# Clients\r\nconnected_clients:1\r\n# Memory\r\nused_memory:1024\r\n# Stats\r\ninstantaneous_ops_per_sec:0\r\n# Replication\r\nrole:master\r\n# Keyspace\r\n",
+            ),
+        );
+        dst_valkey8.on_command(
+            &["RESTORE"],
+            b"-ERR DUMP payload version or checksum are wrong\r\n".to_vec(),
+        );
+        dst_valkey8.on_command(&["EXISTS", "h:ttl"], b":0\r\n".to_vec());
+        dst_valkey8.on_command(&["HSET", "h:ttl"], b":3\r\n".to_vec());
+        src_carrier.on_command(&["HTTL", "h:ttl"], resp_array(&[b":120\r\n", b":-1\r\n", b":-2\r\n"]));
+        let dst8_guard = register_test_server(RedisServer::default(), dst_valkey8.clone());
+        let dst8_db = ServerDb::new(dst8_guard.server_id(), 0);
+
+        let fallback_preflight = block_on(copy_preflight(&src_db, &dst8_db, "h:ttl"))
+            .expect("preflight")
+            .expect("present");
+        assert!(fallback_preflight.recreated);
+        assert_eq!(
+            fallback_preflight.losses,
+            vec![CopyLoss::FieldTtls {
+                count: 1,
+                all_checked: true,
+            }]
+        );
+
+        let before_src_count = src_carrier.recorded_commands().len();
+        let fallback_status =
+            block_on(copy_key_logically(&src_db, &dst8_db, b"h:ttl", -1, ConflictMode::Skip)).expect("fallback copy");
+        assert_eq!(fallback_status, RestoreStatus::Recreated);
+        let new_src_cmds = &src_carrier.recorded_commands()[before_src_count..];
+        assert!(
+            !new_src_cmds
+                .iter()
+                .any(|args| args.first().map(String::as_str) == Some("HPEXPIRETIME")),
+            "must not query HPEXPIRETIME when target lacks HASH_FIELD_TTL"
+        );
+        assert!(
+            !dst_valkey8
+                .recorded_commands()
+                .iter()
+                .any(|args| args.first().map(String::as_str) == Some("HPEXPIREAT")),
+            "must not send HPEXPIREAT to target lacking HASH_FIELD_TTL"
+        );
     }
 }

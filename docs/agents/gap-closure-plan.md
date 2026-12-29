@@ -360,7 +360,7 @@ The Lua debugger is not a web gap: it was removed from the product in `0c12c68c`
 | G2 | Decoders | Decoded write-back in the element panel (wrappers + `encode_command`) | Pending |
 | G3.1 | Commands | `DIGEST` in compare / verify | Done |
 | G3.2 | Commands | `SET … IFDEQ` for large-string CAS | Done |
-| G3.3 | Commands | Logical copy keeps hash-field TTLs | Pending |
+| G3.3 | Commands | Logical copy keeps hash-field TTLs | Done |
 | G3.4 | Commands | `XDELEX` reference policy on entry delete | Pending |
 | G3.5 | Commands | `DELEX … IFDEQ` guarded delete of the open key | Done |
 | G4.1 | Refactor | Move inline tests out into `<module>/tests.rs` | Done |

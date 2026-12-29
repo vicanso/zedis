@@ -24,11 +24,19 @@
 
 #[cfg(target_family = "wasm")]
 use crate::bridge::{BridgePipeline as _, BridgeQuery as _};
+use crate::conn::RedisAsyncConn;
 use crate::error::Error;
+use crate::floors;
 use crate::server_db::ServerDb;
+use indexmap::IndexMap;
 use redis::{Cmd, Pipeline, Value, cmd, pipe};
+use std::collections::BTreeMap;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Maximum fields packed into one `HPEXPIRETIME` / `HPEXPIREAT` command,
+/// and commands packed per pipeline round trip.
+const HASH_FIELD_BATCH: usize = 500;
 
 /// What a field write does to that field's TTL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,6 +255,147 @@ pub async fn hash_field_ttls(at: &ServerDb, key: &str, fields: &[&[u8]]) -> Resu
     Ok(c.query_async(&mut at.connection().await?).await?)
 }
 
+fn hpexpiretime_cmd(key: &[u8], fields: &[&[u8]]) -> Cmd {
+    let mut c = cmd("HPEXPIRETIME");
+    c.arg(key).arg("FIELDS").arg(fields.len());
+    for field in fields {
+        c.arg(*field);
+    }
+    c
+}
+
+fn hpexpireat_cmd(key: &[u8], unix_ms: i64, fields: &[&[u8]]) -> Cmd {
+    let mut c = cmd("HPEXPIREAT");
+    c.arg(key).arg(unix_ms).arg("FIELDS").arg(fields.len());
+    for field in fields {
+        c.arg(*field);
+    }
+    c
+}
+
+/// Group `(field, unix_ms)` pairs into chunked `HPEXPIREAT` commands:
+/// duplicate field names keep the last timestamp, non-positive timestamps
+/// (`<= 0`) are ignored so an unset (`-1`) or zero value never deletes a
+/// field, and fields sharing the same `unix_ms` are batched up to
+/// [`HASH_FIELD_BATCH`] per command.
+fn build_hpexpireat_commands(key: &[u8], expiries: &[(&[u8], i64)]) -> Vec<Cmd> {
+    if expiries.is_empty() {
+        return Vec::new();
+    }
+    let mut deduped: IndexMap<&[u8], i64> = IndexMap::with_capacity(expiries.len());
+    for &(field, unix_ms) in expiries {
+        deduped.insert(field, unix_ms);
+    }
+    let mut by_expiry: BTreeMap<i64, Vec<&[u8]>> = BTreeMap::new();
+    for (field, unix_ms) in deduped {
+        if unix_ms > 0 {
+            by_expiry.entry(unix_ms).or_default().push(field);
+        }
+    }
+    let mut cmds = Vec::new();
+    for (unix_ms, fields) in by_expiry {
+        for chunk in fields.chunks(HASH_FIELD_BATCH) {
+            cmds.push(hpexpireat_cmd(key, unix_ms, chunk));
+        }
+    }
+    cmds
+}
+
+pub(crate) async fn hash_field_expire_times_ms_conn(
+    conn: &mut RedisAsyncConn,
+    key: &[u8],
+    fields: &[&[u8]],
+) -> Result<Vec<i64>> {
+    if fields.is_empty() {
+        return Ok(Vec::new());
+    }
+    if fields.len() <= HASH_FIELD_BATCH {
+        return Ok(hpexpiretime_cmd(key, fields).query_async(conn).await?);
+    }
+    let cmds: Vec<Cmd> = fields
+        .chunks(HASH_FIELD_BATCH)
+        .map(|chunk| hpexpiretime_cmd(key, chunk))
+        .collect();
+    let mut out = Vec::with_capacity(fields.len());
+    for batch in cmds.chunks(HASH_FIELD_BATCH) {
+        let mut p = pipe();
+        for c in batch {
+            p.add_command(c.clone());
+        }
+        let replies: Vec<Vec<i64>> = p.query_async(conn).await?;
+        for chunk_ttls in replies {
+            out.extend(chunk_ttls);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) async fn hash_field_pexpire_at_conn(
+    conn: &mut RedisAsyncConn,
+    key: &[u8],
+    expiries: &[(&[u8], i64)],
+) -> Result<()> {
+    let cmds = build_hpexpireat_commands(key, expiries);
+    send_hpexpireat_commands(conn, &cmds).await
+}
+
+async fn send_hpexpireat_commands(conn: &mut RedisAsyncConn, cmds: &[Cmd]) -> Result<()> {
+    if cmds.is_empty() {
+        return Ok(());
+    }
+    if let [single] = cmds {
+        let _: Vec<i64> = single.query_async(conn).await?;
+        return Ok(());
+    }
+    for batch in cmds.chunks(HASH_FIELD_BATCH) {
+        let mut p = pipe();
+        for c in batch {
+            p.add_command(c.clone());
+        }
+        let _: Vec<Value> = p.query_async(conn).await?;
+    }
+    Ok(())
+}
+
+/// `HPEXPIRETIME key FIELDS n field…` (`floors::HASH_FIELD_TTL`, Redis 7.4 /
+/// Valkey 9.0): per-field absolute Unix expiration timestamp in milliseconds,
+/// in order — `> 0` when expiring, `-1` for a field without a TTL, `-2` for a
+/// missing field or key. Large slices are chunked and pipelined on the key's
+/// slot.
+pub async fn hash_field_expire_times_ms(at: &ServerDb, key: &str, fields: &[&[u8]]) -> Result<Vec<i64>> {
+    if fields.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = at.client().await?;
+    if !client.supports(floors::HASH_FIELD_TTL) {
+        return Err(Error::Invalid {
+            message: "HPEXPIRETIME requires Redis 7.4 or Valkey 9.0+".to_string(),
+        });
+    }
+    let mut conn = client.connection();
+    hash_field_expire_times_ms_conn(&mut conn, key.as_bytes(), fields).await
+}
+
+/// `HPEXPIREAT key unix-ms FIELDS n field…` (`floors::HASH_FIELD_TTL`, Redis
+/// 7.4 / Valkey 9.0): sets per-field absolute Unix millisecond expirations,
+/// batching fields that share the same timestamp and pipelining distinct
+/// timestamps in a single round trip on the key's slot. Non-positive
+/// timestamps (`<= 0`) are ignored.
+pub async fn hash_field_pexpire_at(at: &ServerDb, key: &str, expiries: &[(&[u8], i64)]) -> Result<()> {
+    let cmds = build_hpexpireat_commands(key.as_bytes(), expiries);
+    if cmds.is_empty() {
+        return Ok(());
+    }
+    let client = at.client().await?;
+    if !client.supports(floors::HASH_FIELD_TTL) {
+        return Err(Error::Invalid {
+            message: "HPEXPIREAT requires Redis 7.4 or Valkey 9.0+".to_string(),
+        });
+    }
+    let mut conn = client.connection();
+    send_hpexpireat_commands(&mut conn, &cmds).await
+}
+
 /// One field's TTL, its value left alone (`floors::HASH_FIELD_TTL`):
 /// `HEXPIRE key secs FIELDS 1 field` to set it, `HPERSIST key FIELDS 1
 /// field` to take it away. Answers whether the field was there — `false`
@@ -389,5 +538,53 @@ mod tests {
             push_fallback(&mut p, "k", b"f", b"v", ttl);
             assert_eq!(pipeline_words(&p), [vec!["HSET", "k", "f", "v"]], "{ttl:?}");
         }
+    }
+
+    #[test]
+    fn hpexpiretime_spells_fields_and_count() {
+        assert_eq!(
+            words(&hpexpiretime_cmd(b"k", &[b"f1", b"f2"])),
+            ["HPEXPIRETIME", "k", "FIELDS", "2", "f1", "f2"]
+        );
+    }
+
+    #[test]
+    fn hpexpireat_batches_shared_timestamps_dedups_and_chunks() {
+        let cmds = build_hpexpireat_commands(
+            b"k",
+            &[
+                (b"a", 2_000),
+                (b"b", 1_000),
+                (b"c", 2_000),
+                (b"a", 3_000), // overwrites earlier timestamp for `a`
+                (b"persist", -1),
+                (b"zero", 0),
+            ],
+        );
+        let rendered: Vec<Vec<String>> = cmds.iter().map(words).collect();
+        assert_eq!(
+            rendered,
+            vec![
+                vec!["HPEXPIREAT", "k", "1000", "FIELDS", "1", "b"],
+                vec!["HPEXPIREAT", "k", "2000", "FIELDS", "1", "c"],
+                vec!["HPEXPIREAT", "k", "3000", "FIELDS", "1", "a"],
+            ]
+        );
+
+        let shared = build_hpexpireat_commands(b"k", &[(b"f1", 5_000), (b"f2", 5_000)]);
+        assert_eq!(shared.len(), 1);
+        assert_eq!(
+            words(&shared[0]),
+            ["HPEXPIREAT", "k", "5000", "FIELDS", "2", "f1", "f2"]
+        );
+
+        let many_fields: Vec<Vec<u8>> = (0..(HASH_FIELD_BATCH + 25))
+            .map(|i| format!("f{i}").into_bytes())
+            .collect();
+        let many_refs: Vec<(&[u8], i64)> = many_fields.iter().map(|f| (f.as_slice(), 9_000)).collect();
+        let chunked = build_hpexpireat_commands(b"k", &many_refs);
+        assert_eq!(chunked.len(), 2);
+        assert_eq!(words(&chunked[0])[3..5], ["FIELDS", &HASH_FIELD_BATCH.to_string()]);
+        assert_eq!(words(&chunked[1])[3..5], ["FIELDS", "25"]);
     }
 }
