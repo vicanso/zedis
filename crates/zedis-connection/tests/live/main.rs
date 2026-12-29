@@ -62,7 +62,7 @@ use zedis_connection::{
     set_card, set_hash_field_ttl, set_ismember, set_keys_ttl, set_remove, set_replace_member, set_scan,
     set_ttl_matching, slow_logs, snapshot_key, sniff_import_format, split_acl_rules, stream_ack, stream_ack_many,
     stream_add, stream_autoclaim, stream_claim, stream_delete, stream_entry, stream_info, stream_len, stream_page,
-    stream_set_id, stream_trim, string_get, string_lcs, string_prefix, string_set, test_connection,
+    stream_set_id, stream_trim, string_digests, string_get, string_lcs, string_prefix, string_set, test_connection,
     troubleshooting_snapshot, ts_add, ts_alter, ts_create_rule, ts_delete_rule, ts_mrange, ts_window,
     unassigned_slot_ranges, value_preview, verify_copied_keys, vset_info, vset_remove, vset_set_attr, vset_sim,
     write_hash_field, write_hash_fields, write_readable_chunk, zset_add_many, zset_card, zset_count_by_score,

@@ -1393,3 +1393,245 @@ fn standalone_array_logical_copy_readable_export_import_and_compare() {
         cmd("DEL").arg(&key).exec_async(&mut c1).await.expect("del c1");
     });
 }
+
+/// Redis 8.4+ `DIGEST` accelerates `compare_prefix` and `verify_copied_keys`
+/// on string keys without downloading values, accurately comparing identical
+/// and differing non-UTF-8 binary strings instead of marking them `Unchecked`.
+#[test]
+#[ignore]
+fn standalone_digest_compare_and_verify_handle_binary_strings() {
+    smol::block_on(async {
+        let id = register(server("it-standalone-digest", standalone())).await;
+        if !supports(&id, floors::DIGEST).await {
+            eprintln!("skipped: DIGEST requires Redis 8.4+");
+            return;
+        }
+        let src = ServerDb::new(&id, 0);
+        let dst = ServerDb::new(&id, 1);
+        let mut c0 = conn(&id, 0).await;
+        let mut c1 = conn(&id, 1).await;
+
+        let prefix = unique("digest");
+        let key = |name: &str| format!("{prefix}:{name}");
+        let k_bin_same = key("bin-same");
+        let k_bin_diff = key("bin-diff");
+        let k_utf8_same = key("utf8-same");
+        let k_missing = key("missing");
+        let k_hash = key("hash");
+
+        let bin_equal: &[u8] = b"\x80\x01\xff\x00same";
+        let bin_a: &[u8] = b"\x80\x01";
+        let bin_b: &[u8] = b"\x81\x01";
+
+        cmd("SET")
+            .arg(&k_bin_same)
+            .arg(bin_equal)
+            .exec_async(&mut c0)
+            .await
+            .expect("set c0");
+        cmd("SET")
+            .arg(&k_bin_same)
+            .arg(bin_equal)
+            .exec_async(&mut c1)
+            .await
+            .expect("set c1");
+        cmd("SET")
+            .arg(&k_bin_diff)
+            .arg(bin_a)
+            .exec_async(&mut c0)
+            .await
+            .expect("set c0");
+        cmd("SET")
+            .arg(&k_bin_diff)
+            .arg(bin_b)
+            .exec_async(&mut c1)
+            .await
+            .expect("set c1");
+        cmd("SET")
+            .arg(&k_utf8_same)
+            .arg("hello")
+            .exec_async(&mut c0)
+            .await
+            .expect("set c0");
+        cmd("SET")
+            .arg(&k_utf8_same)
+            .arg("hello")
+            .exec_async(&mut c1)
+            .await
+            .expect("set c1");
+        cmd("SET")
+            .arg(&k_missing)
+            .arg("only-src")
+            .exec_async(&mut c0)
+            .await
+            .expect("set c0");
+        cmd("HSET")
+            .arg(&k_hash)
+            .arg("f")
+            .arg("1")
+            .exec_async(&mut c0)
+            .await
+            .expect("hset c0");
+        cmd("HSET")
+            .arg(&k_hash)
+            .arg("f")
+            .arg("1")
+            .exec_async(&mut c1)
+            .await
+            .expect("hset c1");
+
+        // 1. string_digests returns 16-char hex digests for strings, None for missing and WRONGTYPE.
+        let src_digests = string_digests(
+            &src,
+            &[
+                k_bin_same.clone(),
+                k_hash.clone(),
+                k_missing.clone(),
+                k_bin_diff.clone(),
+            ],
+        )
+        .await
+        .expect("string_digests src");
+        let dst_digests = string_digests(
+            &dst,
+            &[
+                k_bin_same.clone(),
+                k_hash.clone(),
+                k_missing.clone(),
+                k_bin_diff.clone(),
+            ],
+        )
+        .await
+        .expect("string_digests dst");
+        let d_same_src = src_digests[0].as_ref().expect("same digest");
+        assert_eq!(d_same_src.len(), 16);
+        assert!(d_same_src.chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert_eq!(src_digests[0], dst_digests[0]);
+        assert_eq!(src_digests[1], None, "hash must return None on WRONGTYPE");
+        assert_eq!(dst_digests[2], None, "missing key must return None");
+        assert_ne!(
+            src_digests[3], dst_digests[3],
+            "different binary bytes have different digests"
+        );
+
+        // Modify one string on dst and confirm digest changes.
+        cmd("SET")
+            .arg(&k_utf8_same)
+            .arg("changed")
+            .exec_async(&mut c1)
+            .await
+            .expect("set c1");
+        let modified = string_digests(&dst, std::slice::from_ref(&k_utf8_same))
+            .await
+            .expect("modified digest");
+        let orig = string_digests(&src, std::slice::from_ref(&k_utf8_same))
+            .await
+            .expect("orig digest");
+        assert_ne!(orig[0], modified[0]);
+        cmd("SET")
+            .arg(&k_utf8_same)
+            .arg("hello")
+            .exec_async(&mut c1)
+            .await
+            .expect("restore c1");
+
+        // 2. compare_prefix verifies binary strings via DIGEST (never Unchecked).
+        let cancel = AtomicBool::new(false);
+        let cmp_report = compare_prefix(
+            &CompareSide {
+                server_id: id.clone(),
+                db: 0,
+            },
+            &CompareSide {
+                server_id: id.clone(),
+                db: 1,
+            },
+            &CompareOptions {
+                prefix: format!("{prefix}:"),
+                limit: 100,
+            },
+            &cancel,
+            |_| {},
+        )
+        .await
+        .expect("compare_prefix");
+        assert_eq!(cmp_report.same, 3, "bin_same + utf8_same + hash: {cmp_report:?}");
+        assert_eq!(cmp_report.only_source, vec![(k_missing.clone(), "string".to_string())]);
+        assert_eq!(cmp_report.differing.len(), 1, "{cmp_report:?}");
+        assert_eq!(cmp_report.differing[0].key, k_bin_diff);
+        assert_eq!(cmp_report.differing[0].difference, KeyDifference::Value);
+
+        // 3. verify_copied_keys also verifies binary strings via DIGEST (never Unchecked).
+        let verify_keys = vec![
+            k_bin_same.clone(),
+            k_bin_diff.clone(),
+            k_utf8_same.clone(),
+            k_missing.clone(),
+            k_hash.clone(),
+        ];
+        let verify_report = verify_copied_keys(&src, &dst, &verify_keys, &cancel)
+            .await
+            .expect("verify_copied_keys");
+        assert_eq!(verify_report.checked, 5, "{verify_report:?}");
+        assert_eq!(verify_report.matched, 3, "{verify_report:?}");
+        assert_eq!(verify_report.missing_on_target, vec![k_missing.clone()]);
+        assert_eq!(verify_report.differing.len(), 1, "{verify_report:?}");
+        assert_eq!(verify_report.differing[0].key, k_bin_diff);
+        assert_eq!(verify_report.differing[0].difference, KeyDifference::Value);
+
+        for name in ["bin-same", "bin-diff", "utf8-same", "missing", "hash"] {
+            cmd("DEL").arg(key(name)).exec_async(&mut c0).await.expect("del c0");
+            cmd("DEL").arg(key(name)).exec_async(&mut c1).await.expect("del c1");
+        }
+    });
+}
+
+/// Redis 8.4+ cluster `string_digests` routes multi-slot batches through
+/// `pipeline_per_key` cleanly, including missing and `WRONGTYPE` keys.
+#[test]
+#[ignore]
+fn cluster_string_digests_routes_across_slots() {
+    smol::block_on(async {
+        let addr = skip_unless!("ZEDIS_IT_CLUSTER");
+        let id = register(protected_server("it-cluster-digest", addr)).await;
+        if !supports(&id, floors::DIGEST).await {
+            eprintln!("skipped: DIGEST requires Redis 8.4+");
+            return;
+        }
+        let at = ServerDb::new(&id, 0);
+        let mut c = conn(&id, 0).await;
+        let prefix = unique("cluster-digest");
+        let keys: Vec<String> = (0..12).map(|i| format!("{prefix}:slot:{i}")).collect();
+        for (idx, k) in keys.iter().enumerate() {
+            if idx % 3 == 0 {
+                cmd("HSET")
+                    .arg(k)
+                    .arg("f")
+                    .arg("v")
+                    .exec_async(&mut c)
+                    .await
+                    .expect("hset");
+            } else if idx % 3 == 1 {
+                cmd("SET")
+                    .arg(k)
+                    .arg(b"\x80\xffpayload".as_slice())
+                    .exec_async(&mut c)
+                    .await
+                    .expect("set");
+            }
+        }
+        let digests = string_digests(&at, &keys).await.expect("cluster string_digests");
+        assert_eq!(digests.len(), keys.len());
+        for (idx, digest) in digests.iter().enumerate() {
+            if idx % 3 == 1 {
+                let hex = digest.as_ref().expect("string key has digest");
+                assert_eq!(hex.len(), 16);
+            } else {
+                assert_eq!(*digest, None, "hash or missing key must yield None at index {idx}");
+            }
+        }
+        for k in &keys {
+            cmd("DEL").arg(k).exec_async(&mut c).await.expect("del");
+        }
+    });
+}

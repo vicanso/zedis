@@ -17,15 +17,21 @@
 //!
 //! Values are compared in their readable form, read type-aware on both
 //! sides — never as `DUMP` bytes, which differ between encodings
-//! (`listpack` vs `hashtable`) of the same content. A set's members and a
+//! (`listpack` vs `hashtable`) of the same content. On Redis 8.4+ (when both
+//! sides support `floors::DIGEST`), `"string"` keys compare server-side
+//! `DIGEST` hashes directly without transferring full payloads, covering
+//! binary (non-UTF-8) strings accurately as well. A set's members and a
 //! hash's fields compare regardless of order; a list, a sorted set and a
 //! stream are ordered and compare as such. Values past the read limits and
 //! module types are reported as not compared rather than guessed at.
 
 use super::readable_export::{ReadLimits, ReadableEntry, ReadableValue, read_readable_chunk};
 use crate::error::Error;
+use crate::floors;
 use crate::keyspace::key_types;
 use crate::server_db::ServerDb;
+use crate::server_ops::server_supports;
+use crate::string_ops::string_digests;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -260,45 +266,149 @@ pub async fn compare_prefix(
     }
 
     if !to_read.is_empty() {
-        let source_at = ServerDb::new(source.server_id.as_str(), source.db);
-        let target_at = ServerDb::new(target.server_id.as_str(), target.db);
-        for chunk in to_read.chunks(COMPARE_CHUNK) {
-            if cancel.load(Ordering::Acquire) {
-                report.cancelled = true;
-                break;
-            }
-            let keys: Vec<String> = chunk.iter().map(|(key, _)| key.clone()).collect();
-            let source_entries = index_entries(read_readable_chunk(&source_at, &keys, ReadLimits::default()).await?);
-            let target_entries = index_entries(read_readable_chunk(&target_at, &keys, ReadLimits::default()).await?);
-            for (key, key_type) in chunk {
-                match (source_entries.get(key), target_entries.get(key)) {
-                    (Some(a), Some(b)) => match compare_entries(a, b) {
-                        Some(true) => report.same += 1,
-                        Some(false) => report.differing.push(DifferingKey {
-                            key: key.clone(),
-                            key_type: key_type.clone(),
-                            difference: KeyDifference::Value,
-                        }),
-                        None => report.differing.push(DifferingKey {
-                            key: key.clone(),
-                            key_type: key_type.clone(),
-                            difference: KeyDifference::Unchecked,
-                        }),
-                    },
-                    // Gone from a side since the scan: report it as such.
-                    (Some(_), None) => report.only_source.push((key.clone(), key_type.clone())),
-                    (None, Some(_)) => report.only_target.push((key.clone(), key_type.clone())),
-                    (None, None) => {}
+        let has_strings = to_read.iter().any(|(_, ty)| ty == "string");
+        let use_digest = has_strings && both_support_digest(&source_at, &target_at).await?;
+        let (string_keys, other_keys): (Vec<String>, Vec<(String, String)>) = if use_digest {
+            let mut strings = Vec::new();
+            let mut others = Vec::new();
+            for (key, key_type) in to_read {
+                if key_type == "string" {
+                    strings.push(key);
+                } else {
+                    others.push((key, key_type));
                 }
             }
-            state.compared += chunk.len() as u64;
-            progress(state.clone());
+            (strings, others)
+        } else {
+            (Vec::new(), to_read)
+        };
+        if !string_keys.is_empty() {
+            compare_string_digest_chunks(
+                (&source_at, &target_at),
+                &string_keys,
+                cancel,
+                &mut report,
+                &mut state,
+                &mut progress,
+            )
+            .await?;
+        }
+        if !report.cancelled && !other_keys.is_empty() {
+            compare_readable_chunks(
+                (&source_at, &target_at),
+                &other_keys,
+                cancel,
+                &mut report,
+                &mut state,
+                &mut progress,
+            )
+            .await?;
         }
     }
     report.only_source.sort();
     report.only_target.sort();
     report.differing.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(report)
+}
+
+async fn both_support_digest(source: &ServerDb, target: &ServerDb) -> Result<bool> {
+    Ok(server_supports(source, floors::DIGEST).await? && server_supports(target, floors::DIGEST).await?)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairVerdict {
+    Equal,
+    DifferentValue,
+    OnlySource,
+    OnlyTarget,
+    BothMissing,
+}
+
+fn compare_optional_digests(source: Option<&str>, target: Option<&str>) -> PairVerdict {
+    match (source, target) {
+        (Some(a), Some(b)) if a == b => PairVerdict::Equal,
+        (Some(_), Some(_)) => PairVerdict::DifferentValue,
+        (Some(_), None) => PairVerdict::OnlySource,
+        (None, Some(_)) => PairVerdict::OnlyTarget,
+        (None, None) => PairVerdict::BothMissing,
+    }
+}
+
+async fn compare_string_digest_chunks(
+    (source_at, target_at): (&ServerDb, &ServerDb),
+    keys: &[String],
+    cancel: &AtomicBool,
+    report: &mut CompareReport,
+    state: &mut CompareProgress,
+    progress: &mut impl FnMut(CompareProgress),
+) -> Result<()> {
+    for chunk in keys.chunks(COMPARE_CHUNK) {
+        if cancel.load(Ordering::Acquire) {
+            report.cancelled = true;
+            break;
+        }
+        let (source_digests, target_digests) =
+            futures::try_join!(string_digests(source_at, chunk), string_digests(target_at, chunk))?;
+        for (key, (src, tgt)) in chunk.iter().zip(source_digests.into_iter().zip(target_digests)) {
+            match compare_optional_digests(src.as_deref(), tgt.as_deref()) {
+                PairVerdict::Equal => report.same += 1,
+                PairVerdict::DifferentValue => report.differing.push(DifferingKey {
+                    key: key.clone(),
+                    key_type: "string".to_string(),
+                    difference: KeyDifference::Value,
+                }),
+                PairVerdict::OnlySource => report.only_source.push((key.clone(), "string".to_string())),
+                PairVerdict::OnlyTarget => report.only_target.push((key.clone(), "string".to_string())),
+                PairVerdict::BothMissing => {}
+            }
+        }
+        state.compared += chunk.len() as u64;
+        progress(state.clone());
+    }
+    Ok(())
+}
+
+async fn compare_readable_chunks(
+    (source_at, target_at): (&ServerDb, &ServerDb),
+    keys_with_types: &[(String, String)],
+    cancel: &AtomicBool,
+    report: &mut CompareReport,
+    state: &mut CompareProgress,
+    progress: &mut impl FnMut(CompareProgress),
+) -> Result<()> {
+    for chunk in keys_with_types.chunks(COMPARE_CHUNK) {
+        if cancel.load(Ordering::Acquire) {
+            report.cancelled = true;
+            break;
+        }
+        let keys: Vec<String> = chunk.iter().map(|(key, _)| key.clone()).collect();
+        let source_entries = index_entries(read_readable_chunk(source_at, &keys, ReadLimits::default()).await?);
+        let target_entries = index_entries(read_readable_chunk(target_at, &keys, ReadLimits::default()).await?);
+        for (key, key_type) in chunk {
+            match (source_entries.get(key), target_entries.get(key)) {
+                (Some(a), Some(b)) => match compare_entries(a, b) {
+                    Some(true) => report.same += 1,
+                    Some(false) => report.differing.push(DifferingKey {
+                        key: key.clone(),
+                        key_type: key_type.clone(),
+                        difference: KeyDifference::Value,
+                    }),
+                    None => report.differing.push(DifferingKey {
+                        key: key.clone(),
+                        key_type: key_type.clone(),
+                        difference: KeyDifference::Unchecked,
+                    }),
+                },
+                // Gone from a side since the scan: report it as such.
+                (Some(_), None) => report.only_source.push((key.clone(), key_type.clone())),
+                (None, Some(_)) => report.only_target.push((key.clone(), key_type.clone())),
+                (None, None) => {}
+            }
+        }
+        state.compared += chunk.len() as u64;
+        progress(state.clone());
+    }
+    Ok(())
 }
 
 /// Maximum number of mismatch/missing key names kept in [`CopyVerificationReport`]'s
@@ -343,51 +453,164 @@ pub async fn verify_copied_keys(
     cancel: &AtomicBool,
 ) -> Result<CopyVerificationReport> {
     let mut report = CopyVerificationReport::default();
+    if keys.is_empty() {
+        return Ok(report);
+    }
+    let use_digest = both_support_digest(source, target).await?;
     for chunk in keys.chunks(COMPARE_CHUNK) {
         if cancel.load(Ordering::Acquire) {
             report.cancelled = true;
             break;
         }
-        let source_entries = index_entries(read_readable_chunk(source, chunk, ReadLimits::default()).await?);
-        let target_entries = index_entries(read_readable_chunk(target, chunk, ReadLimits::default()).await?);
-        for key in chunk {
-            report.checked += 1;
-            match (source_entries.get(key), target_entries.get(key)) {
-                (Some(a), Some(b)) => {
-                    if a.key_type != b.key_type {
-                        report.record_differing(DifferingKey {
-                            key: key.clone(),
-                            key_type: a.key_type.clone(),
-                            difference: KeyDifference::Type {
-                                source: a.key_type.clone(),
-                                target: b.key_type.clone(),
-                            },
-                        });
-                    } else {
-                        match compare_entries(a, b) {
-                            Some(true) => report.matched += 1,
-                            Some(false) => report.record_differing(DifferingKey {
-                                key: key.clone(),
-                                key_type: a.key_type.clone(),
-                                difference: KeyDifference::Value,
-                            }),
-                            None => report.record_differing(DifferingKey {
-                                key: key.clone(),
-                                key_type: a.key_type.clone(),
-                                difference: KeyDifference::Unchecked,
-                            }),
-                        }
-                    }
-                }
-                (Some(_), None) => report.record_missing(key.clone()),
-                (None, _) => {
-                    // Key expired or vanished from source before verification.
-                    report.matched += 1;
-                }
-            }
+        if use_digest {
+            verify_chunk_via_digest(source, target, chunk, &mut report).await?;
+        } else {
+            verify_chunk_via_readable(source, target, chunk, &mut report).await?;
         }
     }
     Ok(report)
+}
+
+fn is_missing_type(key_type: &str) -> bool {
+    key_type.is_empty() || key_type == "none"
+}
+
+async fn verify_chunk_via_digest(
+    source: &ServerDb,
+    target: &ServerDb,
+    chunk: &[String],
+    report: &mut CopyVerificationReport,
+) -> Result<()> {
+    let (src_types, tgt_types) =
+        futures::try_join!(key_types(source, chunk.to_vec()), key_types(target, chunk.to_vec()))?;
+    let mut string_keys = Vec::new();
+    let mut other_keys = Vec::new();
+    for ((key, src_ty), tgt_ty) in chunk.iter().zip(src_types.iter()).zip(tgt_types.iter()) {
+        if !is_missing_type(src_ty) && !is_missing_type(tgt_ty) && src_ty == tgt_ty {
+            if src_ty == "string" {
+                string_keys.push(key.clone());
+            } else {
+                other_keys.push(key.clone());
+            }
+        }
+    }
+    let digests: BTreeMap<&str, (Option<String>, Option<String>)> = if string_keys.is_empty() {
+        BTreeMap::new()
+    } else {
+        let (src_d, tgt_d) = futures::try_join!(
+            string_digests(source, &string_keys),
+            string_digests(target, &string_keys)
+        )?;
+        string_keys
+            .iter()
+            .zip(src_d.into_iter().zip(tgt_d))
+            .map(|(key, pair)| (key.as_str(), pair))
+            .collect()
+    };
+    let (src_entries, tgt_entries) = if other_keys.is_empty() {
+        (BTreeMap::new(), BTreeMap::new())
+    } else {
+        let (src, tgt) = futures::try_join!(
+            read_readable_chunk(source, &other_keys, ReadLimits::default()),
+            read_readable_chunk(target, &other_keys, ReadLimits::default()),
+        )?;
+        (index_entries(src), index_entries(tgt))
+    };
+    for ((key, src_ty), tgt_ty) in chunk.iter().zip(src_types.iter()).zip(tgt_types.iter()) {
+        report.checked += 1;
+        if is_missing_type(src_ty) {
+            report.matched += 1;
+        } else if is_missing_type(tgt_ty) {
+            report.record_missing(key.clone());
+        } else if src_ty != tgt_ty {
+            report.record_differing(DifferingKey {
+                key: key.clone(),
+                key_type: src_ty.clone(),
+                difference: KeyDifference::Type {
+                    source: src_ty.clone(),
+                    target: tgt_ty.clone(),
+                },
+            });
+        } else if src_ty == "string" {
+            let (sd, tgt_d) = digests
+                .get(key.as_str())
+                .map_or((None, None), |(s, t)| (s.as_deref(), t.as_deref()));
+            match compare_optional_digests(sd, tgt_d) {
+                PairVerdict::Equal | PairVerdict::OnlyTarget | PairVerdict::BothMissing => {
+                    report.matched += 1;
+                }
+                PairVerdict::DifferentValue => report.record_differing(DifferingKey {
+                    key: key.clone(),
+                    key_type: "string".to_string(),
+                    difference: KeyDifference::Value,
+                }),
+                PairVerdict::OnlySource => report.record_missing(key.clone()),
+            }
+        } else {
+            record_readable_verification(report, key, src_entries.get(key), tgt_entries.get(key));
+        }
+    }
+    Ok(())
+}
+
+async fn verify_chunk_via_readable(
+    source: &ServerDb,
+    target: &ServerDb,
+    chunk: &[String],
+    report: &mut CopyVerificationReport,
+) -> Result<()> {
+    let (src_list, tgt_list) = futures::try_join!(
+        read_readable_chunk(source, chunk, ReadLimits::default()),
+        read_readable_chunk(target, chunk, ReadLimits::default()),
+    )?;
+    let source_entries = index_entries(src_list);
+    let target_entries = index_entries(tgt_list);
+    for key in chunk {
+        report.checked += 1;
+        record_readable_verification(report, key, source_entries.get(key), target_entries.get(key));
+    }
+    Ok(())
+}
+
+fn record_readable_verification(
+    report: &mut CopyVerificationReport,
+    key: &str,
+    source: Option<&ReadableEntry>,
+    target: Option<&ReadableEntry>,
+) {
+    match (source, target) {
+        (Some(a), Some(b)) => {
+            if a.key_type != b.key_type {
+                report.record_differing(DifferingKey {
+                    key: key.to_string(),
+                    key_type: a.key_type.clone(),
+                    difference: KeyDifference::Type {
+                        source: a.key_type.clone(),
+                        target: b.key_type.clone(),
+                    },
+                });
+            } else {
+                match compare_entries(a, b) {
+                    Some(true) => report.matched += 1,
+                    Some(false) => report.record_differing(DifferingKey {
+                        key: key.to_string(),
+                        key_type: a.key_type.clone(),
+                        difference: KeyDifference::Value,
+                    }),
+                    None => report.record_differing(DifferingKey {
+                        key: key.to_string(),
+                        key_type: a.key_type.clone(),
+                        difference: KeyDifference::Unchecked,
+                    }),
+                }
+            }
+        }
+        (Some(_), None) => report.record_missing(key.to_string()),
+        (None, _) => {
+            // Key expired or vanished from source before verification.
+            report.matched += 1;
+        }
+    }
 }
 
 fn index_entries(entries: Vec<ReadableEntry>) -> BTreeMap<String, ReadableEntry> {
@@ -473,6 +696,18 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn compare_optional_digests_distinguishes_equal_different_and_missing() {
+        assert_eq!(compare_optional_digests(Some("abcd"), Some("abcd")), PairVerdict::Equal);
+        assert_eq!(
+            compare_optional_digests(Some("abcd"), Some("ef01")),
+            PairVerdict::DifferentValue
+        );
+        assert_eq!(compare_optional_digests(Some("abcd"), None), PairVerdict::OnlySource);
+        assert_eq!(compare_optional_digests(None, Some("abcd")), PairVerdict::OnlyTarget);
+        assert_eq!(compare_optional_digests(None, None), PairVerdict::BothMissing);
+    }
 
     fn text(s: &str) -> String {
         s.to_string()

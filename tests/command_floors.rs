@@ -79,6 +79,10 @@ const GATED: &[(&str, &str)] = &[
         "floors::ATOMIC_SLOT_MIGRATION (the Redis dialect; Valkey's MIGRATESLOTS is not in commands.json)",
     ),
     (
+        "DIGEST",
+        "floors::DIGEST — Redis 8.4+ string digest in compare_prefix and verify_copied_keys",
+    ),
+    (
         "EVALSHA_RO",
         "floors::EVAL_RO — read-only toggle gated in lua_script_library",
     ),

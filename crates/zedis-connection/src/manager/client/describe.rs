@@ -390,6 +390,11 @@ impl RedisClient {
         self.supports(floors::SET_IFEQ)
     }
 
+    /// `DIGEST key` — see [`floors::DIGEST`].
+    pub fn supports_digest(&self) -> bool {
+        self.supports(floors::DIGEST)
+    }
+
     /// `INFO keysizes` — see [`floors::INFO_KEYSIZES`].
     pub fn supports_info_keysizes(&self) -> bool {
         self.supports(floors::INFO_KEYSIZES)

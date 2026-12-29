@@ -19,6 +19,7 @@ Zedis treats the two as what they are: one wire protocol, two release lines that
 | Clients paused, shown in the status bar (`paused_actions` in `INFO clients`) | from Zedis's own `CLIENT PAUSE` only | 8.1 — whoever paused them |
 | Average latency per event (`LATENCY LATEST` sum / count) | mean of `LATENCY HISTORY` (last 160) | 8.1 — exact since the last reset |
 | `INFO keysizes` histograms (memory analyzer) | 8.0 | — |
+| String `DIGEST` in compare / copy verify | 8.4 | — |
 | `HOTKEYS` tracking | 8.6 | — |
 | Stream `XACKDEL` / `XDELEX` and reference policies | 8.2 | — |
 | `XNACK` | 8.8 | — |

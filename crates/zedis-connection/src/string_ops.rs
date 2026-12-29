@@ -16,14 +16,17 @@
 //! document.
 
 #[cfg(target_family = "wasm")]
-use crate::bridge::BridgeQuery as _;
+use crate::bridge::{BridgePipeline as _, BridgeQuery as _};
 use crate::error::Error;
 use crate::floors;
 use crate::reply;
 use crate::server_db::ServerDb;
-use redis::{Value, cmd};
+use redis::{RedisError, Value, cmd, pipe};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Maximum standalone `DIGEST` commands grouped into one pipeline batch.
+const DIGEST_PIPELINE_CHUNK: usize = 1_000;
 
 /// `GET`, as bytes: a String is whatever was stored, and decoding it is the
 /// editor's business.
@@ -56,6 +59,71 @@ pub async fn string_range(at: &ServerDb, key: &str, offset: u64, len: usize) -> 
         .query_async(&mut conn)
         .await?;
     Ok((slice, total))
+}
+
+/// Computes server-side 64-bit XXH3 string digests via pipelined `DIGEST <key>`
+/// (Redis 8.4+, see [`floors::DIGEST`]). Missing keys and `WRONGTYPE` non-string
+/// keys return `None`; unexpected server errors (e.g. `NOPERM`, `unknown command`)
+/// still fail. Cluster-routed via [`RedisClient::pipeline_per_key`].
+pub async fn string_digests(at: &ServerDb, keys: &[String]) -> Result<Vec<Option<String>>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = at.client().await?;
+    if !client.supports_digest() {
+        return Err(Error::Invalid {
+            message: "DIGEST requires Redis 8.4+".to_string(),
+        });
+    }
+    if client.is_cluster() {
+        let replies = client
+            .pipeline_per_key(keys, |key| {
+                let mut pipeline = pipe();
+                pipeline.ignore_errors();
+                pipeline.cmd("DIGEST").arg(key);
+                pipeline
+            })
+            .await?;
+        return replies
+            .into_iter()
+            .map(|per_key| match per_key.into_iter().next() {
+                Some(reply) => parse_digest_reply(reply),
+                None => Ok(None),
+            })
+            .collect();
+    }
+    let mut conn = client.connection();
+    let mut digests = Vec::with_capacity(keys.len());
+    for chunk in keys.chunks(DIGEST_PIPELINE_CHUNK) {
+        let mut pipeline = pipe();
+        pipeline.ignore_errors();
+        for key in chunk {
+            pipeline.cmd("DIGEST").arg(key);
+        }
+        let replies: Vec<Value> = pipeline.query_async(&mut conn).await?;
+        for reply in replies {
+            digests.push(parse_digest_reply(reply)?);
+        }
+    }
+    Ok(digests)
+}
+
+fn parse_digest_reply(mut value: Value) -> Result<Option<String>> {
+    while let Value::Attribute { data, .. } = value {
+        value = *data;
+    }
+    match value {
+        Value::Nil => Ok(None),
+        Value::ServerError(err) => {
+            let redis_err: RedisError = err.into();
+            if redis_err.code() == Some("WRONGTYPE") || redis_err.to_string().contains("WRONGTYPE") {
+                Ok(None)
+            } else {
+                Err(redis_err.into())
+            }
+        }
+        ref other => Ok(reply::text(other)),
+    }
 }
 
 /// `JSON.GET key` — the whole document, as the server serialises it.
@@ -207,7 +275,8 @@ pub async fn json_set(at: &ServerDb, key: &str, document: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::bytes_lcs;
+    use super::{bytes_lcs, parse_digest_reply};
+    use redis::Value;
 
     #[test]
     fn bytes_lcs_matches_redis_lcs_semantics() {
@@ -215,5 +284,30 @@ mod tests {
         assert_eq!(bytes_lcs(b"", b"nonempty"), b"");
         assert_eq!(bytes_lcs(b"abc", b"xyz"), b"");
         assert_eq!(bytes_lcs(b"identical", b"identical"), b"identical");
+    }
+
+    #[test]
+    fn parse_digest_reply_handles_hex_nil_wrongtype_and_attributes() {
+        let hex = Value::BulkString(b"0123456789abcdef".to_vec());
+        assert_eq!(
+            parse_digest_reply(hex).expect("digest"),
+            Some("0123456789abcdef".to_string())
+        );
+        assert_eq!(parse_digest_reply(Value::Nil).expect("nil"), None);
+
+        let wrapped = Value::Attribute {
+            data: Box::new(Value::BulkString(b"deadbeefcafebabe".to_vec())),
+            attributes: Vec::new(),
+        };
+        assert_eq!(
+            parse_digest_reply(wrapped).expect("wrapped"),
+            Some("deadbeefcafebabe".to_string())
+        );
+
+        let wrongtype = redis::parse_redis_value(b"-WRONGTYPE Operation against a key\r\n").expect("resp");
+        assert_eq!(parse_digest_reply(wrongtype).expect("wrongtype"), None);
+
+        let noperm = redis::parse_redis_value(b"-NOPERM no permissions\r\n").expect("resp");
+        assert!(parse_digest_reply(noperm).is_err());
     }
 }

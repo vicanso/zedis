@@ -19,6 +19,7 @@ Zedis 如实对待这两者：协议是同一套，版本线却有两条，从 7
 | 状态栏显示客户端暂停状态（`INFO clients` 的 `paused_actions`） | 只显示 Zedis 自己发起的 `CLIENT PAUSE` | 8.1 —— 无论谁暂停的都能看到 |
 | 每类事件的平均延迟（`LATENCY LATEST` 的 sum / count） | 用 `LATENCY HISTORY` 最近 160 个样本取均值 | 8.1 —— 自上次重置以来的精确值 |
 | `INFO keysizes` 直方图（内存分析） | 8.0 | — |
+| 跨库对比与复制校验中的 String `DIGEST` | 8.4 | — |
 | `HOTKEYS` 热点跟踪 | 8.6 | — |
 | Stream `XACKDEL` / `XDELEX` 及引用策略 | 8.2 | — |
 | `XNACK` | 8.8 | — |
