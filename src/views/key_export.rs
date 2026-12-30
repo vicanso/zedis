@@ -848,7 +848,7 @@ mod tests {
 
     fn primary_button_counts(window: &Window, cx: &App) -> (usize, usize) {
         let enabled_bg: Background = cx.theme().tokens.button_primary.into();
-        let disabled_bg: Background = cx.theme().tokens.button_primary.background.opacity(0.15);
+        let disabled_bg: Background = enabled_bg.opacity(0.5);
         let buttons = window.find_all_by_role(Role::Button);
         let quads = window.painted_quads();
         let scale = window.scale_factor();
