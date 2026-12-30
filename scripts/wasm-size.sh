@@ -29,13 +29,18 @@ do
 done
 
 repo_root="$(pwd)"
-python3 - "$www" "$manifest" "$repo_root" "$max_br_bytes" <<'PY'
+target_dir="$(cargo metadata --format-version 1 --no-deps 2>/dev/null \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+cargo_home="${CARGO_HOME:-${HOME:-}/.cargo}"
+python3 - "$www" "$manifest" "$repo_root" "$target_dir" "$cargo_home" "$max_br_bytes" <<'PY'
 import json, pathlib, re, sys
 
 www = pathlib.Path(sys.argv[1])
 manifest_path = pathlib.Path(sys.argv[2])
-repo_root = sys.argv[3].encode("utf-8")
-max_br_bytes = int(sys.argv[4])
+repo_root_str = sys.argv[3].rstrip("/")
+target_dir_str = sys.argv[4].rstrip("/")
+cargo_home_str = sys.argv[5].rstrip("/")
+max_br_bytes = int(sys.argv[6])
 
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 wasm_rel = manifest.get("wasm/zedis_web_bg.wasm")
@@ -56,8 +61,26 @@ for key, rel in sorted(manifest.items()):
 
 wasm_path = www / wasm_rel
 wasm_bytes = wasm_path.read_bytes()
-if repo_root in wasm_bytes:
-    raise SystemExit(f"host repository path leaked into {wasm_path}")
+
+leak_probes = []
+if repo_root_str:
+    if len(pathlib.Path(repo_root_str).parts) >= 3:
+        leak_probes.append(("host repository path", repo_root_str.encode("utf-8")))
+    else:
+        for sub in ("src/", "crates/", "zedis-web/", "Cargo.toml"):
+            leak_probes.append(("host repository path", f"{repo_root_str}/{sub}".encode("utf-8")))
+
+if target_dir_str and target_dir_str != "/target":
+    leak_probes.append(("host target directory path", f"{target_dir_str}/wasm32-unknown-unknown/".encode("utf-8")))
+
+if cargo_home_str and cargo_home_str not in ("/cargo", "/cargo-git", "/cargo-home", "/target"):
+    leak_probes.append(("host cargo registry path", f"{cargo_home_str}/registry/src/".encode("utf-8")))
+    leak_probes.append(("host cargo git path", f"{cargo_home_str}/git/checkouts/".encode("utf-8")))
+    leak_probes.append(("host cargo targets path", f"{cargo_home_str}/targets/".encode("utf-8")))
+
+for label, needle in leak_probes:
+    if needle in wasm_bytes:
+        raise SystemExit(f"{label} ({needle.decode('utf-8', 'replace')}) leaked into {wasm_path}")
 
 raw_size = len(wasm_bytes)
 gz_size = (www / f"{wasm_rel}.gz").stat().st_size

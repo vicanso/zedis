@@ -49,6 +49,7 @@ web-bundle:
 
 web-release:
 	scripts/web-bundle.sh --release
+	scripts/wasm-size.sh
 
 wasm-size:
 	scripts/wasm-size.sh

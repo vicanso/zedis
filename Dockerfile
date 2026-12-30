@@ -55,7 +55,9 @@ RUN if [ -n "$CARGO_MIRROR" ]; then \
 
 RUN cargo install --locked "wasm-pack@${WASM_PACK_VERSION}"
 
-WORKDIR /src
+# Two-segment path (never bare `/src`): every Rust crate path contains `/src/`,
+# so a `/src` checkout root collides with relative crate paths in wasm leak checks.
+WORKDIR /workspace/zedis
 
 # The pinned stable toolchain (+ wasm32 target for the browser bundle), before
 # the sources so a source change does not download it again.

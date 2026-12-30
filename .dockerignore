@@ -2,6 +2,10 @@
 target
 zedis-web/www/wasm
 zedis-web/www/assets
+zedis-web/www/locales
+zedis-web/www/fonts/*.ttf
+zedis-web/www/fonts/*.ttf.gz
+zedis-web/www/fonts/*.ttf.br
 
 # Nothing the build reads.
 screenshots

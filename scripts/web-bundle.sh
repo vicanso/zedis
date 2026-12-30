@@ -81,9 +81,27 @@ fi
   cd zedis-web
   if [ "$mode" = release ]; then
     repo_root=$(cd .. && pwd)
+    repo_root_real=$(cd .. && pwd -P)
+    target_dir_raw=$(cargo metadata --format-version 1 --no-deps 2>/dev/null \
+      | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+    target_dir_real=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$target_dir_raw")
     cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+    cargo_home_real=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$cargo_home")
     sysroot=$(rustc --print sysroot)
-    remap_flags="--remap-path-prefix=${repo_root}=. --remap-path-prefix=${cargo_home}/registry/src=/cargo --remap-path-prefix=${cargo_home}/git/checkouts=/cargo-git --remap-path-prefix=${sysroot}/lib/rustlib/src/rust=/rustc"
+    # rustc evaluates --remap-path-prefix in reverse order, so put broader prefixes before narrower ones.
+    remap_flags="--remap-path-prefix=${repo_root}=."
+    if [ "$repo_root_real" != "$repo_root" ]; then
+      remap_flags="${remap_flags} --remap-path-prefix=${repo_root_real}=."
+    fi
+    remap_flags="${remap_flags} --remap-path-prefix=${target_dir_raw}=/target"
+    if [ "$target_dir_real" != "$target_dir_raw" ]; then
+      remap_flags="${remap_flags} --remap-path-prefix=${target_dir_real}=/target"
+    fi
+    remap_flags="${remap_flags} --remap-path-prefix=${cargo_home}=/cargo-home --remap-path-prefix=${cargo_home}/targets=/target --remap-path-prefix=${cargo_home}/registry/src=/cargo --remap-path-prefix=${cargo_home}/git/checkouts=/cargo-git"
+    if [ "$cargo_home_real" != "$cargo_home" ]; then
+      remap_flags="${remap_flags} --remap-path-prefix=${cargo_home_real}=/cargo-home --remap-path-prefix=${cargo_home_real}/targets=/target --remap-path-prefix=${cargo_home_real}/registry/src=/cargo --remap-path-prefix=${cargo_home_real}/git/checkouts=/cargo-git"
+    fi
+    remap_flags="${remap_flags} --remap-path-prefix=${sysroot}/lib/rustlib/src/rust=/rustc"
     RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }${remap_flags}" \
       wasm-pack build . --target web --profile "$profile" --no-opt --out-dir www/wasm --out-name zedis_web
   else
