@@ -466,15 +466,19 @@ opt-level = "s"
 strip = "none"
 
 # `make web-release`: the desktop release profile as it is — fat LTO on one
-# codegen unit, `panic = "abort"`, `strip = true`, which for a wasm is the
-# name section — with `opt-level = "s"` throughout rather than only on the
+# codegen unit, `panic = "abort"`, `strip = "symbols"`, which for a wasm is the
+# name section — with `opt-level = "z"` throughout rather than only on the
 # cold decoders, because every byte here is downloaded. What the strip loses
 # is a named stack in the console; the panic message and its file:line
 # survive it, the same trade the desktop release makes. wasm-opt runs after
 # (`scripts/web-bundle.sh --release`), not here: cargo has no such step.
 [profile.web-release]
 inherits = "release"
-opt-level = "s"
+lto = "fat"
+codegen-units = 1
+opt-level = "z"
+panic = "abort"
+strip = "symbols"
 
 # Cold, one-shot decoder crates get size-optimized codegen: they run rarely
 # (decoding an image value when one is viewed, parsing/rasterizing an SVG icon

@@ -30,6 +30,22 @@
   .good { color: #3fb950; font-family: inherit; }
   .note { margin: 0 0 1rem; font-size: .85rem; opacity: .8; }
   .link { margin-top: 1rem; padding: 0; background: none; color: #58a6ff; font-size: .85rem; }
+  .loading-head { display: flex; align-items: center; gap: .625rem; margin-bottom: 1rem; }
+  .loading-head .brand-icon { width: 24px; height: 24px; border-radius: .375rem; flex: 0 0 auto; }
+  .loading-head h1 { margin: 0; font-size: 1.1rem; }
+  .loading-pct { margin-left: auto; font-variant-numeric: tabular-nums; font-family: ui-monospace, monospace; font-size: .85rem; opacity: .85; }
+  .progress-track { position: relative; width: 100%; height: 6px; border-radius: 999px; background: var(--line); overflow: hidden; }
+  .progress-bar { height: 100%; width: 0%; border-radius: 999px; background: #1f6feb; transition: width .12s ease-out; }
+  .progress-track[data-indeterminate="true"] .progress-bar { width: 35%; animation: zedis-indeterminate 1.2s ease-in-out infinite; }
+  .progress-track[data-error="true"] .progress-bar { background: var(--bad); transition: none; }
+  @keyframes zedis-indeterminate { 0% { transform: translateX(-110%); } 100% { transform: translateX(300%); } }
+  @media (prefers-reduced-motion: reduce) {
+    .progress-bar { transition: none; }
+    .progress-track[data-indeterminate="true"] .progress-bar { animation: none; width: 100%; opacity: .65; }
+  }
+  .loading-meta { display: flex; justify-content: space-between; align-items: baseline; gap: .75rem; margin-top: .75rem; }
+  .loading-meta .msg { margin-top: 0; min-width: 0; overflow-wrap: anywhere; }
+  .loading-detail { flex: 0 0 auto; font-family: ui-monospace, monospace; font-variant-numeric: tabular-nums; font-size: .8rem; opacity: .7; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -140,7 +156,29 @@
   </form>
   <div class="msg bad" id="register-msg"></div>
 </main>
-<main id="loading" hidden><h1>Zedis</h1><div class="msg" id="loading-msg" data-i18n="loading">Loading…</div></main>
+<main id="loading" hidden>
+  <div class="loading-head">
+    <img class="brand-icon" src="./assets/icon-light.png" alt="" width="24" height="24" />
+    <h1>Zedis</h1>
+    <span class="loading-pct" id="loading-pct"></span>
+  </div>
+  <div
+    class="progress-track"
+    id="loading-track"
+    data-indeterminate="true"
+    role="progressbar"
+    aria-valuemin="0"
+    aria-valuemax="100"
+    aria-labelledby="loading-msg"
+  >
+    <div class="progress-bar" id="loading-bar"></div>
+  </div>
+  <div class="loading-meta">
+    <div class="msg" id="loading-msg" data-i18n="loading">Loading…</div>
+    <div class="loading-detail" id="loading-detail"></div>
+  </div>
+  <button id="loading-retry" type="button" data-i18n="load_retry" hidden>Retry</button>
+</main>
 
 <script type="module">
   // Same origin on purpose: the bridge serves this page, so the API is right
@@ -155,15 +193,31 @@
   // bar already knows it, and it stays right behind a proxy that rewrites it.
   const root = new URL(".", window.location.href).href.replace(/\/$/, "");
   const api = (path, init) => fetch(root + path, { credentials: "same-origin", ...init });
-  // Filled by the bridge as it serves this page: the content hash of each
-  // file the page fetches, from the bundle it is serving
-  // (`static_files::with_asset_map`). Written empty, and only ever written
-  // empty — a page opened any other way fetches unversioned URLs.
-  const ASSET_REV = /*ASSET_REV*/{}/*/ASSET_REV*/;
+  // Filled inline by the bridge as it serves this page (`static_files::with_asset_map`).
+  // On static CDN/Nginx hosting where placeholders remain `{}`, fetch `wasm/asset-manifest.json`
+  // once so both dev (`{}`) and fingerprinted release bundles work seamlessly.
+  let ASSET_REV = /*ASSET_REV*/{}/*/ASSET_REV*/;
   const url = (path) => {
-    const v = ASSET_REV[path];
-    return v ? `${root}/${path}?v=${v}` : `${root}/${path}`;
+    const clean = path.replace(/^\//, "");
+    return `${root}/${ASSET_REV[clean] || clean}`;
   };
+  if (Object.keys(ASSET_REV).length === 0) {
+    try {
+      const res = await fetch(`${root}/wasm/asset-manifest.json`, {
+        cache: "no-cache",
+        credentials: "same-origin",
+      });
+      if (res.ok) {
+        const manifest = await res.json();
+        if (manifest && typeof manifest === "object") ASSET_REV = manifest;
+      }
+    } catch {
+      // Dev / offline fallback: un-fingerprinted logical paths are used directly.
+    }
+  }
+  document.querySelector(".brand-icon")?.addEventListener("error", (e) => {
+    e.currentTarget.hidden = true;
+  });
   // An input method's keystrokes are not the application's. gpui-pre-web
   // (through 0.3.5) decides that from `isComposing` alone, but the *first*
   // key of a composition arrives before `compositionstart`: `isComposing` is
@@ -307,34 +361,160 @@
     }
   }
 
+  const formatMiB = (bytes) => `${(bytes / 1048576).toFixed(1)} MiB`;
+
+  function setProgress({ pct = null, text, detail = "", indeterminate = false, error = false }) {
+    const track = $("loading-track");
+    const bar = $("loading-bar");
+    const pctEl = $("loading-pct");
+    const msgEl = $("loading-msg");
+    msgEl.textContent = text;
+    msgEl.className = error ? "msg bad" : "msg";
+    $("loading-detail").textContent = detail;
+    $("loading-retry").hidden = !error;
+    if (error) {
+      track.dataset.indeterminate = "false";
+      track.dataset.error = "true";
+      bar.style.width = "100%";
+      pctEl.textContent = "";
+      track.removeAttribute("aria-valuenow");
+    } else if (indeterminate || pct == null) {
+      track.dataset.indeterminate = "true";
+      delete track.dataset.error;
+      bar.style.width = "";
+      pctEl.textContent = "";
+      track.removeAttribute("aria-valuenow");
+    } else {
+      const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+      track.dataset.indeterminate = "false";
+      delete track.dataset.error;
+      bar.style.width = `${clamped}%`;
+      pctEl.textContent = `${clamped}%`;
+      track.setAttribute("aria-valuenow", String(clamped));
+    }
+  }
+
+  let starting = false;
+  let visibilityBound = false;
+
   async function start() {
+    if (starting) return;
+    starting = true;
     // The whole application, as the desktop builds it, compiled to wasm.
     show("loading");
+    setProgress({ text: t("loading_prepare"), indeterminate: true });
     try {
-      // The UI font rides in with the call: the web text system has no
-      // fonts of its own, and the first frame measures text. Locales are
-      // the same kind of thing — `t!` is synchronous — so they land before
-      // `run`, not on a later frame.
-      // What this account keeps on the bridge (ADR 17) — asked first, because
-      // its preferences decide the language the locales below are fetched in.
-      const pageData = await pageDataOfAccount();
-      const locale = preferredLocale();
-      const localeNames = locale === "en" ? ["en"] : ["en", locale];
-      const [mod, font, localeFiles] = await Promise.all([
-        import(url("wasm/zedis_web.js")),
-        fetch(url("fonts/IBMPlexSans.ttf")).then((r) => {
-          if (!r.ok) throw new Error(`font: HTTP ${r.status}`);
-          return r.arrayBuffer();
-        }),
-        Promise.all(localeNames.map(async (name) => {
-          const r = await fetch(url(`locales/${name}.toml`));
-          if (!r.ok) throw new Error(`locale ${name}: HTTP ${r.status}`);
-          return [name, await r.text()];
-        })),
-      ]);
-      // Pass the hashed wasm URL: wasm-bindgen's default `new URL(..., import.meta.url)`
-      // would drop the JS file's query string and fetch an unversioned module.
-      await mod.default(url("wasm/zedis_web_bg.wasm"));
+      // Kick off account preferences + active locales, JS glue, UI font, and
+      // the Wasm module response concurrently so nothing blocks download.
+      const pageDataAndLocalesPromise = (async () => {
+        const pageData = await pageDataOfAccount();
+        const locale = preferredLocale();
+        const localeNames = locale === "en" ? ["en"] : ["en", locale];
+        const localeFiles = await Promise.all(
+          localeNames.map(async (name) => {
+            const r = await fetch(url(`locales/${name}.toml`), { credentials: "same-origin" });
+            if (!r.ok) throw new Error(`locale ${name}: HTTP ${r.status}`);
+            return [name, await r.text()];
+          }),
+        );
+        return { pageData, localeFiles };
+      })();
+
+      const fontPromise = fetch(url("fonts/IBMPlexSans.ttf"), { credentials: "same-origin" }).then((r) => {
+        if (!r.ok) throw new Error(`font: HTTP ${r.status}`);
+        return r.arrayBuffer();
+      });
+
+      const modPromise = import(url("wasm/zedis_web.js"));
+      const wasmResPromise = fetch(url("wasm/zedis_web_bg.wasm"), { credentials: "same-origin" });
+
+      const [mod, wasmRes] = await Promise.all([modPromise, wasmResPromise]);
+      if (!wasmRes.ok) throw new Error(`wasm: HTTP ${wasmRes.status}`);
+
+      // Decompressed browser stream chunks accumulate to the raw Wasm size, so
+      // prefer `x-raw-content-length` or `mod.WASM_RAW_BYTES` over compressed
+      // wire `Content-Length`.
+      const rawTotal =
+        Number(wasmRes.headers.get("x-raw-content-length")) ||
+        Number(mod.WASM_RAW_BYTES) ||
+        (!wasmRes.headers.get("content-encoding") ? Number(wasmRes.headers.get("content-length")) || 0 : 0);
+
+      if (wasmRes.body && typeof ReadableStream === "function") {
+        const reader = wasmRes.body.getReader();
+        let loaded = 0;
+        let rafId = 0;
+        const paintProgress = () => {
+          rafId = 0;
+          if (rawTotal > 0) {
+            const pct = Math.min(99, (loaded / rawTotal) * 100);
+            setProgress({
+              pct,
+              text: t("loading_wasm"),
+              detail: `${formatMiB(Math.min(loaded, rawTotal))} / ${formatMiB(rawTotal)}`,
+            });
+          } else {
+            setProgress({
+              text: t("loading_wasm"),
+              detail: formatMiB(loaded),
+              indeterminate: true,
+            });
+          }
+        };
+        setProgress({
+          pct: rawTotal > 0 ? 0 : null,
+          text: t("loading_wasm"),
+          detail: rawTotal > 0 ? `0.0 MiB / ${formatMiB(rawTotal)}` : "",
+          indeterminate: rawTotal <= 0,
+        });
+        const stream = new ReadableStream({
+          async pull(controller) {
+            try {
+              const { done, value } = await reader.read();
+              if (done) {
+                if (rafId) {
+                  cancelAnimationFrame(rafId);
+                  rafId = 0;
+                }
+                setProgress({
+                  pct: 100,
+                  text: t("loading_compile"),
+                  detail: formatMiB(rawTotal > 0 ? rawTotal : loaded),
+                });
+                controller.close();
+                return;
+              }
+              loaded += value.byteLength;
+              if (!rafId) rafId = requestAnimationFrame(paintProgress);
+              controller.enqueue(value);
+            } catch (err) {
+              if (rafId) {
+                cancelAnimationFrame(rafId);
+                rafId = 0;
+              }
+              controller.error(err);
+            }
+          },
+          cancel(reason) {
+            if (rafId) {
+              cancelAnimationFrame(rafId);
+              rafId = 0;
+            }
+            return reader.cancel(reason);
+          },
+        });
+        const trackedRes = new Response(stream, {
+          status: wasmRes.status,
+          statusText: wasmRes.statusText,
+          headers: { "Content-Type": "application/wasm" },
+        });
+        await mod.default({ module_or_path: trackedRes });
+      } else {
+        setProgress({ text: t("loading_compile"), indeterminate: true });
+        const buf = await wasmRes.arrayBuffer();
+        await mod.default({ module_or_path: buf });
+      }
+
+      const [font, { pageData, localeFiles }] = await Promise.all([fontPromise, pageDataAndLocalesPromise]);
       mod.set_asset_revs(JSON.stringify(ASSET_REV));
       for (const [name, text] of localeFiles) mod.install_locale(name, text);
       $("loading").hidden = true;
@@ -352,13 +532,18 @@
       // throttle a hidden tab's timers but never stop them, and a tab left
       // open for the weekend would otherwise keep its heartbeat going.
       const reportVisibility = () => mod.set_page_visible(!document.hidden);
-      document.addEventListener("visibilitychange", reportVisibility);
+      if (!visibilityBound) {
+        document.addEventListener("visibilitychange", reportVisibility);
+        visibilityBound = true;
+      }
       reportVisibility();
     } catch (e) {
-      $("loading-msg").textContent = t("start_failed", { error: e });
-      $("loading-msg").className = "msg bad";
+      setProgress({ text: t("start_failed", { error: e }), error: true });
+    } finally {
+      starting = false;
     }
   }
+  $("loading-retry").onclick = () => start();
 
   async function signedIn() {
     const res = await api("/v1/servers");

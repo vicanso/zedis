@@ -37,13 +37,12 @@ use std::path::{Component, Path, PathBuf};
 /// disk on every request instead (rust-embed's behaviour without
 /// `debug-embed`), which is what `make web-serve` wants: `make web-bundle`
 /// then refreshes the page with no rebuild of the bridge. `build.rs` refuses
-/// a release build whose `www/wasm` is missing, because rust-embed would
-/// happily embed the directory without it.
+/// a release build whose fingerprinted bundle in `www/wasm` is missing,
+/// because rust-embed would happily embed the directory without it.
 ///
-/// Raw, not compressed: the compressing variant inflates the 20 MB module on
-/// every `get`, while a raw embed serves it from the binary's own read-only
-/// pages with no copy at all (see the manifest for the feature-unification
-/// caveat).
+/// Raw, not compressed: the compressing variant inflates the module on every
+/// `get`, while a raw embed serves it from the binary's own read-only pages
+/// with no copy at all (see the manifest for the feature-unification caveat).
 #[derive(RustEmbed)]
 #[folder = "../zedis-web/www"]
 // wasm-pack's typings and package manifest are for an npm consumer, which
@@ -73,42 +72,112 @@ pub enum Representation {
     Inflated { key: String },
 }
 
-/// Whether an `Accept-Encoding` header admits `coding`. A token with `q=0`
-/// is a refusal; an absent header admits nothing here, because serving the
-/// identity is always possible and never wrong.
-pub fn accepts(accept_encoding: &str, coding: &str) -> bool {
-    accept_encoding.split(',').any(|part| {
+/// Parses an `Accept-Encoding` header for `coding`'s `q` weight (`0.0..=1.0`).
+///
+/// Returns `Some(q)` when `coding` or `*` matches a valid entry (`Some(0.0)`
+/// means explicitly refused), or `None` when the header does not mention it.
+pub fn coding_weight(accept_encoding: &str, coding: &str) -> Option<f32> {
+    let mut exact: Option<f32> = None;
+    let mut wildcard: Option<f32> = None;
+
+    for part in accept_encoding.split(',') {
         let mut pieces = part.split(';');
         let name = pieces.next().unwrap_or_default().trim();
-        let refused = pieces.any(|p| matches!(p.trim().strip_prefix("q="), Some(q) if q.parse::<f32>() == Ok(0.0)));
-        name.eq_ignore_ascii_case(coding) && !refused
-    })
+        if name.is_empty() {
+            continue;
+        }
+        let mut q = Some(1.0_f32);
+        for param in pieces {
+            let trimmed = param.trim();
+            if let Some(raw_q) = trimmed
+                .strip_prefix("q=")
+                .or_else(|| trimmed.strip_prefix("Q="))
+                .or_else(|| {
+                    trimmed
+                        .split_once('=')
+                        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("q"))
+                        .map(|(_, v)| v)
+                })
+            {
+                let parsed = raw_q.trim().parse::<f32>().ok().filter(|v| (0.0..=1.0).contains(v));
+                q = parsed;
+            }
+        }
+        let Some(weight) = q else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case(coding) {
+            exact = Some(exact.map_or(weight, |prev| prev.max(weight)));
+        } else if name == "*" {
+            wildcard = Some(wildcard.map_or(weight, |prev| prev.max(weight)));
+        }
+    }
+
+    exact.or(wildcard)
 }
 
 /// Which stored file answers a request for `key`, given what the caller
-/// accepts and what exists (`has`): brotli, then gzip, then the file itself,
-/// then the gzip inflated. `None` when nothing by that name is stored.
+/// accepts and what exists (`has`): selects by highest `Accept-Encoding`
+/// `q` weight with `br > gzip > identity` tie-breaking, falling back to
+/// inflating `.gz` when the raw module is not stored.
 pub fn negotiate(key: &str, accept_encoding: &str, has: impl Fn(&str) -> bool) -> Option<Representation> {
-    let (br, gz) = (format!("{key}.br"), format!("{key}.gz"));
-    if accepts(accept_encoding, "br") && has(&br) {
+    let br_key = format!("{key}.br");
+    let gz_key = format!("{key}.gz");
+    let br_q = if has(&br_key) {
+        coding_weight(accept_encoding, "br").unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let gz_q = if has(&gz_key) {
+        coding_weight(accept_encoding, "gzip").unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let identity_explicit = coding_weight(accept_encoding, "identity");
+    let identity_allowed = identity_explicit.unwrap_or(1.0) > 0.0;
+
+    let best_compressed = match (br_q > 0.0, gz_q > 0.0) {
+        (true, true) => {
+            if br_q >= gz_q {
+                Some((br_key, "br", br_q))
+            } else {
+                Some((gz_key.clone(), "gzip", gz_q))
+            }
+        }
+        (true, false) => Some((br_key, "br", br_q)),
+        (false, true) => Some((gz_key.clone(), "gzip", gz_q)),
+        (false, false) => None,
+    };
+
+    if let Some((stored_key, encoding, comp_q)) = best_compressed {
+        // Honour an explicit `identity;q=...` only when strictly higher than
+        // every acceptable stored compressed coding.
+        if let Some(id_q) = identity_explicit
+            && id_q > comp_q
+            && has(key)
+        {
+            return Some(Representation::Stored {
+                key: key.to_string(),
+                encoding: None,
+            });
+        }
         return Some(Representation::Stored {
-            key: br,
-            encoding: Some("br"),
+            key: stored_key,
+            encoding: Some(encoding),
         });
     }
-    if accepts(accept_encoding, "gzip") && has(&gz) {
-        return Some(Representation::Stored {
-            key: gz,
-            encoding: Some("gzip"),
-        });
+
+    if !identity_allowed {
+        return None;
     }
+
     if has(key) {
         return Some(Representation::Stored {
             key: key.to_string(),
             encoding: None,
         });
     }
-    has(&gz).then_some(Representation::Inflated { key: gz })
+    has(&gz_key).then_some(Representation::Inflated { key: gz_key })
 }
 
 /// The gzip in `bytes`, inflated.
@@ -118,10 +187,18 @@ pub fn inflate(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// A strong validator for `bytes` as they will be sent. With
-/// `Cache-Control: no-cache` the browser revalidates on every load, and this
-/// is what lets the answer be `304` and no body instead of the whole module
-/// again — which, without a validator, is what every reload used to cost.
+/// Reads the RFC 1952 `ISIZE` trailer (uncompressed length mod 2^32) from a
+/// `.gz` payload in O(1) without inflating it.
+pub fn gzip_uncompressed_len(gz_bytes: &[u8]) -> Option<u32> {
+    if gz_bytes.len() < 18 || gz_bytes[0] != 0x1f || gz_bytes[1] != 0x8b {
+        return None;
+    }
+    let tail = gz_bytes.get(gz_bytes.len() - 4..)?;
+    let len = u32::from_le_bytes(tail.try_into().ok()?);
+    (len > 0).then_some(len)
+}
+
+/// A strong validator for `bytes` as they will be sent.
 pub fn etag(hash: [u8; 32]) -> String {
     let hex: String = hash[..16].iter().map(|b| format!("{b:02x}")).collect();
     format!("\"{hex}\"")
@@ -133,85 +210,38 @@ pub fn etag_of(bytes: &[u8]) -> String {
     etag(Sha256::digest(bytes).into())
 }
 
-/// The page, whose asset map is filled in as it is served ([`with_asset_map`]).
+/// The page, whose asset manifest is filled in as it is served ([`with_asset_map`]).
 pub const PAGE: &str = "index.html";
+
+/// The asset manifest generated by `scripts/web-bundle.sh`.
+pub const MANIFEST: &str = "wasm/asset-manifest.json";
 
 /// The markers the page keeps its asset map between: `{}` as written, the
 /// map as served.
 const MAP_START: &str = "/*ASSET_REV*/";
 const MAP_END: &str = "/*/ASSET_REV*/";
 
-/// Whether the page versions `name` (a file's own name, not a compressed
-/// twin's): everything it fetches by name, except itself and the kit's
-/// icons, which the kit fetches by name and which stay on their `ETag`.
-fn versioned(name: &str) -> bool {
-    name != PAGE
-        && !name.starts_with("assets/icons/")
-        && !name.ends_with(".d.ts")
-        && !name.ends_with("package.json")
-        && !name.ends_with(".gitignore")
+/// Parses `wasm/asset-manifest.json` bytes into an ordered map (`{}` on invalid JSON).
+pub fn parse_asset_manifest(bytes: &[u8]) -> BTreeMap<String, String> {
+    serde_json::from_slice(bytes).unwrap_or_default()
 }
 
-/// The page's asset map: each file the page fetches by name, and twelve hex
-/// digits of its content's hash, which the page appends as `?v=` so the
-/// browser can keep that body for a year ([`cache_control`]). A module
-/// stored only compressed is named by the name the page asks for, its
-/// `.gz`'s hash standing for it; a `.br` is the same content again.
-///
-/// Worked out by the bridge as it serves the page, from what it serves.
-/// The build used to write it into `index.html`, which made a built file of
-/// an authored one: every commit that touched the page carried a line of
-/// hashes, unless a git filter that does not travel with the repository was
-/// installed and the tool committing ran it.
-pub fn asset_map(files: impl IntoIterator<Item = (String, [u8; 32])>) -> BTreeMap<String, String> {
-    let mut own = BTreeMap::new();
-    let mut gzipped = BTreeMap::new();
-    for (key, hash) in files {
-        let hex: String = hash[..6].iter().map(|b| format!("{b:02x}")).collect();
-        if key.ends_with(".br") {
-            continue;
-        }
-        match key.strip_suffix(".gz") {
-            Some(name) => gzipped.insert(name.to_string(), hex),
-            None => own.insert(key, hex),
-        };
-    }
-    for (name, hex) in gzipped {
-        own.entry(name).or_insert(hex);
-    }
-    own.retain(|name, _| versioned(name));
-    own
-}
-
-/// The embedded build's [`asset_map`]. Cheap in a release build, whose
-/// hashes rust-embed worked out when it compiled them in; a debug build
-/// reads and hashes the directory, which is what lets `make web-bundle`
-/// show without a restart.
+/// The embedded build's asset manifest from `wasm/asset-manifest.json`.
 pub fn embedded_asset_map() -> BTreeMap<String, String> {
-    asset_map(
-        WebBuild::iter()
-            .filter_map(|key| WebBuild::get(&key).map(|file| (key.to_string(), file.metadata.sha256_hash()))),
-    )
+    WebBuild::get(MANIFEST)
+        .map(|file| parse_asset_manifest(file.data.as_ref()))
+        .unwrap_or_default()
 }
 
-/// `--static <dir>`'s [`asset_map`], from the files under `root`.
+/// `--static <dir>`'s asset manifest from `<root>/wasm/asset-manifest.json`.
 pub fn directory_asset_map(root: &Path) -> BTreeMap<String, String> {
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, [u8; 32])>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                walk(root, &path, out);
-            } else if let (Ok(relative), Ok(bytes)) = (path.strip_prefix(root), std::fs::read(&path)) {
-                out.push((embed_key(relative), Sha256::digest(bytes).into()));
-            }
-        }
-    }
-    let mut files = Vec::new();
-    walk(root, root, &mut files);
-    asset_map(files)
+    let Some(path) = resolve(root, MANIFEST) else {
+        return BTreeMap::new();
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return BTreeMap::new();
+    };
+    parse_asset_manifest(&bytes)
 }
 
 /// `html` with `map` between its markers, as the page reads it; unchanged
@@ -228,23 +258,34 @@ pub fn with_asset_map(html: &[u8], map: &BTreeMap<String, String>) -> Vec<u8> {
     format!("{}{json}{}", &text[..start], &text[end..]).into_bytes()
 }
 
-/// Cache policy for a static-file request.
-///
-/// `index.html` has no `v=` and stays `no-cache` so a new bundle (and the
-/// map served in it) is noticed. A `?v=<hash>` URL is a content hash from
-/// that map: that exact body never changes, so it can sit in the browser
-/// for a year (`immutable` skips the revalidation that `no-cache` would
-/// send on every load of the wasm).
-pub fn cache_control(query: Option<&str>) -> &'static str {
-    if query.is_some_and(has_asset_rev) {
-        "public, max-age=31536000, immutable"
-    } else {
-        "no-cache"
-    }
+/// Returns `true` when the filename of `key` ends with `<stem>.<12-hex>.<ext>`.
+pub fn has_fingerprint(key: &str) -> bool {
+    let Some(file) = key.rsplit('/').next() else {
+        return false;
+    };
+    let Some((rest, ext)) = file.rsplit_once('.') else {
+        return false;
+    };
+    let Some((stem, hash)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && !ext.is_empty()
+        && hash.len() == 12
+        && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn has_asset_rev(query: &str) -> bool {
-    query.split('&').any(|pair| pair == "v" || pair.starts_with("v="))
+/// Cache policy for a static-file key.
+///
+/// `index.html`, `wasm/asset-manifest.json`, and un-fingerprinted assets (dev
+/// bundles, kit icons) stay `no-cache` so updates are seen immediately. Files
+/// with a `<stem>.<12-hex>.<ext>` content fingerprint are immutable for a year.
+pub fn cache_control_for_key(key: &str) -> &'static str {
+    if key == PAGE || key == MANIFEST || !has_fingerprint(key) {
+        "no-cache"
+    } else {
+        "public, max-age=31536000, immutable"
+    }
 }
 
 /// Whether an `If-None-Match` header names `etag`.
@@ -382,43 +423,29 @@ mod tests {
         assert_eq!(safe_relative("/\0evil"), None);
     }
 
-    /// The page names a module stored only compressed by the name it asks
-    /// for, and leaves out itself, the icons and what an npm consumer needs.
     #[test]
-    fn the_asset_map_names_what_the_page_asks_for() {
-        let hash = |byte: u8| [byte; 32];
-        let map = asset_map([
-            ("index.html".to_string(), hash(1)),
-            ("wasm/zedis_web.js".to_string(), hash(2)),
-            ("wasm/zedis_web_bg.wasm.gz".to_string(), hash(3)),
-            ("wasm/zedis_web_bg.wasm.br".to_string(), hash(4)),
-            ("wasm/zedis_web.d.ts".to_string(), hash(5)),
-            ("wasm/package.json".to_string(), hash(6)),
-            ("assets/icons/copy.svg".to_string(), hash(7)),
-            ("locales/en.toml".to_string(), hash(8)),
-        ]);
-        let names: Vec<&str> = map.keys().map(String::as_str).collect();
-        assert_eq!(
-            names,
-            vec!["locales/en.toml", "wasm/zedis_web.js", "wasm/zedis_web_bg.wasm"]
-        );
-        assert_eq!(map["wasm/zedis_web_bg.wasm"], "030303030303", "the .gz stands for it");
-        // Where the raw module is there too (`--static` on a dev bundle), its
-        // own hash is the one.
-        let both = asset_map([
-            ("wasm/zedis_web_bg.wasm".to_string(), hash(9)),
-            ("wasm/zedis_web_bg.wasm.gz".to_string(), hash(3)),
-        ]);
-        assert_eq!(both["wasm/zedis_web_bg.wasm"], "090909090909");
+    fn parses_asset_manifest_safely() {
+        let json = br#"{
+            "wasm/zedis_web.js": "wasm/zedis_web.0123456789ab.js",
+            "wasm/zedis_web_bg.wasm": "wasm/zedis_web_bg.fedcba987654.wasm"
+        }"#;
+        let map = parse_asset_manifest(json);
+        assert_eq!(map["wasm/zedis_web.js"], "wasm/zedis_web.0123456789ab.js");
+        assert_eq!(map["wasm/zedis_web_bg.wasm"], "wasm/zedis_web_bg.fedcba987654.wasm");
+        assert!(parse_asset_manifest(b"{}").is_empty());
+        assert!(parse_asset_manifest(b"not-json").is_empty());
     }
 
     #[test]
     fn the_page_gets_its_map_between_its_markers() {
-        let map = BTreeMap::from([("fonts/a.ttf".to_string(), "abc".to_string())]);
-        let page = b"<script>const ASSET_REV = /*ASSET_REV*/{}/*/ASSET_REV*/;</script>";
+        let map = BTreeMap::from([(
+            "fonts/IBMPlexSans.ttf".to_string(),
+            "fonts/IBMPlexSans.0123456789ab.ttf".to_string(),
+        )]);
+        let page = b"<script>let ASSET_REV = /*ASSET_REV*/{}/*/ASSET_REV*/;</script>";
         assert_eq!(
             String::from_utf8(with_asset_map(page, &map)).expect("utf-8"),
-            r#"<script>const ASSET_REV = /*ASSET_REV*/{"fonts/a.ttf":"abc"}/*/ASSET_REV*/;</script>"#
+            r#"<script>let ASSET_REV = /*ASSET_REV*/{"fonts/IBMPlexSans.ttf":"fonts/IBMPlexSans.0123456789ab.ttf"}/*/ASSET_REV*/;</script>"#
         );
         assert_eq!(with_asset_map(b"<p>no map</p>", &map), b"<p>no map</p>");
         // The page as written carries an empty map: nothing built is in it.
@@ -456,14 +483,14 @@ mod tests {
             "excluded, whether or not wasm-pack has written it"
         );
         assert!(
-            !embedded_has("wasm/zedis_web_bg.wasm"),
-            "the module is stored compressed only, never raw"
+            WebBuild::iter().all(|name| !name.ends_with(".wasm")),
+            "raw .wasm modules are excluded so only .gz/.br are embedded"
         );
         assert_eq!(embed_key(Path::new("assets/icons/x.svg")), "assets/icons/x.svg");
     }
 
     #[test]
-    fn the_best_stored_coding_the_caller_accepts_is_chosen() {
+    fn the_best_stored_coding_the_caller_accepts_is_chosen_by_q_weight() {
         let stored = ["wasm/app.wasm.br", "wasm/app.wasm.gz", "app.js", "app.js.gz"];
         let has = |key: &str| stored.contains(&key);
         let pick = |key: &str, accept: &str| negotiate(key, accept, has);
@@ -474,10 +501,15 @@ mod tests {
             })
         };
 
-        // What Chrome sends, on localhost and over https alike.
+        // Tie on q=1.0 prefers br over gzip.
         assert_eq!(
             pick("wasm/app.wasm", "gzip, deflate, br, zstd"),
             stored_as("wasm/app.wasm.br", Some("br"))
+        );
+        // Higher q-weight wins even if br is also acceptable.
+        assert_eq!(
+            pick("wasm/app.wasm", "gzip;q=1.0, br;q=0.5"),
+            stored_as("wasm/app.wasm.gz", Some("gzip"))
         );
         // Plain http to a remote host: no br on offer.
         assert_eq!(
@@ -489,6 +521,8 @@ mod tests {
             stored_as("wasm/app.wasm.gz", Some("gzip")),
             "q=0 is a refusal"
         );
+        // Explicit identity preference beats lower-q compressed when raw exists.
+        assert_eq!(pick("app.js", "identity;q=1.0, gzip;q=0.5"), stored_as("app.js", None));
         // The module is never stored raw, so a caller that accepts nothing gets it inflated.
         assert_eq!(
             pick("wasm/app.wasm", ""),
@@ -496,6 +530,7 @@ mod tests {
                 key: "wasm/app.wasm.gz".to_string()
             })
         );
+        assert_eq!(pick("wasm/app.wasm", "identity;q=0"), None);
         // A file that is stored raw is sent raw to such a caller, and compressed to the rest.
         assert_eq!(pick("app.js", ""), stored_as("app.js", None));
         assert_eq!(pick("app.js", "gzip"), stored_as("app.js.gz", Some("gzip")));
@@ -504,7 +539,7 @@ mod tests {
     }
 
     #[test]
-    fn an_inflated_body_is_the_original_and_an_etag_names_exactly_its_bytes() {
+    fn an_inflated_body_and_isize_header_match_the_original() {
         use flate2::{Compression, write::GzEncoder};
         use std::io::Write;
         let original = b"\0asm the module, more or less".repeat(50);
@@ -512,6 +547,8 @@ mod tests {
         encoder.write_all(&original).expect("gzip");
         let gz = encoder.finish().expect("gzip");
         assert_eq!(inflate(&gz).expect("inflate"), original);
+        assert_eq!(gzip_uncompressed_len(&gz), Some(original.len() as u32));
+        assert_eq!(gzip_uncompressed_len(b"not-gzip"), None);
 
         let tag = etag_of(&original);
         assert!(tag.starts_with('"') && tag.ends_with('"') && tag.len() == 34, "{tag}");
@@ -527,18 +564,27 @@ mod tests {
     }
 
     #[test]
-    fn a_content_hash_query_is_immutable_and_the_page_is_not() {
-        assert_eq!(cache_control(None), "no-cache");
-        assert_eq!(cache_control(Some("")), "no-cache");
-        assert_eq!(cache_control(Some("foo=1")), "no-cache");
-        assert_eq!(
-            cache_control(Some("v=a1b2c3d4e5f6")),
-            "public, max-age=31536000, immutable"
-        );
-        assert_eq!(
-            cache_control(Some("v=a1b2c3d4e5f6&other=1")),
-            "public, max-age=31536000, immutable"
-        );
+    fn fingerprinted_keys_are_immutable_and_entrypoints_are_no_cache() {
+        assert_eq!(cache_control_for_key("index.html"), "no-cache");
+        assert_eq!(cache_control_for_key("wasm/asset-manifest.json"), "no-cache");
+        assert_eq!(cache_control_for_key("wasm/zedis_web_bg.wasm"), "no-cache");
+        assert_eq!(cache_control_for_key("assets/icons/search.svg"), "no-cache");
+        assert_eq!(cache_control_for_key("fonts/IBMPlexSans.short.ttf"), "no-cache");
+        assert_eq!(cache_control_for_key("fonts/IBMPlexSans.0123456789AZ.ttf"), "no-cache");
+
+        for immutable in [
+            "wasm/zedis_web_bg.a1b2c3d4e5f6.wasm",
+            "wasm/zedis_web.0123456789ab.js",
+            "fonts/JetBrainsMono-Regular.abcdef123456.ttf",
+            "locales/zh-TW.112233445566.toml",
+            "assets/config_docs/zh.001122334455.json",
+        ] {
+            assert_eq!(
+                cache_control_for_key(immutable),
+                "public, max-age=31536000, immutable",
+                "{immutable} should be immutable"
+            );
+        }
     }
 
     #[test]

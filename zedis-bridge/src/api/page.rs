@@ -122,6 +122,38 @@ async fn inflated(stored: StoredFile) -> std::io::Result<StoredFile> {
     .map_err(std::io::Error::other)?
 }
 
+/// Reads the uncompressed `.wasm` byte length for `x-raw-content-length` so
+/// the browser can render byte-accurate streaming progress under `br`/`gzip`.
+async fn raw_wasm_bytes_len(
+    key: &str,
+    root: Option<&FsPath>,
+    inflate: bool,
+    encoding: Option<&str>,
+    body: &[u8],
+) -> Option<usize> {
+    if !key.ends_with(".wasm") {
+        return None;
+    }
+    if inflate || encoding.is_none() {
+        return Some(body.len());
+    }
+    if encoding == Some("gzip") {
+        return static_files::gzip_uncompressed_len(body).map(|n| n as usize);
+    }
+    if encoding == Some("br") {
+        let gz_key = format!("{key}.gz");
+        let gz_bytes = match root {
+            Some(root) => {
+                let path = static_files::resolve(root, &gz_key)?;
+                tokio::fs::read(path).await.ok()?
+            }
+            None => WebBuild::get(&gz_key)?.data.into_owned(),
+        };
+        return static_files::gzip_uncompressed_len(&gz_bytes).map(|n| n as usize);
+    }
+    None
+}
+
 /// Anything that is not an API route is a file of the web build: the one
 /// compiled into this binary, or — with `--static <dir>` — a directory on
 /// disk instead.
@@ -130,13 +162,10 @@ async fn inflated(stored: StoredFile) -> std::io::Result<StoredFile> {
 /// and it is a client application, not data. Everything it then asks for is
 /// behind the cookie.
 ///
-/// Two things keep the 20 MB module from being 20 MB on the wire. It is sent
-/// in the best coding the caller accepts that is stored beside it (`.br`,
-/// `.gz` — see `static_files::negotiate`), which is a quarter of the bytes.
-/// And every answer carries an `ETag`. The page stays `no-cache` (it carries
-/// the content hashes) so a new bundle is noticed; a `?v=<md5>` URL is
-/// immutable for a year. The validator is what lets a `no-cache` revalidation
-/// be a `304` with no body rather than the whole module again.
+/// Precompressed `.br` / `.gz` representations keep transfer size small, and
+/// fingerprinted assets (`<stem>.<12-hex>.<ext>`) carry `immutable` caching
+/// while `index.html` and `wasm/asset-manifest.json` stay `no-cache` with
+/// strong `ETag` validators so reloads revalidate cheaply (`304`).
 pub(super) async fn web_asset(State(state): State<AppState>, headers: HeaderMap, uri: Uri) -> Response {
     let not_found = || (StatusCode::NOT_FOUND, "not found").into_response();
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
@@ -198,11 +227,11 @@ pub(super) async fn web_asset(State(state): State<AppState>, headers: HeaderMap,
     } else {
         stored
     };
-    // The page, with the hashes of what it fetches filled in — and its tag
-    // that of what is sent, so a new bundle is a new page.
+    // The page, with the asset manifest filled in — and its tag that of what
+    // is sent, so a new bundle is a new page.
     let (bytes, hash) = if key == static_files::PAGE {
-        let root = root.map(FsPath::to_path_buf);
-        let map = tokio::task::spawn_blocking(move || match root {
+        let root_buf = root.map(FsPath::to_path_buf);
+        let map = tokio::task::spawn_blocking(move || match root_buf {
             Some(root) => static_files::directory_asset_map(&root),
             None => static_files::embedded_asset_map(),
         })
@@ -218,7 +247,7 @@ pub(super) async fn web_asset(State(state): State<AppState>, headers: HeaderMap,
 
     let mut response = Response::builder()
         .header("etag", &etag)
-        .header("cache-control", static_files::cache_control(uri.query()))
+        .header("cache-control", static_files::cache_control_for_key(&key))
         .header("vary", "Accept-Encoding");
     if static_files::matches_etag(header("if-none-match"), &etag) {
         return response
@@ -231,6 +260,9 @@ pub(super) async fn web_asset(State(state): State<AppState>, headers: HeaderMap,
     response = response.header("content-type", static_files::content_type(FsPath::new(&key)));
     if let Some(encoding) = encoding {
         response = response.header("content-encoding", encoding);
+    }
+    if let Some(raw_len) = raw_wasm_bytes_len(&key, root, inflate, encoding, &bytes).await {
+        response = response.header("x-raw-content-length", raw_len.to_string());
     }
     response
         .body(Body::from(bytes))

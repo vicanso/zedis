@@ -50,6 +50,9 @@ web-bundle:
 web-release:
 	scripts/web-bundle.sh --release
 
+wasm-size:
+	scripts/wasm-size.sh
+
 # The deployment package: `zedis-bridge` in release form with the release web
 # bundle compiled into it, as `zedis-web-<version>-<host>.tar.gz` under
 # `web-dist/` in cargo's target directory (the script prints the path), with

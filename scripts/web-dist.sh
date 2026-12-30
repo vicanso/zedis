@@ -34,6 +34,7 @@ STAGE="$OUT_DIR/$NAME"
 
 echo "==> web bundle (release)"
 scripts/web-bundle.sh --release
+scripts/wasm-size.sh
 
 echo "==> zedis-bridge (release)"
 cargo build --release -p zedis-bridge
@@ -104,6 +105,7 @@ else
 fi
 
 mib() { awk -v b="$1" 'BEGIN { printf "%.1f MiB", b / 1048576 }'; }
-echo "bridge:  $(mib "$(wc -c < "$BIN" | tr -d ' ')")  (page included; the module alone is $(mib "$(wc -c < zedis-web/www/wasm/zedis_web_bg.wasm | tr -d ' ')"))"
+WASM_REL=$(python3 -c 'import json; print(json.load(open("zedis-web/www/wasm/asset-manifest.json"))["wasm/zedis_web_bg.wasm"])')
+echo "bridge:  $(mib "$(wc -c < "$BIN" | tr -d ' ')")  (page included; the module alone is $(mib "$(wc -c < "zedis-web/www/$WASM_REL" | tr -d ' ')"))"
 echo "tarball: $(mib "$(wc -c < "$TARBALL" | tr -d ' ')")  $TARBALL"
 cat "$TARBALL.sha256"

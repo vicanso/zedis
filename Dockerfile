@@ -76,6 +76,7 @@ COPY . .
 # release build that would embed nothing. `cargo metadata` names the target
 # directory rather than assuming `target/`.
 RUN scripts/web-bundle.sh --release \
+    && scripts/wasm-size.sh \
     && cargo build --release --locked -p zedis-bridge \
     && cp "$(cargo metadata --format-version 1 --no-deps \
         | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release/zedis-bridge" /zedis-bridge \

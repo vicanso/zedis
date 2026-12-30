@@ -43,7 +43,9 @@ scripts/it/.env
 zedis-web/www/wasm/
 zedis-web/www/assets/
 zedis-web/www/locales/
-zedis-web/www/fonts/JetBrainsMono-*.ttf
+zedis-web/www/fonts/*.ttf
+zedis-web/www/fonts/*.ttf.gz
+zedis-web/www/fonts/*.ttf.br
 
 # Impeccable design-hook config (local; not part of the product)
 .impeccable/
