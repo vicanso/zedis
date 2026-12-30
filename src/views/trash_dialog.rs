@@ -29,10 +29,12 @@ use crate::states::{
     trash_store,
 };
 use gpui::{App, Entity, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui_kit::TestSupportExt;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, Sizable,
+    ActiveTheme, Disableable, Icon, Sizable, StyledExt,
     button::{Button, ButtonVariants},
+    empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
@@ -317,11 +319,15 @@ impl Render for ZedisTrashDialog {
 
         let entries = self.filtered_entries(cx);
         let deleted_by = i18n_trash(cx, "deleted_by");
+        // The 24-hour note is only true while the bin is on. Off, say so
+        // here; the empty body then stays a title, or the sentence appears twice.
+        let soft_delete = cx.global::<ZedisGlobalStore>().read(cx).soft_delete();
+        let note_key = if soft_delete { BIN_NOTE } else { "empty_off" };
         let mut list = v_flex().w_full().gap_2();
         if self.loading {
             list = list.child(Label::new(i18n_common(cx, "loading")).text_sm().text_color(muted));
         } else if entries.is_empty() {
-            list = list.child(Label::new(i18n_trash(cx, "empty")).text_sm().text_color(muted));
+            list = list.child(trash_empty(!self.entries.is_empty(), soft_delete, cx));
         }
         for entry in &entries {
             let restore_id = entry.id.clone();
@@ -386,7 +392,7 @@ impl Render for ZedisTrashDialog {
         v_flex()
             .w_full()
             .gap_3()
-            .child(Label::new(i18n_trash(cx, BIN_NOTE)).text_xs().text_color(muted))
+            .child(Label::new(i18n_trash(cx, note_key)).text_xs().text_color(muted))
             .child(
                 h_flex()
                     .w_full()
@@ -423,6 +429,48 @@ impl Render for ZedisTrashDialog {
                 div().w_full().child(list).into_any_element()
             })
     }
+}
+
+/// The bin has nothing to list: a filter miss says so, and an empty bin
+/// says whether Settings is keeping deleted keys.
+fn trash_empty(filtered_miss: bool, soft_delete: bool, cx: &App) -> gpui::AnyElement {
+    let muted = cx.theme().muted_foreground;
+    if filtered_miss {
+        return Empty::new()
+            .header(
+                EmptyHeader::new().title(
+                    EmptyTitle::new().child(Label::new(i18n_trash(cx, "filter_empty")).text_sm().text_color(muted)),
+                ),
+            )
+            .into_any_element();
+    }
+    let header = EmptyHeader::new()
+        .media(
+            EmptyMedia::new()
+                .with_variant(EmptyMediaVariant::Icon)
+                .child(Icon::new(IconName::Inbox)),
+        )
+        .title(EmptyTitle::new().child(Label::new(i18n_trash(cx, "empty")).font_semibold()));
+    // Off: the note above already says the bin is off. On: point at Settings.
+    let header = if soft_delete {
+        header.description(
+            EmptyDescription::new().child(
+                Label::new(i18n_trash(cx, "empty_settings"))
+                    .text_sm()
+                    .text_color(muted)
+                    .text_center()
+                    .whitespace_normal(),
+            ),
+        )
+    } else {
+        header
+    };
+    div()
+        .id("trash-empty")
+        .test_support()
+        .w_full()
+        .child(Empty::new().header(header))
+        .into_any_element()
 }
 
 /// Open the recycle bin for the active server; no-op when nothing is
@@ -470,6 +518,8 @@ mod tests {
             assert_eq!(filter_bounds.size.height, px(28.));
             assert_eq!(restore_bounds.size.height, px(28.));
             assert!((filter_bounds.center().y - restore_bounds.center().y).abs() < px(1.0));
+            assert!(window.find("trash-empty").visible());
+            assert!(window.find("trash-empty").bounds().size.height > px(24.));
         })
         .expect("window renders");
     }

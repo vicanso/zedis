@@ -47,6 +47,7 @@ use gpui_kit::component::{
     label::Label,
     notification::Notification,
     scroll::ScrollableElement,
+    spinner::Spinner,
     v_flex,
 };
 use humansize::{DECIMAL, format_size};
@@ -867,6 +868,8 @@ impl ZedisKeyTimelineDialog {
                 .h_full()
                 .items_center()
                 .justify_center()
+                .gap_2()
+                .child(Spinner::new().small())
                 .child(
                     Label::new(i18n_editor(cx, "key_timeline_empty"))
                         .text_sm()

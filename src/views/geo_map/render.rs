@@ -120,8 +120,27 @@ impl Render for ZedisGeoMap {
                 .into_any_element()
         } else if self.data.as_ref().is_some_and(|d| d.points.is_empty()) {
             div()
-                .p_4()
-                .child(Label::new(i18n_geo_map(cx, "empty")).text_sm().text_color(muted))
+                .id("geo-empty")
+                .flex_1()
+                .h_full()
+                .child(
+                    Empty::new().size_full().header(
+                        EmptyHeader::new()
+                            .media(
+                                EmptyMedia::new()
+                                    .with_variant(EmptyMediaVariant::Icon)
+                                    .child(Icon::new(IconName::Map)),
+                            )
+                            .title(
+                                EmptyTitle::new().child(
+                                    Label::new(i18n_geo_map(cx, "empty"))
+                                        .text_sm()
+                                        .text_center()
+                                        .whitespace_normal(),
+                                ),
+                            ),
+                    ),
+                )
                 .into_any_element()
         } else {
             let map = div()

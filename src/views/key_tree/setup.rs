@@ -212,6 +212,7 @@ impl ZedisKeyTree {
             server_state,
             menu_row: Default::default(),
             selected_folder: None,
+            highlighted_row: None,
         };
         let key_tree_list_state = cx.new(|cx| ListState::new(delegate, window, cx));
         subscriptions.push(cx.on_focus_out(focus_handle, window, |this, _event, window, cx| {

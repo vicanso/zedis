@@ -431,9 +431,12 @@ impl ZedisHotkeys {
         if entries.is_empty() {
             return list
                 .child(
-                    div()
-                        .p_3()
-                        .child(Label::new(i18n_hotkeys(cx, "list_empty")).text_xs().text_color(muted)),
+                    v_flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .p_4()
+                        .child(Label::new(i18n_hotkeys(cx, "list_empty")).text_sm().text_color(muted)),
                 )
                 .into_any_element();
         }

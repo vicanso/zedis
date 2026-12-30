@@ -111,6 +111,11 @@ pub(super) struct KeyTreeDelegate {
     /// the editor's open leaf key so `delete_key` targets the visible
     /// selection unambiguously.
     pub(super) selected_folder: Option<SharedString>,
+    /// The list's keyboard cursor. A no-TTL row keeps its delete visible
+    /// here and on the open key, not only while the pointer is over it.
+    /// Cleared on a rebuild: row indexes move, and the list sets this again
+    /// when it restores the cursor.
+    pub(super) highlighted_row: Option<usize>,
 }
 
 impl KeyTreeDelegate {
@@ -148,6 +153,7 @@ impl KeyTreeDelegate {
         retain_picks_with_rows(&mut self.selected_items, &self.items);
         self.range_base = self.selected_items.clone();
         self.range_anchor = None;
+        self.highlighted_row = None;
         if let Some(folder) = &self.selected_folder
             && !self.items.iter().any(|item| item.is_folder && &item.id == folder)
         {
@@ -186,6 +192,9 @@ struct RowContentParams {
     show_check_icon: bool,
     selected: bool,
     show_inline_delete: bool,
+    /// Keep the no-TTL delete on screen: this row is the open key or the
+    /// list cursor. The button stays out of flow either way.
+    pin_delete: bool,
     max_label_cols: usize,
     opaque_hover_bg: Hsla,
 }
@@ -279,7 +288,13 @@ impl KeyTreeDelegate {
                 this.child(folder_count(ix, entry, params.menu_open_here, cx))
             })
             .when(params.show_inline_delete && !has_ttl_chip, |this| {
-                this.child(row_hover_delete(ix.row, del_id, delete_tooltip, params.opaque_hover_bg))
+                this.child(row_hover_delete(
+                    ix.row,
+                    del_id,
+                    delete_tooltip,
+                    params.opaque_hover_bg,
+                    params.pin_delete,
+                ))
             })
     }
 }
@@ -337,6 +352,7 @@ impl ListDelegate for KeyTreeDelegate {
             .map(|c| theme_color_for_tag(c, cx))
             .unwrap_or(gpui::transparent_black());
         let show_inline_delete = !is_folder && !show_check_icon && Capability::DeleteKey.allowed(self.readonly);
+        let pin_delete = show_inline_delete && (is_selected_row || self.highlighted_row == Some(ix.row));
 
         let max_label_cols = compute_leaf_label_cols(
             entry,
@@ -365,6 +381,7 @@ impl ListDelegate for KeyTreeDelegate {
                 show_check_icon,
                 selected,
                 show_inline_delete,
+                pin_delete,
                 max_label_cols,
                 opaque_hover_bg,
             },
@@ -416,6 +433,7 @@ impl ListDelegate for KeyTreeDelegate {
     /// whether a plain click selects too — the touch-style path, kept for
     /// picking many rows without holding a key down.
     fn set_selected_index(&mut self, ix: Option<IndexPath>, window: &mut Window, _cx: &mut Context<ListState<Self>>) {
+        self.highlighted_row = ix.map(|path| path.row);
         let Some(ix) = ix else {
             return;
         };
@@ -861,12 +879,18 @@ fn ttl_slot(
         })
 }
 
-/// Row-hover inline delete — used only when the row has
-/// no TTL chip (chip rows scope the delete to the chip
-/// slot above). Absolutely positioned (out of flow → no
-/// reserved width); dispatches the same `DeleteKey`
-/// action as the context menu (confirm + PROD escalation).
-fn row_hover_delete(row: usize, del_id: SharedString, tooltip: SharedString, opaque_hover_bg: Hsla) -> Div {
+/// Inline delete for a row with no TTL chip (chip rows scope
+/// the delete to the chip slot above). Absolutely positioned
+/// (out of flow → no reserved width). Hidden until the row is
+/// hovered, is the open key, or is the list cursor — the context
+/// menu's `DeleteKey` is the same action either way.
+fn row_hover_delete(
+    row: usize,
+    del_id: SharedString,
+    tooltip: SharedString,
+    opaque_hover_bg: Hsla,
+    pinned: bool,
+) -> Div {
     div()
         .absolute()
         .right_0()
@@ -881,6 +905,7 @@ fn row_hover_delete(row: usize, del_id: SharedString, tooltip: SharedString, opa
         // doesn't sit centred with a big gap to its right.
         .justify_end()
         .invisible()
+        .when(pinned, |this| this.visible())
         .group_hover("ktree-row", |s| s.visible())
         .child(inline_delete_button(row, del_id, tooltip))
 }

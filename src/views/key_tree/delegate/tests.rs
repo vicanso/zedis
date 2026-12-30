@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::test_support::init_ui;
-use gpui::{AnyWindowHandle, TestAppContext, size};
+use gpui::{AnyWindowHandle, TestAppContext, point, size};
 use gpui_kit::component::Root;
 use gpui_kit::test::{TestEventExt, TestWindowExt};
 
@@ -151,6 +151,7 @@ fn a_row_checkbox_picks_its_key(cx: &mut TestAppContext) {
             server_state: server_state.clone(),
             menu_row: Default::default(),
             selected_folder: None,
+            highlighted_row: None,
         };
         let state = cx.new(|cx| ListState::new(delegate, window, cx));
         list = Some(state.clone());
@@ -221,6 +222,7 @@ fn open_rows(
             server_state,
             menu_row: Default::default(),
             selected_folder: None,
+            highlighted_row: None,
         };
         let state = cx.new(|cx| ListState::new(delegate, window, cx));
         list = Some(state.clone());
@@ -440,6 +442,57 @@ fn a_key_row_offers_its_delete_on_hover(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find(("ktree-del", 0usize)).is_none(), "read-only");
+    })
+    .expect("the window is open");
+}
+
+/// The no-TTL delete stays visible on the open key and on the list cursor,
+/// with the pointer elsewhere. A TTL row still reveals its delete only on
+/// the chip, and the other rows stay quiet.
+#[gpui::test]
+fn a_selected_key_row_shows_its_delete_without_hover(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let (handle, list, _) = open_rows(
+        cx,
+        vec![
+            leaf("a"),
+            leaf("b"),
+            KeyTreeItem {
+                ttl_secs: Some(30),
+                ..leaf("t")
+            },
+        ],
+        false,
+    );
+    let server_state = list.read_with(cx, |state, _| state.delegate().server_state.clone());
+    server_state.update(cx, |state, cx| state.select("scratch".into(), 0, cx));
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // A fresh window's pointer sits on the first row, which is a hover.
+        window.pointer_move(point(px(8.), px(620.)), None, cx);
+        assert!(!window.find(("ktree-del", 0usize)).visible(), "at rest");
+        assert!(!window.find(("ktree-del", 1usize)).visible(), "at rest");
+        list.update(cx, |state, cx| {
+            state.set_selected_index(Some(IndexPath::new(1)), window, cx);
+        });
+        window.render_frame(cx);
+        assert!(!window.find(("ktree-del", 0usize)).visible(), "another row");
+        assert!(window.find(("ktree-del", 1usize)).visible(), "the list cursor");
+        assert!(
+            !window.find(("ktree-del", 2usize)).visible(),
+            "a TTL row stays on its chip"
+        );
+    })
+    .expect("the window is open");
+
+    server_state.update(cx, |state, cx| state.select_key("a".into(), cx));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find(("ktree-del", 0usize)).visible(), "the open key");
+        assert!(window.find(("ktree-del", 1usize)).visible(), "the list cursor");
     })
     .expect("the window is open");
 }

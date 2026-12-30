@@ -33,6 +33,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon,
     button::Button,
+    empty::{Empty, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
@@ -301,13 +302,23 @@ impl Render for ZedisPubsubChannelsDialog {
                         // inside a definite width, which a centered item in a
                         // row box never gets.
                         this.child(
-                            v_flex().size_full().items_center().justify_center().px_6().child(
-                                Label::new(i18n_pubsub_editor(cx, "channels_empty"))
-                                    .w_full()
-                                    .text_sm()
-                                    .text_center()
-                                    .text_color(muted)
-                                    .whitespace_normal(),
+                            Empty::new().size_full().header(
+                                EmptyHeader::new()
+                                    .media(
+                                        EmptyMedia::new()
+                                            .with_variant(EmptyMediaVariant::Icon)
+                                            .child(Icon::new(IconName::Rss)),
+                                    )
+                                    .title(
+                                        EmptyTitle::new().child(
+                                            Label::new(i18n_pubsub_editor(cx, "channels_empty"))
+                                                .w_full()
+                                                .text_sm()
+                                                .text_center()
+                                                .text_color(muted)
+                                                .whitespace_normal(),
+                                        ),
+                                    ),
                             ),
                         )
                     })

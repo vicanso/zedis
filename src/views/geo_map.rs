@@ -41,8 +41,9 @@ use gpui::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Selectable, Sizable, StyledExt,
+    ActiveTheme, Icon, Selectable, Sizable, StyledExt,
     button::{Button, ButtonGroup, ButtonVariants},
+    empty::{Empty, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,

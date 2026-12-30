@@ -155,10 +155,11 @@ impl ZedisCommandPalette {
         let mut row_to_child: Vec<usize> = Vec::with_capacity(count);
         if count == 0 {
             list = list.child(
-                Label::new(i18n_command_palette(cx, "empty"))
-                    .text_sm()
-                    .text_color(muted)
-                    .p_2(),
+                h_flex().w_full().justify_center().py_3().child(
+                    Label::new(i18n_command_palette(cx, "empty"))
+                        .text_sm()
+                        .text_color(muted),
+                ),
             );
             return (list, row_to_child);
         }

@@ -40,8 +40,9 @@ use gpui::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Selectable, Sizable, StyledExt,
+    ActiveTheme, Icon, Selectable, Sizable, StyledExt,
     button::{Button, ButtonGroup, ButtonVariants},
+    empty::{Empty, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     label::Label,
@@ -695,8 +696,22 @@ impl Render for ZedisBitmapEditor {
                 .into_any_element()
         } else if self.data.as_ref().is_some_and(|d| d.rendered_bits() == 0) {
             div()
-                .p_4()
-                .child(Label::new(i18n_bitmap(cx, "empty")).text_sm().text_color(muted))
+                .id("bitmap-empty")
+                .flex_1()
+                .h_full()
+                .child(
+                    Empty::new().size_full().header(
+                        EmptyHeader::new()
+                            .media(
+                                EmptyMedia::new()
+                                    .with_variant(EmptyMediaVariant::Icon)
+                                    .child(Icon::new(IconName::Binary)),
+                            )
+                            .title(
+                                EmptyTitle::new().child(Label::new(i18n_bitmap(cx, "empty")).text_sm().text_center()),
+                            ),
+                    ),
+                )
                 .into_any_element()
         } else {
             let mut grid = div()

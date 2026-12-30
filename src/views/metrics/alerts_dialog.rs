@@ -31,6 +31,7 @@ use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable, WindowExt,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
+    empty::{Empty, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
@@ -423,16 +424,21 @@ impl ZedisServerAlertsDialog {
                     }),
             )
             .child(if recent.is_empty() {
-                div()
-                    .w_full()
-                    .p_2()
-                    .rounded(cx.theme().radius)
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        Label::new(i18n_metrics(cx, "alerts_recent_empty"))
-                            .text_xs()
-                            .text_color(muted),
+                Empty::new()
+                    .header(
+                        EmptyHeader::new()
+                            .media(
+                                EmptyMedia::new()
+                                    .with_variant(EmptyMediaVariant::Icon)
+                                    .child(Icon::new(IconName::Bell)),
+                            )
+                            .title(
+                                EmptyTitle::new().child(
+                                    Label::new(i18n_metrics(cx, "alerts_recent_empty"))
+                                        .text_sm()
+                                        .text_color(muted),
+                                ),
+                            ),
                     )
                     .into_any_element()
             } else {
