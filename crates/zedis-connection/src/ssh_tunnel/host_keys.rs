@@ -17,6 +17,92 @@
 //! trusted.
 
 use super::*;
+use tokio::sync::watch;
+
+type PromptKey = (String, u16, String);
+
+/// Coalesces concurrent trust-on-first-use prompts for the same `(host, port,
+/// fingerprint)` so only one confirmation runs and all callers share its result.
+static IN_FLIGHT_PROMPTS: LazyLock<Mutex<HashMap<PromptKey, watch::Receiver<Option<bool>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct PromptLeaderGuard {
+    key: PromptKey,
+    tx: Option<watch::Sender<Option<bool>>>,
+}
+
+impl PromptLeaderGuard {
+    fn finish(mut self, accepted: bool) {
+        let mut prompts = IN_FLIGHT_PROMPTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        prompts.remove(&self.key);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(accepted));
+        }
+    }
+}
+
+impl Drop for PromptLeaderGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let mut prompts = IN_FLIGHT_PROMPTS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            prompts.remove(&self.key);
+            let _ = tx.send(Some(false));
+        }
+    }
+}
+
+enum PromptRole {
+    Follower(watch::Receiver<Option<bool>>),
+    Leader(PromptLeaderGuard),
+}
+
+fn acquire_prompt_role(key: PromptKey) -> PromptRole {
+    let mut prompts = IN_FLIGHT_PROMPTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(rx) = prompts.get(&key) {
+        return PromptRole::Follower(rx.clone());
+    }
+    let (tx, rx) = watch::channel(None);
+    prompts.insert(key.clone(), rx);
+    PromptRole::Leader(PromptLeaderGuard { key, tx: Some(tx) })
+}
+
+async fn coalesced_host_key_approval<F>(
+    prompt: HostKeyPrompt,
+    approver: Option<&HostKeyApprover>,
+    on_approved: F,
+) -> bool
+where
+    F: FnOnce(),
+{
+    let key = (prompt.host.clone(), prompt.port, prompt.fingerprint.clone());
+    match acquire_prompt_role(key) {
+        PromptRole::Follower(mut rx) => loop {
+            if let Some(decision) = *rx.borrow_and_update() {
+                return decision;
+            }
+            if rx.changed().await.is_err() {
+                return false;
+            }
+        },
+        PromptRole::Leader(guard) => {
+            let accepted = match approver {
+                Some(approver) => approver(prompt).await,
+                None => true,
+            };
+            if accepted {
+                on_approved();
+            }
+            guard.finish(accepted);
+            accepted
+        }
+    }
+}
 
 /// SSH client handler for managing SSH connections.
 ///
@@ -145,33 +231,31 @@ impl Handler for ClientHandler {
 
         // First time this host is seen: the app confirms the fingerprint
         // with the user; without an app to ask, trust on first use.
-        if let Some(approver) = HOST_KEY_APPROVER.get() {
-            let prompt = HostKeyPrompt {
-                host: self.host.clone(),
-                port: self.port,
-                algorithm: server_public_key.algorithm().to_string(),
-                fingerprint: server_public_key.fingerprint(HashAlg::Sha256).to_string(),
-            };
-            if !approver(prompt).await {
-                info!(host = self.host, port = self.port, "ssh host key declined by the user");
-                return Ok(false);
+        let host = self.host.clone();
+        let port = self.port;
+        let prompt = HostKeyPrompt {
+            host: host.clone(),
+            port,
+            algorithm: server_public_key.algorithm().to_string(),
+            fingerprint: server_public_key.fingerprint(HashAlg::Sha256).to_string(),
+        };
+        let accepted = coalesced_host_key_approval(prompt, HOST_KEY_APPROVER.get(), || {
+            if let Some(app_path) = &app_path {
+                match russh::keys::known_hosts::learn_known_hosts_path(&host, port, &server_public_key, app_path) {
+                    Ok(()) => debug!(
+                        host,
+                        port,
+                        "recorded new ssh host key (trust on first use)"
+                    ),
+                    Err(e) => error!(error = %e, host, "failed to record ssh host key"),
+                }
             }
+        })
+        .await;
+        if !accepted {
+            info!(host = self.host, port = self.port, "ssh host key declined by the user");
         }
-
-        // Remember the key in Zedis's own known_hosts so future connections
-        // are verified.
-        if let Some(app_path) = app_path {
-            match russh::keys::known_hosts::learn_known_hosts_path(&self.host, self.port, &server_public_key, &app_path)
-            {
-                Ok(()) => debug!(
-                    host = self.host,
-                    port = self.port,
-                    "recorded new ssh host key (trust on first use)"
-                ),
-                Err(e) => error!(error = %e, host = self.host, "failed to record ssh host key"),
-            }
-        }
-        Ok(true)
+        Ok(accepted)
     }
 }
 
@@ -222,4 +306,84 @@ fn host_keys_in_file(path: &std::path::Path, host_port: &str) -> (Vec<PublicKey>
         }
     }
     (keys, host_seen)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn test_prompt(port: u16, fp: &str) -> HostKeyPrompt {
+        HostKeyPrompt {
+            host: "127.0.0.1".to_string(),
+            port,
+            algorithm: "ssh-ed25519".to_string(),
+            fingerprint: fp.to_string(),
+        }
+    }
+
+    #[test]
+    fn coalesces_concurrent_host_key_approvals_to_one_prompt() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let prompt_calls = Arc::new(AtomicUsize::new(0));
+            let learn_calls = Arc::new(AtomicUsize::new(0));
+            let calls_ref = prompt_calls.clone();
+            let approver: HostKeyApprover = Arc::new(move |_| {
+                let calls_ref = calls_ref.clone();
+                Box::pin(async move {
+                    calls_ref.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    true
+                })
+            });
+
+            let mut handles = Vec::new();
+            for _ in 0..5 {
+                let approver = approver.clone();
+                let learn = learn_calls.clone();
+                let prompt = test_prompt(26390, "SHA256:coalesce-approve");
+                handles.push(tokio::spawn(async move {
+                    coalesced_host_key_approval(prompt, Some(&approver), || {
+                        learn.fetch_add(1, Ordering::SeqCst);
+                    })
+                    .await
+                }));
+            }
+            for handle in handles {
+                assert!(handle.await.expect("join"));
+            }
+            assert_eq!(prompt_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(learn_calls.load(Ordering::SeqCst), 1);
+
+            let reject_calls = Arc::new(AtomicUsize::new(0));
+            let reject_learn = Arc::new(AtomicUsize::new(0));
+            let reject_ref = reject_calls.clone();
+            let reject_approver: HostKeyApprover = Arc::new(move |_| {
+                let reject_ref = reject_ref.clone();
+                Box::pin(async move {
+                    reject_ref.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    false
+                })
+            });
+            let mut reject_handles = Vec::new();
+            for _ in 0..5 {
+                let approver = reject_approver.clone();
+                let learn = reject_learn.clone();
+                let prompt = test_prompt(26391, "SHA256:coalesce-reject");
+                reject_handles.push(tokio::spawn(async move {
+                    coalesced_host_key_approval(prompt, Some(&approver), || {
+                        learn.fetch_add(1, Ordering::SeqCst);
+                    })
+                    .await
+                }));
+            }
+            for handle in reject_handles {
+                assert!(!handle.await.expect("join"));
+            }
+            assert_eq!(reject_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(reject_learn.load(Ordering::SeqCst), 0);
+        });
+    }
 }

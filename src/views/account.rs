@@ -42,7 +42,7 @@ use crate::states::{ZedisGlobalStore, i18n_account, i18n_common};
 use crate::views::focus_button;
 use admin::AdminForm;
 use audit::AuditForm;
-use gpui::{AnyElement, App, Entity, FocusHandle, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Entity, FocusHandle, Role, SharedString, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Sizable, StyledExt, WindowExt,
@@ -519,6 +519,8 @@ impl Render for ZedisAccount {
         let Some(me) = self.me.clone() else {
             let text = self.load_error.clone().unwrap_or_else(|| i18n_common(cx, "loading"));
             return h_flex()
+                .id("account-page")
+                .role(Role::Region)
                 .track_focus(&self.focus_handle)
                 .size_full()
                 .items_center()
@@ -541,6 +543,8 @@ impl Render for ZedisAccount {
             AccountSection::Audit => self.render_audit(window, cx),
         };
         h_flex()
+            .id("account-page")
+            .role(Role::Region)
             .track_focus(&self.focus_handle)
             .size_full()
             .items_start()

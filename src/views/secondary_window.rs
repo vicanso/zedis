@@ -16,8 +16,8 @@ use crate::helpers::{MemuAction, apply_font_fallbacks, with_app_identity};
 #[cfg(target_os = "macos")]
 use gpui::WindowBounds;
 use gpui::{
-    AnyWindowHandle, App, AppContext, DisplayId, Entity, FocusHandle, Focusable, Global, KeyDownEvent, SharedString,
-    Window, WindowOptions, prelude::*, rems,
+    AnyWindowHandle, App, AppContext, DisplayId, Entity, FocusHandle, Focusable, Global, KeyDownEvent, Role,
+    SharedString, Window, WindowOptions, prelude::*, rems,
 };
 use gpui_kit::TestSupportExt as _;
 #[cfg(target_os = "macos")]
@@ -166,6 +166,8 @@ impl<V: Render + 'static> Render for SecondaryWindow<V> {
                 .child(Label::new(title).text_sm().font_medium().truncate())
         });
         v_flex()
+            .id("secondary-window")
+            .role(Role::Main)
             .size_full()
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(|_this, event: &KeyDownEvent, window, _cx| {

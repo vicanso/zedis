@@ -41,8 +41,8 @@ use crate::{
 };
 use bytes::Bytes;
 use gpui::{
-    AnyElement, App, Bounds, Entity, FocusHandle, Focusable, Pixels, SharedString, Subscription, Task, WeakEntity,
-    Window, canvas, div, prelude::*, px,
+    AnyElement, App, Bounds, Entity, FocusHandle, Focusable, Pixels, Role, SharedString, Subscription, Task,
+    WeakEntity, Window, canvas, div, prelude::*, px,
 };
 use gpui_kit::TestSupportExt;
 use gpui_kit::assets::IconName;
@@ -827,6 +827,8 @@ impl Render for ZedisKvTable {
         let measure = width_probe(self.pane_width.clone(), cx.entity().downgrade(), panel_open);
 
         h_flex()
+            .id("kv-table-view")
+            .role(Role::Region)
             .key_context("KvTable")
             .track_focus(&self.focus_handle)
             .relative()

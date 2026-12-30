@@ -23,7 +23,7 @@ use super::key_actions::{
 };
 use super::*;
 use crate::states::{ModuleTypeId, update_app_state_and_save_quiet};
-use gpui::KeyDownEvent;
+use gpui::{KeyDownEvent, Role};
 use gpui_kit::TestSupportExt;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Action)]
@@ -130,6 +130,7 @@ impl Render for ZedisKeyTree {
         }
         v_flex()
             .id("key-tree-container")
+            .role(Role::Region)
             .key_context("KeyTree")
             .test_support()
             .track_focus(&self.focus_handle)

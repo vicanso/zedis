@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use gpui::Role;
 
 impl Focusable for ZedisMigrationWindow {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
@@ -73,6 +74,8 @@ impl Render for ZedisMigrationWindow {
         let footer = self.footer(&look, cx);
 
         div()
+            .id("migration-window")
+            .role(Role::Region)
             .size_full()
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(|_this, event: &KeyDownEvent, window, _cx| {

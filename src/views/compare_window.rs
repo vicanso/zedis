@@ -33,8 +33,8 @@ use crate::helpers::{apply_font_fallbacks, with_app_identity};
 use crate::states::{PaceDecision, PacedNotifier, ZedisGlobalStore, i18n_common, i18n_compare, i18n_copy};
 use crate::views::{CopyPreset, open_key_copy};
 use gpui::{
-    AnyElement, App, ClipboardItem, Entity, FocusHandle, Focusable, KeyDownEvent, SharedString, Subscription, Task,
-    Window, div, prelude::*, px, rems,
+    AnyElement, App, ClipboardItem, Entity, FocusHandle, Focusable, KeyDownEvent, Role, SharedString, Subscription,
+    Task, Window, div, prelude::*, px, rems,
 };
 #[cfg(not(target_family = "wasm"))]
 use gpui::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, size};
@@ -818,6 +818,8 @@ impl Render for ZedisCompareWindow {
             });
 
         div()
+            .id("compare-window")
+            .role(Role::Region)
             .size_full()
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(|_this, event: &KeyDownEvent, window, cx| {

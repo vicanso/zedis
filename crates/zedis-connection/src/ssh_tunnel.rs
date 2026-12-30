@@ -32,10 +32,10 @@ use russh::AgentAuthError;
 use russh::keys::agent::client::AgentClient;
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key, load_secret_key};
 use rustls::pki_types::ServerName;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -176,6 +176,31 @@ impl SshChainFailure {
 static SSH_SESSION: LazyLock<TtlCache<String, Arc<SshSession>>> =
     LazyLock::new(|| TtlCache::new(Duration::from_secs(5 * 60)));
 
+/// Serializes concurrent session creations for the same `cache_id` so bursty
+/// callers (scan + heartbeat + feature probe) share one handshake instead of
+/// racing duplicate SSH tunnels and host-key confirmations.
+static SSH_CONNECT_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct PruneConnectLock {
+    id: String,
+    lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Drop for PruneConnectLock {
+    fn drop(&mut self) {
+        let mut locks = SSH_CONNECT_LOCKS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(stored) = locks.get(&self.id)
+            && Arc::ptr_eq(stored, &self.lock)
+            && Arc::strong_count(&self.lock) == 2
+        {
+            locks.remove(&self.id);
+        }
+    }
+}
+
 /// Checks if an SSH session is still alive and functional.
 ///
 /// This attempts to open a session channel on the SSH connection.
@@ -210,23 +235,38 @@ async fn is_alive(session: Arc<SshSession>) -> bool {
 ///
 /// An Arc-wrapped SSH session ready for use
 pub(crate) async fn get_or_init_ssh_session(target: &SshTarget) -> Result<Arc<SshSession>> {
-    // Generate unique identifier for this SSH connection
     let id = target.cache_id();
-    // Check cache for existing session
-    let cached_session = SSH_SESSION.get(&id);
-    if let Some(session) = cached_session {
-        // Validate the cached session is still alive
-        if is_alive(session.clone()).await {
-            debug!(id, "get ssh session from cache");
-            return Ok(session);
-        }
+    if let Some(session) = SSH_SESSION.get(&id)
+        && is_alive(session.clone()).await
+    {
+        debug!(id, "get ssh session from cache");
+        return Ok(session);
+    }
+
+    let connect_lock = {
+        let mut locks = SSH_CONNECT_LOCKS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks
+            .entry(id.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let prune = PruneConnectLock {
+        id: id.clone(),
+        lock: connect_lock.clone(),
+    };
+    let _guard = prune.lock.lock().await;
+
+    if let Some(session) = SSH_SESSION.get(&id)
+        && is_alive(session.clone()).await
+    {
+        debug!(id, "get ssh session from cache after lock");
+        return Ok(session);
     }
     debug!(id, "start to create new ssh session");
-    // Create new session if none exists or cached session is dead
-    let session = new_ssh_session(target).await?;
+    let session = Arc::new(new_ssh_session(target).await?);
     info!(id, "new ssh session established");
-    let session = Arc::new(session);
-    // Cache the new session for future reuse
     SSH_SESSION.insert(id, session.clone());
     Ok(session)
 }

@@ -116,13 +116,14 @@ pub(crate) fn install_host_key_prompt(cx: &mut App) {
     }));
     cx.spawn(async move |cx| {
         while let Ok((prompt, answer)) = rx.recv().await {
+            let (done_tx, done_rx) = channel::bounded::<()>(1);
             let opened = cx.update(|cx| {
                 let Some(window) = cx.active_window() else {
                     return false;
                 };
                 window
                     .update(cx, |_, window, cx| {
-                        open_host_key_dialog(prompt, answer.clone(), window, cx)
+                        open_host_key_dialog(prompt, answer.clone(), done_tx.clone(), window, cx)
                     })
                     .is_ok()
             });
@@ -130,6 +131,16 @@ pub(crate) fn install_host_key_prompt(cx: &mut App) {
                 // Nothing to ask in: decline rather than leave the connect
                 // hanging until the timeout.
                 let _ = answer.try_send(false);
+            } else {
+                // Wait for the current host-key modal to resolve before opening
+                // the next one so two confirmations never stack over each other.
+                let wait = async {
+                    let _ = done_rx.recv().await;
+                };
+                let timeout = async {
+                    smol::Timer::after(pacing::HOST_KEY_PROMPT_TIMEOUT).await;
+                };
+                smol::future::or(wait, timeout).await;
             }
         }
     })
@@ -139,6 +150,7 @@ pub(crate) fn install_host_key_prompt(cx: &mut App) {
 pub(crate) fn open_host_key_dialog(
     prompt: HostKeyPrompt,
     answer: channel::Sender<bool>,
+    done: channel::Sender<()>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -153,6 +165,7 @@ pub(crate) fn open_host_key_dialog(
     )
     .to_string();
     let accept = answer.clone();
+    let done_ok = done.clone();
     ZedisDialog::new(i18n_servers(cx, "ssh_hostkey_title"))
         .icon(IconName::Info)
         .message(body)
@@ -161,12 +174,14 @@ pub(crate) fn open_host_key_dialog(
         .overlay_closable(false)
         .on_ok(move |_, _window, _cx| {
             let _ = accept.try_send(true);
+            let _ = done_ok.try_send(());
             true
         })
         // Fires after OK too; the bounded(1) channel then already holds
         // `true`, so this `false` is dropped.
         .on_close(move |_, _window, _cx| {
             let _ = answer.try_send(false);
+            let _ = done.try_send(());
         })
         .open(window, cx);
 }

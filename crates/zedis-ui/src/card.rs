@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use gpui::{AnyElement, App, ClickEvent, ElementId, Fill, Hsla, SharedString, Window, div, prelude::*, px, rems};
+use gpui::{AnyElement, App, ClickEvent, ElementId, Fill, Hsla, Role, SharedString, Window, div, prelude::*, px, rems};
 use gpui_kit::TestSupportExt;
 use gpui_kit::component::{
     ActiveTheme, Colorize, Icon, Sizable, StyledExt, Theme, ThemeStyled, button::Button, h_flex, label::Label,
@@ -362,7 +362,8 @@ impl RenderOnce for ZedisCard {
             .id(self.id)
             .test_support()
             .when_some(focus_state, |this, (handle, is_focused)| {
-                this.track_focus(&handle)
+                this.role(Role::Button)
+                    .track_focus(&handle)
                     .when(is_focused, |el| el.focus_ring_style(window, cx))
             })
             .relative()
@@ -630,6 +631,7 @@ mod tests {
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
+            assert_eq!(window.find("kb-card").role(), Some(Role::Button));
             window.press("tab", cx);
             window.render_frame(cx);
             window.press("enter", cx);

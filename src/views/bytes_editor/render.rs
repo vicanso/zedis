@@ -18,7 +18,7 @@ use super::ZedisBytesEditor;
 use super::data::ByteEditorData;
 use super::view_as::{render_vector_stats_bar, render_view_as_error_banner, sync_view_as_select};
 use crate::helpers::{EditorAction, ValueEditorAction, get_mono_font_family};
-use gpui::{AnyElement, App, FocusHandle, Focusable, ObjectFit, Render, Window, div, img, prelude::*, px};
+use gpui::{AnyElement, App, FocusHandle, Focusable, ObjectFit, Render, Role, Window, div, img, prelude::*, px};
 use gpui_kit::component::input::{Editor, Escape};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme, v_flex};
@@ -68,6 +68,7 @@ impl Render for ZedisBytesEditor {
         let value = self.render_value(window, cx);
         v_flex()
             .id("value-editor")
+            .role(Role::Region)
             .key_context("ValueEditor")
             .track_focus(&self.focus_handle)
             .size_full()

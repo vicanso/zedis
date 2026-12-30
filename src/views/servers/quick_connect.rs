@@ -203,6 +203,7 @@ impl ZedisServers {
 
         v_flex()
             .id("servers-empty-page")
+            .role(Role::Region)
             .track_focus(&self.focus_handle)
             .w_full()
             .min_h(min_h)

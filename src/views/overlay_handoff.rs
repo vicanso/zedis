@@ -26,7 +26,7 @@ use crate::helpers::{MOTION_FAST, humanize_keystroke, motion_duration, overlay_b
 use crate::states::i18n_common;
 use gpui::{
     AnyElement, App, Div, FocusHandle, Hsla, InteractiveElement, IntoElement as _, MouseButton, ParentElement as _,
-    Pixels, SharedString, Stateful, Styled, Window, div, px,
+    Pixels, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled, Window, div, px,
 };
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::base::motion::{MotionStatus, Presence, Transition};
@@ -116,6 +116,7 @@ pub(crate) fn overlay_backdrop(
         .items_start()
         .bg(entrance.backdrop_color)
         .occlude()
+        .role(Role::Dialog)
         .track_focus(focus_handle)
 }
 

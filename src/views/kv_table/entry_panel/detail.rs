@@ -21,6 +21,7 @@ use gpui_kit::component::notification::Notification;
 
 /// The entry panel's decoded preview: what a MessagePack / gzip / JSON
 /// element decodes to, above the form that edits its bytes.
+pub(in crate::views::kv_table) const KV_BINARY_HEX_HINT_ID: &str = "kv-binary-hex-hint";
 const PREVIEW_HEIGHT: f32 = 220.0;
 /// Cap on binary bytes formatted into the side panel's Hex dump or Text preview.
 const PREVIEW_BINARY_MAX_BYTES: usize = 64 * 1024;
@@ -436,6 +437,7 @@ impl ZedisKvTable {
     ) -> impl IntoElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
+        let yellow = theme.yellow;
         let detail = self.edit_element_detail.clone().unwrap_or_else(|| DecodedView {
             format: element.format(),
             ..Default::default()
@@ -460,12 +462,16 @@ impl ZedisKvTable {
         let body = (!skip_duplicate_text_preview)
             .then(|| self.render_element_preview_body(element, &detail, mode, window, cx));
         let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
-        let extra_height =
+        let show_binary_hex_hint = element.is_binary() && !has_override && !self.can_edit_decoded();
+        let mut extra_height =
             if detail.view_as_error.is_some() || detail.viewer_failure.is_some() || detail.vector_stats.is_some() {
                 40.0
             } else {
                 0.0
             };
+        if show_binary_hex_hint {
+            extra_height += 28.0;
+        }
         let header = self.render_preview_header(element, &detail, modes, mode, &locale, cx);
         let container = v_flex().w_full().mb_2().gap_1();
         let container = if body.is_some() {
@@ -475,6 +481,16 @@ impl ZedisKvTable {
         };
         container
             .child(header)
+            .when(show_binary_hex_hint, |this| {
+                this.child(
+                    div().id(KV_BINARY_HEX_HINT_ID).test_support().w_full().child(
+                        Label::new(i18n_kv_table(cx, "binary_hex_hint"))
+                            .text_xs()
+                            .text_color(yellow)
+                            .whitespace_normal(),
+                    ),
+                )
+            })
             .when_some(detail.view_as_error.clone(), |this, reason| {
                 let message = view_as_error_text(self.edit_element_view_as, &reason, cx);
                 this.child(Alert::error("kv-view-as-error", message).small())
@@ -514,7 +530,6 @@ impl ZedisKvTable {
         let stored_json = !has_override && !detail.is_custom_viewer() && element.format() == DataFormat::Json;
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let yellow = theme.yellow;
         let label_for = |mode: PreviewMode| -> SharedString {
             match mode {
                 PreviewMode::Decoded if stored_json => i18n_editor(cx, "json_view_text"),
@@ -570,13 +585,6 @@ impl ZedisKvTable {
             .flex_wrap()
             .gap_2()
             .child(Label::new(format_label).text_xs().text_color(muted))
-            .when(element.is_binary() && !has_override, |this| {
-                this.child(
-                    Label::new(i18n_kv_table(cx, "binary_hex_hint"))
-                        .text_xs()
-                        .text_color(yellow),
-                )
-            })
             .child(view_as_picker)
             .child(copy_inspector_button(copy_value, cx))
             .child(div().flex_1())

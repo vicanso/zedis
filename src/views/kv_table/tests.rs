@@ -17,8 +17,8 @@ use super::dispatch::{
     parse_stream_add_submission,
 };
 use super::entry_panel::{
-    KV_EDIT_NOTICE_ID, KV_EDIT_RAW_TOGGLE_ID, PreviewMode, build_kv_add_batches, element_json_document,
-    opening_preview, preview_modes, row_holds, tree_editable,
+    KV_BINARY_HEX_HINT_ID, KV_EDIT_NOTICE_ID, KV_EDIT_RAW_TOGGLE_ID, PreviewMode, build_kv_add_batches,
+    element_json_document, opening_preview, preview_modes, row_holds, tree_editable,
 };
 use super::layout::{
     DATA_COLUMN_MIN_WIDTH, ENTRY_PANEL_MIN_WIDTH, PanelSplit, TABLE_MIN_WIDTH, entry_panel_split, fit_columns,
@@ -2094,6 +2094,10 @@ fn entry_panel_saves_gzip_json_hash_preserving_field_and_raw_toggle(cx: &mut Tes
         )
         .to_string();
         assert!(texts(window).iter().any(|t| t.text() == notice));
+        assert!(
+            window.try_find(KV_BINARY_HEX_HINT_ID).is_none(),
+            "decoded-editable wrapper must not show the conflicting binary hex hint"
+        );
     })
     .expect("inspect decoded edit bar");
 
@@ -2106,6 +2110,10 @@ fn entry_panel_saves_gzip_json_hash_preserving_field_and_raw_toggle(cx: &mut Tes
         assert_eq!(window.find(KV_EDIT_RAW_TOGGLE_ID).checked(), Some(true));
         let raw_notice = i18n_kv_table(cx, "raw_edit_notice").to_string();
         assert!(texts(window).iter().any(|t| t.text() == raw_notice));
+        assert!(
+            window.try_find(KV_BINARY_HEX_HINT_ID).is_none(),
+            "decoded-editable element in Raw mode uses KV_EDIT_NOTICE_ID instead of binary hex hint"
+        );
     })
     .expect("verify raw mode notice");
     table.read_with(cx, |t, cx| {
@@ -2642,4 +2650,43 @@ fn entry_panel_locks_raw_toggle_while_script_encode_is_in_flight(cx: &mut TestAp
 
     wait_until_stream(cx, |_| count_stream_commands(&carrier, "HSETEX") == 1);
     let _ = ScriptManager::delete(script_id);
+}
+
+#[gpui::test]
+fn entry_panel_wraps_binary_hex_hint_for_non_editable_binary_element(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+    let key = "hash:bin:readonly";
+    let msgpack: &[u8] = b"\x82\xa3foo\xa3bar\xa1n\x2a";
+    let carrier = ScriptedRespCarrier::standalone("8.6.1");
+    carrier.on_command(&["TYPE", key], b"+hash\r\n".to_vec());
+    carrier.on_command(&["HLEN", key], b":1\r\n".to_vec());
+    carrier.on_command(
+        &["HSCAN", key],
+        resp_array(&[&resp_bulk(b"0"), &resp_array(&[&resp_bulk(b"f1"), &resp_bulk(msgpack)])]),
+    );
+
+    let (_guard, handle, _server_state, table) = setup_collection_table(
+        cx,
+        &carrier,
+        key,
+        |cx| hash_columns(false, cx),
+        |v| v.hash_value().is_some_and(|h| h.values().len() == 1),
+    );
+    select_row_and_render(cx, handle, &table, 0);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let hint = window.find(KV_BINARY_HEX_HINT_ID);
+        assert!(hint.visible(), "non-editable binary element must show binary hex hint");
+        assert!(
+            hint.bounds().right() <= window.bounds().size.width,
+            "binary hex hint must wrap within the entry panel instead of overflowing: hint={:?}, window={:?}",
+            hint.bounds(),
+            window.bounds()
+        );
+        let expected = i18n_kv_table(cx, "binary_hex_hint").to_string();
+        assert!(texts(window).iter().any(|t| t.text() == expected));
+    })
+    .expect("verify wrapped binary hex hint");
 }

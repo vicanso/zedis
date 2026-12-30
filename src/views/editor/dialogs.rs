@@ -638,7 +638,7 @@ mod tests {
     use crate::connection::{RedisServer, ScriptedRespCarrier, register_test_server, resp_array, resp_bulk};
     use crate::states::{ServerEvent, ZedisServerState, i18n_editor};
     use crate::test_support::{hold_the_server_list, init_ui};
-    use gpui::{AppContext, TestAppContext, px, size};
+    use gpui::{AppContext, Role, TestAppContext, px, size};
     use gpui_kit::component::{Root, WindowExt};
     use gpui_kit::test::TestWindowExt;
     use std::cell::Cell;
@@ -790,6 +790,7 @@ mod tests {
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
+            assert_eq!(window.find("key-editor").role(), Some(Role::Region));
             let notices = window.notifications(cx);
             assert!(!notices.is_empty(), "delete conflict notification should be shown");
             assert!(window.find(DELETE_CONFLICT_ANYWAY_BUTTON_ID).visible());

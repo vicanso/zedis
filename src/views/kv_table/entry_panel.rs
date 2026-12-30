@@ -21,7 +21,7 @@ mod form;
 use super::*;
 pub(super) use detail::PreviewMode;
 #[cfg(test)]
-pub(super) use detail::{element_json_document, opening_preview, preview_modes, tree_editable};
+pub(super) use detail::{KV_BINARY_HEX_HINT_ID, element_json_document, opening_preview, preview_modes, tree_editable};
 #[cfg(test)]
 pub(super) use form::{KV_EDIT_NOTICE_ID, KV_EDIT_RAW_TOGGLE_ID, build_kv_add_batches};
 

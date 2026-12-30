@@ -234,7 +234,7 @@ impl ZedisKvTable {
         false
     }
 
-    fn can_edit_decoded(&self) -> bool {
+    pub(super) fn can_edit_decoded(&self) -> bool {
         !self.is_adding_row()
             && self.mode.contains(KvTableMode::UPDATE)
             && !self.projection.spec().readonly_on_edit

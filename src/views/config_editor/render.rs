@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use gpui::Role;
 
 struct ConfigGroupSection<'a> {
     label: SharedString,
@@ -108,6 +109,8 @@ impl Render for ZedisConfigEditor {
             .unwrap_or(1);
 
         v_flex()
+            .id("config-editor")
+            .role(Role::Region)
             .size_full()
             .overflow_hidden()
             .track_focus(&self.focus_handle)

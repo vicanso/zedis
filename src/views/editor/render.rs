@@ -20,7 +20,7 @@ use super::*;
 use crate::connection::Capability;
 use crate::helpers::value_write_limit;
 use crate::views::{open_zmpop_dialog, past_write_limit};
-use gpui::{TextAlign, rems};
+use gpui::{Role, TextAlign, rems};
 use gpui_kit::base::SelectableText;
 use rust_i18n::t;
 
@@ -953,6 +953,9 @@ impl Render for ZedisEditor {
         });
 
         v_flex()
+            .id("key-editor")
+            .role(Role::Region)
+            .test_support()
             .track_focus(&self.focus_handle)
             .w_full()
             .h_full()

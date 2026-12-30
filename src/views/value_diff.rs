@@ -46,7 +46,7 @@ use crate::helpers::{
 };
 use crate::states::{ZedisGlobalStore, i18n_editor, json_merge_diff, update_app_state_and_save_quiet};
 use gpui::{
-    App, Bounds, Entity, FocusHandle, Focusable, Hsla, Pixels, Rems, SharedString, Task, UniformListScrollHandle,
+    App, Bounds, Entity, FocusHandle, Focusable, Hsla, Pixels, Rems, Role, SharedString, Task, UniformListScrollHandle,
     Window, canvas, div, font, prelude::*, px, rems, uniform_list,
 };
 use gpui_kit::assets::IconName;
@@ -716,6 +716,8 @@ impl Render for ZedisValueDiff {
         };
 
         v_flex()
+            .id("value-diff-view")
+            .role(Role::Region)
             .key_context("ValueDiff")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, action: &ValueDiffAction, window, cx| match action {
