@@ -1,5 +1,53 @@
 # Changelog
 
+## [0.22.0](https://github.com/vicanso/zedis/compare/v0.21.0..v0.22.0) - 2026-12-31
+
+### ⛰️  Features
+
+- *(bridge,web)* Support Sentinel administration in web build - ([0598256](https://github.com/vicanso/zedis/commit/059825603c64ebe721a3e950fc2d6240e2f362d8))
+- *(codec,editor)* Support write-back for reversible compression and base64 wrappers - ([c85d230](https://github.com/vicanso/zedis/commit/c85d2302d76012060f225b2595b514d8d09f3c49))
+- *(connection)* Support multi-hop SSH ProxyJump chains up to 4 hops - ([0fc5112](https://github.com/vicanso/zedis/commit/0fc51121573df41f79000d88cc80b7f5b4307e41))
+- *(connection)* Preserve hash field TTLs during cross-server logical copy - ([9010cee](https://github.com/vicanso/zedis/commit/9010cee8602896b14729944efed27e5b2544099b))
+- *(connection)* Use SET IFDEQ digest CAS baseline for large strings - ([1f2cf76](https://github.com/vicanso/zedis/commit/1f2cf76f7e944d950c9872436ed87496b84a4e72))
+- *(connection)* Use Redis 8.4 DIGEST for fast string compare and copy verification - ([c28d6e0](https://github.com/vicanso/zedis/commit/c28d6e0997578157e5c81a296c049390677620fe))
+- *(connection,editor)* Guard open string key deletion with DELEX IFDEQ - ([9b0c7e6](https://github.com/vicanso/zedis/commit/9b0c7e6c261edb6d7131178a7bf903db68d34b60))
+- *(connection,stream)* Support XDELEX reference policy when deleting stream entries - ([b5bf5e7](https://github.com/vicanso/zedis/commit/b5bf5e7c5ba06ae38525db0652742c53de3c4bee))
+- *(i18n)* Add Traditional Chinese (zh-TW) and Korean (ko) locales - ([4cbc2f5](https://github.com/vicanso/zedis/commit/4cbc2f51d55ca6cf8fe7bea1b7c8cec53653a70a))
+- *(transfer,web)* Support binary .zedis-dump import and export in web build - ([5944229](https://github.com/vicanso/zedis/commit/59442296857a1f02895c8c1683afa907dd5d08e2))
+- *(views)* Support decoded wrapper and script write-back on collection elements - ([40e92c3](https://github.com/vicanso/zedis/commit/40e92c333a323648f9f2fc0cca0622cbf76bc43a))
+- *(web,bridge)* Add fingerprinted asset manifest pipeline and streaming wasm load progress - ([926c717](https://github.com/vicanso/zedis/commit/926c717a707373267f9ee0716c74e8da3a72d70a))
+
+### 🐛 Bug Fixes
+
+- *(db)* Serialize rule-index reloads and mutations against stale snapshots - ([4f070d0](https://github.com/vicanso/zedis/commit/4f070d0feec92dbfeb8706cfcd1da266206dbed2))
+- *(docker,web)* Avoid /src path collision in wasm leak gate and remap target dirs - ([68a9c09](https://github.com/vicanso/zedis/commit/68a9c09fa399c93bbe73979b492618c6223f4788))
+- *(i18n)* Polish Chinese translations and unify quote style - ([2a6f46a](https://github.com/vicanso/zedis/commit/2a6f46a7cd569583f67a03f249640691d7e05ec6))
+- *(ui)* Adopt Empty states across dialogs and views and show key-tree delete on active rows - ([ce4db30](https://github.com/vicanso/zedis/commit/ce4db30044b99c5c7a40e85c9b2ae28176dcac8d))
+- *(ui,ssh)* Wrap entry binary hint, coalesce host-key prompts, and add a11y roles - ([87ff3e5](https://github.com/vicanso/zedis/commit/87ff3e5bdd9bc0b70684ef4fd6a4c920f141fb30))
+
+### 🚜 Refactor
+
+- *(root)* Extract housekeeping, diagnostics, and sidebar actions from root shell - ([d630508](https://github.com/vicanso/zedis/commit/d630508f8e6903ff0b0da46661173a240d31933d))
+- *(states)* Split server value module into focused submodules - ([d2932e9](https://github.com/vicanso/zedis/commit/d2932e9ce621382c8c22e0abf5f8eb80d6379335))
+- *(tests)* Extract inline test modules from oversized files - ([8afefde](https://github.com/vicanso/zedis/commit/8afefdefbd2e9e7b59b2ede920810c6ed07bf61e))
+- *(views)* Split kv_table entry_panel into form and detail submodules - ([bff2ebe](https://github.com/vicanso/zedis/commit/bff2ebef257d25e85e71fd3377417cfe41f50162))
+- *(views,states)* Decompose oversized functions into focused helpers - ([821f4e8](https://github.com/vicanso/zedis/commit/821f4e8755fb579b8b46efc13fc1991a48a298d9))
+- Split remaining large modules into focused submodules - ([09ae276](https://github.com/vicanso/zedis/commit/09ae276d923119764e8dd791b272719676d77290))
+
+### 📚 Documentation
+
+- *(agents)* Add gap closure plan for write-back, new commands, ssh chains, locales, web and splits - ([a7ad69d](https://github.com/vicanso/zedis/commit/a7ad69d464cc67769de1d50fd1ec88107ebc94ea))
+
+### 🎨 Styling
+
+- *(ui)* Refine update popover action buttons and hierarchy - ([5c2e119](https://github.com/vicanso/zedis/commit/5c2e119cbf47397ee2aac5931dd18693a9f82acf))
+
+### ⚙️ Miscellaneous Tasks
+
+- *(docs,tests)* Clean up stale docs and extend command-gate scanning - ([bae5659](https://github.com/vicanso/zedis/commit/bae5659abd0b57589ab7890ac720ca78945786eb))
+- *(lint)* Run msrv check on ubuntu-22.04 and cancel superseded runs - ([5949ac1](https://github.com/vicanso/zedis/commit/5949ac1a63ba574a3c86831eb17973c4d4a5b1ab))
+- *(publish)* Use built-in github.token and fail fast on release API errors - ([6bd4d4a](https://github.com/vicanso/zedis/commit/6bd4d4aba42ab98a4ca0e4dc443902e22d7286f1))
+
 ## [0.21.0](https://github.com/vicanso/zedis/compare/v0.20.1..v0.21.0) - 2026-12-27
 
 ### ⛰️  Features
