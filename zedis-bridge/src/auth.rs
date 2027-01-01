@@ -476,6 +476,10 @@ impl Logins {
         self.lock().logins.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.lock().logins.is_empty()
+    }
+
     /// Mint an id for a browser that signed in as `account`, or `None` if
     /// there is no such account.
     pub fn open(&self, account: &str, accounts: &Accounts, remember: bool) -> Option<String> {
@@ -634,6 +638,13 @@ impl Logins {
             let logins = self.clone();
             runtime.spawn(async move { logins.flush().await });
         }
+    }
+}
+
+#[cfg(test)]
+impl Default for Logins {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

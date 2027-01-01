@@ -16,6 +16,7 @@
 //! entries, the write lock's window, and diagnosing a saved entry.
 
 use super::*;
+use crate::extensions::{ApprovalContext, ApprovalDecision};
 use zedis_connection::bridge_wire::{
     DiagnoseWireRequest, DiagnoseWireResponse, KillWireRequest, KillWireResponse, ServerEntryWire, UnlockWireRequest,
     UnlockWireResponse,
@@ -63,7 +64,7 @@ pub(super) async fn servers(
         list.into_iter()
             .filter(|server| visible_to(&state.accounts, server, &account))
             .map(|mut server| {
-                let read_only = state.accounts.is_read_only_on(&account, &server);
+                let read_only = state.is_read_only_on(&account, &server);
                 if read_only {
                     server.readonly = Some(true);
                 }
@@ -433,6 +434,15 @@ pub(super) async fn unlock_writes(
     if !server.write_locked() {
         return Err(ApiError::BadRequest("writes on this entry are not locked".to_string()));
     }
+    let policy = state.policy();
+    if policy.max_unlock_window.is_some_and(|w| w.is_zero()) {
+        state
+            .audit
+            .record(&account, &origin, Event::Refused { action: "unlock" });
+        return Err(ApiError::Forbidden(
+            "write unlock windows are disabled by policy".to_string(),
+        ));
+    }
     let strictness = zedis_connection::confirm_strictness(&server, &zedis_connection::DangerKind::WriteLocked);
     let answered = match strictness {
         zedis_connection::ConfirmStrictness::Click => !req.confirm.trim().is_empty(),
@@ -447,7 +457,46 @@ pub(super) async fn unlock_writes(
             },
         });
     }
-    let seconds = state.unlocks.unlock(&account, &server.id).as_secs();
+    let window = policy::effective_unlock_window(policy.max_unlock_window);
+    let approval_ctx = ApprovalContext {
+        account: account.clone(),
+        role: state.accounts.role(&account),
+        server_id: server.id.clone(),
+        server_name: server.name.clone(),
+        server_host: server.host.clone(),
+        server_port: server.port,
+        tag: server.tag_label().map(str::to_string),
+        is_production: server.is_high_risk_tag(),
+        confirm: req.confirm.clone(),
+        window,
+        headers: headers.clone(),
+        peer: origin.peer.clone(),
+        forwarded_for: origin.forwarded_for.clone(),
+        auth: origin.auth,
+    };
+    match state.extensions.approval_hook().before_unlock(&approval_ctx).await {
+        Ok(ApprovalDecision::Allow) => {}
+        Ok(ApprovalDecision::RequireApproval { reason, reference }) => {
+            state
+                .audit
+                .record(&account, &origin, Event::Refused { action: "unlock" });
+            return Err(ApiError::ApprovalRequired { reason, reference });
+        }
+        Ok(ApprovalDecision::Deny { reason }) => {
+            state
+                .audit
+                .record(&account, &origin, Event::Refused { action: "unlock" });
+            return Err(ApiError::ApprovalDenied { reason });
+        }
+        Err(err) => {
+            tracing::error!(error = %err, server = %server.id, "approval hook failed on unlock");
+            return Err(ApiError::Upstream(format!("approval hook failed: {err}")));
+        }
+    }
+    let seconds = state
+        .unlocks
+        .unlock_with(&account, &server.id, policy.max_unlock_window)
+        .as_secs();
     state.audit.record(
         &account,
         &origin,
@@ -573,6 +622,22 @@ pub(super) async fn kill_script(
         KillTarget::Script => "SCRIPT",
         KillTarget::Function => "FUNCTION",
     };
+    let kill_args = ["KILL".to_string()];
+    let max_window = state.policy().max_unlock_window;
+    state
+        .check_command_approval(CommandApprovalCheck {
+            account: &account,
+            server: &server,
+            db: 0,
+            command,
+            args: &kill_args,
+            danger_kind: None,
+            unlocked: state.unlocks.active_with(&account, &server.id, max_window),
+            confirm: None,
+            origin: &origin,
+            headers: &headers,
+        })
+        .await?;
     let result = kill_running(&server, req.target).await;
     state.audit.record(
         &account,

@@ -87,49 +87,71 @@ fn redact_audit_args(raw_args: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn authorize_write_lock(
-    state: &AppState,
-    account: &str,
-    server: &RedisServer,
-    origin: &Origin,
-    confirm: Option<&str>,
-    redacted_args: &[String],
-) -> ApiResult<Option<&'static str>> {
-    if !server.write_locked() || state.unlocks.active(account, &server.id) {
-        return Ok(None);
-    }
-    let strictness = confirm_strictness(server, &DangerKind::WriteLocked);
-    let strictness_name = match strictness {
-        ConfirmStrictness::Click => "click",
-        ConfirmStrictness::TypeName => "type_name",
+struct SentinelMutationCheck<'a> {
+    account: &'a str,
+    server: &'a RedisServer,
+    origin: &'a Origin,
+    headers: &'a HeaderMap,
+    confirm: Option<&'a str>,
+    redacted_args: &'a [String],
+}
+
+async fn authorize_write_lock(state: &AppState, check: SentinelMutationCheck<'_>) -> ApiResult<Option<&'static str>> {
+    let policy = state.policy();
+    let unlocked = state
+        .unlocks
+        .active_with(check.account, &check.server.id, policy.max_unlock_window);
+    let confirmed = if !check.server.write_locked() || unlocked {
+        None
+    } else {
+        let strictness = confirm_strictness(check.server, &DangerKind::WriteLocked);
+        let strictness_name = match strictness {
+            ConfirmStrictness::Click => "click",
+            ConfirmStrictness::TypeName => "type_name",
+        };
+        let answer = check.confirm.map(str::trim).unwrap_or_default();
+        let answered = match strictness {
+            ConfirmStrictness::Click => !answer.is_empty(),
+            ConfirmStrictness::TypeName => answer == check.server.name.trim(),
+        };
+        if !answered {
+            state.audit.record(
+                check.account,
+                check.origin,
+                Event::Command(audit::CommandLine {
+                    server: ServerRef::from(check.server),
+                    db: 0,
+                    command: "SENTINEL".to_string(),
+                    args: check.redacted_args.to_vec(),
+                    count: 1,
+                    outcome: audit::Outcome::ConfirmRequired,
+                    kind: Some("write_locked"),
+                    confirm: Some(strictness_name),
+                    error: None,
+                }),
+            );
+            return Err(ApiError::ConfirmationRequired {
+                kind: DangerKind::WriteLocked.i18n_key().to_string(),
+                strictness: strictness_name,
+            });
+        }
+        Some(strictness_name)
     };
-    let answer = confirm.map(str::trim).unwrap_or_default();
-    let answered = match strictness {
-        ConfirmStrictness::Click => !answer.is_empty(),
-        ConfirmStrictness::TypeName => answer == server.name.trim(),
-    };
-    if !answered {
-        state.audit.record(
-            account,
-            origin,
-            Event::Command(audit::CommandLine {
-                server: ServerRef::from(server),
-                db: 0,
-                command: "SENTINEL".to_string(),
-                args: redacted_args.to_vec(),
-                count: 1,
-                outcome: audit::Outcome::ConfirmRequired,
-                kind: Some("write_locked"),
-                confirm: Some(strictness_name),
-                error: None,
-            }),
-        );
-        return Err(ApiError::ConfirmationRequired {
-            kind: DangerKind::WriteLocked.i18n_key().to_string(),
-            strictness: strictness_name,
-        });
-    }
-    Ok(Some(strictness_name))
+    state
+        .check_command_approval(CommandApprovalCheck {
+            account: check.account,
+            server: check.server,
+            db: 0,
+            command: "SENTINEL",
+            args: check.redacted_args,
+            danger_kind: confirmed.map(|_| DangerKind::WriteLocked.i18n_key().to_string()),
+            unlocked,
+            confirm: check.confirm,
+            origin: check.origin,
+            headers: check.headers,
+        })
+        .await?;
+    Ok(confirmed)
 }
 
 fn record_sentinel_command(
@@ -303,12 +325,16 @@ async fn sentinel_failover_route(
     let redacted_args = redact_audit_args(&["FAILOVER".to_string(), master_name.to_string()]);
     let confirmed = authorize_write_lock(
         &state,
-        &account,
-        &server,
-        &origin,
-        req.confirm.as_deref(),
-        &redacted_args,
-    )?;
+        SentinelMutationCheck {
+            account: &account,
+            server: &server,
+            origin: &origin,
+            headers: &headers,
+            confirm: req.confirm.as_deref(),
+            redacted_args: &redacted_args,
+        },
+    )
+    .await?;
 
     let result = sentinel_failover(&server, master_name).await;
     if result.is_ok() {
@@ -355,12 +381,16 @@ async fn sentinel_monitor_route(
     ]);
     let confirmed = authorize_write_lock(
         &state,
-        &account,
-        &server,
-        &origin,
-        req.confirm.as_deref(),
-        &redacted_args,
-    )?;
+        SentinelMutationCheck {
+            account: &account,
+            server: &server,
+            origin: &origin,
+            headers: &headers,
+            confirm: req.confirm.as_deref(),
+            redacted_args: &redacted_args,
+        },
+    )
+    .await?;
 
     let result = sentinel_monitor(&server, master_name, ip, req.port, req.quorum).await;
     if result.is_ok() {
@@ -417,12 +447,16 @@ async fn sentinel_set_route(
     let redacted_args = redact_audit_args(&raw_args);
     let confirmed = authorize_write_lock(
         &state,
-        &account,
-        &server,
-        &origin,
-        req.confirm.as_deref(),
-        &redacted_args,
-    )?;
+        SentinelMutationCheck {
+            account: &account,
+            server: &server,
+            origin: &origin,
+            headers: &headers,
+            confirm: req.confirm.as_deref(),
+            redacted_args: &redacted_args,
+        },
+    )
+    .await?;
 
     let result = sentinel_set(&server, master_name, &normalized_options).await;
     record_sentinel_command(
@@ -456,12 +490,16 @@ async fn sentinel_remove_route(
     let redacted_args = redact_audit_args(&["REMOVE".to_string(), master_name.to_string()]);
     let confirmed = authorize_write_lock(
         &state,
-        &account,
-        &server,
-        &origin,
-        req.confirm.as_deref(),
-        &redacted_args,
-    )?;
+        SentinelMutationCheck {
+            account: &account,
+            server: &server,
+            origin: &origin,
+            headers: &headers,
+            confirm: req.confirm.as_deref(),
+            redacted_args: &redacted_args,
+        },
+    )
+    .await?;
 
     let result = sentinel_remove(&server, master_name).await;
     if result.is_ok() {
@@ -498,12 +536,16 @@ async fn sentinel_reset_route(
     let redacted_args = redact_audit_args(&["RESET".to_string(), pattern.to_string()]);
     let confirmed = authorize_write_lock(
         &state,
-        &account,
-        &server,
-        &origin,
-        req.confirm.as_deref(),
-        &redacted_args,
-    )?;
+        SentinelMutationCheck {
+            account: &account,
+            server: &server,
+            origin: &origin,
+            headers: &headers,
+            confirm: req.confirm.as_deref(),
+            redacted_args: &redacted_args,
+        },
+    )
+    .await?;
 
     let result = sentinel_reset(&server, pattern).await;
     if result.is_ok() {
@@ -538,7 +580,18 @@ async fn sentinel_flushconfig_route(
 
     let confirm = body.as_ref().and_then(|Json(req)| req.confirm.as_deref());
     let redacted_args = vec!["FLUSHCONFIG".to_string()];
-    let confirmed = authorize_write_lock(&state, &account, &server, &origin, confirm, &redacted_args)?;
+    let confirmed = authorize_write_lock(
+        &state,
+        SentinelMutationCheck {
+            account: &account,
+            server: &server,
+            origin: &origin,
+            headers: &headers,
+            confirm,
+            redacted_args: &redacted_args,
+        },
+    )
+    .await?;
 
     let result = sentinel_flushconfig(&server).await;
     record_sentinel_command(

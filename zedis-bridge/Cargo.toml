@@ -11,6 +11,10 @@ description = "HTTP bridge that forwards RESP frames to the Redis servers Zedis 
 # Not published: it ships as a deployable server, not a library.
 publish = false
 
+[lib]
+name = "zedis_bridge"
+path = "src/lib.rs"
+
 [[bin]]
 name = "zedis-bridge"
 path = "src/main.rs"
@@ -76,3 +80,6 @@ tower-http = { version = "0.7.1", default-features = false, features = ["compres
 # Paused time for the watch tests (`watch.rs`): a long poll's twenty seconds
 # and `MONITOR`'s ten minutes, without waiting for them.
 tokio = { workspace = true, features = ["test-util"] }
+
+[lints.clippy]
+unwrap_used = "deny"

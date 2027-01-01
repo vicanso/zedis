@@ -148,7 +148,7 @@ pub(super) async fn put_trash(
             crate::trash::PutError::TooLarge => too_large(),
             crate::trash::PutError::Io(e) => ApiError::Upstream(format!("the bin could not be written: {e}")),
         })?;
-    if state.audit.logs_writes() {
+    if state.audit.logs_writes_with(state.policy().force_audit_writes) {
         state.audit.record(
             &account,
             &origin,
@@ -221,6 +221,7 @@ pub(super) async fn remove_trash(
 #[cfg(test)]
 mod bin_tests {
     use super::*;
+    use crate::extensions::BridgeExtensions;
     use zedis_core::fs::override_config_dir;
 
     /// A value the page hands the bin is encrypted before it reaches the
@@ -264,6 +265,7 @@ mod bin_tests {
             setup: Setup::in_dir(&dir),
             signup: Signup::Off,
             store_probe: None,
+            extensions: BridgeExtensions::default(),
         };
         let peer: SocketAddr = "10.0.0.7:5000".parse().expect("address");
         let mut headers = HeaderMap::new();

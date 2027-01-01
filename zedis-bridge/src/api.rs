@@ -20,6 +20,9 @@
 
 use crate::accounts::{Accounts, Basic, Setup, Signup};
 use crate::audit::{self, Audit, Event, Origin, ServerRef};
+use crate::extensions::{
+    ApprovalDecision, BridgeExtensions, BridgePolicy, CommandApprovalContext, ExtensionContext, ExternalAuthOutcome,
+};
 use crate::metrics::MetricsHistory;
 use crate::page_data::PageData;
 use crate::presence::{ClientKey, ONLINE_WINDOW, Presence};
@@ -57,7 +60,8 @@ use uuid::Uuid;
 use zedis_connection::bridge_wire::ErrorWireBody;
 use zedis_connection::{
     BRIDGE_MAX_REQUEST_BYTES, DiagReportRow, DiagStage, DiagStatus, KillTarget, PipelineSpec, RedisServer,
-    get_connection_manager, get_server, get_servers, kill_running, run_diagnostics,
+    get_connection_manager, get_server, get_servers, is_administration_command, kill_running, redact_secrets,
+    run_diagnostics,
 };
 
 mod commands;
@@ -129,9 +133,99 @@ pub struct AppState {
     /// The database the stores are in, asked by `/v1/ready`; `None` for the
     /// local directory, which is there while the process is.
     pub store_probe: Option<Arc<dyn PeerStore>>,
+    /// Open-core extension hooks (`AuthProvider`, `ApprovalHook`, `PolicySource`).
+    pub extensions: BridgeExtensions,
+}
+
+pub(crate) struct CommandApprovalCheck<'a> {
+    pub account: &'a str,
+    pub server: &'a RedisServer,
+    pub db: usize,
+    pub command: &'a str,
+    pub args: &'a [String],
+    pub danger_kind: Option<String>,
+    pub unlocked: bool,
+    pub confirm: Option<&'a str>,
+    pub origin: &'a Origin,
+    pub headers: &'a HeaderMap,
 }
 
 impl AppState {
+    /// Reads the current dynamic policy from [`PolicySource`].
+    pub(crate) fn policy(&self) -> BridgePolicy {
+        self.extensions.policy_source().policy()
+    }
+
+    /// Whether `account` is read-only outright, factoring in `global_read_only`.
+    pub(crate) fn is_read_only(&self, account: &str) -> bool {
+        self.policy().global_read_only || self.accounts.is_read_only(account)
+    }
+
+    /// Whether `account` is read-only on `server`, factoring in `global_read_only`.
+    pub(crate) fn is_read_only_on(&self, account: &str, server: &RedisServer) -> bool {
+        self.policy().global_read_only || self.accounts.is_read_only_on(account, server)
+    }
+
+    /// Consults [`ApprovalHook::before_command`], auditing and returning an
+    /// HTTP 428 or 403 refusal when the decision is not [`ApprovalDecision::Allow`].
+    pub(crate) async fn check_command_approval(&self, check: CommandApprovalCheck<'_>) -> ApiResult<()> {
+        let redacted_args = redact_secrets(check.command, check.args);
+        let ctx = CommandApprovalContext {
+            account: check.account.to_string(),
+            role: self.accounts.role(check.account),
+            server_id: check.server.id.clone(),
+            server_name: check.server.name.clone(),
+            server_host: check.server.host.clone(),
+            server_port: check.server.port,
+            tag: check.server.tag_label().map(str::to_string),
+            is_production: check.server.is_high_risk_tag(),
+            db: check.db,
+            command: check.command.to_string(),
+            args: redacted_args.clone(),
+            is_admin: is_administration_command(check.command, check.args),
+            danger_kind: check.danger_kind,
+            unlocked: check.unlocked,
+            confirm: check.confirm.map(str::to_string),
+            headers: check.headers.clone(),
+            peer: check.origin.peer.clone(),
+            forwarded_for: check.origin.forwarded_for.clone(),
+            auth: check.origin.auth,
+        };
+        let decision = self
+            .extensions
+            .approval_hook()
+            .before_command(&ctx)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, command = check.command, "approval hook failed");
+                ApiError::Upstream(format!("approval hook failed: {e}"))
+            })?;
+        let (outcome, err) = match decision {
+            ApprovalDecision::Allow => return Ok(()),
+            ApprovalDecision::RequireApproval { reason, reference } => (
+                audit::Outcome::ConfirmRequired,
+                ApiError::ApprovalRequired { reason, reference },
+            ),
+            ApprovalDecision::Deny { reason } => (audit::Outcome::Denied, ApiError::ApprovalDenied { reason }),
+        };
+        self.audit.record(
+            check.account,
+            check.origin,
+            Event::Command(audit::CommandLine {
+                server: ServerRef::from(check.server),
+                db: check.db,
+                command: check.command.to_string(),
+                args: audit::cut(redacted_args),
+                count: 1,
+                outcome,
+                kind: None,
+                confirm: None,
+                error: Some(err.describe()),
+            }),
+        );
+        Err(err)
+    }
+
     /// Clears connection-pool state, sessions, watches, recycle bin, metrics
     /// history, and key notes belonging to a removed `server`.
     pub(crate) async fn purge_server_dependents(&self, server: &zedis_connection::RedisServer) {
@@ -166,6 +260,17 @@ const COMPRESS_FROM_BYTES: u64 = 1024;
 /// not `/zedis/`, which is the one address the page lives at.
 pub fn router(state: AppState) -> Router {
     let at = |path: &str| format!("{}{path}", state.base_path);
+    let ctx = ExtensionContext {
+        accounts: state.accounts.clone(),
+        logins: state.logins.clone(),
+        audit: state.audit.clone(),
+        servers: state.servers.clone(),
+        base_path: state.base_path.clone(),
+        cookie: state.cookie.clone(),
+        throttle: state.throttle.clone(),
+        presence: state.presence.clone(),
+    };
+    let extra = state.extensions.auth_provider().extra_routes(&state.base_path, &ctx);
     let router = Router::new()
         .route(&at("/v1/health"), get(health))
         .route(&at("/v1/ready"), get(ready))
@@ -200,7 +305,7 @@ pub fn router(state: AppState) -> Router {
     // Sentinel administration, registration/administration, and the page's own data (ADR 17).
     let router = sentinel::routes(router, &at);
     let router = account_api::routes(router, &at);
-    page_data::routes(router, &at)
+    let app = page_data::routes(router, &at)
         // On the API routes only — the page's files need no login.
         .route_layer(middleware::from_fn_with_state(state.clone(), renew_login_cookie))
         // The API's answers compressed for a client that asks: a value
@@ -214,12 +319,16 @@ pub fn router(state: AppState) -> Router {
                 .zstd(true)
                 .compress_when(SizeAbove::new(COMPRESS_FROM_BYTES)),
         )
-        // axum's default is the same number. It is said here because the
-        // page sizes what it sends by it — a value it cannot save opens
-        // read-only — and two copies of a limit drift apart.
-        .layer(DefaultBodyLimit::max(BRIDGE_MAX_REQUEST_BYTES))
         .fallback(web_asset)
-        .with_state(state)
+        .with_state(state);
+    let app = match extra {
+        Some(extra) => app.merge(extra),
+        None => app,
+    };
+    // axum's default is the same number. It is said here because the
+    // page sizes what it sends by it — a value it cannot save opens
+    // read-only — and two copies of a limit drift apart.
+    app.layer(DefaultBodyLimit::max(BRIDGE_MAX_REQUEST_BYTES))
 }
 
 /// Renew the login cookie's `Max-Age` on every request it authorized. The
@@ -278,7 +387,32 @@ pub enum ApiError {
     NotFound(String),
     /// Too many failed attempts from this address; try later.
     TooManyAttempts,
+    /// Rejected by an external [`crate::extensions::AuthProvider`].
+    ExternalAuthRejected {
+        status: StatusCode,
+        message: String,
+    },
+    /// Deferred by an [`crate::extensions::ApprovalHook`].
+    ApprovalRequired {
+        reason: String,
+        reference: Option<String>,
+    },
+    /// Denied by an [`crate::extensions::ApprovalHook`].
+    ApprovalDenied {
+        reason: String,
+    },
     Upstream(String),
+}
+
+#[derive(Serialize)]
+struct ApprovalWireErrorBody {
+    error: &'static str,
+    message: String,
+    reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reference: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
 }
 
 impl ApiError {
@@ -308,6 +442,31 @@ impl ApiError {
                 None,
                 None,
             ),
+            ApiError::ExternalAuthRejected { status, message } => {
+                let code = match *status {
+                    StatusCode::UNAUTHORIZED => "unauthorized",
+                    StatusCode::FORBIDDEN => "forbidden",
+                    StatusCode::TOO_MANY_REQUESTS => "too_many_attempts",
+                    _ => "auth_rejected",
+                };
+                (*status, code, message.clone(), None, None)
+            }
+            ApiError::ApprovalRequired { reason, reference } => {
+                let message = match reference {
+                    Some(r) if !r.trim().is_empty() => format!("{reason} (reference: {r})"),
+                    _ => reason.clone(),
+                };
+                (
+                    StatusCode::PRECONDITION_REQUIRED,
+                    "approval_required",
+                    message,
+                    Some("approval_required".to_string()),
+                    None,
+                )
+            }
+            ApiError::ApprovalDenied { reason } => {
+                (StatusCode::FORBIDDEN, "approval_denied", reason.clone(), None, None)
+            }
             ApiError::Upstream(m) => (StatusCode::BAD_GATEWAY, "upstream", m.clone(), None, None),
         }
     }
@@ -334,16 +493,40 @@ impl IntoResponse for ApiError {
         // wrong password on a busy deployment is not an error of this process.
         let (status, error, message, kind, strictness) = self.parts();
         tracing::warn!(status = status.as_u16(), error, message = %message, "request refused");
-        (
-            status,
-            Json(ErrorWireBody {
-                error: error.to_string(),
-                message,
-                kind,
-                strictness: strictness.map(str::to_string),
-            }),
-        )
-            .into_response()
+        match self {
+            ApiError::ApprovalRequired { reason, reference } => (
+                status,
+                Json(ApprovalWireErrorBody {
+                    error,
+                    message,
+                    reason,
+                    reference,
+                    kind: Some("approval_required"),
+                }),
+            )
+                .into_response(),
+            ApiError::ApprovalDenied { reason } => (
+                status,
+                Json(ApprovalWireErrorBody {
+                    error,
+                    message,
+                    reason,
+                    reference: None,
+                    kind: None,
+                }),
+            )
+                .into_response(),
+            _ => (
+                status,
+                Json(ErrorWireBody {
+                    error: error.to_string(),
+                    message,
+                    kind,
+                    strictness: strictness.map(str::to_string),
+                }),
+            )
+                .into_response(),
+        }
     }
 }
 
@@ -358,6 +541,15 @@ pub(crate) type ApiResult<T> = Result<T, ApiError>;
 /// hang on the name — and one that is not is refused outright rather than
 /// falling through to the password paths: the proxy already said who this
 /// is, and a login form behind single sign-on would be the wrong answer.
+fn peer_socket_addr(origin: &Origin) -> SocketAddr {
+    origin
+        .peer
+        .as_deref()
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .or_else(|| origin.peer_ip.map(|ip| SocketAddr::new(ip, 0)))
+        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)))
+}
+
 pub(crate) async fn authorize(state: &AppState, headers: &HeaderMap, origin: &mut Origin) -> ApiResult<String> {
     if let (Some(proxy), Some(peer)) = (&state.trusted, origin.peer_ip)
         && let Some(name) = proxy.asserted(peer, headers)
@@ -372,6 +564,42 @@ pub(crate) async fn authorize(state: &AppState, headers: &HeaderMap, origin: &mu
         origin.auth = Some("proxy");
         note_client(state, ClientKey::Proxy(name.clone()), &name, origin);
         return Ok(name);
+    }
+    match state
+        .extensions
+        .auth_provider()
+        .authenticate(headers, peer_socket_addr(origin))
+        .await
+    {
+        Ok(ExternalAuthOutcome::Pass) => {}
+        Ok(ExternalAuthOutcome::Authenticated(ext)) => {
+            if !state.accounts.has(&ext.account) {
+                let tried: String = ext.account.chars().take(MAX_TRIED_NAME).collect();
+                state.audit.record(&tried, origin, Event::NoAccount);
+                return Err(ApiError::Forbidden(format!(
+                    "external auth signed in \"{tried}\", which has no account here"
+                )));
+            }
+            let method = ext.method.unwrap_or("external");
+            origin.auth = Some(method);
+            note_client(
+                state,
+                ClientKey::External {
+                    account: ext.account.clone(),
+                    method: method.to_string(),
+                },
+                &ext.account,
+                origin,
+            );
+            return Ok(ext.account);
+        }
+        Ok(ExternalAuthOutcome::Reject { status, message }) => {
+            return Err(ApiError::ExternalAuthRejected { status, message });
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "external auth provider failed");
+            return Err(ApiError::Upstream(format!("external authentication failed: {err}")));
+        }
     }
     let authorization = headers.get("authorization").and_then(|v| v.to_str().ok());
     if let Some((name, password)) = auth::basic_credentials(authorization) {
@@ -475,7 +703,7 @@ pub(crate) async fn authorize_write(
     action: &'static str,
 ) -> ApiResult<String> {
     let account = authorize(state, headers, origin).await?;
-    if state.accounts.is_read_only(&account) {
+    if state.is_read_only(&account) {
         state.audit.record(&account, origin, Event::Refused { action });
         return Err(ApiError::Forbidden(READ_ONLY_REFUSAL.to_string()));
     }
@@ -514,7 +742,7 @@ pub(crate) fn refuse_read_only_on(
     origin: &Origin,
     action: &'static str,
 ) -> ApiResult<()> {
-    if state.accounts.is_read_only_on(account, server) {
+    if state.is_read_only_on(account, server) {
         state.audit.record(account, origin, Event::Refused { action });
         return Err(ApiError::Forbidden(READ_ONLY_REFUSAL.to_string()));
     }
@@ -547,6 +775,7 @@ mod mcp_auth_tests {
             setup: Setup::in_dir(&std::env::temp_dir().join("zedis-bridge-test-setup")),
             signup: Signup::Off,
             store_probe: None,
+            extensions: BridgeExtensions::default(),
         }
     }
 

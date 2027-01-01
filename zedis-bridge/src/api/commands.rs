@@ -98,20 +98,24 @@ pub(super) async fn exec(
     // entry, since an account's rules may grant it read-only here and full
     // elsewhere — is carried down to `policy::check`, which judges each
     // command.
+    let policy = state.policy();
     let read_only = state.accounts.is_read_only_on(&account, &server);
-    let unlocked = state.unlocks.active(&account, &server.id);
+    let unlocked = state
+        .unlocks
+        .active_with(&account, &server.id, policy.max_unlock_window);
     // Every command in a batch is judged. Gating only the first would let a
     // pipeline smuggle a FLUSHALL in behind a GET.
     let verdicts: Vec<policy::Verdict> = decoded
         .iter()
         .map(|args| {
-            policy::check(
+            policy::check_with_policy(
                 &server,
                 args,
                 req.confirm.as_deref(),
                 read_only,
                 unlocked,
                 req.session.is_some(),
+                &policy,
             )
         })
         .collect();
@@ -134,13 +138,41 @@ pub(super) async fn exec(
         return Err(refusal);
     }
 
+    for (args, verdict) in decoded.iter().zip(&verdicts) {
+        if !policy::requires_approval_check(args) {
+            continue;
+        }
+        let Some((name, rest)) = policy::words(args) else {
+            continue;
+        };
+        let command = name.to_ascii_uppercase();
+        let danger_kind = match verdict {
+            policy::Verdict::Confirmed { kind, .. } => Some(kind.i18n_key().to_string()),
+            _ => policy::danger_kind(&server, args, req.session.is_some()).map(|k| k.i18n_key().to_string()),
+        };
+        state
+            .check_command_approval(CommandApprovalCheck {
+                account: &account,
+                server: &server,
+                db: req.db,
+                command: &command,
+                args: &rest,
+                danger_kind,
+                unlocked,
+                confirm: req.confirm.as_deref(),
+                origin: &origin,
+                headers: &headers,
+            })
+            .await?;
+    }
+
     // What the log keeps of this batch, decided before it goes out and
     // written after, with the outcome.
     let lines = audit::command_lines(
         &server,
         req.db,
         decoded.iter().zip(&verdicts),
-        state.audit.logs_writes(),
+        state.audit.logs_writes_with(policy.force_audit_writes),
     );
     let result = forward(&state, &account, &req, &decoded).await;
     let error = result.as_ref().err().map(ApiError::describe);

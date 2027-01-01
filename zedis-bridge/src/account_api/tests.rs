@@ -16,6 +16,7 @@ use super::*;
 use crate::accounts::{Accounts, Role, Signup};
 use crate::api::authorize_mcp;
 use crate::audit::Audit;
+use crate::extensions::BridgeExtensions;
 use crate::store::servers::MemServerBackend;
 use crate::store::{ServerBackend, Servers, StoreFuture};
 use axum::http::StatusCode;
@@ -46,6 +47,7 @@ fn state(dir: &std::path::Path) -> AppState {
         setup: crate::accounts::Setup::in_dir(dir),
         signup: Signup::Off,
         store_probe: None,
+        extensions: BridgeExtensions::default(),
     }
 }
 

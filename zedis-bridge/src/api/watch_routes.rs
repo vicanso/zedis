@@ -57,7 +57,10 @@ pub(super) async fn open_watch(
     let mut confirmed = None;
     if kind == WatchKind::Monitor {
         refuse_read_only_on(&state, &account, &server, &origin, "monitor")?;
-        if server.write_locked() && !state.unlocks.active(&account, &server.id) {
+        let unlocked = state
+            .unlocks
+            .active_with(&account, &server.id, state.policy().max_unlock_window);
+        if server.write_locked() && !unlocked {
             let strictness = zedis_connection::confirm_strictness(&server, &zedis_connection::DangerKind::WriteLocked);
             let name = match strictness {
                 zedis_connection::ConfirmStrictness::Click => "click",
@@ -76,6 +79,20 @@ pub(super) async fn open_watch(
             }
             confirmed = Some(name);
         }
+        state
+            .check_command_approval(CommandApprovalCheck {
+                account: &account,
+                server: &server,
+                db: req.db,
+                command: "MONITOR",
+                args: &[],
+                danger_kind: confirmed.map(|_| zedis_connection::DangerKind::WriteLocked.i18n_key().to_string()),
+                unlocked,
+                confirm: req.confirm.as_deref(),
+                origin: &origin,
+                headers: &headers,
+            })
+            .await?;
     }
     let opened = state
         .watches

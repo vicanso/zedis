@@ -336,6 +336,12 @@ impl Audit {
         self.log.is_some() && self.writes
     }
 
+    /// Whether plain data writes get a line too, honoring an optional policy
+    /// override (`BridgePolicy::force_audit_writes`).
+    pub fn logs_writes_with(&self, force_audit_writes: Option<bool>) -> bool {
+        self.log.is_some() && force_audit_writes.unwrap_or(self.writes)
+    }
+
     /// Append one line, and push it where the webhook wants it. Never fails
     /// the caller: a line that could not be written is an error in the
     /// process log instead.

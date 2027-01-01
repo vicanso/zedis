@@ -28,12 +28,14 @@
 //! no *semantics* — every judgement is delegated — so adding a Redis feature
 //! to Zedis still changes nothing here.
 
+use crate::extensions::BridgePolicy;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zedis_connection::{
     ConfirmStrictness, DangerKind, RedisServer, WRITE_UNLOCK_SECS, classify_dangerous, classify_guarded_script,
-    confirm_strictness, is_read_only_command, is_write_command, requires_write_confirm, reveals_secrets,
+    confirm_strictness, is_administration_command, is_read_only_command, is_write_command, requires_write_confirm,
+    reveals_secrets,
 };
 
 /// Commands that change or hold the connection they run on.
@@ -246,11 +248,63 @@ fn classify(server: &RedisServer, args: &[Vec<u8>], typed: bool) -> Option<Dange
     None
 }
 
+/// Same as [`check`], additionally applying dynamic [`BridgePolicy`] overrides
+/// (`global_read_only`).
+pub fn check_with_policy(
+    server: &RedisServer,
+    args: &[Vec<u8>],
+    confirm: Option<&str>,
+    account_read_only: bool,
+    unlocked: bool,
+    typed: bool,
+    policy: &BridgePolicy,
+) -> Verdict {
+    check(
+        server,
+        args,
+        confirm,
+        account_read_only || policy.global_read_only,
+        unlocked,
+        typed,
+    )
+}
+
+/// Whether `args` is a write or administrative command that must consult
+/// [`crate::extensions::ApprovalHook::before_command`].
+pub(crate) fn requires_approval_check(args: &[Vec<u8>]) -> bool {
+    let Some((name, rest)) = words(args) else {
+        return false;
+    };
+    let rest_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+    is_write_command(&name, &rest_refs) || is_administration_command(&name, &rest)
+}
+
+/// Returns the built-in danger classification for `args` on `server`, if any.
+pub(crate) fn danger_kind(server: &RedisServer, args: &[Vec<u8>], typed: bool) -> Option<DangerKind> {
+    classify(server, args, typed)
+}
+
+/// Effective write-unlock window duration, capping [`WRITE_UNLOCK_SECS`] when a
+/// stricter `max_unlock_window` is configured in [`BridgePolicy`].
+pub fn effective_unlock_window(max_unlock_window: Option<Duration>) -> Duration {
+    let default = Duration::from_secs(WRITE_UNLOCK_SECS);
+    match max_unlock_window {
+        Some(cap) => default.min(cap),
+        None => default,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct UnlockWindow {
+    opened_at: Instant,
+    until: Instant,
+}
+
 /// The open write windows: which account has unlocked which entry, until
 /// when. Shared by the routes and swept with the sessions; a window that
 /// has ended is one that was never there.
 #[derive(Clone, Default)]
-pub struct Unlocks(Arc<Mutex<HashMap<(String, String), Instant>>>);
+pub struct Unlocks(Arc<Mutex<HashMap<(String, String), UnlockWindow>>>);
 
 impl Unlocks {
     pub fn new() -> Self {
@@ -260,11 +314,21 @@ impl Unlocks {
     /// Open (or extend) the window for `account` on `server_id`, answering
     /// how long it is.
     pub fn unlock(&self, account: &str, server_id: &str) -> Duration {
-        let window = Duration::from_secs(WRITE_UNLOCK_SECS);
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert((account.to_string(), server_id.to_string()), Instant::now() + window);
+        self.unlock_with(account, server_id, None)
+    }
+
+    /// Open (or extend) the window for `account` on `server_id`, capped by
+    /// `max_unlock_window`.
+    pub fn unlock_with(&self, account: &str, server_id: &str, max_unlock_window: Option<Duration>) -> Duration {
+        let window = effective_unlock_window(max_unlock_window);
+        let now = Instant::now();
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(
+            (account.to_string(), server_id.to_string()),
+            UnlockWindow {
+                opened_at: now,
+                until: now + window,
+            },
+        );
         window
     }
 
@@ -274,15 +338,25 @@ impl Unlocks {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&(account.to_string(), server_id.to_string()))
-            .is_some_and(|until| until > Instant::now())
+            .is_some_and(|window| window.until > Instant::now())
     }
 
     pub fn active(&self, account: &str, server_id: &str) -> bool {
+        self.active_with(account, server_id, None)
+    }
+
+    /// Whether an open write window is still active under `max_unlock_window`.
+    pub fn active_with(&self, account: &str, server_id: &str, max_unlock_window: Option<Duration>) -> bool {
+        let now = Instant::now();
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&(account.to_string(), server_id.to_string()))
-            .is_some_and(|until| *until > Instant::now())
+            .is_some_and(|window| {
+                window.until > now
+                    && max_unlock_window
+                        .is_none_or(|cap| !cap.is_zero() && now.saturating_duration_since(window.opened_at) < cap)
+            })
     }
 
     /// Drop the windows that have ended; how many.
@@ -290,7 +364,7 @@ impl Unlocks {
         let mut windows = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let before = windows.len();
         let now = Instant::now();
-        windows.retain(|_, until| *until > now);
+        windows.retain(|_, window| window.until > now);
         before - windows.len()
     }
 }
@@ -756,9 +830,13 @@ mod tests {
         assert!(!unlocks.active("alice", "s1"));
         assert!(!unlocks.lock("alice", "s1"), "and now there is not");
         // An ended window is swept, and was already inactive.
+        let past = Instant::now() - Duration::from_secs(1);
         unlocks.0.lock().expect("lock").insert(
             ("alice".to_string(), "s3".to_string()),
-            Instant::now() - Duration::from_secs(1),
+            UnlockWindow {
+                opened_at: past,
+                until: past,
+            },
         );
         assert!(!unlocks.active("alice", "s3"));
         assert_eq!(unlocks.sweep(), 1);

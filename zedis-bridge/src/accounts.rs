@@ -403,6 +403,11 @@ impl Accounts {
         self.read().live(name).is_some_and(|e| e.record.role == Role::Admin)
     }
 
+    /// The role of `name` if it is a live account.
+    pub fn role(&self, name: &str) -> Option<Role> {
+        self.read().live(name).map(|e| e.record.role)
+    }
+
     /// Whether `name` is locked by an administrator: it may not change its
     /// own password or tokens, and keeps no rows of its own on the bridge.
     pub fn is_locked(&self, name: &str) -> bool {
@@ -477,6 +482,10 @@ impl Accounts {
 
     pub fn len(&self) -> usize {
         self.read().accounts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.read().accounts.is_empty()
     }
 
     pub fn admin_count(&self) -> usize {
@@ -653,6 +662,36 @@ impl Accounts {
                 Ok((vec![AccountOp::PutAccount(record)], false))
             }
             (None, None) => Err(AccountError::NotFound),
+        })
+        .await
+    }
+
+    /// Create a new account with the given role, optional password hash (for
+    /// passwordless external identities pass `None`), and optional server rules.
+    pub async fn create_account(
+        &self,
+        name: &str,
+        role: Role,
+        password_hash: Option<String>,
+        servers: Option<Vec<String>>,
+    ) -> Result<AccountView, AccountError> {
+        check_new_name(name)?;
+        check_rules(&servers)?;
+        self.change(|state| {
+            if state.accounts.contains_key(name) {
+                return Err(AccountError::NameTaken);
+            }
+            let record = AccountRecord {
+                name: name.to_string(),
+                role,
+                password: password_hash.clone(),
+                servers: servers.clone(),
+                version: 1,
+                created_at: now_secs(),
+                ..Default::default()
+            };
+            let view = record.to_view();
+            Ok((vec![AccountOp::PutAccount(record)], view))
         })
         .await
     }

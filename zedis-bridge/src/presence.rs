@@ -62,6 +62,8 @@ pub enum ClientKey {
     Token { account: String, token: String },
     /// An identity the trusted proxy asserted (ADR 12).
     Proxy(String),
+    /// An identity asserted by an external [`crate::extensions::AuthProvider`].
+    External { account: String, method: String },
 }
 
 impl ClientKey {
@@ -72,6 +74,7 @@ impl ClientKey {
             ClientKey::Basic { .. } => "basic",
             ClientKey::Token { .. } => "token",
             ClientKey::Proxy(_) => "proxy",
+            ClientKey::External { .. } => "external",
         }
     }
 }

@@ -184,6 +184,10 @@ pub async fn post(
         Ok(account) => account,
         Err(refusal) => return refusal.into_response(),
     };
+    if !state.policy().mcp_enabled {
+        state.audit.record(&account, &origin, Event::Refused { action: "mcp" });
+        return ApiError::Forbidden("MCP access is disabled by policy".to_string()).into_response();
+    }
     // The role is a hard condition of the door, not a per-command check
     // alone: an account that may write anywhere is not one to hand a
     // program, whatever the program is asked to do.

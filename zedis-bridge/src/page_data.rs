@@ -454,7 +454,7 @@ async fn gather(state: &AppState, headers: &HeaderMap, peer: SocketAddr) -> ApiR
         })
         .collect();
     Ok(PageDataPayload {
-        read_only: state.accounts.is_read_only(&account),
+        read_only: state.is_read_only(&account),
         rows_kept: !locked,
         account,
         rows,
