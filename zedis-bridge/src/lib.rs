@@ -59,6 +59,7 @@ mod siem;
 mod sql;
 mod static_files;
 mod store;
+mod totp;
 mod trash;
 mod watch;
 mod webhook;

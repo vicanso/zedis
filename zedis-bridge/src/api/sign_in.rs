@@ -18,18 +18,19 @@ use super::*;
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-pub(super) struct LoginRequest {
-    username: String,
-    password: String,
+pub(crate) struct LoginRequest {
+    pub(crate) username: String,
+    pub(crate) password: String,
     /// "Keep me signed in on this device": thirty idle days, not a working one.
-    remember: bool,
+    pub(crate) remember: bool,
+    pub(crate) totp: Option<String>,
 }
 
 /// Trade a username and password for a cookie.
 ///
 /// This is the only place a password is accepted in a body, and the only way
 /// a browser gets in: afterwards the page holds nothing a script can read.
-pub(super) async fn login(
+pub(crate) async fn login(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
@@ -55,8 +56,24 @@ pub(super) async fn login(
         state.prom_metrics.record_auth_attempt(AuthOutcome::Failed);
         return Err(ApiError::Unauthorized);
     }
-    state.throttle.succeeded(&attempt);
     let account = req.username;
+    if state.accounts.has_mfa(&account) {
+        let code = req.totp.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let Some(code) = code else {
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({ "status": "mfa_required", "mfa_required": true })),
+            )
+                .into_response());
+        };
+        if !state.accounts.verify_mfa_code(&account, code).await? {
+            state.throttle.failed(&attempt);
+            state.audit.record(&tried, &origin, Event::LoginFailed);
+            state.prom_metrics.record_auth_attempt(AuthOutcome::Failed);
+            return Err(ApiError::Unauthorized);
+        }
+    }
+    state.throttle.succeeded(&attempt);
     let Some(id) = state.logins.open_saved(&account, &state.accounts, req.remember).await else {
         state.prom_metrics.record_auth_attempt(AuthOutcome::Failed);
         return Err(ApiError::Unauthorized);

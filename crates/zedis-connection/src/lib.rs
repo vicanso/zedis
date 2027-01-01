@@ -127,14 +127,15 @@ pub use bridge::{
     BRIDGE_MAX_REQUEST_BYTES, BRIDGE_MAX_VALUE_BYTES, BridgeAccount, BridgeAccountChange, BridgeAccountError,
     BridgeAccountErrorKind, BridgeAccountResult, BridgeAccounts, BridgeAuditPage, BridgeAuditQuery, BridgeClient,
     BridgeClients, BridgeConn, BridgeControl, BridgeDisposition, BridgeError, BridgeErrorKind, BridgeInvite,
-    BridgeInviteKind, BridgeKeyNote, BridgeNewInvite, BridgeOrphans, BridgeOwnAccount, BridgeOwned, BridgeOwnedItem,
-    BridgePageData, BridgePageRow, BridgePageSeed, BridgeReply, BridgeRequest, BridgeRole, BridgeScript,
-    BridgeSentinel, BridgeServerStore, BridgeSignup, BridgeStorage, BridgeToken, BridgeTrashEntry, BridgeWatch,
-    DESCRIBED_COMMANDS, PipelineSpec, RespCarrier, WatchBatch, WatchItem, WatchKind, WatchOpened, bridge_accounts,
-    bridge_control, bridge_page_data, bridge_sentinel, bridge_server_store, bridge_storage, bridge_watch,
-    describe_commands, describe_packed_command, diagnose_on_bridge, kill_on_bridge, resp_carrier, set_bridge_accounts,
-    set_bridge_control, set_bridge_page_data, set_bridge_sentinel, set_bridge_server_store, set_bridge_storage,
-    set_bridge_transport, set_bridge_watch, set_resp_carrier, sign_out_of_bridge, signed_in_to_bridge,
+    BridgeInviteKind, BridgeKeyNote, BridgeMfaSetup, BridgeNewInvite, BridgeOrphans, BridgeOwnAccount, BridgeOwned,
+    BridgeOwnedItem, BridgePageData, BridgePageRow, BridgePageSeed, BridgeReply, BridgeRequest, BridgeRole,
+    BridgeScript, BridgeSentinel, BridgeServerStore, BridgeSignup, BridgeStorage, BridgeToken, BridgeTrashEntry,
+    BridgeWatch, DESCRIBED_COMMANDS, PipelineSpec, RespCarrier, WatchBatch, WatchItem, WatchKind, WatchOpened,
+    bridge_accounts, bridge_control, bridge_page_data, bridge_sentinel, bridge_server_store, bridge_storage,
+    bridge_watch, describe_commands, describe_packed_command, diagnose_on_bridge, kill_on_bridge, resp_carrier,
+    set_bridge_accounts, set_bridge_control, set_bridge_page_data, set_bridge_sentinel, set_bridge_server_store,
+    set_bridge_storage, set_bridge_transport, set_bridge_watch, set_resp_carrier, sign_out_of_bridge,
+    signed_in_to_bridge,
 };
 /// What stands in for redis-rs's `Cmd::query_async` / `Pipeline::query_async`
 /// in the browser, where the `aio` feature that provides them cannot be built.

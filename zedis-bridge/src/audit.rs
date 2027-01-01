@@ -633,6 +633,14 @@ pub enum Event {
         target: String,
         reset: bool,
     },
+    /// The caller confirmed TOTP setup and activated MFA.
+    MfaEnabled,
+    /// The caller disabled MFA on its own account.
+    MfaDisabled,
+    /// An administrator cleared `target`'s MFA state.
+    MfaReset {
+        target: String,
+    },
     /// An MCP token issued for `target` (ADR 15), named — never itself.
     TokenIssued {
         target: String,
@@ -708,6 +716,9 @@ impl Event {
             Event::AccountDeleted { .. } => "account_deleted",
             Event::OrphansSettled { .. } => "orphans_settled",
             Event::PasswordChanged { .. } => "password_changed",
+            Event::MfaEnabled => "mfa_enabled",
+            Event::MfaDisabled => "mfa_disabled",
+            Event::MfaReset { .. } => "mfa_reset",
             Event::TokenIssued { .. } => "token_issued",
             Event::TokenRevoked { .. } => "token_revoked",
             Event::AccountImported { .. } => "account_imported",
@@ -1231,6 +1242,11 @@ mod tests {
             Event::PasswordChanged {
                 target: "bob".to_string(),
                 reset: false,
+            },
+            Event::MfaEnabled,
+            Event::MfaDisabled,
+            Event::MfaReset {
+                target: "bob".to_string(),
             },
             Event::TokenIssued {
                 target: "ai".to_string(),

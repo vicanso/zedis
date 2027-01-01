@@ -49,6 +49,18 @@ pub struct AccountRecord {
     pub version: u64,
     /// Unix seconds.
     pub created_at: u64,
+    /// Sealed Base32 TOTP secret (master-key AES-GCM) once MFA is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mfa_secret_sealed: Option<String>,
+    /// Sealed Base32 TOTP secret waiting to be verified by `/v1/account/mfa/enable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mfa_pending_sealed: Option<String>,
+    /// SHA-256 hex digests of remaining single-use `xxxx-xxxx` recovery codes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mfa_recovery_hashes: Vec<String>,
+    /// Highest verified TOTP 30s time step (replay guard).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mfa_last_step: Option<u64>,
 }
 
 /// One MCP token as a store keeps it: what it is called and the SHA-256 of
@@ -112,6 +124,7 @@ impl AccountRecord {
             disabled: self.disabled,
             locked: self.locked,
             has_password: self.password.is_some(),
+            mfa_enabled: self.mfa_secret_sealed.is_some(),
             servers: self.servers.clone(),
             tokens: self
                 .tokens
@@ -149,6 +162,10 @@ pub enum AccountError {
     /// password.
     LockedAdmin,
     InvalidHandover(String),
+    MfaAlreadyEnabled,
+    MfaNotPending,
+    MfaNotEnabled,
+    MfaCodeInvalid,
     Store(io::Error),
 }
 
@@ -179,6 +196,18 @@ impl std::fmt::Display for AccountError {
                 write!(f, "too many requests are waiting for an administrator; try again later")
             }
             AccountError::InvalidHandover(m) => write!(f, "{m}"),
+            AccountError::MfaAlreadyEnabled => {
+                write!(f, "two-factor authentication is already enabled")
+            }
+            AccountError::MfaNotPending => {
+                write!(f, "no two-factor setup is waiting to be confirmed")
+            }
+            AccountError::MfaNotEnabled => {
+                write!(f, "two-factor authentication is not enabled")
+            }
+            AccountError::MfaCodeInvalid => {
+                write!(f, "the verification code is not right")
+            }
             AccountError::Store(e) => write!(f, "the accounts could not be saved: {e}"),
         }
     }

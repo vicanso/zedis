@@ -16,6 +16,7 @@
 //! `data_dir` (`redis-servers.toml`, `bridge-trash/`, `master.key`), SQL
 //! (`PostgreSQL` / `MySQL`), and `Redis` / `Valkey` stores.
 
+use crate::accounts::{AccountRecord, read_accounts_file, reencrypt_account_mfa, write_accounts_file};
 use crate::backup::archive::write_atomic_0600;
 use crate::master_key::{
     DEFAULT_COMMAND_TIMEOUT, ExternalKeyInputs, read_key_from_command, read_key_from_file, resolve_external_key,
@@ -67,8 +68,14 @@ pub(crate) struct RotationSummary {
     pub store_label: String,
     pub master_key_check_present: bool,
     pub servers_count: usize,
+    pub mfa_accounts_count: usize,
     pub live_trash_count: usize,
     pub legacy_unsealed_trash_count: usize,
+}
+
+pub(crate) struct RotatedAccount {
+    pub record: AccountRecord,
+    pub json_doc: String,
 }
 
 pub(crate) struct RotatedServer {
@@ -88,6 +95,7 @@ pub(crate) struct RawRotationSnapshot {
     pub store_label: String,
     pub master_key_check: Option<String>,
     pub servers: Vec<(String, RedisServer)>,
+    pub accounts: Vec<AccountRecord>,
     pub live_trash: Vec<(String, Meta, Vec<u8>)>,
 }
 
@@ -95,6 +103,7 @@ pub(crate) struct PreparedRotation {
     pub summary: RotationSummary,
     pub new_master_key_check: String,
     pub servers: Vec<RotatedServer>,
+    pub accounts: Vec<RotatedAccount>,
     pub trash: Vec<RotatedTrash>,
 }
 
@@ -385,6 +394,23 @@ pub(crate) fn prepare_rotation(
         rotated_servers.push(RotatedServer { id, server, json_doc });
     }
 
+    let mut rotated_accounts = Vec::new();
+    for mut account in snapshot.accounts {
+        let had_mfa = reencrypt_account_mfa(&mut account, old_key, new_key).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("cannot decrypt MFA secret for account '{}': {e}", account.name),
+            )
+        })?;
+        if had_mfa {
+            let json_doc = serde_json::to_string(&account).map_err(io::Error::other)?;
+            rotated_accounts.push(RotatedAccount {
+                record: account,
+                json_doc,
+            });
+        }
+    }
+
     let mut rotated_trash = Vec::with_capacity(snapshot.live_trash.len());
     let mut legacy_unsealed_trash_count = 0usize;
     for (server_id, mut meta, payload) in snapshot.live_trash {
@@ -418,11 +444,13 @@ pub(crate) fn prepare_rotation(
             store_label: snapshot.store_label,
             master_key_check_present,
             servers_count: rotated_servers.len(),
+            mfa_accounts_count: rotated_accounts.len(),
             live_trash_count: rotated_trash.len(),
             legacy_unsealed_trash_count,
         },
         new_master_key_check,
         servers: rotated_servers,
+        accounts: rotated_accounts,
         trash: rotated_trash,
     })
 }
@@ -458,11 +486,14 @@ fn export_local_snapshot(data_dir: &Path) -> io::Result<(RawRotationSnapshot, bo
         }
     }
 
+    let accounts = read_accounts_file(&data_dir.join(at::ACCOUNTS))?.accounts;
+
     Ok((
         RawRotationSnapshot {
             store_label: data_dir.display().to_string(),
             master_key_check: None,
             servers,
+            accounts,
             live_trash,
         },
         servers_had_file,
@@ -475,6 +506,21 @@ fn commit_local_rotation(data_dir: &Path, prepared: &PreparedRotation, servers_h
         let servers: Vec<RedisServer> = prepared.servers.iter().map(|s| s.server.clone()).collect();
         let toml_text = toml::to_string(&RawServersToml { servers }).map_err(io::Error::other)?;
         write_atomic_0600(&servers_path, toml_text.as_bytes())?;
+    }
+
+    if !prepared.accounts.is_empty() {
+        let accounts_path = data_dir.join(at::ACCOUNTS);
+        let mut accounts_file = read_accounts_file(&accounts_path)?;
+        for rotated in &prepared.accounts {
+            if let Some(slot) = accounts_file
+                .accounts
+                .iter_mut()
+                .find(|a| a.name == rotated.record.name)
+            {
+                *slot = rotated.record.clone();
+            }
+        }
+        write_accounts_file(&accounts_path, &accounts_file)?;
     }
 
     let trash_root = data_dir.join(at::TRASH);
@@ -526,6 +572,9 @@ fn print_summary(summary: &RotationSummary, options: &RotateOptions, old_origin:
     let mode = if options.dry_run { "Dry-run verified" } else { "Rotated" };
     println!("{mode} master key state for {target}:");
     println!("  Servers verified/rotated:          {}", summary.servers_count);
+    if summary.mfa_accounts_count > 0 {
+        println!("  MFA secrets verified/rotated:      {}", summary.mfa_accounts_count);
+    }
     println!("  Live recycle-bin payloads:         {}", summary.live_trash_count);
     if summary.legacy_unsealed_trash_count > 0 {
         println!(
@@ -624,6 +673,21 @@ mod tests {
             .write_sealed("srv-1", &live_meta, &live_sealed, cutoff, MAX_ENTRIES, MAX_BYTES)
             .expect("write live trash");
 
+        let sealed_active = encrypt_with_key(key, "JBSWY3DPEHPK3PXP").expect("seal active mfa");
+        let sealed_pending = encrypt_with_key(key, "KRSXG5CTMVRXEZLU").expect("seal pending mfa");
+        let accounts_file = crate::accounts::AccountsFile {
+            accounts: vec![AccountRecord {
+                name: "alice".to_string(),
+                role: crate::accounts::Role::Admin,
+                version: 1,
+                mfa_secret_sealed: Some(sealed_active),
+                mfa_pending_sealed: Some(sealed_pending),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        write_accounts_file(&dir.join(at::ACCOUNTS), &accounts_file).expect("write accounts");
+
         // Expired entry encrypted with another stale key must not break live rotation.
         let expired_id = uuid::Uuid::now_v7().simple().to_string();
         let expired_meta = Meta {
@@ -717,6 +781,7 @@ mod tests {
         let servers_before = fs::read(dir.join(at::SERVERS)).expect("servers before");
         let trash_before =
             fs::read(dir.join(at::TRASH).join("srv-1").join(format!("{live_id}.dump"))).expect("trash before");
+        let accounts_before = fs::read(dir.join(at::ACCOUNTS)).expect("accounts before");
         let key_before = fs::read(&key_path).expect("key before");
 
         let old_origin = ResolvedOldOrigin::LocalKeyFile(key_path.clone());
@@ -729,11 +794,16 @@ mod tests {
         let dry_summary =
             run_local_rotation_at(&dir, &old_key, &new_key, &dry_opts, &old_origin).expect("dry-run succeeds");
         assert_eq!(dry_summary.servers_count, 1);
+        assert_eq!(dry_summary.mfa_accounts_count, 1);
         assert_eq!(dry_summary.live_trash_count, 1);
         assert!(!dir.join("master.key.bak").exists(), "dry-run must not write .bak");
         assert_eq!(
             fs::read(dir.join(at::SERVERS)).expect("servers after dry"),
             servers_before
+        );
+        assert_eq!(
+            fs::read(dir.join(at::ACCOUNTS)).expect("accounts after dry"),
+            accounts_before
         );
         assert_eq!(
             fs::read(dir.join(at::TRASH).join("srv-1").join(format!("{live_id}.dump"))).expect("trash after dry"),
@@ -758,6 +828,7 @@ mod tests {
         let summary =
             run_local_rotation_at(&dir, &old_key, &new_key, &real_opts, &old_origin).expect("rotate succeeds");
         assert_eq!(summary.servers_count, 1);
+        assert_eq!(summary.mfa_accounts_count, 1);
         assert_eq!(summary.live_trash_count, 1);
 
         // Verify master.key.bak holds old_key (0600) and master.key holds new_key (0600).
@@ -809,6 +880,23 @@ mod tests {
                 }
             );
         }
+
+        // Verify rotated accounts MFA secrets open with new_key and fail with old_key.
+        let rotated_accounts = read_accounts_file(&dir.join(at::ACCOUNTS)).expect("read rotated accounts");
+        assert_eq!(rotated_accounts.accounts.len(), 1);
+        let alice = &rotated_accounts.accounts[0];
+        let active_cipher = alice.mfa_secret_sealed.as_deref().expect("active mfa cipher");
+        let pending_cipher = alice.mfa_pending_sealed.as_deref().expect("pending mfa cipher");
+        assert!(decrypt_with_key(&old_key, active_cipher).is_err());
+        assert!(decrypt_with_key(&old_key, pending_cipher).is_err());
+        assert_eq!(
+            decrypt_with_key(&new_key, active_cipher).expect("decrypt rotated active mfa"),
+            "JBSWY3DPEHPK3PXP"
+        );
+        assert_eq!(
+            decrypt_with_key(&new_key, pending_cipher).expect("decrypt rotated pending mfa"),
+            "KRSXG5CTMVRXEZLU"
+        );
 
         // Verify rotated live trash payload opens with new_key and fails with old_key.
         let rotated_trash = LocalTrash::new(dir.join(at::TRASH));

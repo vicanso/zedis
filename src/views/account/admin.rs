@@ -27,6 +27,7 @@ use gpui_kit::component::{
     date_picker::{DatePicker, DatePickerState},
     input::{Input, InputState, Textarea, TextareaState},
     table::{DataTable, TableEvent, TableState},
+    tag::Tag,
 };
 use zedis_ui::{TextColumn, ZedisSelect, ZedisSelectEvent, ZedisTextTable, fitted_table};
 
@@ -41,6 +42,7 @@ pub(super) const SAVE_ACCOUNT_ID: &str = "account-save";
 pub(super) const LOCK_ACCOUNT_ID: &str = "account-locked";
 pub(super) const ADMIN_TOKEN_NAME_ID: &str = "account-admin-token-name";
 pub(super) const ADMIN_ISSUE_TOKEN_ID: &str = "account-admin-issue-token";
+pub(super) const ADMIN_RESET_MFA_ID: &str = "account-admin-reset-mfa";
 pub(super) const DELETE_ACCOUNT_ID: &str = "account-delete";
 /// Followed by the owner's name.
 pub(super) const SETTLE_ORPHANS_ID: &str = "account-settle-orphans";
@@ -366,7 +368,19 @@ impl ZedisAccount {
             .child(
                 v_flex()
                     .gap_0p5()
-                    .child(Label::new(account.name.clone()).text_sm().font_semibold())
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Label::new(account.name.clone()).text_sm().font_semibold())
+                            .when(account.mfa_enabled, |row| {
+                                row.child(
+                                    Tag::secondary()
+                                        .small()
+                                        .child(Label::new(i18n_account(cx, "mfa_badge")).text_xs()),
+                                )
+                            }),
+                    )
                     .child(note(cx, created)),
             )
             .child(
@@ -421,6 +435,15 @@ impl ZedisAccount {
                             .disabled(form.busy)
                             .on_click(cx.listener(|this, _, _, cx| this.reset_link_for_selected(cx))),
                     )
+                    .when(account.mfa_enabled, |row| {
+                        row.child(
+                            Button::new(ADMIN_RESET_MFA_ID)
+                                .outline()
+                                .label(i18n_account(cx, "mfa_reset"))
+                                .disabled(form.busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.reset_mfa_for_selected(cx))),
+                        )
+                    })
                     .child(
                         Button::new(DELETE_ACCOUNT_ID)
                             .ghost()
@@ -477,6 +500,33 @@ impl ZedisAccount {
                         this.admin.status = Status::bad(refusal(cx, &e, &known));
                         this.admin.refill = true;
                     }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reset_mfa_for_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.admin.selected.clone() else {
+            return;
+        };
+        self.admin.busy = true;
+        self.admin.status = None;
+        cx.notify();
+        let request = self.bridge.reset_mfa(name.clone());
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |this, cx| {
+                this.admin.busy = false;
+                match result {
+                    Ok(()) => {
+                        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
+                        this.admin.status = Status::good(t!("account.mfa_reset_done", name = name, locale = locale));
+                        this.load_accounts(cx);
+                        this.load_me(cx);
+                    }
+                    Err(e) => this.admin.status = Status::bad(refusal(cx, &e, &[])),
                 }
                 cx.notify();
             });

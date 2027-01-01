@@ -79,10 +79,14 @@ mod records;
 mod setup;
 mod signups;
 mod tokens;
+mod totp;
 mod users_file;
 
 pub use invitations::InviteView;
+#[cfg(test)]
+pub(crate) use local::AccountsFile;
 pub use local::LocalAccounts;
+pub(crate) use local::{read_accounts_file, write_accounts_file};
 pub use password::{check_new_name, check_password, check_rules, hash_password};
 use password::{new_code, verify_password};
 pub use records::{
@@ -91,6 +95,7 @@ pub use records::{
 };
 pub use setup::{LocalSetup, Setup};
 pub use signups::{Signup, SignupView};
+pub(crate) use totp::reencrypt_account_mfa;
 pub use users_file::import_records;
 
 /// How many times a change is decided again when another process changed
@@ -895,7 +900,7 @@ impl AccountStore for MemoryAccounts {
 #[cfg(test)]
 impl Accounts {
     /// `records`, in a memory store that holds them too.
-    fn in_memory(records: Vec<AccountRecord>) -> Self {
+    pub(crate) fn in_memory(records: Vec<AccountRecord>) -> Self {
         let at = AccountsAt {
             accounts: records,
             ..AccountsAt::default()

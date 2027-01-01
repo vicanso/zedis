@@ -76,6 +76,7 @@ impl Imported {
             locked: false,
             version: 1,
             created_at: now,
+            ..Default::default()
         })
     }
 }

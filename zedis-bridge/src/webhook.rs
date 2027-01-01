@@ -54,7 +54,7 @@ pub const SECRET_ENV: &str = "ZEDIS_BRIDGE_AUDIT_WEBHOOK_SECRET";
 pub const EVENTS_ENV: &str = "ZEDIS_BRIDGE_AUDIT_WEBHOOK_EVENTS";
 
 /// Every `event` a line can carry, as the log spells it.
-pub const EVENTS: [&str; 30] = [
+pub const EVENTS: [&str; 33] = [
     "login",
     "login_failed",
     "no_account",
@@ -79,6 +79,9 @@ pub const EVENTS: [&str; 30] = [
     "account_deleted",
     "orphans_settled",
     "password_changed",
+    "mfa_enabled",
+    "mfa_disabled",
+    "mfa_reset",
     "token_issued",
     "token_revoked",
     "account_imported",
@@ -572,6 +575,9 @@ fn summary(line: &Value) -> String {
                 "changed their password".to_string()
             }
         }
+        "mfa_enabled" => "enabled two-factor authentication".to_string(),
+        "mfa_disabled" => "disabled two-factor authentication".to_string(),
+        "mfa_reset" => format!("reset two-factor authentication of {}", get("target")),
         "token_issued" => format!("issued the MCP token {} for {}", get("token"), get("target")),
         "token_revoked" => format!("revoked the MCP token {} of {}", get("token"), get("target")),
         "account_imported" => format!("was imported from the users file as {}", get("role")),

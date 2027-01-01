@@ -287,6 +287,23 @@ pub struct PasswordWireRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MfaCodeWireRequest {
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MfaEnableWireResponse {
+    pub recovery_codes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct MfaDisableWireRequest {
+    pub password: String,
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IssueTokenWireRequest {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -78,6 +78,38 @@ impl BridgeAccounts for HttpBridgeTransport {
         )
     }
 
+    fn setup_mfa(&self) -> BridgeAccountResult<BridgeMfaSetup> {
+        self.account_call(
+            "POST",
+            "/v1/account/mfa/setup".to_string(),
+            Some("{}".to_string()),
+            json,
+        )
+    }
+
+    fn enable_mfa(&self, code: String) -> BridgeAccountResult<Vec<String>> {
+        self.account_call_body(
+            "POST",
+            "/v1/account/mfa/enable".to_string(),
+            &MfaCodeWireRequest { code },
+            |bytes| json::<MfaEnableWireResponse>(bytes).map(|r| r.recovery_codes),
+        )
+    }
+
+    fn disable_mfa(&self, password: String, code: String) -> BridgeAccountResult<()> {
+        self.account_call_body(
+            "POST",
+            "/v1/account/mfa/disable".to_string(),
+            &MfaDisableWireRequest { password, code },
+            nothing,
+        )
+    }
+
+    fn reset_mfa(&self, name: String) -> BridgeAccountResult<()> {
+        let path = format!("/v1/admin/accounts/{}/mfa", segment(&name));
+        self.account_call("DELETE", path, None, nothing)
+    }
+
     fn issue_token(
         &self,
         account: Option<String>,

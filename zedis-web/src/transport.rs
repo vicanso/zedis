@@ -39,18 +39,18 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use zedis_connection::bridge_wire::{
     ApproveSignupWireRequest, AuditPageWire, ClientsWireResponse, CreateInviteWireRequest, DiagnoseWireRequest,
     DiagnoseWireResponse, ErrorWireBody, ExecWireRequest, ExecWireResponse, HandoverWireRequest, IssueTokenWireRequest,
-    IssueTokenWireResponse, KillWireRequest, KillWireResponse, MetricsWireResponse, PageDataWire, PasswordWireRequest,
-    PutKeyNoteWireRequest, PutMetricsWireRequest, PutPageRowWireRequest, PutScriptWireRequest, PutTrashWireRequest,
-    ServerEntryWire, SessionWireRequest, SessionWireResponse, UnlockWireRequest, WatchPollWireRequest,
-    WatchWireRequest,
+    IssueTokenWireResponse, KillWireRequest, KillWireResponse, MetricsWireResponse, MfaCodeWireRequest,
+    MfaDisableWireRequest, MfaEnableWireResponse, PageDataWire, PasswordWireRequest, PutKeyNoteWireRequest,
+    PutMetricsWireRequest, PutPageRowWireRequest, PutScriptWireRequest, PutTrashWireRequest, ServerEntryWire,
+    SessionWireRequest, SessionWireResponse, UnlockWireRequest, WatchPollWireRequest, WatchWireRequest,
 };
 use zedis_connection::{
     BRIDGE_MAX_REQUEST_BYTES, BridgeAccount, BridgeAccountChange, BridgeAccountError, BridgeAccountErrorKind,
     BridgeAccountResult, BridgeAccounts, BridgeAuditPage, BridgeAuditQuery, BridgeClient, BridgeClients, BridgeControl,
-    BridgeDisposition, BridgeError, BridgeErrorKind, BridgeInvite, BridgeNewInvite, BridgeOrphans, BridgeOwnAccount,
-    BridgeOwned, BridgePageData, BridgePageSeed, BridgeReply, BridgeRequest, BridgeRole, BridgeScript,
-    BridgeServerStore, BridgeSignup, BridgeStorage, BridgeTrashEntry, BridgeWatch, DiagReportRow, KillReply,
-    KillTarget, RedisServer, RespCarrier, WatchBatch, WatchKind, WatchOpened, get_server, get_servers,
+    BridgeDisposition, BridgeError, BridgeErrorKind, BridgeInvite, BridgeMfaSetup, BridgeNewInvite, BridgeOrphans,
+    BridgeOwnAccount, BridgeOwned, BridgePageData, BridgePageSeed, BridgeReply, BridgeRequest, BridgeRole,
+    BridgeScript, BridgeServerStore, BridgeSignup, BridgeStorage, BridgeTrashEntry, BridgeWatch, DiagReportRow,
+    KillReply, KillTarget, RedisServer, RespCarrier, WatchBatch, WatchKind, WatchOpened, get_server, get_servers,
     set_account_read_only_on,
 };
 
@@ -699,6 +699,45 @@ mod tests {
             assert_eq!(error.kind, kind);
             assert_eq!(error.message, "the bridge would be left without an administrator");
         }
+    }
+
+    #[test]
+    fn mfa_routes_carry_expected_methods_paths_and_bodies() {
+        let (transport, seen) = transport_recording(
+            200,
+            r#"{"secret":"JBSWY3DPEHPK3PXP","otpauth_uri":"otpauth://totp/Zedis:bob?secret=JBSWY3DPEHPK3PXP&issuer=Zedis"}"#,
+        );
+        let setup = futures::executor::block_on(transport.setup_mfa()).expect("setup");
+        assert_eq!(setup.secret, "JBSWY3DPEHPK3PXP");
+
+        let (transport, enable_seen) = transport_recording(200, r#"{"recovery_codes":["aaaa-bbbb"]}"#);
+        let codes = futures::executor::block_on(transport.enable_mfa("123456".to_string())).expect("enable");
+        assert_eq!(codes, vec!["aaaa-bbbb".to_string()]);
+
+        let (transport, disable_seen) = transport_recording(200, r#"{"status":"ok"}"#);
+        futures::executor::block_on(transport.disable_mfa("pw".to_string(), "654321".to_string())).expect("disable");
+
+        let (transport, reset_seen) = transport_recording(204, "");
+        futures::executor::block_on(transport.reset_mfa("ops#1".to_string())).expect("reset");
+
+        let setup_seen = seen.lock().expect("lock");
+        assert_eq!(setup_seen[0].0, "POST");
+        assert_eq!(setup_seen[0].1, "http://bridge:7379/zedis/v1/account/mfa/setup");
+        let enable_seen = enable_seen.lock().expect("lock");
+        assert_eq!(enable_seen[0].0, "POST");
+        assert_eq!(enable_seen[0].1, "http://bridge:7379/zedis/v1/account/mfa/enable");
+        assert!(enable_seen[0].2.contains(r#""code":"123456""#));
+        let disable_seen = disable_seen.lock().expect("lock");
+        assert_eq!(disable_seen[0].0, "POST");
+        assert_eq!(disable_seen[0].1, "http://bridge:7379/zedis/v1/account/mfa/disable");
+        assert!(disable_seen[0].2.contains(r#""password":"pw""#));
+        assert!(disable_seen[0].2.contains(r#""code":"654321""#));
+        let reset_seen = reset_seen.lock().expect("lock");
+        assert_eq!(reset_seen[0].0, "DELETE");
+        assert_eq!(
+            reset_seen[0].1,
+            "http://bridge:7379/zedis/v1/admin/accounts/ops%231/mfa"
+        );
     }
 
     #[test]

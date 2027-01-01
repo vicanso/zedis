@@ -28,6 +28,7 @@ mod admin;
 mod audit;
 mod handover;
 mod invites;
+mod mfa;
 mod online;
 mod password;
 mod signups;
@@ -54,6 +55,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use invites::InvitesForm;
+use mfa::MfaForm;
 use online::OnlineForm;
 use password::PasswordForm;
 use rust_i18n::t;
@@ -73,6 +75,7 @@ const SECTION_NAV_WIDTH: f32 = 170.;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AccountSection {
     Password,
+    Mfa,
     Tokens,
     Online,
     Accounts,
@@ -85,6 +88,7 @@ impl AccountSection {
     fn title_key(self) -> &'static str {
         match self {
             Self::Password => "section_password",
+            Self::Mfa => "section_mfa",
             Self::Tokens => "section_tokens",
             Self::Online => "section_online",
             Self::Accounts => "section_accounts",
@@ -101,6 +105,9 @@ impl AccountSection {
     /// takes them.
     fn of(me: &BridgeOwnAccount) -> Vec<Self> {
         let mut sections = vec![Self::Password];
+        if !me.account.locked {
+            sections.push(Self::Mfa);
+        }
         match me.account.role {
             // A locked account's tokens are an administrator's to keep.
             BridgeRole::ReadOnly if !me.account.locked => sections.push(Self::Tokens),
@@ -162,6 +169,7 @@ pub struct ZedisAccount {
     load_error: Option<SharedString>,
     shown: Option<ShownOnce>,
     password: PasswordForm,
+    mfa: MfaForm,
     tokens: TokenForm,
     admin: AdminForm,
     invites: InvitesForm,
@@ -180,6 +188,7 @@ impl ZedisAccount {
             load_error: None,
             shown: None,
             password: PasswordForm::new(window, cx),
+            mfa: MfaForm::new(window, cx),
             tokens: TokenForm::new(window, cx),
             admin: AdminForm::new(window, cx),
             invites: InvitesForm::new(window, cx),
@@ -535,6 +544,7 @@ impl Render for ZedisAccount {
         }
         let body = match self.section {
             AccountSection::Password => self.render_password(&me, window, cx),
+            AccountSection::Mfa => self.render_mfa(&me, window, cx),
             AccountSection::Tokens => self.render_tokens(&me, window, cx),
             AccountSection::Online => self.render_online(window, cx),
             AccountSection::Accounts => self.render_accounts(window, cx),

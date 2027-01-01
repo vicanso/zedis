@@ -69,7 +69,7 @@ mod commands;
 mod entries;
 mod page;
 mod sentinel;
-mod sign_in;
+pub(crate) mod sign_in;
 mod status;
 mod storage;
 mod watch_routes;
@@ -635,6 +635,23 @@ pub(crate) async fn authorize(state: &AppState, headers: &HeaderMap, origin: &mu
         }
         match state.accounts.check_basic_credentials(name, password).await {
             Basic::Accepted(account) => {
+                if state.accounts.has_mfa(&account) {
+                    let totp_code = headers
+                        .get("x-zedis-totp")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let verified = match totp_code {
+                        Some(code) => state.accounts.verify_mfa_code(&account, code).await?,
+                        None => false,
+                    };
+                    if !verified {
+                        state.throttle.failed(&attempt);
+                        state.audit.record(&tried, origin, Event::LoginFailed);
+                        state.prom_metrics.record_auth_attempt(AuthOutcome::Failed);
+                        return Err(ApiError::Unauthorized);
+                    }
+                }
                 state.throttle.succeeded(&attempt);
                 state.prom_metrics.record_auth_attempt(AuthOutcome::Ok);
                 let key = ClientKey::Basic {

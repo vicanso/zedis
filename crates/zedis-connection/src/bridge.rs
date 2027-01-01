@@ -54,8 +54,8 @@ use batch::batch_ranges;
 pub use accounts::{
     BridgeAccount, BridgeAccountChange, BridgeAccountError, BridgeAccountErrorKind, BridgeAccountResult,
     BridgeAccounts, BridgeAuditPage, BridgeAuditQuery, BridgeClient, BridgeClients, BridgeDisposition, BridgeInvite,
-    BridgeInviteKind, BridgeNewInvite, BridgeOrphans, BridgeOwnAccount, BridgeOwned, BridgeOwnedItem, BridgeRole,
-    BridgeSignup, BridgeToken, bridge_accounts, set_bridge_accounts,
+    BridgeInviteKind, BridgeMfaSetup, BridgeNewInvite, BridgeOrphans, BridgeOwnAccount, BridgeOwned, BridgeOwnedItem,
+    BridgeRole, BridgeSignup, BridgeToken, bridge_accounts, set_bridge_accounts,
 };
 pub use carrier::{
     BRIDGE_MAX_REQUEST_BYTES, BRIDGE_MAX_VALUE_BYTES, BridgeError, BridgeErrorKind, BridgeReply, BridgeRequest,

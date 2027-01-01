@@ -27,6 +27,7 @@
 
 mod admin;
 mod invites;
+mod mfa;
 mod onboarding;
 mod own;
 
@@ -45,6 +46,7 @@ use axum::{
     routing::{delete, get, patch, post},
 };
 use invites::{approve_signup, create_invite, list_invites, list_signups, reject_signup, revoke_invite};
+use mfa::{admin_reset_mfa, disable_mfa, enable_mfa, setup_mfa};
 use onboarding::{invitation, register, setup, setup_state, signup};
 use own::{change_password, issue_own_token, own_account, revoke_own_token};
 
@@ -74,6 +76,9 @@ pub(crate) fn routes(router: Router<AppState>, at: &impl Fn(&str) -> String) -> 
         .route(&at("/v1/signup"), post(signup))
         .route(&at("/v1/account"), get(own_account))
         .route(&at("/v1/account/password"), post(change_password))
+        .route(&at("/v1/account/mfa/setup"), post(setup_mfa))
+        .route(&at("/v1/account/mfa/enable"), post(enable_mfa))
+        .route(&at("/v1/account/mfa/disable"), post(disable_mfa))
         .route(&at("/v1/account/tokens"), post(issue_own_token))
         .route(&at("/v1/account/tokens/{token}"), delete(revoke_own_token))
         .route(&at("/v1/admin/accounts"), get(list_accounts))
@@ -85,6 +90,7 @@ pub(crate) fn routes(router: Router<AppState>, at: &impl Fn(&str) -> String) -> 
         .route(&at("/v1/admin/orphans"), get(list_orphans))
         .route(&at("/v1/admin/orphans/{owner}"), post(settle_orphans))
         .route(&at("/v1/admin/accounts/{name}/reset"), post(reset_link))
+        .route(&at("/v1/admin/accounts/{name}/mfa"), delete(admin_reset_mfa))
         .route(&at("/v1/admin/accounts/{name}/tokens"), post(issue_token_for))
         .route(&at("/v1/admin/accounts/{name}/tokens/{token}"), delete(revoke_token_of))
         .route(&at("/v1/admin/invites"), get(list_invites).post(create_invite))
@@ -102,14 +108,18 @@ impl From<AccountError> for ApiError {
             AccountError::NameTaken
             | AccountError::LastAdmin
             | AccountError::TokenNameTaken
-            | AccountError::TooManySignups => ApiError::Conflict(e.to_string()),
+            | AccountError::TooManySignups
+            | AccountError::MfaAlreadyEnabled => ApiError::Conflict(e.to_string()),
             AccountError::BadName(_)
             | AccountError::BadPassword(_)
             | AccountError::BadRule(_)
             | AccountError::InviteInvalid
             | AccountError::NotReadOnly
             | AccountError::LockedAdmin
-            | AccountError::InvalidHandover(_) => ApiError::BadRequest(e.to_string()),
+            | AccountError::InvalidHandover(_)
+            | AccountError::MfaNotPending
+            | AccountError::MfaNotEnabled
+            | AccountError::MfaCodeInvalid => ApiError::BadRequest(e.to_string()),
             AccountError::Store(_) => ApiError::Upstream(e.to_string()),
         }
     }
@@ -117,7 +127,7 @@ impl From<AccountError> for ApiError {
 
 /// What a page is answered on a sign-in it caused — setup, registration, a
 /// new password: the login cookie, as `/v1/login` sets it.
-async fn signed_in(state: &AppState, account: &str, remember: bool, origin: &Origin) -> ApiResult<Response> {
+pub(super) async fn signed_in(state: &AppState, account: &str, remember: bool, origin: &Origin) -> ApiResult<Response> {
     let id = state
         .logins
         .open_saved(account, &state.accounts, remember)

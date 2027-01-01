@@ -123,7 +123,7 @@ docker run --rm -v zedis-data:/data \
 
 **演示账号**：很多人共用同一个账号登录时，在它的表单上勾选**锁定**（管理员账号不提供这个选项）。锁定后，它不能修改自己的密码和 MCP 令牌 —— 管理员仍然可以 —— bridge 也不为它保存收藏、最近打开的 key、搜索历史和偏好设置，所以一个访问者改的语言或收藏不会变成下一个人看到的：偏好设置留在各自的浏览器里，其余的只在页面打开期间有效。同时把它设为只读，并用服务器规则只开放演示用的条目。
 
-在同一页的账号表里，管理员还可以修改账号的角色和服务器规则、停用或删除账号，或者给忘了密码的人生成一个**重置链接…**——它只能设置一次新密码。每个人都在账号页上修改自己的密码。最后一个管理员不能被降级、停用或删除。万一所有管理员都丢了，在宿主机上执行 `zedis-bridge setup-token`（`docker exec zedis-web /usr/local/bin/zedis-bridge setup-token`）：它会打印一个新的初始化令牌，页面重新提供*创建管理员*，可以新建账号，也可以用已有账号自己的密码把它设为管理员。这件事通过 HTTP 做不到 —— 能登录宿主机，就等于掌握了 bridge。
+在同一页的账号表里，管理员还可以修改账号的角色和服务器规则、停用或删除账号、在成员丢失验证器时点击**重置 MFA**，或者给忘了密码的人生成一个**重置链接…**——它只能设置一次新密码。每个人都可以在账号页修改自己的密码并配置 TOTP 双因素认证（**账号… → 双因素认证**，启用时一次性返回 8 个 `xxxx-xxxx` 恢复码）；TOTP 密钥会用 `master.key` 加密保存（并随 `zedis-bridge rotate-key` 一同轮换），被锁定的演示账号无法开启或关闭 MFA；已启用 MFA 的账号通过 HTTP Basic 调用接口时需附带 `X-Zedis-Totp` 请求头（`zdt_*` MCP 令牌不受影响）。最后一个管理员不能被降级、停用或删除。万一所有管理员都丢了，在宿主机上执行 `zedis-bridge setup-token`（`docker exec zedis-web /usr/local/bin/zedis-bridge setup-token`）：它会打印一个新的初始化令牌，页面重新提供*创建管理员*，可以新建账号，也可以用已有账号自己的密码把它设为管理员。这件事通过 HTTP 做不到 —— 能登录宿主机，就等于掌握了 bridge。
 
 删除账号会结束它的登录和令牌，且无法撤销；改为勾选**已停用**则只是不让它登录，可以恢复。账号自己私有的东西 —— 私有的服务器条目和保存的脚本 —— 不会留在 bridge 上无人可见：确认框会把它们列出来，问清怎么处理。可以转交给另一个账号（默认是执行删除的管理员，也可以另选；只读或已停用的账号不行）、共享给所有账号，或者一并删除 —— 条目的回收站、指标历史和 key 备注也一起删除。共享从来不会是默认选项，因为私有条目里带着主人的 Redis 密码。每一项都记一行审计（`server_updated` 记录 owner 从谁改为谁、`server_deleted`、`script_saved`、`script_deleted`），`account_deleted` 则写明它们去了哪里。脚本通过 `DELETE /v1/admin/accounts/{name}` 删除时，在请求体里说明同样的选择 —— `{"private":{"action":"hand_to","account":"alice"}}`、`{"private":{"action":"share"}}` 或 `{"private":{"action":"delete"}}`；不带请求体时，它们归脚本登录所用的账号。在有这个功能之前删除的账号，可能已经留下了这样的东西；账号一节会在*已删除账号遗留的内容*下列出它们，每项都有**处理…**，三种选择相同（`orphans_settled`）。
 
@@ -210,7 +210,7 @@ docker run -d --name zedis-web -p 127.0.0.1:7379:7379 \
 08:13:00 mallory failed to sign in from 203.0.113.9
 ```
 
-推送的是审计日志所记内容的一个子集。默认推送除登录、退出登录和 MCP 工具调用之外的所有事件——这三种整天都在发生；`--audit-webhook-events`（`ZEDIS_BRIDGE_AUDIT_WEBHOOK_EVENTS`）可以改成一个列表——`login`、`login_failed`、`no_account`、`logout`、`refused`、`command`、`server_added`、`server_updated`、`server_deleted`、`unlocked`、`locked`、`trash_put`、`trash_removed`、`setup_completed`、`invite_created`、`invite_revoked`、`account_registered`、`account_updated`、`account_deleted`、`orphans_settled`、`password_changed`、`token_issued`、`token_revoked`、`account_imported`、`script_saved`、`script_deleted`、`tool`——或 `all`。命令里只推送管理服务器的命令，以及需要人确认或被拒绝的命令：普通的数据写永远不推，开了 `--audit-writes` 也一样，否则忙一个上午群就被刷屏了；被删除的 key 放进回收站也不推，道理相同。
+推送的是审计日志所记内容的一个子集。默认推送除登录、退出登录和 MCP 工具调用之外的所有事件——这三种整天都在发生；`--audit-webhook-events`（`ZEDIS_BRIDGE_AUDIT_WEBHOOK_EVENTS`）可以改成一个列表——`login`、`login_failed`、`no_account`、`logout`、`refused`、`command`、`server_added`、`server_updated`、`server_deleted`、`unlocked`、`locked`、`trash_put`、`trash_removed`、`setup_completed`、`invite_created`、`invite_revoked`、`account_registered`、`account_updated`、`account_deleted`、`orphans_settled`、`password_changed`、`mfa_enabled`、`mfa_disabled`、`mfa_reset`、`token_issued`、`token_revoked`、`account_imported`、`script_saved`、`script_deleted`、`tool`——或 `all`。命令里只推送管理服务器的命令，以及需要人确认或被拒绝的命令：普通的数据写永远不推，开了 `--audit-writes` 也一样，否则忙一个上午群就被刷屏了；被删除的 key 放进回收站也不推，道理相同。
 
 推送从不拖慢请求：审计行先进队列，第一行到达 3 秒后发出，一条消息最多 20 行，这样也不会超过机器人的频率限制（企业微信每分钟 20 条）。发送失败会在 5 秒后重试一次，仍失败就在进程日志里记一条警告；机器人返回错误码（签名不对、机器人已停用）也算失败。URL 里带着机器人的密钥，所以进程日志只记它的域名——启动时的 `audit webhook on` 一行列出域名、格式、推送的事件以及是否签名。URL、格式或事件名写错时，bridge 在启动时就会报错退出；给不签名的机器人（企业微信、Slack、JSON）配了密钥也一样，免得你以为消息是签过名的。
 

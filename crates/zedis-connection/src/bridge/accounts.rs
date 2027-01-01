@@ -76,6 +76,9 @@ pub struct BridgeAccount {
     /// `false` for an account that signs in through the trusted proxy.
     #[serde(default)]
     pub has_password: bool,
+    /// Whether TOTP two-factor authentication is active.
+    #[serde(default)]
+    pub mfa_enabled: bool,
     /// Which shared entries it sees (ADR 13); `None` is every one.
     #[serde(default)]
     pub servers: Option<Vec<String>>,
@@ -356,10 +359,21 @@ impl std::error::Error for BridgeAccountError {}
 
 pub type BridgeAccountResult<T> = BoxFuture<'static, Result<T, BridgeAccountError>>;
 
+/// What `POST /v1/account/mfa/setup` returns for authenticator enrollment.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BridgeMfaSetup {
+    pub secret: String,
+    pub otpauth_uri: String,
+}
+
 /// The account page's requests (ADR 17, amended 2026-10-18).
 pub trait BridgeAccounts: Send + Sync + 'static {
     fn account(&self) -> BridgeAccountResult<BridgeOwnAccount>;
     fn change_password(&self, current: String, new: String) -> BridgeAccountResult<()>;
+    fn setup_mfa(&self) -> BridgeAccountResult<BridgeMfaSetup>;
+    fn enable_mfa(&self, code: String) -> BridgeAccountResult<Vec<String>>;
+    fn disable_mfa(&self, password: String, code: String) -> BridgeAccountResult<()>;
+    fn reset_mfa(&self, name: String) -> BridgeAccountResult<()>;
     fn issue_token(
         &self,
         account: Option<String>,

@@ -20,10 +20,25 @@ use super::*;
 /// What `bridge-accounts.json` holds.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
-struct AccountsFile {
-    accounts: Vec<AccountRecord>,
-    invites: Vec<InviteRecord>,
-    signups: Vec<SignupRecord>,
+pub(crate) struct AccountsFile {
+    pub(crate) accounts: Vec<AccountRecord>,
+    pub(crate) invites: Vec<InviteRecord>,
+    pub(crate) signups: Vec<SignupRecord>,
+}
+
+pub(crate) fn read_accounts_file(path: &Path) -> io::Result<AccountsFile> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(AccountsFile::default()),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn write_accounts_file(path: &Path, file: &AccountsFile) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(file).map_err(io::Error::other)?;
+    write_file_atomic(path, &bytes)?;
+    restrict(path);
+    Ok(())
 }
 
 /// The accounts in `bridge-accounts.json`, owner-only: read and written
@@ -49,11 +64,7 @@ impl LocalAccounts {
     /// read is an error, never an empty list: the next write would replace
     /// every account with what the change added.
     fn read(&self) -> io::Result<AccountsFile> {
-        match std::fs::read(self.path.as_path()) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(AccountsFile::default()),
-            Err(e) => Err(e),
-        }
+        read_accounts_file(self.path.as_path())
     }
 
     /// Apply `ops` to the file in one write, if it is still at `seen`.
@@ -82,9 +93,7 @@ impl LocalAccounts {
                 AccountOp::RemoveSignup(id) => file.signups.retain(|r| r.id != id),
             }
         }
-        let bytes = serde_json::to_vec_pretty(&file).map_err(io::Error::other)?;
-        write_file_atomic(&self.path, &bytes)?;
-        restrict(self.path.as_path());
+        write_accounts_file(self.path.as_path(), &file)?;
         Ok(Some(self.version.fetch_add(1, Ordering::SeqCst) + 1))
     }
 }

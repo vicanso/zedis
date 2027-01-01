@@ -16,10 +16,15 @@
 //! it checks before it asks, and what it asks.
 
 use super::admin::{
-    ADMIN_ISSUE_TOKEN_ID, ADMIN_TOKEN_NAME_ID, DELETE_ACCOUNT_ID, LOCK_ACCOUNT_ID, SAVE_ACCOUNT_ID, SETTLE_ORPHANS_ID,
+    ADMIN_ISSUE_TOKEN_ID, ADMIN_RESET_MFA_ID, ADMIN_TOKEN_NAME_ID, DELETE_ACCOUNT_ID, LOCK_ACCOUNT_ID, SAVE_ACCOUNT_ID,
+    SETTLE_ORPHANS_ID,
 };
 use super::audit::{AUDIT_ACCOUNT_ID, AUDIT_MORE_ID, AUDIT_SEARCH_ID};
 use super::handover::SHARE_ID;
+use super::mfa::{
+    MFA_DISABLE_BUTTON_ID, MFA_DISABLE_CODE_ID, MFA_DISABLE_PASSWORD_ID, MFA_ENABLE_CODE_ID, MFA_ENABLE_CONFIRM_ID,
+    MFA_RECOVERY_COPY_ID, MFA_SECRET_COPY_ID, MFA_SETUP_START_ID, MFA_URI_COPY_ID,
+};
 use super::online::ONLINE_REFRESH_ID;
 use super::password::{CHANGE_PASSWORD_ID, CURRENT_PASSWORD_ID, NEW_PASSWORD_ID, REPEAT_PASSWORD_ID};
 use super::signups::{SIGNUP_APPROVE_ID, SIGNUP_REJECT_ID, signup_row_id};
@@ -27,7 +32,8 @@ use super::tokens::{ADMIN_TOKEN_DAYS, ISSUE_TOKEN_ID, TOKEN_NAME_ID};
 use super::*;
 use crate::connection::{
     BridgeAccountChange, BridgeAccountResult, BridgeAuditPage, BridgeAuditQuery, BridgeClient, BridgeClients,
-    BridgeDisposition, BridgeInvite, BridgeNewInvite, BridgeOrphans, BridgeOwned, BridgeOwnedItem, BridgeSignup,
+    BridgeDisposition, BridgeInvite, BridgeMfaSetup, BridgeNewInvite, BridgeOrphans, BridgeOwned, BridgeOwnedItem,
+    BridgeSignup,
 };
 use crate::test_support::init_ui;
 use gpui::{AnyWindowHandle, TestAppContext, size};
@@ -47,6 +53,8 @@ struct FakeBridge {
     updates: Mutex<Vec<(String, BridgeAccountChange)>>,
     /// The refusal the next password change gets.
     refuse_password: Mutex<Option<BridgeAccountError>>,
+    /// The refusal the next MFA action gets.
+    refuse_mfa: Mutex<Option<BridgeAccountError>>,
     /// The refusal the next account change gets.
     refuse_update: Mutex<Option<BridgeAccountError>>,
     /// What every account keeps to itself.
@@ -106,6 +114,55 @@ impl BridgeAccounts for FakeBridge {
             Some(refusal) => answer(Err(refusal)),
             None => answer(Ok(())),
         }
+    }
+
+    fn setup_mfa(&self) -> BridgeAccountResult<BridgeMfaSetup> {
+        self.asked("setup-mfa".to_string());
+        answer(Ok(BridgeMfaSetup {
+            secret: "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP".to_string(),
+            otpauth_uri: "otpauth://totp/Zedis:bob?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=Zedis".to_string(),
+        }))
+    }
+
+    fn enable_mfa(&self, code: String) -> BridgeAccountResult<Vec<String>> {
+        self.asked(format!("enable-mfa {code}"));
+        if let Some(refusal) = self.refuse_mfa.lock().expect("lock").take() {
+            return answer(Err(refusal));
+        }
+        self.me.lock().expect("lock").account.mfa_enabled = true;
+        answer(Ok(vec![
+            "aaaa-bbbb".to_string(),
+            "cccc-dddd".to_string(),
+            "eeee-ffff".to_string(),
+            "gggg-hhhh".to_string(),
+            "iiii-jjjj".to_string(),
+            "kkkk-llll".to_string(),
+            "mmmm-nnnn".to_string(),
+            "oooo-pppp".to_string(),
+        ]))
+    }
+
+    fn disable_mfa(&self, password: String, code: String) -> BridgeAccountResult<()> {
+        self.asked(format!("disable-mfa {password} {code}"));
+        if let Some(refusal) = self.refuse_mfa.lock().expect("lock").take() {
+            return answer(Err(refusal));
+        }
+        self.me.lock().expect("lock").account.mfa_enabled = false;
+        answer(Ok(()))
+    }
+
+    fn reset_mfa(&self, name: String) -> BridgeAccountResult<()> {
+        self.asked(format!("reset-mfa {name}"));
+        for acct in self.accounts.lock().expect("lock").iter_mut() {
+            if acct.name == name {
+                acct.mfa_enabled = false;
+            }
+        }
+        let mut me = self.me.lock().expect("lock");
+        if me.account.name == name {
+            me.account.mfa_enabled = false;
+        }
+        answer(Ok(()))
     }
 
     fn issue_token(
@@ -943,4 +1000,115 @@ fn nav_and_signup_focus_buttons_support_keyboard_tab_and_enter(cx: &mut TestAppC
         window.press("space", cx);
     })
     .expect("the window is open");
+}
+
+#[gpui::test]
+fn mfa_setup_recovery_codes_and_disable_cycle(cx: &mut TestAppContext) {
+    let bridge = FakeBridge::signed_in_as("bob", BridgeRole::Full);
+    let (view, window) = open(cx, bridge.clone());
+
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.select_section(AccountSection::Mfa, window, cx));
+        window.render_frame(cx);
+        window.click(MFA_SETUP_START_ID, cx);
+    })
+    .expect("window open");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(MFA_SECRET_COPY_ID).is_some());
+        assert!(window.try_find(MFA_URI_COPY_ID).is_some());
+
+        *bridge.refuse_mfa.lock().expect("lock") = Some(BridgeAccountError::new(
+            BridgeAccountErrorKind::Invalid,
+            "the verification code is not right",
+        ));
+        window.click(MFA_ENABLE_CODE_ID, cx);
+        window.input("000000", cx);
+        window.click(MFA_ENABLE_CONFIRM_ID, cx);
+    })
+    .expect("window open");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).mfa.status,
+            Status::bad("The verification code is not right.")
+        );
+        window.click(MFA_ENABLE_CODE_ID, cx);
+        window.input("123456", cx);
+        window.click(MFA_ENABLE_CONFIRM_ID, cx);
+    })
+    .expect("window open");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(MFA_RECOVERY_COPY_ID).is_some(),
+            "one-time recovery codes banner must show after enable"
+        );
+        assert!(
+            window.try_find(MFA_DISABLE_PASSWORD_ID).is_some(),
+            "non-proxy account prompts for password when disabling MFA"
+        );
+        window.click(MFA_DISABLE_PASSWORD_ID, cx);
+        window.input("bob-password", cx);
+        window.click(MFA_DISABLE_CODE_ID, cx);
+        window.input("654321", cx);
+        window.click(MFA_DISABLE_BUTTON_ID, cx);
+    })
+    .expect("window open");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(MFA_SETUP_START_ID).is_some());
+        assert!(window.try_find(MFA_RECOVERY_COPY_ID).is_none());
+    })
+    .expect("window open");
+    let requests = bridge.requests();
+    assert!(requests.contains(&"setup-mfa".to_string()), "{requests:?}");
+    assert!(requests.contains(&"enable-mfa 000000".to_string()), "{requests:?}");
+    assert!(
+        requests.contains(&"disable-mfa bob-password 654321".to_string()),
+        "{requests:?}"
+    );
+}
+
+#[gpui::test]
+fn admin_can_reset_account_mfa(cx: &mut TestAppContext) {
+    let bridge = FakeBridge::signed_in_as("alice", BridgeRole::Admin);
+    let mut bob = account("bob", BridgeRole::Full);
+    bob.mfa_enabled = true;
+    *bridge.accounts.lock().expect("lock") = vec![account("alice", BridgeRole::Admin), bob];
+
+    let (view, window) = open(cx, bridge.clone());
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.select_section(AccountSection::Accounts, window, cx);
+            view.select_account("alice", window, cx);
+        });
+        window.render_frame(cx);
+        assert!(
+            window.try_find(ADMIN_RESET_MFA_ID).is_none(),
+            "accounts without MFA hide reset button"
+        );
+        view.update(cx, |view, cx| view.select_account("bob", window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find(ADMIN_RESET_MFA_ID).is_some());
+        window.click(ADMIN_RESET_MFA_ID, cx);
+    })
+    .expect("window open");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).admin.status, Status::good("MFA reset for bob."));
+        assert!(window.try_find(ADMIN_RESET_MFA_ID).is_none());
+    })
+    .expect("window open");
+    assert!(bridge.requests().contains(&"reset-mfa bob".to_string()));
 }

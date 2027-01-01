@@ -605,24 +605,41 @@ impl RedisStore {
             }
         }
 
+        let mut accounts = Vec::new();
+        let accounts_key = self.key("accounts");
+        let mut account_pairs: Vec<(String, String)> = self
+            .run(|mut conn| {
+                let accounts_key = accounts_key.clone();
+                async move { redis::cmd("HGETALL").arg(&accounts_key).query_async(&mut conn).await }
+            })
+            .await?;
+        account_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, raw_doc) in account_pairs {
+            accounts.push(from_json::<crate::accounts::AccountRecord>(&raw_doc)?);
+        }
+
         Ok(RawRotationSnapshot {
             store_label: format!("redis (prefix: {})", self.prefix),
             master_key_check,
             servers,
+            accounts,
             live_trash,
         })
     }
 
-    /// Writes pre-verified rotated server docs, live trash payloads, and
-    /// `{prefix}:meta` `master_key_check` while preserving existing trash TTLs.
+    /// Writes pre-verified rotated server docs, account MFA secrets, live
+    /// trash payloads, and `{prefix}:meta` `master_key_check` while preserving
+    /// existing trash TTLs.
     pub(crate) async fn apply_rotation(&self, prepared: &PreparedRotation) -> io::Result<()> {
         let servers_key = self.key("servers");
+        let accounts_key = self.key("accounts");
         let versions_key = self.key("versions");
         let meta_key = self.key("meta");
         let prefix = self.prefix.clone();
 
         self.run(|mut conn| {
             let servers_key = servers_key.clone();
+            let accounts_key = accounts_key.clone();
             let versions_key = versions_key.clone();
             let meta_key = meta_key.clone();
             let prefix = prefix.clone();
@@ -637,6 +654,20 @@ impl RedisStore {
                 }
                 if !prepared.servers.is_empty() {
                     pipe.cmd("HINCRBY").arg(&versions_key).arg("servers").arg(1i64).ignore();
+                }
+                for acct in &prepared.accounts {
+                    pipe.cmd("HSET")
+                        .arg(&accounts_key)
+                        .arg(&acct.record.name)
+                        .arg(&acct.json_doc)
+                        .ignore();
+                }
+                if !prepared.accounts.is_empty() {
+                    pipe.cmd("HINCRBY")
+                        .arg(&versions_key)
+                        .arg("accounts")
+                        .arg(1i64)
+                        .ignore();
                 }
                 for item in &prepared.trash {
                     let payload_key = format!("{prefix}:trash_payload:{}", item.server_id);

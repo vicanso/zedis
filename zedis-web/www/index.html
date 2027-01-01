@@ -14,7 +14,8 @@
   main { max-width: 22rem; margin: 18vh auto 0; padding: 1.5rem; border: 1px solid var(--line); border-radius: .5rem; }
   h1 { font-size: 1.1rem; margin: 0 0 1rem; }
   label { display: block; }
-  label + label { margin-top: .75rem; }
+  label + label, #login-credentials > label + label, #login-mfa > label { margin-top: .75rem; }
+  .login-actions { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
   label span { display: block; margin-bottom: .25rem; font-size: .85rem; opacity: .8; }
   label.check { display: flex; align-items: center; gap: .5rem; }
   label.check input { width: auto; }
@@ -56,19 +57,39 @@
        the browser's own password manager offer to save the credential and
        fill it in next time. The password is never kept by this page. -->
   <form id="login-form" autocomplete="on">
-    <label>
-      <span data-i18n="username">Username</span>
-      <input id="username" name="username" type="text" autocomplete="username" required />
-    </label>
-    <label>
-      <span data-i18n="password">Password</span>
-      <input id="password" name="password" type="password" autocomplete="current-password" required />
-    </label>
-    <label class="check">
-      <input id="remember" name="remember" type="checkbox" checked />
-      <span data-i18n="remember_device">Keep me signed in on this device (30 days)</span>
-    </label>
-    <button id="go" type="submit" data-i18n="sign_in">Sign in</button>
+    <div id="login-credentials">
+      <label>
+        <span data-i18n="username">Username</span>
+        <input id="username" name="username" type="text" autocomplete="username" required />
+      </label>
+      <label>
+        <span data-i18n="password">Password</span>
+        <input id="password" name="password" type="password" autocomplete="current-password" required />
+      </label>
+      <label class="check">
+        <input id="remember" name="remember" type="checkbox" checked />
+        <span data-i18n="remember_device">Keep me signed in on this device (30 days)</span>
+      </label>
+    </div>
+    <div id="login-mfa" hidden>
+      <p class="note" data-i18n="mfa_prompt">Enter the 6-digit code from your authenticator app, or a recovery code.</p>
+      <label>
+        <span data-i18n="mfa_code">Verification code</span>
+        <input
+          id="totp"
+          name="totp"
+          type="text"
+          autocomplete="one-time-code"
+          inputmode="text"
+          data-i18n-placeholder="mfa_code_placeholder"
+          placeholder="6-digit code or xxxx-xxxx"
+        />
+      </label>
+    </div>
+    <div class="login-actions">
+      <button id="go" type="submit" data-i18n="sign_in">Sign in</button>
+      <button id="login-back" class="link" type="button" data-i18n="mfa_back" hidden>Back</button>
+    </div>
   </form>
   <div class="msg bad" id="login-msg"></div>
   <button id="to-setup" class="link" type="button" data-i18n="setup_title" hidden>Create the administrator</button>
@@ -556,26 +577,66 @@
   // disk, so neither a reload nor a restart of the bridge asks again, and this
   // form only comes back when /v1/servers answers 401 — the login lapsed, was
   // closed, or the account's password changed.
-  const credentials = () => ({
-    username: $("username").value.trim(),
-    password: $("password").value,
-    remember: $("remember").checked,
-  });
+  let awaitingMfa = false;
+  function setMfaStep(active) {
+    awaitingMfa = active;
+    $("login-credentials").hidden = active;
+    $("login-mfa").hidden = !active;
+    $("login-back").hidden = !active;
+    $("totp").required = active;
+    $("go").textContent = t(active ? "mfa_verify" : "sign_in");
+    if (!active) $("totp").value = "";
+  }
+
+  $("login-back").onclick = () => {
+    setMfaStep(false);
+    $("login-msg").textContent = "";
+    $("username").focus();
+  };
+
+  const credentials = () => {
+    const body = {
+      username: $("username").value.trim(),
+      password: $("password").value,
+      remember: $("remember").checked,
+    };
+    const totp = $("totp").value.trim();
+    if (awaitingMfa && totp) body.totp = totp;
+    return body;
+  };
 
   $("login-form").onsubmit = async (event) => {
     event.preventDefault();
     $("go").disabled = true;
+    $("login-msg").textContent = "";
     try {
       const res = await api("/v1/login", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(credentials()),
       });
+      if (res.status === 202) {
+        const body = await res.json().catch(() => ({}));
+        if (body.mfa_required) {
+          setMfaStep(true);
+          $("totp").focus();
+          return;
+        }
+      }
       if (!res.ok) {
-        $("login-msg").textContent = t(res.status === 429 ? "too_many_attempts" : "wrong_password");
+        if (res.status === 429) {
+          $("login-msg").textContent = t("too_many_attempts");
+        } else if (awaitingMfa) {
+          $("login-msg").textContent = t("mfa_wrong_code");
+          $("totp").value = "";
+          $("totp").focus();
+        } else {
+          $("login-msg").textContent = t("wrong_password");
+        }
         return;
       }
       $("password").value = "";
+      setMfaStep(false);
       if (!(await keptCookie("login-msg"))) return;
       await start();
     } catch (e) {
@@ -624,6 +685,7 @@
     const { open, signup } = await offers();
     $("to-setup").hidden = !open;
     $("to-signup").hidden = !signup;
+    setMfaStep(false);
     if (open) {
       show("setup");
       $("setup-token").focus();
@@ -633,18 +695,22 @@
     }
   }
   $("to-setup").onclick = () => {
+    setMfaStep(false);
     show("setup");
     $("setup-token").focus();
   };
   $("to-login").onclick = () => {
+    setMfaStep(false);
     show("login");
     $("username").focus();
   };
   $("to-signup").onclick = () => {
+    setMfaStep(false);
     show("signup");
     $("signup-name").focus();
   };
   $("signup-to-login").onclick = () => {
+    setMfaStep(false);
     show("login");
     $("username").focus();
   };

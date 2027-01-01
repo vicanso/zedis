@@ -396,6 +396,7 @@ impl SqlStore {
                     store_label: format!("{} (uninitialized schema)", self.dialect.label()),
                     master_key_check: None,
                     servers: Vec::new(),
+                    accounts: Vec::new(),
                     live_trash: Vec::new(),
                 },
                 false,
@@ -433,19 +434,27 @@ impl SqlStore {
             }
         }
 
+        let accounts = if self.table_exists("accounts").await? {
+            self.query_docs::<AccountRecord>(&st::ACCOUNTS).await?
+        } else {
+            Vec::new()
+        };
+
         Ok((
             RawRotationSnapshot {
                 store_label: self.dialect.label().to_string(),
                 master_key_check,
                 servers,
+                accounts,
                 live_trash,
             },
             true,
         ))
     }
 
-    /// Atomically applies pre-verified rotated server docs, live trash payloads,
-    /// and the new `master_key_check` inside one SQL transaction.
+    /// Atomically applies pre-verified rotated server docs, account MFA
+    /// secrets, live trash payloads, and the new `master_key_check` inside one
+    /// SQL transaction.
     pub(crate) async fn apply_rotation(&self, prepared: &PreparedRotation) -> io::Result<()> {
         let mut tx = self.pool.begin().await.map_err(db)?;
         for srv in &prepared.servers {
@@ -458,6 +467,17 @@ impl SqlStore {
         }
         if !prepared.servers.is_empty() {
             self.bump(&mut tx, "servers").await?;
+        }
+        for acct in &prepared.accounts {
+            sqlx::query(self.sql(&st::ACCOUNT_PUT))
+                .bind(acct.record.name.clone())
+                .bind(acct.json_doc.clone())
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+        }
+        if !prepared.accounts.is_empty() {
+            self.bump(&mut tx, "accounts").await?;
         }
         for item in &prepared.trash {
             sqlx::query(self.sql(&st::TRASH_PAYLOAD_UPDATE))
