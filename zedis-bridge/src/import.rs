@@ -179,6 +179,21 @@ pub(crate) async fn copy_audit<T: ImportTarget>(path: &Path, to: &T) -> io::Resu
     Ok(count)
 }
 
+/// Writes `entries` to `to` in bounded batches, returning how many went in.
+pub(crate) async fn write_audit_batches<T: ImportTarget>(entries: Vec<AuditEntry>, to: &T) -> io::Result<usize> {
+    const BATCH: usize = 500;
+    let total = entries.len();
+    let mut iter = entries.into_iter();
+    loop {
+        let batch: Vec<AuditEntry> = iter.by_ref().take(BATCH).collect();
+        if batch.is_empty() {
+            break;
+        }
+        to.write_audit_batch(batch).await?;
+    }
+    Ok(total)
+}
+
 /// The copy itself, without the check — the tests' door, on a database
 /// other tests share.
 ///

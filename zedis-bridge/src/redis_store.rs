@@ -28,6 +28,7 @@
 //!   reclaim themselves automatically.
 
 mod auth;
+mod backup;
 mod data;
 
 use crate::audit::BatchedAudit;

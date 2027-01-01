@@ -367,5 +367,24 @@ cosign verify \
 ### 子命令
 
 - `zedis-bridge migrate [--store <url>] [--dry-run] [--check]` — 检查或执行共享存储的 Schema 迁移，校验数据库/Redis 版本下限（`PostgreSQL 14+`、`MySQL 8.0.19+`、`Redis 6.2+`、`Valkey 8.0+`）与 `master.key` 封存状态。`--dry-run` 与 `--check` 保证零写入（Schema 未初始化、存在待执行/dirty/校验和冲突步骤或版本不达标时，`--check` 以非零退出）。
+- `zedis-bridge backup --output <path> [--store <url>] [--no-audit]` — 导出一份一致的 gzip 压缩备份，包含账号、邀请、账号申请、加密封存的服务器条目、保存的脚本、页面数据、key 备注、有效的加密回收站记录、指标样本、等待中的初始化令牌以及审计日志（`--no-audit` 可排除审计），附带载荷 SHA-256 摘要与 `master_key_check` 密文（Unix 下原子写入 `0600` 权限，绝不包含 `master.key` 原文）。
+- `zedis-bridge restore --input <path> [--store <url>] [--force]` — 在触碰目标存储（本地目录、PostgreSQL、MySQL 或 Redis/Valkey）**之前**先校验归档的 SHA-256 摘要与当前 `master.key` 能否解密 `master_key_check`（以及目标库已有的 `master_key_check`）。目标非空时默认拒绝，传入 `--force` 后清空并覆盖恢复。
 - `zedis-bridge setup-token [--store <url>]` — 在本地 `setup-token` 文件（`ZEDIS_CONFIG_DIR`）或共享 `--store` / `ZEDIS_BRIDGE_STORE` 数据库中生成并打印一次性初始化令牌，用于初始化或恢复管理员。
 - `zedis-bridge import-local --store <url> [--from <dir>] [--audit-file <file>]` — 使用源目录的 `master.key`，将本地数据目录（`--from`，默认 `ZEDIS_CONFIG_DIR`）及可选 `--audit-file` 一次性迁移到空的 `--store` / `ZEDIS_BRIDGE_STORE` 数据库中。
+
+## 备份与灾备演练
+
+使用 `zedis-bridge backup` 和 `zedis-bridge restore` 可在本地 `/data`、PostgreSQL、MySQL 与 Redis/Valkey 之间做可移植备份与跨引擎恢复：
+
+```bash
+# 1. 从本地 /data 导出（使用 SQL 或 Redis 时请设置 ZEDIS_BRIDGE_STORE 或 --store）
+zedis-bridge backup --output /var/backups/zedis-$(date +%F).json.gz
+
+# 2. 在隔离目录或演练环境中执行恢复验证
+ZEDIS_CONFIG_DIR=/var/tmp/zedis-dr zedis-bridge restore \
+  --input /var/backups/zedis-2026-11-01.json.gz
+```
+
+- **将 `master.key` 分开保管。** 备份归档中**绝不**包含 `master.key`：服务器密码和回收站内容均以该密钥加密保存，清单中仅写入用于校验的 `master_key_check` 密文。请将 `/data/master.key` 与备份归档分开存放在密钥管理服务或独立保险库中；缺少 `master.key` 时既无法解开密文，`restore` 也会在修改目标前拒绝执行。
+- **定期开展灾备演练。** 建议定期将生产备份连同单独保管的 `master.key` 恢复到临时 `ZEDIS_CONFIG_DIR` 或测试数据库中：执行 `zedis-bridge restore --input <归档>`（仅在确认要覆盖已有非空环境时加 `--force`），若目标为 SQL/Redis 再运行 `zedis-bridge migrate --check`，并验证 `/v1/ready`、账号登录与服务器连接是否正常。
+- **跨后端无缝恢复。** 由于备份采用统一格式，只要使用同一份 `master.key`，就能从本地 `/data` 备份并直接恢复到 PostgreSQL/MySQL/Redis，或反向恢复。（注：从 SQL/Redis 导出的哈希化初始化令牌在恢复到 SQL/Redis 时继续有效；若恢复到本地 `/data`，必要时可运行 `zedis-bridge setup-token` 重新生成。）

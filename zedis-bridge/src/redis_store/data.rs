@@ -772,14 +772,14 @@ impl PageDataBackend for RedisStore {
 // ---- audit log in Redis --------------------------------------------------------
 
 #[derive(Serialize, Deserialize)]
-struct StoredAudit {
-    id: u64,
-    at_ms: i64,
-    account: String,
-    event: String,
+pub(super) struct StoredAudit {
+    pub(super) id: u64,
+    pub(super) at_ms: i64,
+    pub(super) account: String,
+    pub(super) event: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    server: Option<String>,
-    line: String,
+    pub(super) server: Option<String>,
+    pub(super) line: String,
 }
 
 impl AuditBackend for RedisStore {

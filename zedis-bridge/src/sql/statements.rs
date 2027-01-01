@@ -102,6 +102,50 @@ pub const APPLIED_MIGRATIONS: Stmt = Stmt {
          FROM _sqlx_migrations ORDER BY version",
 };
 
+// ---- backup & restore ----------------------------------------------------------
+
+pub const DOMAIN_DATA_COUNT: Stmt = both!(
+    "SELECT (SELECT COUNT(*) FROM accounts) + (SELECT COUNT(*) FROM invites) \
+     + (SELECT COUNT(*) FROM servers) + (SELECT COUNT(*) FROM scripts) \
+     + (SELECT COUNT(*) FROM page_rows) + (SELECT COUNT(*) FROM key_notes) \
+     + (SELECT COUNT(*) FROM trash) + (SELECT COUNT(*) FROM metrics) \
+     + (SELECT COUNT(*) FROM setup_token) + (SELECT COUNT(*) FROM logins)"
+);
+pub const SIGNUPS_COUNT: Stmt = both!("SELECT COUNT(*) FROM signups");
+pub const AUDIT_COUNT: Stmt = both!("SELECT COUNT(*) FROM audit");
+
+pub const PAGE_ROWS_ALL: Stmt =
+    both!("SELECT account, row_table, row_key, row_value FROM page_rows ORDER BY account, row_table, row_key");
+pub const KEY_NOTES_ALL: Stmt = both!("SELECT server_id, redis_key, doc FROM key_notes ORDER BY server_id, key_sha256");
+pub const TRASH_LIVE_ALL: Stmt = Stmt {
+    pg: "SELECT t.server_id, t.meta, p.payload FROM trash t \
+         JOIN trash_payloads p ON p.server_id = t.server_id AND p.id = t.id \
+         WHERE t.deleted_at > $1 ORDER BY t.server_id, t.deleted_at ASC, t.id ASC",
+    my: "SELECT t.server_id, t.meta, p.payload FROM trash t \
+         JOIN trash_payloads p ON p.server_id = t.server_id AND p.id = t.id \
+         WHERE t.deleted_at > ? ORDER BY t.server_id, t.deleted_at ASC, t.id ASC",
+};
+pub const METRICS_ALL: Stmt = both!("SELECT server_id, ts_ms, sample FROM metrics ORDER BY server_id, ts_ms ASC");
+pub const SETUP_GET_FULL: Stmt = both!("SELECT token_sha256, created_at_secs FROM setup_token WHERE id = 1");
+pub const AUDIT_ALL: Stmt = both!("SELECT at_ms, account, event, server_id, line FROM audit ORDER BY id ASC");
+
+pub const CLEAR_AUDIT: Stmt = both!("DELETE FROM audit");
+pub const CLEAR_KEY_NOTES: Stmt = both!("DELETE FROM key_notes");
+pub const CLEAR_PAGE_ROWS: Stmt = both!("DELETE FROM page_rows");
+pub const CLEAR_SCRIPTS: Stmt = both!("DELETE FROM scripts");
+pub const CLEAR_METRICS: Stmt = both!("DELETE FROM metrics");
+pub const CLEAR_TRASH_PAYLOADS: Stmt = both!("DELETE FROM trash_payloads");
+pub const CLEAR_TRASH: Stmt = both!("DELETE FROM trash");
+pub const CLEAR_TRASH_BINS: Stmt = both!("DELETE FROM trash_bins");
+pub const CLEAR_SERVERS: Stmt = both!("DELETE FROM servers");
+pub const CLEAR_THROTTLE: Stmt = both!("DELETE FROM throttle");
+pub const CLEAR_LOGINS: Stmt = both!("DELETE FROM logins");
+pub const CLEAR_SETUP_TOKEN: Stmt = both!("DELETE FROM setup_token");
+pub const CLEAR_SIGNUPS: Stmt = both!("DELETE FROM signups");
+pub const CLEAR_INVITES: Stmt = both!("DELETE FROM invites");
+pub const CLEAR_ACCOUNTS: Stmt = both!("DELETE FROM accounts");
+pub const CLEAR_PRESENCE_META: Stmt = both!("DELETE FROM store_meta WHERE name LIKE 'presence:%'");
+
 /// What `import-local` asks before it copies: a database that has any of
 /// these is not empty, and is refused.
 pub const AUTHORED_COUNT: Stmt =

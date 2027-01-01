@@ -30,15 +30,15 @@ use std::collections::HashMap;
 use std::io;
 use zedis_connection::RedisServer;
 
-fn doc<T: serde::Serialize>(record: &T) -> io::Result<String> {
+pub(super) fn doc<T: serde::Serialize>(record: &T) -> io::Result<String> {
     serde_json::to_string(record).map_err(io::Error::other)
 }
 
-fn record<T: serde::de::DeserializeOwned>(doc: &str) -> io::Result<T> {
+pub(super) fn record<T: serde::de::DeserializeOwned>(doc: &str) -> io::Result<T> {
     serde_json::from_str(doc).map_err(io::Error::other)
 }
 
-fn sha256_hex(text: &str) -> String {
+pub(super) fn sha256_hex(text: &str) -> String {
     hex(&Sha256::digest(text.as_bytes()))
 }
 

@@ -34,6 +34,7 @@ mod accounts;
 mod api;
 mod audit;
 mod auth;
+mod backup;
 mod handover;
 mod import;
 mod mcp;
@@ -214,6 +215,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if std::env::args().nth(1).as_deref() == Some("migrate") {
         return migrate_cmd::run().await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("backup") {
+        return backup::run_backup().await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("restore") {
+        return backup::run_restore().await;
     }
 
     if std::env::args().any(|a| a == "--help" || a == "-h") {
@@ -462,10 +469,18 @@ fn print_help() {
     println!("the shared entries it sees (by name glob or id) and where it is read-only");
     println!("(\":ro\"; where rules disagree, write wins); none is every shared entry. Its own");
     println!("entries an account always sees and writes.");
+    print_subcommands_help();
+}
+
+fn print_subcommands_help() {
     println!();
     println!("Subcommands:");
     println!("  migrate [--store <url>] [--dry-run] [--check]");
     println!("      Inspect or apply shared-store schema migrations and verify DB/Redis floors.");
+    println!("  backup --output <path> [--store <url>] [--no-audit]");
+    println!("      Export a consistent gzip archive (never embeds master.key).");
+    println!("  restore --input <path> [--store <url>] [--force]");
+    println!("      Verify SHA-256 + master.key and restore a backup archive.");
     println!("  setup-token [--store <url>]");
     println!("      Mint a one-time setup token to create or recover an administrator.");
     println!("  import-local --store <url> [--from <dir>] [--audit-file <file>]");

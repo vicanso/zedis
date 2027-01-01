@@ -367,5 +367,24 @@ cosign verify \
 ### Subcommands
 
 - `zedis-bridge migrate [--store <url>] [--dry-run] [--check]` — inspect or apply shared-store schema migrations and verify database/Redis version floors (`PostgreSQL 14+`, `MySQL 8.0.19+`, `Redis 6.2+`, `Valkey 8.0+`) and `master.key` sealing. `--dry-run` and `--check` make zero writes (`--check` exits non-zero if migrations are pending, dirty, mismatched, or the store is uninitialized/below floor).
+- `zedis-bridge backup --output <path> [--store <url>] [--no-audit]` — export a consistent, gzip-compressed archive of accounts, invitations, signup requests, sealed server documents, scripts, page data, key notes, live sealed recycle-bin entries, metrics samples, any waiting setup token, and audit entries (`--no-audit` omits audit), stamped with a SHA-256 payload digest and a `master_key_check` ciphertext (atomic `0600` on Unix; never embeds `master.key`).
+- `zedis-bridge restore --input <path> [--store <url>] [--force]` — verify the archive's SHA-256 payload digest and active `master.key` against `master_key_check` (and any existing target `master_key_check`) **before** modifying the target store (`local`, PostgreSQL, MySQL, or Redis/Valkey). Refuses non-empty targets unless `--force` is passed.
 - `zedis-bridge setup-token [--store <url>]` — mint and print a one-time setup token in the local `setup-token` file (`ZEDIS_CONFIG_DIR`) or shared `--store` / `ZEDIS_BRIDGE_STORE` database so an administrator can be created or recovered.
 - `zedis-bridge import-local --store <url> [--from <dir>] [--audit-file <file>]` — migrate a local data directory (`--from`, else `ZEDIS_CONFIG_DIR`) and optional `--audit-file` once into an empty `--store` / `ZEDIS_BRIDGE_STORE` database using that directory's `master.key`.
+
+## Backups and disaster recovery
+
+Use `zedis-bridge backup` and `zedis-bridge restore` for portable, cross-backend backups across local `/data`, PostgreSQL, MySQL, and Redis/Valkey:
+
+```bash
+# 1. Export from local /data (or set ZEDIS_BRIDGE_STORE / --store for SQL or Redis)
+zedis-bridge backup --output /var/backups/zedis-$(date +%F).json.gz
+
+# 2. Disaster-recovery drill into an isolated directory or staging database
+ZEDIS_CONFIG_DIR=/var/tmp/zedis-dr zedis-bridge restore \
+  --input /var/backups/zedis-2026-11-01.json.gz
+```
+
+- **Store `master.key` separately.** Backup archives intentionally **never** embed `master.key`: server credentials and recycle-bin payloads stay sealed with it, and the manifest only carries a `master_key_check` seal. Keep `/data/master.key` in a separate secret manager or offline vault from your backup archives; without both, secrets cannot be opened and `restore` refuses to proceed before touching the target.
+- **Disaster-recovery drills.** Regularly verify backups against a staging database or temporary `ZEDIS_CONFIG_DIR` containing the backed-up `master.key`: run `zedis-bridge restore --input <archive>` (add `--force` only when intentionally replacing an existing non-empty store), run `zedis-bridge migrate --check` if targeting SQL/Redis, and verify `/v1/ready`, account login, and server connectivity.
+- **Consistent cross-backend moves.** Because archives use one portable format, you can back up from local `/data` and restore directly into PostgreSQL/MySQL/Redis (or the reverse) using the same `master.key`. (Note: a hashed setup token exported from SQL/Redis stays valid when restored to SQL/Redis; when restoring to local `/data`, mint a fresh one with `zedis-bridge setup-token` if needed.)

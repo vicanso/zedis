@@ -58,6 +58,19 @@ fn unhex(hex: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+fn list_hex_stems(dir: &FsPath) -> Vec<String> {
+    let Ok(files) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = files
+        .flatten()
+        .filter_map(|f| f.file_name().into_string().ok())
+        .filter_map(|name| name.strip_suffix(".json").and_then(unhex))
+        .collect();
+    names.sort();
+    names
+}
+
 fn read_json<T: Default + serde::de::DeserializeOwned>(path: &FsPath) -> io::Result<T> {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
@@ -96,6 +109,11 @@ impl LocalPageRows {
 
     pub fn read(&self, account: &str) -> io::Result<AccountRows> {
         read_json(&self.path(account))
+    }
+
+    /// Every account that has rows stored here (used by `backup`).
+    pub fn accounts(&self) -> Vec<String> {
+        list_hex_stems(self.dir.as_path())
     }
 
     pub fn put(&self, account: &str, table: String, key: String, value: Option<String>) -> Result<(), RowError> {
@@ -155,18 +173,9 @@ impl LocalKeyNotes {
         self.dir.join(format!("{}.json", hex(server_id.as_bytes())))
     }
 
-    /// The servers that have notes here, by id (used by `import-local`).
+    /// The servers that have notes here, by id (used by `import-local` and `backup`).
     pub fn servers(&self) -> Vec<String> {
-        let Ok(files) = std::fs::read_dir(self.dir.as_path()) else {
-            return Vec::new();
-        };
-        let mut servers: Vec<String> = files
-            .flatten()
-            .filter_map(|f| f.file_name().into_string().ok())
-            .filter_map(|name| name.strip_suffix(".json").and_then(unhex))
-            .collect();
-        servers.sort();
-        servers
+        list_hex_stems(self.dir.as_path())
     }
 
     pub fn list(&self, server_id: &str) -> io::Result<BTreeMap<String, KeyNote>> {
