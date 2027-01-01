@@ -1,0 +1,58 @@
+[Unit]
+Description=Zedis Web HTTP Bridge
+Documentation=https://github.com/vicanso/zedis/blob/main/docs/WEB.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zedis
+Group=zedis
+StateDirectory=zedis-bridge
+StateDirectoryMode=0700
+ConfigurationDirectory=zedis-bridge
+ConfigurationDirectoryMode=0750
+WorkingDirectory=/var/lib/zedis-bridge
+
+# Default environment; overrides live in /etc/zedis-bridge/zedis-bridge.env (0600).
+Environment=ZEDIS_CONFIG_DIR=/var/lib/zedis-bridge
+Environment=RUST_LOG=info
+Environment=LISTEN_ADDR=127.0.0.1:7379
+Environment=ZEDIS_BRIDGE_EXTRA_ARGS=
+EnvironmentFile=-/etc/zedis-bridge/zedis-bridge.env
+
+ExecStart=/usr/local/bin/zedis-bridge --listen ${LISTEN_ADDR} $ZEDIS_BRIDGE_EXTRA_ARGS
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+LimitNOFILE=65536
+
+# Security hardening
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+# State dir (/var/lib/zedis-bridge) holds master.key, accounts, servers, and optional audit.log.
+ReadWritePaths=/var/lib/zedis-bridge
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,150 @@
+# Default values for zedis-web.
+#
+# Deployment modes:
+# 1. Single-node (default): replicaCount=1 with persistence.enabled=true.
+#    State, accounts, and master.key live on the PersistentVolumeClaim at /data.
+# 2. Multi-replica HA: replicaCount>1 with persistence.enabled=false, a shared
+#    store.url (or store.existingSecret) pointing to PostgreSQL/MySQL/Redis, and
+#    a shared masterKey (masterKey.value or masterKey.existingSecret) mounted at
+#    /data/master.key. Keep sticky sessions enabled on the Service or Ingress.
+
+replicaCount: 1
+
+image:
+  repository: vicanso/zedis-web
+  pullPolicy: IfNotPresent
+  # Overrides the image tag whose default is the chart appVersion.
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  # Specifies whether a service account should be created.
+  create: true
+  # Automatically mount a ServiceAccount's API credentials.
+  automount: false
+  annotations: {}
+  name: ""
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  port: 7379
+  annotations: {}
+  # ClientIP affinity helps keep terminal and /v1/watch requests on one replica
+  # when an Ingress controller does not manage zedis_bridge cookie affinity.
+  sessionAffinity: ClientIP
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+    # Recommended for multi-replica HA with ingress-nginx:
+    # nginx.ingress.kubernetes.io/affinity: "cookie"
+    # nginx.ingress.kubernetes.io/session-cookie-name: "zedis_bridge"
+    # nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+  hosts:
+    - host: zedis.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  #  - secretName: zedis-tls
+  #    hosts:
+  #      - zedis.example.com
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 1000m
+    memory: 512Mi
+
+config:
+  listen: "0.0.0.0:7379"
+  # Subpath prefix (e.g. "/zedis") sets ZEDIS_BRIDGE_BASE_PATH and prefixes
+  # liveness (/v1/health) and readiness (/v1/ready) HTTP probes automatically.
+  basePath: ""
+  # Enable only for local plain-HTTP testing without TLS termination.
+  insecureCookie: false
+  # Optional pre-seeded one-time administrator setup token (ZEDIS_BRIDGE_SETUP_TOKEN).
+  setupToken: ""
+  # Optional self-service account request mode: "" / "off" or "approval".
+  signup: ""
+  logLevel: "info"
+  trustedHeader: ""
+  trustedProxy: ""
+  audit:
+    # Set to "off" to disable database audit, or a file path such as "/data/audit.log".
+    log: ""
+    writes: false
+    retentionDays: 365
+    webhook:
+      url: ""
+      format: ""
+      secret: ""
+      events: ""
+
+store:
+  # PostgreSQL 14+, MySQL 8.0.19+, or Redis/Valkey connection URL (ZEDIS_BRIDGE_STORE).
+  url: ""
+  # Name of an existing Secret containing ZEDIS_BRIDGE_STORE (takes precedence over store.url).
+  existingSecret: ""
+  existingSecretKey: "ZEDIS_BRIDGE_STORE"
+
+masterKey:
+  # Base64-encoded 32-byte key (e.g. `openssl rand -base64 32`), required when running
+  # multiple replicas against a shared store so every pod shares /data/master.key.
+  value: ""
+  # Name of an existing Secret containing master.key (takes precedence over masterKey.value).
+  existingSecret: ""
+  existingSecretKey: "master.key"
+
+persistence:
+  enabled: true
+  existingClaim: ""
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 1Gi
+  annotations: {}
+
+livenessProbe:
+  enabled: true
+  initialDelaySeconds: 5
+  periodSeconds: 15
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+readinessProbe:
+  enabled: true
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+extraEnv: []

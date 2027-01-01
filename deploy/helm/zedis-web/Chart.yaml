@@ -1,0 +1,14 @@
+apiVersion: v2
+name: zedis-web
+description: Helm chart for deploying Zedis Web (zedis-bridge) on Kubernetes
+type: application
+version: 0.22.0
+appVersion: "0.22.0"
+home: https://zedis.net
+sources:
+  - https://github.com/vicanso/zedis
+keywords:
+  - redis
+  - valkey
+  - gui
+  - zedis

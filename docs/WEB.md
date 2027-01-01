@@ -276,3 +276,93 @@ Kept in the browser rather than on the bridge (`localStorage`): the per-device *
 Everything built on a request and a reply works — the key tree, every value editor (including persisted key-pattern `View as` bindings), the terminal, metrics with their 1h / 24h / 7d history, slow log, config, clients, memory analysis, topology (cluster nodes, slots, load and resharding, Sentinel administration, and standalone replication), value search, multi-database key search (⌘⇧F), cross-server compare (a dialog here, with *Copy to target*), server-to-server key copy, the troubleshooting report, the proto viewers (*Protobuf* in the menu: the schema is pasted or chosen as a `.proto` file and compiled in the page, the well-known `google/protobuf` types importable, no include folders), the recycle bin and the Lua script library — and so do the streaming panels: Live Monitor, Pub/Sub and keyspace notifications (see *Streaming panels* below). Every export is a download — CSV and JSON from the panels, a value, the terminal's output, a connection export, the troubleshooting report, and keys with their values (*Export Keys…* in Tools, or a key, a folder or a selection in the tree: binary `.zedis-dump`, JSON, CSV, or `.redis` commands, matching the desktop's export formats, built in memory in the tab up to 64 MB, or copied straight to another server) — and a file is picked through the browser to import a value, import keys (*Import keys…* in Tools / status bar / ⌘K: a binary `.zedis-dump`, JSON, or CSV export up to 64 MB with conflict preview and skip/overwrite/abort modes; disabled in read-only mode), load a connection export into the import box, or analyze an RDB dump offline (up to 256 MB, read into the tab). A value written from the page is at most about 1.5 MB, the bridge's limit for one request (2 MB of JSON, the value base64 inside it): a larger string or JSON value opens read-only there and says why, and a value import or single-key `RESTORE` stops at the same size. *Diagnose Connection* (the connection form's Diagnose button, a connection's menu, or the panel shown when a server cannot be reached) runs on the bridge — the DNS, TCP, SSH, TLS, AUTH and PING stages from where the bridge stands, which is what dials the server for a page (`POST /v1/servers/{id}/diagnose` and `POST /v1/servers/diagnose`) — and so does Sentinel administration (`/v1/servers/{id}/sentinel/…`, where reads are open to read-only accounts and mutations enforce write permissions, the Prod write lock, and redacted audit logging). Not available in the browser: outbound alert webhooks (a browser tab has no outbound HTTP client of its own; any webhook URL configured on the desktop is preserved when editing alert rules in the browser), the script viewers / Custom Decoder (kept desktop-only for security: running account-supplied shell commands on the bridge host would be a remote command execution surface), and the shortcuts a browser keeps for itself (⌘N / ⌘T / ⌘W / ⌘Q). Also unavailable is whatever needs a path or a second window: the About window, and the installed app's own housekeeping: updates, the logs folder, the diagnostics bundle. Settings opens as a dialog over the page, with the sections that apply to a page — appearance, date and time, key behaviour, workspace tabs — and without the ones about an installed program (connection timeouts, which in the browser are the bridge's to set; the AI assistant; the tray, updater and proxy; the backup file). Those portable `UserPreferences` sync per account through `/v1/page-data` (staying browser-local only for locked demonstration accounts), while multi-tab `WorkspaceSession` (open tabs, active server/db, and pane widths) stays browser-local (`localStorage`) and is restored after the initial `/v1/servers` load. The value editors colour JSON and Lua there as on the desktop, with a lighter highlighter (syntect — the desktop's tree-sitter cannot be built for WebAssembly): blocks fold by their braces, and a value over 512 kB is shown plain, because the page parses the whole of it again after each pause in typing, on its one thread. Tags, notes, favorites, recent keys, search history, saved scripts, proto viewers, alert rules, `"view_as_rules"`, and `UserPreferences` are kept by the bridge (see *Your data on the bridge*); `WorkspaceSession` and the terminal's command history are kept in the browser. A page left in a background browser tab slows its polling down by itself. What is left out is not offered: its menu items, buttons and shortcuts are absent in the browser, rather than there and silent. The desktop app remains the complete client.
 
 Without Docker, `make web-dist` builds the same thing as a single self-contained binary.
+
+## Deployment packages
+
+Ready-to-use deployment manifests live under `deploy/`:
+
+### Docker Compose (`deploy/compose/`)
+
+[`deploy/compose/docker-compose.yml`](../deploy/compose/docker-compose.yml) and [`deploy/compose/.env.example`](../deploy/compose/.env.example) run `vicanso/zedis-web` alongside `postgres:16-alpine`:
+
+- **Persistent storage:** mounts `zedis-data` at `/data` (holding `master.key`) and `zedis-pg` at `/var/lib/postgresql/data`. When scaling multiple `zedis-web` replicas, mount the same `/data/master.key` into every replica.
+- **Hardening:** runs as non-root `65532:65532` with `read_only: true`, `/tmp` tmpfs, `cap_drop: [ALL]`, `no-new-privileges:true`, and loopback-only port binding (`127.0.0.1:7379`) by default.
+- **Health checks & proxy annotations:** `postgres` uses `pg_isready`, while `zedis-web` exposes `/v1/health` (process liveness) and `/v1/ready` (PostgreSQL readiness within 2s, `503` otherwise). Because the upstream distroless image contains no shell, `curl`, or `wget`, configure your host check or reverse proxy (such as the included optional Traefik labels with `zedis_bridge` sticky cookies) against `/v1/ready`.
+
+```bash
+cd deploy/compose
+cp .env.example .env   # set POSTGRES_PASSWORD and optional ZEDIS_BRIDGE_* settings
+docker compose up -d
+docker compose logs zedis-web | grep "setup token"
+```
+
+### systemd (`deploy/systemd/`)
+
+[`deploy/systemd/zedis-bridge.service`](../deploy/systemd/zedis-bridge.service) and [`deploy/systemd/zedis-bridge.env.example`](../deploy/systemd/zedis-bridge.env.example) run `zedis-bridge` as a dedicated unprivileged `zedis` system user with `StateDirectory=zedis-bridge` (`/var/lib/zedis-bridge`, `0700`, `UMask=0077`), `NoNewPrivileges=true`, `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, `MemoryDenyWriteExecute=true`, and `ReadWritePaths=/var/lib/zedis-bridge`:
+
+```bash
+sudo useradd --system --home-dir /var/lib/zedis-bridge --shell /usr/sbin/nologin zedis
+sudo install -d -o zedis -g zedis -m 0700 /var/lib/zedis-bridge
+sudo install -d -o root -g zedis -m 0750 /etc/zedis-bridge
+sudo install -m 0644 deploy/systemd/zedis-bridge.service /etc/systemd/system/zedis-bridge.service
+sudo install -o root -g zedis -m 0640 deploy/systemd/zedis-bridge.env.example /etc/zedis-bridge/zedis-bridge.env
+sudo systemctl daemon-reload
+sudo systemctl enable --now zedis-bridge
+```
+
+### Helm v3 chart (`deploy/helm/zedis-web/`)
+
+The Kubernetes chart under [`deploy/helm/zedis-web/`](../deploy/helm/zedis-web/Chart.yaml) supports both deployment modes:
+
+- **Single-node PVC (default):** `replicaCount: 1`, `persistence.enabled: true` (`ReadWriteOnce` mounted at `/data`, `Recreate` rollout strategy).
+- **Multi-replica HA:** set `replicaCount` > 1, `persistence.enabled: false`, `store.url` (or `store.existingSecret`) to your shared PostgreSQL/MySQL/Redis database, and `masterKey.value` (or `masterKey.existingSecret`) so every pod mounts the same `/data/master.key` read-only. Keep `service.sessionAffinity: ClientIP` or ingress cookie affinity (`zedis_bridge`) enabled.
+- **Base path & security:** `config.basePath` sets `ZEDIS_BRIDGE_BASE_PATH` and automatically prefixes the `livenessProbe` (`/v1/health`) and `readinessProbe` (`/v1/ready`) HTTP paths. Pods enforce `runAsNonRoot: true`, `runAsUser: 65532`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault`, and default CPU/memory requests and limits.
+
+### Air-gapped bundle & supply-chain verification
+
+`scripts/web-offline-bundle.sh` produces a self-contained offline archive `zedis-web-offline-<version>-<arch>.tar.gz` (+ `.sha256`) containing `deploy/{compose,systemd,helm}`, the `make web-dist` binary tarball (or `--binary-tar <path>`), an optional `docker save` image archive (`--image-tar <path>`), `SHA256SUMS`, and generated `INSTALL-OFFLINE.md` instructions (`--manifest-only` skips building/copying binary and image tarballs).
+
+Tagged `vicanso/zedis-web` container releases also publish SPDX SBOMs (`anchore/sbom-action`), GitHub build provenance & SBOM attestations (`actions/attest-build-provenance`, `actions/attest-sbom`), and keyless Sigstore signatures (`cosign sign`):
+
+```bash
+cosign verify \
+  --certificate-identity-regexp "^https://github.com/vicanso/zedis/.github/workflows/publish.yml@" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  docker.io/vicanso/zedis-web:0.22.0
+```
+
+## CLI flags and environment variables
+
+`zedis-bridge` reads configuration from CLI flags (`--flag value` or `--flag=value`) first, falling back to environment variables when a flag is omitted (blank environment values are treated as unset). `--audit-writes` is active when either the flag or `ZEDIS_BRIDGE_AUDIT_WRITES` (`1`, `true`, `yes`) is set.
+
+### Server flags and environment variables
+
+| CLI Flag | Environment Variable | Default | Purpose |
+| --- | --- | --- | --- |
+| `--listen <addr>` | — | `127.0.0.1:7379` (image `CMD`: `0.0.0.0:7379`) | TCP bind address and port (`--listen 0.0.0.0:7379` behind TLS) |
+| `--base-path <path>` | `ZEDIS_BRIDGE_BASE_PATH` | `""` (root `/`) | Mount prefix for page, API, probes, and login cookie `Path` (e.g. `/zedis`) |
+| `--static <dir>` | — | Embedded release bundle (`zedis-web/www` in debug builds) | Serve web assets from a local directory instead of the compiled-in bundle |
+| `--insecure-cookie` | — | `false` (`Secure` cookies enabled) | Omit the `Secure` attribute on login cookies (plain-HTTP local trials only) |
+| `--store <url>` | `ZEDIS_BRIDGE_STORE` | Local config directory | Shared PostgreSQL 14+, MySQL 8.0.19+, or Redis/Valkey URL (prefer env var) |
+| `--audit-log <path\|off>` | `ZEDIS_BRIDGE_AUDIT_LOG` | Off locally; DB table with `--store` | JSONL audit log path, or `off` to disable database audit |
+| `--audit-writes` | `ZEDIS_BRIDGE_AUDIT_WRITES` | `false` (`1` / `true` / `yes` enables) | Also audit plain Redis data writes and recycle-bin deletions |
+| `--audit-retention-days <days>` | `ZEDIS_BRIDGE_AUDIT_RETENTION_DAYS` | `365` (`0` keeps forever) | Days to retain database audit rows before automatic pruning |
+| `--audit-webhook <url>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK` | — | Push high-signal audit events to a Feishu/Lark, DingTalk, WeCom, Slack, or JSON webhook |
+| `--audit-webhook-format <name>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK_FORMAT` | Auto-detected by host (`json` fallback) | Override webhook payload format: `json`, `feishu`, `lark`, `dingtalk`, `wecom`, `slack` |
+| `--audit-webhook-secret <secret>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK_SECRET` | — | Signing secret for Feishu or DingTalk webhooks (prefer env var) |
+| `--audit-webhook-events <list>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK_EVENTS` | All except `login`, `logout`, `tool` | Comma-separated audit event filter list, or `all` |
+| `--trusted-header <name>` | `ZEDIS_BRIDGE_TRUSTED_HEADER` | — | Request header holding reverse-proxy authenticated username (requires `--trusted-proxy`) |
+| `--trusted-proxy <cidr,…>` | `ZEDIS_BRIDGE_TRUSTED_PROXY` | — | Comma-separated proxy IPs/CIDRs trusted for `--trusted-header` (requires `--trusted-header`) |
+| `--signup <mode>` | `ZEDIS_BRIDGE_SIGNUP` | `off` | Self-service account requests: `off` or `approval` |
+| `--users-file <path>` | `ZEDIS_BRIDGE_USERS_FILE` | — | Legacy TOML `[[users]]` file imported once into an empty store |
+| — | `ZEDIS_BRIDGE_SETUP_TOKEN` | Auto-generated `setup-token` file | Pre-seed the one-time setup token when no administrator exists |
+| — | `ZEDIS_BRIDGE_USERS` | — | Legacy inline `user@pass` list imported once into an empty store |
+| — | `ZEDIS_CONFIG_DIR` | OS config dir (image sets `/data`) | Data/config directory holding `master.key`, servers, accounts, trash, and metrics |
+| — | `RUST_LOG` | `info` | `tracing-subscriber` log filter (e.g. `info`, `debug`, `zedis_bridge=debug`) |
+| — | `RUST_ENV` | — | Set `dev` to isolate state into `<config_dir>/dev` when `ZEDIS_CONFIG_DIR` is unset |
+| `--help`, `-h` | — | — | Print CLI usage summary and exit |
+
+### Subcommands
+
+- `zedis-bridge setup-token [--store <url>]` — mint and print a one-time setup token in the local `setup-token` file (`ZEDIS_CONFIG_DIR`) or shared `--store` / `ZEDIS_BRIDGE_STORE` database so an administrator can be created or recovered.
+- `zedis-bridge import-local --store <url> [--from <dir>] [--audit-file <file>]` — migrate a local data directory (`--from`, else `ZEDIS_CONFIG_DIR`) and optional `--audit-file` once into an empty `--store` / `ZEDIS_BRIDGE_STORE` database using that directory's `master.key`.

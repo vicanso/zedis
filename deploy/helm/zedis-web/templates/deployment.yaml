@@ -1,0 +1,205 @@
+{{- $basePath := include "zedis-web.basePath" . -}}
+{{- $hasStore := or .Values.store.url .Values.store.existingSecret -}}
+{{- $hasMasterKey := or .Values.masterKey.value .Values.masterKey.existingSecret -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "zedis-web.fullname" . }}
+  labels:
+    {{- include "zedis-web.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    {{- if and .Values.persistence.enabled (not $hasStore) }}
+    type: Recreate
+    {{- else }}
+    type: RollingUpdate
+    {{- end }}
+  selector:
+    matchLabels:
+      {{- include "zedis-web.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        {{- if include "zedis-web.createSecret" . }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "zedis-web.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "zedis-web.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: {{ .Chart.Name }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--listen"
+            - {{ .Values.config.listen | quote }}
+            {{- if .Values.config.insecureCookie }}
+            - "--insecure-cookie"
+            {{- end }}
+          env:
+            - name: ZEDIS_CONFIG_DIR
+              value: "/data"
+            - name: RUST_LOG
+              value: {{ .Values.config.logLevel | default "info" | quote }}
+            {{- if $basePath }}
+            - name: ZEDIS_BRIDGE_BASE_PATH
+              value: {{ $basePath | quote }}
+            {{- end }}
+            {{- if .Values.store.existingSecret }}
+            - name: ZEDIS_BRIDGE_STORE
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.store.existingSecret }}
+                  key: {{ .Values.store.existingSecretKey | default "ZEDIS_BRIDGE_STORE" }}
+            {{- else if .Values.store.url }}
+            - name: ZEDIS_BRIDGE_STORE
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "zedis-web.secretName" . }}
+                  key: ZEDIS_BRIDGE_STORE
+            {{- end }}
+            {{- if .Values.config.setupToken }}
+            - name: ZEDIS_BRIDGE_SETUP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "zedis-web.secretName" . }}
+                  key: ZEDIS_BRIDGE_SETUP_TOKEN
+            {{- end }}
+            {{- if .Values.config.signup }}
+            - name: ZEDIS_BRIDGE_SIGNUP
+              value: {{ .Values.config.signup | quote }}
+            {{- end }}
+            {{- if .Values.config.trustedHeader }}
+            - name: ZEDIS_BRIDGE_TRUSTED_HEADER
+              value: {{ .Values.config.trustedHeader | quote }}
+            {{- end }}
+            {{- if .Values.config.trustedProxy }}
+            - name: ZEDIS_BRIDGE_TRUSTED_PROXY
+              value: {{ .Values.config.trustedProxy | quote }}
+            {{- end }}
+            {{- if .Values.config.audit.log }}
+            - name: ZEDIS_BRIDGE_AUDIT_LOG
+              value: {{ .Values.config.audit.log | quote }}
+            {{- end }}
+            {{- if .Values.config.audit.writes }}
+            - name: ZEDIS_BRIDGE_AUDIT_WRITES
+              value: "1"
+            {{- end }}
+            {{- if not (kindIs "invalid" .Values.config.audit.retentionDays) }}
+            - name: ZEDIS_BRIDGE_AUDIT_RETENTION_DAYS
+              value: {{ .Values.config.audit.retentionDays | quote }}
+            {{- end }}
+            {{- if .Values.config.audit.webhook.url }}
+            - name: ZEDIS_BRIDGE_AUDIT_WEBHOOK
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "zedis-web.secretName" . }}
+                  key: ZEDIS_BRIDGE_AUDIT_WEBHOOK
+            {{- end }}
+            {{- if .Values.config.audit.webhook.format }}
+            - name: ZEDIS_BRIDGE_AUDIT_WEBHOOK_FORMAT
+              value: {{ .Values.config.audit.webhook.format | quote }}
+            {{- end }}
+            {{- if .Values.config.audit.webhook.secret }}
+            - name: ZEDIS_BRIDGE_AUDIT_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "zedis-web.secretName" . }}
+                  key: ZEDIS_BRIDGE_AUDIT_WEBHOOK_SECRET
+            {{- end }}
+            {{- if .Values.config.audit.webhook.events }}
+            - name: ZEDIS_BRIDGE_AUDIT_WEBHOOK_EVENTS
+              value: {{ .Values.config.audit.webhook.events | quote }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 7379
+              protocol: TCP
+          {{- if .Values.livenessProbe.enabled }}
+          livenessProbe:
+            httpGet:
+              path: {{ include "zedis-web.healthPath" . | quote }}
+              port: http
+            initialDelaySeconds: {{ .Values.livenessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.livenessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.livenessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.livenessProbe.failureThreshold }}
+          {{- end }}
+          {{- if .Values.readinessProbe.enabled }}
+          readinessProbe:
+            httpGet:
+              path: {{ include "zedis-web.readyPath" . | quote }}
+              port: http
+            initialDelaySeconds: {{ .Values.readinessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.readinessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.readinessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.readinessProbe.failureThreshold }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+            {{- if $hasMasterKey }}
+            - name: master-key
+              mountPath: /data/master.key
+              {{- if .Values.masterKey.existingSecret }}
+              subPath: {{ .Values.masterKey.existingSecretKey | default "master.key" }}
+              {{- else }}
+              subPath: master.key
+              {{- end }}
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "zedis-web.pvcName" . }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
+        {{- if $hasMasterKey }}
+        - name: master-key
+          secret:
+            {{- if .Values.masterKey.existingSecret }}
+            secretName: {{ .Values.masterKey.existingSecret }}
+            {{- else }}
+            secretName: {{ include "zedis-web.secretName" . }}
+            {{- end }}
+            defaultMode: 0400
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

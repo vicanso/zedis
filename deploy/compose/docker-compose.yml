@@ -1,0 +1,101 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-zedis}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-zedis}
+    volumes:
+      - zedis-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-zedis} -d $${POSTGRES_DB:-zedis}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - zedis-net
+
+  zedis-web:
+    image: ${ZEDIS_IMAGE:-vicanso/zedis-web:0.22.0}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      # Bind to loopback by default and terminate TLS in a reverse proxy.
+      - "${ZEDIS_BIND_HOST:-127.0.0.1}:${ZEDIS_PORT:-7379}:7379"
+    # Append "--insecure-cookie" ONLY for plain-HTTP local trials; never in production.
+    command: ["--listen", "0.0.0.0:7379"]
+    environment:
+      # /data holds master.key (which encrypts Redis credentials and recycle-bin payloads).
+      # Every replica sharing the PostgreSQL store must mount the exact same /data/master.key.
+      ZEDIS_CONFIG_DIR: /data
+      ZEDIS_BRIDGE_STORE: postgres://${POSTGRES_USER:-zedis}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-zedis}?sslmode=disable
+      ZEDIS_BRIDGE_BASE_PATH: ${ZEDIS_BRIDGE_BASE_PATH:-}
+      ZEDIS_BRIDGE_SETUP_TOKEN: ${ZEDIS_BRIDGE_SETUP_TOKEN:-}
+      ZEDIS_BRIDGE_SIGNUP: ${ZEDIS_BRIDGE_SIGNUP:-}
+      ZEDIS_BRIDGE_AUDIT_LOG: ${ZEDIS_BRIDGE_AUDIT_LOG:-}
+      ZEDIS_BRIDGE_AUDIT_WRITES: ${ZEDIS_BRIDGE_AUDIT_WRITES:-}
+      ZEDIS_BRIDGE_AUDIT_RETENTION_DAYS: ${ZEDIS_BRIDGE_AUDIT_RETENTION_DAYS:-365}
+      ZEDIS_BRIDGE_AUDIT_WEBHOOK: ${ZEDIS_BRIDGE_AUDIT_WEBHOOK:-}
+      ZEDIS_BRIDGE_AUDIT_WEBHOOK_FORMAT: ${ZEDIS_BRIDGE_AUDIT_WEBHOOK_FORMAT:-}
+      ZEDIS_BRIDGE_AUDIT_WEBHOOK_SECRET: ${ZEDIS_BRIDGE_AUDIT_WEBHOOK_SECRET:-}
+      ZEDIS_BRIDGE_AUDIT_WEBHOOK_EVENTS: ${ZEDIS_BRIDGE_AUDIT_WEBHOOK_EVENTS:-}
+      ZEDIS_BRIDGE_TRUSTED_HEADER: ${ZEDIS_BRIDGE_TRUSTED_HEADER:-}
+      ZEDIS_BRIDGE_TRUSTED_PROXY: ${ZEDIS_BRIDGE_TRUSTED_PROXY:-}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      # Persistent /data volume holding master.key (or bind-mount a shared ./master.key:/data/master.key:ro).
+      - zedis-data:/data
+    user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Upstream image uses gcr.io/distroless/cc-debian12:nonroot (no shell, curl, or wget).
+    # Probe endpoints exposed on port 7379 (prefixed by ZEDIS_BRIDGE_BASE_PATH when set):
+    #   - Liveness:  GET /v1/health (200 while the bridge process is alive)
+    #   - Readiness: GET /v1/ready  (200 when PostgreSQL answers within 2s, 503 otherwise)
+    # If using a custom shell-enabled image, enable an in-container healthcheck:
+    # healthcheck:
+    #   test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:7379$${ZEDIS_BRIDGE_BASE_PATH:-}/v1/health && curl -fsS http://127.0.0.1:7379$${ZEDIS_BRIDGE_BASE_PATH:-}/v1/ready"]
+    #   interval: 15s
+    #   timeout: 5s
+    #   retries: 3
+    labels:
+      # Optional reverse-proxy annotations (Traefik example; set traefik.enable="true" to activate).
+      # Sticky sessions on the zedis_bridge cookie keep terminal and /v1/watch streams on one replica.
+      traefik.enable: "false"
+      traefik.http.routers.zedis.rule: "Host(`${ZEDIS_DOMAIN:-zedis.example.com}`)"
+      traefik.http.routers.zedis.entrypoints: "websecure"
+      traefik.http.routers.zedis.tls: "true"
+      traefik.http.services.zedis.loadbalancer.server.port: "7379"
+      traefik.http.services.zedis.loadbalancer.healthcheck.path: "${ZEDIS_BRIDGE_BASE_PATH:-}/v1/ready"
+      traefik.http.services.zedis.loadbalancer.healthcheck.interval: "10s"
+      traefik.http.services.zedis.loadbalancer.sticky.cookie: "true"
+      traefik.http.services.zedis.loadbalancer.sticky.cookie.name: "zedis_bridge"
+    networks:
+      - zedis-net
+
+volumes:
+  zedis-data:
+  zedis-pg:
+
+networks:
+  zedis-net:
+    driver: bridge

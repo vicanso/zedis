@@ -1364,6 +1364,10 @@ jobs:
     # hour is generous, and a hung build must not hold a runner for six.
     timeout-minutes: 120
     runs-on: ${{ matrix.platform.runs-on }}
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -1450,12 +1454,42 @@ jobs:
           # repository's 10 GB cache quota.
       - name: Image digest
         run: echo "${{ steps.docker_build.outputs.digest }}"
+      - name: Generate SPDX SBOM
+        if: steps.plan.outputs.push == 'true'
+        uses: anchore/sbom-action@v0
+        with:
+          image: docker.io/${{ env.IMAGE_NAME }}@${{ steps.docker_build.outputs.digest }}
+          registry-username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          registry-password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+          format: spdx-json
+          output-file: zedis-web-${{ steps.plan.outputs.channel }}-${{ matrix.platform.tag }}.spdx.json
+          upload-artifact: true
+          upload-release-assets: false
+      - name: Attest SBOM
+        if: steps.plan.outputs.push == 'true' && github.event.repository.fork != true
+        uses: actions/attest-sbom@v3
+        with:
+          subject-name: docker.io/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.docker_build.outputs.digest }}
+          sbom-path: zedis-web-${{ steps.plan.outputs.channel }}-${{ matrix.platform.tag }}.spdx.json
+          push-to-registry: true
+      - name: Attest build provenance
+        if: steps.plan.outputs.push == 'true' && github.event.repository.fork != true
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-name: docker.io/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.docker_build.outputs.digest }}
+          push-to-registry: true
 
   docker_manifest:
     # Both architectures under one tag, so `docker pull` picks the right one.
     needs: docker
     if: needs.docker.outputs.push == 'true'
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
     steps:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -1465,15 +1499,48 @@ jobs:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
       - name: Create and push the multi-arch manifest
+        id: manifest
         env:
           CHANNEL: ${{ needs.docker.outputs.channel }}
         run: |
+          set -euo pipefail
           # A release is also `latest`; the nightly is only ever `nightly`.
-          TAGS="-t $IMAGE_NAME:$CHANNEL"
+          tags=(-t "$IMAGE_NAME:$CHANNEL")
           if [ "$CHANNEL" != "nightly" ]; then
-            TAGS="$TAGS -t $IMAGE_NAME:latest"
+            tags+=(-t "$IMAGE_NAME:latest")
           fi
-          docker buildx imagetools create $TAGS \
+          docker buildx imagetools create "${tags[@]}" \
             "$IMAGE_NAME:$CHANNEL-amd64" \
             "$IMAGE_NAME:$CHANNEL-arm64"
           docker buildx imagetools inspect "$IMAGE_NAME:$CHANNEL"
+          raw_file="$(mktemp)"
+          docker buildx imagetools inspect --raw "$IMAGE_NAME:$CHANNEL" > "$raw_file"
+          digest="sha256:$(sha256sum "$raw_file" | awk '{print $1}')"
+          child_digests="$(jq -r '.manifests[].digest' "$raw_file" | paste -sd ' ' -)"
+          rm -f "$raw_file"
+          {
+            echo "digest=$digest"
+            echo "child_digests=$child_digests"
+          } >> "$GITHUB_OUTPUT"
+      - name: Attest manifest build provenance
+        if: github.event.repository.fork != true
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-name: docker.io/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+      - name: Install Cosign
+        if: startsWith(github.ref, 'refs/tags/') && github.event.repository.fork != true
+        uses: sigstore/cosign-installer@v4
+      - name: Sign container image (keyless)
+        if: startsWith(github.ref, 'refs/tags/') && github.event.repository.fork != true
+        env:
+          MANIFEST_DIGEST: ${{ steps.manifest.outputs.digest }}
+          CHILD_DIGESTS: ${{ steps.manifest.outputs.child_digests }}
+        run: |
+          set -euo pipefail
+          read -r -a children <<< "$CHILD_DIGESTS"
+          for digest in "$MANIFEST_DIGEST" "${children[@]}"; do
+            [ -n "$digest" ] || continue
+            cosign sign --yes "docker.io/${IMAGE_NAME}@${digest}"
+          done

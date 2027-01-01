@@ -276,3 +276,93 @@ claude mcp add --transport http zedis https://bridge.example.com/v1/mcp \
 所有“一问一答”式的功能都可用——键树、各类型的值编辑器（含持久化的 key 模式 `View as` 绑定规则）、终端、指标（含 1 小时 / 24 小时 / 7 天历史）、慢日志、配置、客户端、内存分析、拓扑（集群节点、槽位、负载与重分片、Sentinel 管理，以及单机主从复制）、按值搜索、多数据库键搜索（⌘⇧F）、跨服务器对比（这里是对话框，含“复制到目标”）、服务器间 key 复制、排查报告、proto 查看规则（菜单里的 *Protobuf*：粘贴定义或选择 `.proto` 文件，在页面里编译，可以导入 `google/protobuf` 标准类型，没有包含目录）、回收站、Lua 脚本库——流式面板也可用：实时监控（MONITOR）、Pub/Sub、键空间通知（见下文“流式面板”）。所有导出都以下载方式保存——各面板的 CSV 和 JSON、值、终端输出、连接导出、排查报告，以及连同值一起导出 key（工具菜单里的*导出 Key…*，或在键树里对一个 key、一个文件夹或多选的 key 操作：二进制 `.zedis-dump`、JSON、CSV 或 `.redis` 命令脚本，与桌面版写出的文件格式相同，在标签页内存中生成，最多 64 MB，也可以直接复制到其他服务器）；导入值、导入 key（工具菜单 / 状态栏 / ⌘K 中的*Import keys…* / *导入 Key…*：最大 64 MB 的二进制 `.zedis-dump`、JSON 或 CSV 导出文件，支持冲突预览及跳过/覆盖/中止模式，只读模式下禁用）、把连接导出文件载入导入框、离线分析 RDB 备份（最大 256 MB，会整个读进标签页）时，通过浏览器选择文件。从页面写入的值最多约 1.5 MB，这是 bridge 单个请求的上限（2 MB 的 JSON，值以 base64 放在里面）：更大的字符串或 JSON 值在网页版里以只读方式打开并说明原因，从文件导入值或单条 `RESTORE` 也以同样大小为上限。*诊断连接*（连接表单的“诊断”按钮、连接的右键菜单，或连不上服务器时显示的面板）由 bridge 执行——从 bridge 所在的位置依次检查 DNS、TCP、SSH、TLS、AUTH 和 PING，因为在网页版里替页面连接服务器的正是 bridge（`POST /v1/servers/{id}/diagnose` 与 `POST /v1/servers/diagnose`）；Sentinel 管理同样经由 bridge（`/v1/servers/{id}/sentinel/…`）直连哨兵节点执行，只读查询对只读账号开放，变更操作受写权限、Prod 写入锁与脱敏审计日志约束。浏览器中不可用的有：出站告警 Webhook（浏览器标签页没有独立的出站 HTTP 客户端；在浏览器里修改告警规则时会保留桌面端已配置的 Webhook 地址）、脚本查看器 / 自定义解码器（出于安全原因仅限桌面端：在 bridge 宿主机上运行账号提供的 shell 命令会形成远程命令执行攻击面），以及被浏览器自己占用的快捷键（⌘N / ⌘T / ⌘W / ⌘Q）。凡是需要路径或第二个窗口的也不可用：关于窗口，以及安装版自己的维护功能：更新、日志目录、诊断包。设置以对话框的形式打开，只包含适用于网页的部分——外观、日期时间、键行为、工作区标签——不包含安装版程序相关的部分（连接超时在浏览器里由 bridge 决定；AI 助手；托盘、更新器与代理；备份文件）。在那里的可迁移设置（`UserPreferences`）会按账号通过 `/v1/page-data` 同步（被锁定的演示账号除外，仅保存在当前浏览器），而多标签页会话 `WorkspaceSession`（打开的标签页、当前服务器/数据库与面板宽度）留在当前浏览器的 `localStorage` 中，并在首次拉取 `/v1/servers` 后恢复。值编辑器在网页版里也会像桌面版一样给 JSON 和 Lua 着色，只是换成了更轻量的高亮器（syntect——桌面版用的 tree-sitter 无法编译成 WebAssembly）：代码块按花括号折叠；超过 512 kB 的值不着色，因为网页每次停顿输入后都要在唯一的线程上把整个值重新解析一遍。标签、备注、收藏、最近打开的 key、搜索历史、保存的脚本、proto 查看规则、告警规则、`"view_as_rules"` 和 `UserPreferences` 都由 bridge 保存（见*保存在 bridge 上的数据*）；`WorkspaceSession` 和终端的命令历史保存在浏览器里。放在后台标签页里的页面会自行降低轮询频率。不提供的功能就不出现：浏览器里没有对应的菜单项、按钮和快捷键，而不是点了没反应。桌面应用仍是功能完整的客户端。
 
 不使用 Docker 的话，`make web-dist` 可以把同样的内容构建成一个自包含的单文件二进制。
+
+## 部署包
+
+`deploy/` 目录下提供了开箱即用的私有化部署配置：
+
+### Docker Compose（`deploy/compose/`）
+
+[`deploy/compose/docker-compose.yml`](../deploy/compose/docker-compose.yml) 与 [`deploy/compose/.env.example`](../deploy/compose/.env.example) 将 `vicanso/zedis-web` 与 `postgres:16-alpine` 组合部署：
+
+- **持久化存储：** 将 `zedis-data` 挂载到 `/data`（保存 `master.key`），将 `zedis-pg` 挂载到 `/var/lib/postgresql/data`。扩缩容多个 `zedis-web` 副本时，务必把同一份 `/data/master.key` 挂载到每个副本。
+- **安全加固：** 默认以非 root 用户 `65532:65532` 运行，启用 `read_only: true`、`/tmp` 内存挂载、`cap_drop: [ALL]`、`no-new-privileges:true`，且仅绑定回环端口 `127.0.0.1:7379`。
+- **健康检查与代理注解：** `postgres` 使用 `pg_isready` 检查；`zedis-web` 暴露 `/v1/health`（进程存活）与 `/v1/ready`（2 秒内检测 PostgreSQL 连通性，不可用返回 `503`）。由于上游 distroless 镜像不含 shell、`curl` 或 `wget`，请由宿主机或反向代理（模板内附可选 Traefik 标签，含 `zedis_bridge` 会话粘滞配置）探测 `/v1/ready`。
+
+```bash
+cd deploy/compose
+cp .env.example .env   # 设置 POSTGRES_PASSWORD 与所需的 ZEDIS_BRIDGE_* 变量
+docker compose up -d
+docker compose logs zedis-web | grep "setup token"
+```
+
+### systemd（`deploy/systemd/`）
+
+[`deploy/systemd/zedis-bridge.service`](../deploy/systemd/zedis-bridge.service) 与 [`deploy/systemd/zedis-bridge.env.example`](../deploy/systemd/zedis-bridge.env.example) 以独立的非特权 `zedis` 系统用户运行 `zedis-bridge`，配合 `StateDirectory=zedis-bridge`（`/var/lib/zedis-bridge`，权限 `0700`，`UMask=0077`）、`NoNewPrivileges=true`、`ProtectSystem=strict`、`ProtectHome=true`、`PrivateTmp=true`、`MemoryDenyWriteExecute=true` 及 `ReadWritePaths=/var/lib/zedis-bridge`：
+
+```bash
+sudo useradd --system --home-dir /var/lib/zedis-bridge --shell /usr/sbin/nologin zedis
+sudo install -d -o zedis -g zedis -m 0700 /var/lib/zedis-bridge
+sudo install -d -o root -g zedis -m 0750 /etc/zedis-bridge
+sudo install -m 0644 deploy/systemd/zedis-bridge.service /etc/systemd/system/zedis-bridge.service
+sudo install -o root -g zedis -m 0640 deploy/systemd/zedis-bridge.env.example /etc/zedis-bridge/zedis-bridge.env
+sudo systemctl daemon-reload
+sudo systemctl enable --now zedis-bridge
+```
+
+### Helm v3 Chart（`deploy/helm/zedis-web/`）
+
+[`deploy/helm/zedis-web/`](../deploy/helm/zedis-web/Chart.yaml) 支持两种 Kubernetes 部署模式：
+
+- **单节点 PVC 模式（默认）：** `replicaCount: 1`、`persistence.enabled: true`（`ReadWriteOnce` 挂载到 `/data`，采用 `Recreate` 升级策略）。
+- **多副本高可用模式：** 将 `replicaCount` 设为大于 1、`persistence.enabled: false`，通过 `store.url`（或 `store.existingSecret`）接入共享 PostgreSQL/MySQL/Redis 存储，并通过 `masterKey.value`（或 `masterKey.existingSecret`）让所有 Pod 只读挂载同一份 `/data/master.key`；同时保持 `service.sessionAffinity: ClientIP` 或 Ingress 基于 `zedis_bridge` cookie 的会话粘滞。
+- **子路径与安全上下文：** `config.basePath` 会配置 `ZEDIS_BRIDGE_BASE_PATH` 并自动为 `livenessProbe`（`/v1/health`）和 `readinessProbe`（`/v1/ready`）拼接前缀；Pod 与容器默认启用 `runAsNonRoot: true`、`runAsUser: 65532`、`readOnlyRootFilesystem: true`、`allowPrivilegeEscalation: false`、`capabilities.drop: [ALL]`、`seccompProfile: RuntimeDefault` 以及默认 CPU/内存资源配额。
+
+### 离线安装包与供应链签名校验
+
+`scripts/web-offline-bundle.sh` 可生成离线归档包 `zedis-web-offline-<version>-<arch>.tar.gz`（及 `.sha256`），内置 `deploy/{compose,systemd,helm}`、`make web-dist` 二进制归档（或 `--binary-tar <path>`）、可选的 `docker save` 容器镜像归档（`--image-tar <path>`）、`SHA256SUMS` 与生成的 `INSTALL-OFFLINE.md`（传入 `--manifest-only` 可仅打包配置模板与校验清单，跳过二进制和镜像打包）。
+
+带有版本标签的 `vicanso/zedis-web` 镜像发布同时附带 SPDX SBOM（`anchore/sbom-action`）、GitHub 构建溯源与 SBOM 证明（`actions/attest-build-provenance`、`actions/attest-sbom`）以及无密钥 Sigstore 签名（`cosign sign`）：
+
+```bash
+cosign verify \
+  --certificate-identity-regexp "^https://github.com/vicanso/zedis/.github/workflows/publish.yml@" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  docker.io/vicanso/zedis-web:0.22.0
+```
+
+## 命令行参数与环境变量参考
+
+`zedis-bridge` 优先读取命令行参数（支持 `--flag value` 与 `--flag=value`），未传入时再回退读取对应环境变量（空白字符串视为未设置）。`--audit-writes` 与 `ZEDIS_BRIDGE_AUDIT_WRITES`（`1` / `true` / `yes`）任一启用即生效。
+
+### 服务模式参数与环境变量
+
+| 命令行参数 | 环境变量 | 默认值 | 用途 |
+| --- | --- | --- | --- |
+| `--listen <addr>` | — | `127.0.0.1:7379`（容器镜像 `CMD` 为 `0.0.0.0:7379`） | 监听地址与端口（公网请置于 TLS 代理之后） |
+| `--base-path <path>` | `ZEDIS_BRIDGE_BASE_PATH` | `""`（根路径 `/`） | 页面、API、探针与登录 cookie `Path` 的挂载前缀（如 `/zedis`） |
+| `--static <dir>` | — | 内嵌发布包（调试构建从磁盘 `zedis-web/www` 读取） | 从指定目录提供网页静态资源，替代编译内嵌页面 |
+| `--insecure-cookie` | — | `false`（默认启用 `Secure` cookie） | 允许纯 HTTP 下发登录 cookie（仅限本地试用） |
+| `--store <url>` | `ZEDIS_BRIDGE_STORE` | 本地数据目录 | 共享存储 URL（PostgreSQL 14+、MySQL 8.0.19+ 或 Redis/Valkey，推荐用环境变量） |
+| `--audit-log <path\|off>` | `ZEDIS_BRIDGE_AUDIT_LOG` | 本地默认关闭；配置 `--store` 后默认写入数据库 | JSONL 审计日志文件路径，或传 `off` 关闭数据库审计 |
+| `--audit-writes` | `ZEDIS_BRIDGE_AUDIT_WRITES` | `false`（`1` / `true` / `yes` 启用） | 额外记录普通 Redis 数据写命令及进入回收站的删除操作 |
+| `--audit-retention-days <days>` | `ZEDIS_BRIDGE_AUDIT_RETENTION_DAYS` | `365`（`0` 表示永久保留） | 数据库审计日志自动清理前的保留天数 |
+| `--audit-webhook <url>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK` | — | 将关键审计事件推送到飞书/Lark、钉钉、企业微信、Slack 或通用 JSON 接口 |
+| `--audit-webhook-format <name>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK_FORMAT` | 按域名自动识别（默认回退 `json`） | 指定推送格式：`json`、`feishu`、`lark`、`dingtalk`、`wecom`、`slack` |
+| `--audit-webhook-secret <secret>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK_SECRET` | — | 飞书或钉钉机器人的加签密钥（推荐用环境变量） |
+| `--audit-webhook-events <list>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK_EVENTS` | 除 `login`、`logout`、`tool` 外的全部事件 | 逗号分隔的推送事件列表，或 `all` |
+| `--trusted-header <name>` | `ZEDIS_BRIDGE_TRUSTED_HEADER` | — | 反向代理写入已认证用户名的请求头（需与 `--trusted-proxy` 成对设置） |
+| `--trusted-proxy <cidr,…>` | `ZEDIS_BRIDGE_TRUSTED_PROXY` | — | 允许信任 `--trusted-header` 的代理 IP/CIDR 列表（需与 `--trusted-header` 成对设置） |
+| `--signup <mode>` | `ZEDIS_BRIDGE_SIGNUP` | `off` | 登录页账号申请开关：`off` 或 `approval` |
+| `--users-file <path>` | `ZEDIS_BRIDGE_USERS_FILE` | — | 兼容旧版的 `[[users]]` TOML 文件，仅在空存储启动时一次性导入 |
+| — | `ZEDIS_BRIDGE_SETUP_TOKEN` | 自动生成并写入 `setup-token` 文件 | 在尚无管理员时预先指定一次性初始化令牌 |
+| — | `ZEDIS_BRIDGE_USERS` | — | 兼容旧版的内联用户列表（如 `user@pass,…`），仅在空存储启动时一次性导入 |
+| — | `ZEDIS_CONFIG_DIR` | 操作系统默认配置目录（容器镜像设为 `/data`） | 存放 `master.key`、服务器配置、账号、回收站与指标的数据目录 |
+| — | `RUST_LOG` | `info` | `tracing-subscriber` 日志级别过滤器（如 `info`、`debug`、`zedis_bridge=debug`） |
+| — | `RUST_ENV` | — | 设为 `dev` 且未设置 `ZEDIS_CONFIG_DIR` 时，将数据隔离到 `<config_dir>/dev` |
+| `--help`, `-h` | — | — | 输出命令行帮助并退出 |
+
+### 子命令
+
+- `zedis-bridge setup-token [--store <url>]` — 在本地 `setup-token` 文件（`ZEDIS_CONFIG_DIR`）或共享 `--store` / `ZEDIS_BRIDGE_STORE` 数据库中生成并打印一次性初始化令牌，用于初始化或恢复管理员。
+- `zedis-bridge import-local --store <url> [--from <dir>] [--audit-file <file>]` — 使用源目录的 `master.key`，将本地数据目录（`--from`，默认 `ZEDIS_CONFIG_DIR`）及可选 `--audit-file` 一次性迁移到空的 `--store` / `ZEDIS_BRIDGE_STORE` 数据库中。
