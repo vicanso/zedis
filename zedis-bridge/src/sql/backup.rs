@@ -16,7 +16,7 @@
 
 use super::records::{doc, record, sha256_hex};
 use super::statements::{self as st};
-use super::{SqlStore, db, stored};
+use super::{MASTER_KEY_CHECK, SqlStore, db, stored};
 use crate::accounts::{AccountRecord, InviteRecord, SignupRecord};
 use crate::auth::now_secs;
 use crate::backup::archive::{
@@ -24,6 +24,7 @@ use crate::backup::archive::{
     BackupTrashEntry, decode_trash_payloads, validate_server_docs,
 };
 use crate::import::write_audit_batches;
+use crate::key_rotation::{PreparedRotation, RawRotationSnapshot};
 use crate::page_data::{KeyNote, ScriptRecord};
 use crate::store::AuditEntry;
 use crate::trash::{Meta, cutoff_ms, now_ms};
@@ -378,5 +379,110 @@ impl SqlStore {
                 .map_err(db)?;
         }
         Ok(())
+    }
+
+    /// Reads all key-sealed SQL records (`master_key_check`, servers, live trash)
+    /// without decrypting or modifying anything.
+    pub(crate) async fn export_rotation_snapshot(&self, dry_run: bool) -> io::Result<(RawRotationSnapshot, bool)> {
+        let has_meta = self.table_exists("store_meta").await?;
+        if !has_meta {
+            if !dry_run {
+                return Err(io::Error::other(
+                    "SQL store schema is not initialized; run `zedis-bridge migrate` first",
+                ));
+            }
+            return Ok((
+                RawRotationSnapshot {
+                    store_label: format!("{} (uninitialized schema)", self.dialect.label()),
+                    master_key_check: None,
+                    servers: Vec::new(),
+                    live_trash: Vec::new(),
+                },
+                false,
+            ));
+        }
+
+        let master_key_check = self.read_master_key_check().await?;
+        let mut servers = Vec::new();
+        if self.table_exists("servers").await? {
+            let rows = sqlx::query(self.sql(&st::SERVERS_ID_DOC))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db)?;
+            for row in rows {
+                let id: String = row.try_get(0).map_err(db)?;
+                let raw_doc: String = row.try_get(1).map_err(db)?;
+                let server: RedisServer = record(&raw_doc)?;
+                servers.push((id, server));
+            }
+        }
+
+        let mut live_trash = Vec::new();
+        if self.table_exists("trash").await? && self.table_exists("trash_payloads").await? {
+            let cutoff = cutoff_ms(now_ms());
+            let rows = sqlx::query(self.sql(&st::TRASH_LIVE_ALL))
+                .bind(cutoff)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db)?;
+            for row in rows {
+                let server_id: String = row.try_get(0).map_err(db)?;
+                let meta: Meta = record(&row.try_get::<String, _>(1).map_err(db)?)?;
+                let payload: Vec<u8> = row.try_get(2).map_err(db)?;
+                live_trash.push((server_id, meta, payload));
+            }
+        }
+
+        Ok((
+            RawRotationSnapshot {
+                store_label: self.dialect.label().to_string(),
+                master_key_check,
+                servers,
+                live_trash,
+            },
+            true,
+        ))
+    }
+
+    /// Atomically applies pre-verified rotated server docs, live trash payloads,
+    /// and the new `master_key_check` inside one SQL transaction.
+    pub(crate) async fn apply_rotation(&self, prepared: &PreparedRotation) -> io::Result<()> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        for srv in &prepared.servers {
+            sqlx::query(self.sql(&st::SERVER_ROTATE_DOC))
+                .bind(srv.json_doc.clone())
+                .bind(srv.id.clone())
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+        }
+        if !prepared.servers.is_empty() {
+            self.bump(&mut tx, "servers").await?;
+        }
+        for item in &prepared.trash {
+            sqlx::query(self.sql(&st::TRASH_PAYLOAD_UPDATE))
+                .bind(item.payload.clone())
+                .bind(item.server_id.clone())
+                .bind(item.id.clone())
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+            if let Some(meta_json) = &item.meta_json_if_upgraded {
+                sqlx::query(self.sql(&st::TRASH_META_UPDATE))
+                    .bind(meta_json.clone())
+                    .bind(item.server_id.clone())
+                    .bind(item.id.clone())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db)?;
+            }
+        }
+        sqlx::query(self.sql(&st::META_PUT))
+            .bind(MASTER_KEY_CHECK)
+            .bind(prepared.new_master_key_check.clone())
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)
     }
 }

@@ -37,6 +37,8 @@ mod auth;
 mod backup;
 mod handover;
 mod import;
+mod key_rotation;
+mod master_key;
 mod mcp;
 mod metrics;
 mod migrate_cmd;
@@ -126,16 +128,20 @@ fn store_url() -> Option<String> {
 /// into an empty database (ADR 18).
 async fn import_local_command() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--help" || a == "-h") {
-        println!("zedis-bridge import-local --store <url> [--from <dir>] [--audit-file <file>]");
+        println!(
+            "zedis-bridge import-local --store <url> [--from <dir>] [--audit-file <file>] \
+             [--master-key-file <path> | --master-key-command <cmd>]"
+        );
         println!();
         println!("Copies what a bridge keeps in its data directory (--from, else ZEDIS_CONFIG_DIR)");
         println!("— accounts, invitations, waiting requests, logins, the server list, scripts, the page's");
         println!("data, the recycle bin, the metrics history and a waiting setup token — into the empty");
         println!(
-            "database --store ({}) names. It runs with that directory's master.key:",
+            "database --store ({}) names. It runs with that directory's master.key (or an",
             sql::STORE_ENV
         );
-        println!("give every bridge on the database the same file afterwards. A database that");
+        println!("explicit --master-key-file / --master-key-command / ZEDIS_BRIDGE_MASTER_KEY* source):");
+        println!("give every bridge on the database the same key afterwards. A database that");
         println!("already holds accounts, server entries or scripts is refused. --audit-file copies");
         println!("the lines of the file --audit-log wrote, too.");
         return Ok(());
@@ -147,6 +153,7 @@ async fn import_local_command() -> Result<(), Box<dyn std::error::Error>> {
     }
     install_crypto_provider();
     disable_keychain();
+    let external_key = master_key::install_from_args(std::env::args().skip(2)).await?;
     let from = get_or_create_config_dir()?;
     let url = store_url().ok_or_else(|| format!("import-local needs --store <url> or {}", sql::STORE_ENV))?;
     let audit_file = flag("--audit-file").map(std::path::PathBuf::from);
@@ -160,10 +167,17 @@ async fn import_local_command() -> Result<(), Box<dyn std::error::Error>> {
     println!("Copied {} into {}:", from.display(), sql::redacted(&url));
     println!("{done}");
     println!();
-    println!(
-        "Every bridge on this database now uses {}: give each the same file.",
-        from.join("master.key").display()
-    );
+    if let Some(source) = external_key {
+        println!(
+            "Every bridge on this database must use the same {} master key.",
+            source.label()
+        );
+    } else {
+        println!(
+            "Every bridge on this database now uses {}: give each the same file.",
+            from.join("master.key").display()
+        );
+    }
     Ok(())
 }
 
@@ -173,7 +187,10 @@ async fn import_local_command() -> Result<(), Box<dyn std::error::Error>> {
 /// access is administrator access; nothing over HTTP can do this.
 async fn setup_token_command() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--help" || a == "-h") {
-        println!("zedis-bridge setup-token [--store <url>]");
+        println!(
+            "zedis-bridge setup-token [--store <url>] \
+             [--master-key-file <path> | --master-key-command <cmd>]"
+        );
         println!();
         println!("Writes a one-time setup token to setup-token in the bridge's data directory");
         println!(
@@ -187,6 +204,7 @@ async fn setup_token_command() -> Result<(), Box<dyn std::error::Error>> {
     }
     install_crypto_provider();
     disable_keychain();
+    let _ = master_key::install_from_args(std::env::args().skip(2)).await?;
     let setup = Setup::new(
         open_stores(&get_or_create_config_dir()?, audit::RETENTION_DAYS)
             .await?
@@ -222,6 +240,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("restore") {
         return backup::run_restore().await;
     }
+    if std::env::args().nth(1).as_deref() == Some("rotate-key") {
+        return key_rotation::run().await;
+    }
 
     if std::env::args().any(|a| a == "--help" || a == "-h") {
         print_help();
@@ -233,12 +254,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // install must still happen before anything dials TLS.
     install_crypto_provider();
 
-    // The key that opens the secrets in `redis-servers.toml` is the `master.key`
-    // file in the config directory, never the OS keychain: a server has no
-    // session to answer a keychain prompt in, and on macOS an unsigned or
-    // rebuilt binary is asked for the login password on every restart. Before
-    // anything reads the server list, because the key is resolved once.
+    // The key that opens the secrets in `redis-servers.toml` comes from an
+    // explicit external provider when configured, or else the `master.key` file
+    // in the config directory — never the OS keychain (`disable_keychain`).
+    // Must happen before anything resolves `master_key()`.
     disable_keychain();
+    let _ = master_key::install_from_args(std::env::args().skip(1)).await?;
 
     // A plain-http local run has to say so: the login cookie is `Secure` by
     // default, so a deployment that forgets TLS sees a login that visibly
@@ -374,7 +395,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn print_help() {
     println!(
         "zedis-bridge [--listen {DEFAULT_LISTEN}] [--base-path /prefix] [--static <dir>] \
-         [--insecure-cookie] [--store <url>] [--audit-log <file>] [--audit-writes] \
+         [--insecure-cookie] [--store <url>] [--master-key-file <path> | --master-key-command <cmd>] \
+         [--audit-log <file>] [--audit-writes] \
          [--audit-webhook <url> [--audit-webhook-format <name>] [--audit-webhook-events <list>]] \
          [--trusted-header <name> --trusted-proxy <cidr,…>] [--signup approval]"
     );
@@ -413,7 +435,18 @@ fn print_help() {
     );
     println!("The page asks for the username and password, scripts send HTTP Basic. A server");
     println!("entry is private to the account that added it unless it is marked shared.");
-    println!("Secrets are encrypted with the master.key file there, never the OS keychain.");
+    println!("Secrets are encrypted with the master key: by default the master.key file in the");
+    println!("config directory, never the OS keychain. Supply an external key via");
+    println!(
+        "--master-key-file <path> ({}), --master-key-command <cmd> ({}),",
+        master_key::MASTER_KEY_FILE_ENV,
+        master_key::MASTER_KEY_COMMAND_ENV
+    );
+    println!(
+        "or {} (32-byte Base64 or 64-char hex; fails closed without falling back).",
+        master_key::MASTER_KEY_ENV
+    );
+    println!("--master-key-file and --master-key-command also apply to subcommands.");
     println!(
         "--store <url> ({}, preferred: the URL carries a password) keeps the accounts, logins,",
         sql::STORE_ENV
@@ -481,6 +514,11 @@ fn print_subcommands_help() {
     println!("      Export a consistent gzip archive (never embeds master.key).");
     println!("  restore --input <path> [--store <url>] [--force]");
     println!("      Verify SHA-256 + master.key and restore a backup archive.");
+    println!(
+        "  rotate-key [--old-key-file <path> | --old-key-command <cmd>] \
+         [--new-key-file <path> | --new-key-command <cmd> | --generate] [--store <url>] [--dry-run]"
+    );
+    println!("      Verify and rotate master-key encryption for servers, live trash, and stores.");
     println!("  setup-token [--store <url>]");
     println!("      Mint a one-time setup token to create or recover an administrator.");
     println!("  import-local --store <url> [--from <dir>] [--audit-file <file>]");

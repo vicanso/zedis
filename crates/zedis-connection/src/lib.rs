@@ -165,7 +165,10 @@ pub use config::{
 };
 pub use config::{get_server, get_servers, save_servers};
 #[cfg(not(target_family = "wasm"))]
-pub use config::{open_server_secrets, read_servers_file, seal_server_secrets, servers_toml_redacted};
+pub use config::{
+    open_server_secrets, read_servers_file, reencrypt_server_secrets, seal_server_secrets,
+    seal_server_secrets_with_key, servers_toml_redacted,
+};
 pub use conn::RedisAsyncConn;
 pub use danger::{
     ConfirmStrictness, DangerKind, WRITE_UNLOCK_SECS, classify_dangerous, classify_dangerous_line,
@@ -223,7 +226,9 @@ pub use lua_script::{
 /// `manager::pool::set_account_read_only_on`.
 pub use manager::{account_is_read_only_on, set_account_read_only_on};
 #[cfg(not(target_family = "wasm"))]
-pub use master_key::disable_keychain;
+pub use master_key::{
+    disable_keychain, encode_master_key, generate_master_key, has_explicit_master_key, parse_master_key, set_master_key,
+};
 pub use module_ops::{
     TS_AGGREGATORS, TS_DUPLICATE_POLICIES, TsAlter, TsCreate, TsInfo, TsMRange, TsRule, TsSeries, TsWindow,
     has_positive_matcher, ts_add, ts_aggregators, ts_alter, ts_create, ts_create_rule, ts_delete_rule, ts_mrange,

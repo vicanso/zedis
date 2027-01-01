@@ -16,7 +16,7 @@
 //! and restore.
 
 use super::data::StoredAudit;
-use super::{RedisStore, SETUP_TTL_SECS, from_json};
+use super::{MASTER_KEY_CHECK, RedisStore, SETUP_TTL_SECS, from_json};
 use crate::accounts::AccountOp;
 use crate::auth::now_secs;
 use crate::backup::archive::{
@@ -24,6 +24,7 @@ use crate::backup::archive::{
     BackupTrashEntry, decode_trash_payloads, validate_server_docs,
 };
 use crate::import::write_audit_batches;
+use crate::key_rotation::{PreparedRotation, RawRotationSnapshot};
 use crate::page_data::{KeyNote, RowError};
 use crate::store::{AccountStore, AuditEntry, PageDataBackend, SetupStore};
 use crate::trash::{Meta, cutoff_ms, now_ms};
@@ -31,6 +32,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::value::RawValue;
 use std::collections::{BTreeSet, HashMap};
 use std::io;
+use zedis_connection::RedisServer;
 
 impl RedisStore {
     async fn scan_scoped_keys(&self, scope: &str) -> io::Result<Vec<String>> {
@@ -535,5 +537,127 @@ impl RedisStore {
             write_audit_batches(entries, self).await?;
         }
         Ok(Vec::new())
+    }
+
+    /// Reads all key-sealed Redis records (`{prefix}:meta`, `{prefix}:servers`,
+    /// live recycle-bin payloads) without mutating anything.
+    pub(crate) async fn export_rotation_snapshot(&self) -> io::Result<RawRotationSnapshot> {
+        let master_key_check = self.read_master_key_check().await?;
+        let servers_key = self.key("servers");
+        let mut server_pairs: Vec<(String, String)> = self
+            .run(|mut conn| {
+                let servers_key = servers_key.clone();
+                async move { redis::cmd("HGETALL").arg(&servers_key).query_async(&mut conn).await }
+            })
+            .await?;
+        server_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut servers = Vec::with_capacity(server_pairs.len());
+        for (id, raw_doc) in server_pairs {
+            let server: RedisServer = from_json(&raw_doc)?;
+            servers.push((id, server));
+        }
+
+        let trash_servers_key = self.key("trash_servers");
+        let mut trash_servers: Vec<String> = self
+            .run(|mut conn| {
+                let trash_servers_key = trash_servers_key.clone();
+                async move {
+                    redis::cmd("SMEMBERS")
+                        .arg(&trash_servers_key)
+                        .query_async(&mut conn)
+                        .await
+                }
+            })
+            .await?;
+        trash_servers.sort();
+
+        let cutoff = cutoff_ms(now_ms());
+        let mut live_trash = Vec::new();
+        for server_id in trash_servers {
+            type TrashRawPairs = (Vec<(String, String)>, Vec<(String, Vec<u8>)>);
+            let trash_key = self.scoped_key("trash", &server_id);
+            let payload_key = self.scoped_key("trash_payload", &server_id);
+            let (mut meta_pairs, payload_pairs): TrashRawPairs = self
+                .run(|mut conn| {
+                    let trash_key = trash_key.clone();
+                    let payload_key = payload_key.clone();
+                    async move {
+                        redis::pipe()
+                            .cmd("HGETALL")
+                            .arg(&trash_key)
+                            .cmd("HGETALL")
+                            .arg(&payload_key)
+                            .query_async(&mut conn)
+                            .await
+                    }
+                })
+                .await?;
+            meta_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            let payloads: HashMap<String, Vec<u8>> = payload_pairs.into_iter().collect();
+            for (id, doc) in meta_pairs {
+                let meta = from_json::<Meta>(&doc)?;
+                if meta.deleted_at_ms > cutoff
+                    && let Some(bytes) = payloads.get(&id)
+                {
+                    live_trash.push((server_id.clone(), meta, bytes.clone()));
+                }
+            }
+        }
+
+        Ok(RawRotationSnapshot {
+            store_label: format!("redis (prefix: {})", self.prefix),
+            master_key_check,
+            servers,
+            live_trash,
+        })
+    }
+
+    /// Writes pre-verified rotated server docs, live trash payloads, and
+    /// `{prefix}:meta` `master_key_check` while preserving existing trash TTLs.
+    pub(crate) async fn apply_rotation(&self, prepared: &PreparedRotation) -> io::Result<()> {
+        let servers_key = self.key("servers");
+        let versions_key = self.key("versions");
+        let meta_key = self.key("meta");
+        let prefix = self.prefix.clone();
+
+        self.run(|mut conn| {
+            let servers_key = servers_key.clone();
+            let versions_key = versions_key.clone();
+            let meta_key = meta_key.clone();
+            let prefix = prefix.clone();
+            async move {
+                let mut pipe = redis::pipe();
+                for srv in &prepared.servers {
+                    pipe.cmd("HSET")
+                        .arg(&servers_key)
+                        .arg(&srv.id)
+                        .arg(&srv.json_doc)
+                        .ignore();
+                }
+                if !prepared.servers.is_empty() {
+                    pipe.cmd("HINCRBY").arg(&versions_key).arg("servers").arg(1i64).ignore();
+                }
+                for item in &prepared.trash {
+                    let payload_key = format!("{prefix}:trash_payload:{}", item.server_id);
+                    pipe.cmd("HSET")
+                        .arg(payload_key)
+                        .arg(&item.id)
+                        .arg(&item.payload)
+                        .ignore();
+                    if let Some(meta_json) = &item.meta_json_if_upgraded {
+                        let trash_key = format!("{prefix}:trash:{}", item.server_id);
+                        pipe.cmd("HSET").arg(trash_key).arg(&item.id).arg(meta_json).ignore();
+                    }
+                }
+                pipe.cmd("HSET")
+                    .arg(&meta_key)
+                    .arg(MASTER_KEY_CHECK)
+                    .arg(&prepared.new_master_key_check)
+                    .ignore();
+                pipe.query_async::<()>(&mut conn).await
+            }
+        })
+        .await
     }
 }

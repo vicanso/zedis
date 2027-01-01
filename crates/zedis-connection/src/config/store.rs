@@ -170,6 +170,28 @@ pub fn seal_server_secrets(server: &mut RedisServer) -> Result<()> {
     map_secrets(server, encrypt)
 }
 
+/// Seal every configured secret field on `server` under an explicit 256-bit key.
+#[cfg(not(target_family = "wasm"))]
+pub fn seal_server_secrets_with_key(server: &mut RedisServer, key: &[u8; 32]) -> Result<()> {
+    let mut updated = server.clone();
+    map_secrets(&mut updated, |plain| encrypt_with_key(key, plain))?;
+    *server = updated;
+    Ok(())
+}
+
+/// Decrypt every configured secret field on `server` with `old_key` and
+/// re-encrypt it with `new_key`, leaving `server` untouched on failure.
+#[cfg(not(target_family = "wasm"))]
+pub fn reencrypt_server_secrets(server: &mut RedisServer, old_key: &[u8; 32], new_key: &[u8; 32]) -> Result<()> {
+    let mut updated = server.clone();
+    map_secrets(&mut updated, |cipher| {
+        let plain = decrypt_with_key(old_key, cipher)?;
+        encrypt_with_key(new_key, &plain)
+    })?;
+    *server = updated;
+    Ok(())
+}
+
 /// `server` as a store gave it back, secrets opened. A value that does not
 /// open was written in the clear and is taken as it is — the file's reader
 /// does the same.
@@ -328,4 +350,53 @@ pub fn get_server(id: &str) -> Result<RedisServer> {
         message: format!("Redis config not found: {id}"),
     })?;
     Ok(config.clone())
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reencrypt_server_secrets_rotates_all_secret_fields_and_rejects_wrong_old_key() {
+        let old_key = [0x31u8; 32];
+        let new_key = [0x72u8; 32];
+        let wrong_key = [0x99u8; 32];
+
+        let mut server = RedisServer {
+            id: "srv-rot".to_string(),
+            name: "prod".to_string(),
+            host: "redis.example.com".to_string(),
+            port: 6379,
+            ..Default::default()
+        };
+
+        for field in RedisServer::SECRET_FIELDS {
+            let slot = server.secret_mut(field).expect("secret field");
+            *slot = Some(format!("plain-{field}"));
+        }
+
+        seal_server_secrets_with_key(&mut server, &old_key).expect("seal with old_key");
+        let sealed_snapshot = server.clone();
+
+        // Wrong old_key must fail without mutating `server`.
+        assert!(reencrypt_server_secrets(&mut server, &wrong_key, &new_key).is_err());
+        assert_eq!(server, sealed_snapshot);
+
+        // Valid rotation re-seals every single SECRET_FIELDS entry under new_key.
+        reencrypt_server_secrets(&mut server, &old_key, &new_key).expect("rotate secrets");
+        for field in RedisServer::SECRET_FIELDS {
+            let cipher = server
+                .secret_mut(field)
+                .and_then(|s| s.as_deref())
+                .expect("rotated ciphertext");
+            assert!(
+                decrypt_with_key(&old_key, cipher).is_err(),
+                "{field} must no longer open with old_key"
+            );
+            assert_eq!(
+                decrypt_with_key(&new_key, cipher).expect("open with new_key"),
+                format!("plain-{field}")
+            );
+        }
+    }
 }

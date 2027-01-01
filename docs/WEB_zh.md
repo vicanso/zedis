@@ -346,6 +346,9 @@ cosign verify \
 | `--static <dir>` | — | 内嵌发布包（调试构建从磁盘 `zedis-web/www` 读取） | 从指定目录提供网页静态资源，替代编译内嵌页面 |
 | `--insecure-cookie` | — | `false`（默认启用 `Secure` cookie） | 允许纯 HTTP 下发登录 cookie（仅限本地试用） |
 | `--store <url>` | `ZEDIS_BRIDGE_STORE` | 本地数据目录 | 共享存储 URL（PostgreSQL 14+、MySQL 8.0.19+ 或 Redis/Valkey，推荐用环境变量） |
+| `--master-key-file <path>` | `ZEDIS_BRIDGE_MASTER_KEY_FILE` | `<ZEDIS_CONFIG_DIR>/master.key` | 从外部文件读取 256 位主密钥（32 字节 Base64 或 64 位十六进制）；失败即退出，不回退 |
+| `--master-key-command <cmd>` | `ZEDIS_BRIDGE_MASTER_KEY_COMMAND` | — | 执行外部 KMS/Vault 命令（15 秒超时）并从 stdout 解析 256 位主密钥 |
+| — | `ZEDIS_BRIDGE_MASTER_KEY` | — | 仅通过环境变量传入 256 位主密钥（Base64 或十六进制；与文件/命令互斥） |
 | `--audit-log <path\|off>` | `ZEDIS_BRIDGE_AUDIT_LOG` | 本地默认关闭；配置 `--store` 后默认写入数据库 | JSONL 审计日志文件路径，或传 `off` 关闭数据库审计 |
 | `--audit-writes` | `ZEDIS_BRIDGE_AUDIT_WRITES` | `false`（`1` / `true` / `yes` 启用） | 额外记录普通 Redis 数据写命令及进入回收站的删除操作 |
 | `--audit-retention-days <days>` | `ZEDIS_BRIDGE_AUDIT_RETENTION_DAYS` | `365`（`0` 表示永久保留） | 数据库审计日志自动清理前的保留天数 |
@@ -366,9 +369,12 @@ cosign verify \
 
 ### 子命令
 
+`--master-key-file` 与 `--master-key-command`（或 `ZEDIS_BRIDGE_MASTER_KEY*`）同样适用于 `migrate`、`backup`、`restore`、`setup-token` 与 `import-local`。
+
 - `zedis-bridge migrate [--store <url>] [--dry-run] [--check]` — 检查或执行共享存储的 Schema 迁移，校验数据库/Redis 版本下限（`PostgreSQL 14+`、`MySQL 8.0.19+`、`Redis 6.2+`、`Valkey 8.0+`）与 `master.key` 封存状态。`--dry-run` 与 `--check` 保证零写入（Schema 未初始化、存在待执行/dirty/校验和冲突步骤或版本不达标时，`--check` 以非零退出）。
 - `zedis-bridge backup --output <path> [--store <url>] [--no-audit]` — 导出一份一致的 gzip 压缩备份，包含账号、邀请、账号申请、加密封存的服务器条目、保存的脚本、页面数据、key 备注、有效的加密回收站记录、指标样本、等待中的初始化令牌以及审计日志（`--no-audit` 可排除审计），附带载荷 SHA-256 摘要与 `master_key_check` 密文（Unix 下原子写入 `0600` 权限，绝不包含 `master.key` 原文）。
 - `zedis-bridge restore --input <path> [--store <url>] [--force]` — 在触碰目标存储（本地目录、PostgreSQL、MySQL 或 Redis/Valkey）**之前**先校验归档的 SHA-256 摘要与当前 `master.key` 能否解密 `master_key_check`（以及目标库已有的 `master_key_check`）。目标非空时默认拒绝，传入 `--force` 后清空并覆盖恢复。
+- `zedis-bridge rotate-key [--old-key-file <path> | --old-key-command <cmd>] [--new-key-file <path> | --new-key-command <cmd> | --generate] [--store <url>] [--dry-run]` — 在做任何修改前先验证 `old_key` 能解密 `master_key_check`、全部服务器密文及全部有效回收站载荷，再用 `new_key` 重新封存并更新 `master_key_check`（`--dry-run` 仅校验并打印数量，保证零写入；对本地 `master.key` 使用 `--generate` 时，会将旧密钥备份到 `0600` 的 `master.key.bak` 并原子写入新 `0600` `master.key`）。
 - `zedis-bridge setup-token [--store <url>]` — 在本地 `setup-token` 文件（`ZEDIS_CONFIG_DIR`）或共享 `--store` / `ZEDIS_BRIDGE_STORE` 数据库中生成并打印一次性初始化令牌，用于初始化或恢复管理员。
 - `zedis-bridge import-local --store <url> [--from <dir>] [--audit-file <file>]` — 使用源目录的 `master.key`，将本地数据目录（`--from`，默认 `ZEDIS_CONFIG_DIR`）及可选 `--audit-file` 一次性迁移到空的 `--store` / `ZEDIS_BRIDGE_STORE` 数据库中。
 
@@ -388,3 +394,25 @@ ZEDIS_CONFIG_DIR=/var/tmp/zedis-dr zedis-bridge restore \
 - **将 `master.key` 分开保管。** 备份归档中**绝不**包含 `master.key`：服务器密码和回收站内容均以该密钥加密保存，清单中仅写入用于校验的 `master_key_check` 密文。请将 `/data/master.key` 与备份归档分开存放在密钥管理服务或独立保险库中；缺少 `master.key` 时既无法解开密文，`restore` 也会在修改目标前拒绝执行。
 - **定期开展灾备演练。** 建议定期将生产备份连同单独保管的 `master.key` 恢复到临时 `ZEDIS_CONFIG_DIR` 或测试数据库中：执行 `zedis-bridge restore --input <归档>`（仅在确认要覆盖已有非空环境时加 `--force`），若目标为 SQL/Redis 再运行 `zedis-bridge migrate --check`，并验证 `/v1/ready`、账号登录与服务器连接是否正常。
 - **跨后端无缝恢复。** 由于备份采用统一格式，只要使用同一份 `master.key`，就能从本地 `/data` 备份并直接恢复到 PostgreSQL/MySQL/Redis，或反向恢复。（注：从 SQL/Redis 导出的哈希化初始化令牌在恢复到 SQL/Redis 时继续有效；若恢复到本地 `/data`，必要时可运行 `zedis-bridge setup-token` 重新生成。）
+
+### 外部 KMS/Vault 主密钥提供方与密钥轮换
+
+除了读取 `<ZEDIS_CONFIG_DIR>/master.key`，`zedis-bridge`（及其各运维子命令）还可以从单个显式外部源加载 256 位主密钥（32 字节 Base64 或 64 位十六进制）：
+
+- **挂载密钥文件：** `--master-key-file /run/secrets/master.key` 或 `ZEDIS_BRIDGE_MASTER_KEY_FILE`。
+- **KMS / Vault 命令：** `--master-key-command "vault kv get -field=master_key secret/zedis"` 或 `ZEDIS_BRIDGE_MASTER_KEY_COMMAND`（15 秒超时限制，从 stdout 解析密钥）。
+- **环境变量：** `ZEDIS_BRIDGE_MASTER_KEY`（仅支持环境变量，避免密钥出现在进程命令行列表）。
+
+最多只能启用一种显式来源 —— 同时配置多种互斥来源、文件不可读、密钥格式非法或命令失败/超时时，进程会立即失败退出，**绝不**静默回退到本地 `master.key` 或旧嵌入密钥。
+
+在本地 `/data`、PostgreSQL、MySQL 或 Redis/Valkey 上安全轮换主密钥：
+
+```bash
+# 1. 只读预检：确认旧密钥能解密 master_key_check、全部服务器配置与全部有效回收站载荷（零写入）
+zedis-bridge rotate-key --dry-run --new-key-command "vault kv get -field=master_key_v2 secret/zedis"
+
+# 2. 执行密钥轮换（若使用本地 master.key 文件可改为 --generate）
+zedis-bridge rotate-key --new-key-command "vault kv get -field=master_key_v2 secret/zedis"
+```
+
+对本地 `master.key` 使用 `--generate` 轮换时，`rotate-key` 会将旧密钥写入 `master.key.bak`（`0600`）并原子替换 `master.key`（`0600`）。多副本部署下，请在轮换前暂停凭据修改，待轮换完成后把新密钥或新 `--master-key-command` 同步到所有副本并滚动重启。

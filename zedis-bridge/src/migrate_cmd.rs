@@ -16,13 +16,14 @@
 //! preflight inspection and schema migration for shared SQL (`PostgreSQL` 14+,
 //! `MySQL` 8.0.19+) and `Redis` / `Valkey` (`6.2+` / `8.0+`) stores.
 
+use crate::master_key::{self, ExternalKeyFlags};
 use crate::redis_store::{RedisStore, is_redis_url};
 use crate::sql::{AppliedMigrationRow, Dialect, MASTER_KEY_CHECK_TEXT, STORE_ENV, SqlStore, redacted};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use zedis_connection::string::decrypt;
-use zedis_connection::{disable_keychain, install_crypto_provider};
+use zedis_connection::{disable_keychain, has_explicit_master_key, install_crypto_provider};
 use zedis_core::features::ServerFlavor;
 use zedis_core::fs::{config_dir_override, get_or_create_config_dir};
 
@@ -42,6 +43,7 @@ pub(crate) enum MigrateMode {
 pub(crate) struct MigrateOptions {
     pub store_url: String,
     pub mode: MigrateMode,
+    pub master_key: ExternalKeyFlags,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +204,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     install_crypto_provider();
     disable_keychain();
+    let _ = master_key::install_from_flags(options.master_key.clone()).await?;
 
     if is_redis_url(&options.store_url) {
         run_redis_migrate(&options).await
@@ -211,7 +214,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn print_help() {
-    println!("zedis-bridge migrate [--store <url>] [--dry-run] [--check]");
+    println!(
+        "zedis-bridge migrate [--store <url>] [--dry-run] [--check] \
+         [--master-key-file <path> | --master-key-command <cmd>]"
+    );
     println!();
     println!("Inspects and applies shared-store schema migrations before starting bridge");
     println!("processes. Reads --store <url>, else {STORE_ENV}. Local directory mode");
@@ -237,10 +243,14 @@ where
     let mut store_flag: Option<String> = None;
     let mut dry_run = false;
     let mut check = false;
+    let mut master_key = ExternalKeyFlags::default();
 
     while let Some(arg) = iter.next() {
         if arg == "--help" || arg == "-h" {
             return Ok(MigrateAction::Help);
+        }
+        if master_key.try_take(&arg, &mut iter)? {
+            continue;
         }
         if arg == "--dry-run" {
             dry_run = true;
@@ -287,7 +297,11 @@ where
         MigrateMode::Apply
     };
 
-    Ok(MigrateAction::Run(MigrateOptions { store_url, mode }))
+    Ok(MigrateAction::Run(MigrateOptions {
+        store_url,
+        mode,
+        master_key,
+    }))
 }
 
 fn take_u64_prefix(input: &str) -> Option<(u64, &str)> {
@@ -496,7 +510,7 @@ fn local_master_key_path() -> std::io::Result<PathBuf> {
 }
 
 fn inspect_master_key(stored: Option<&str>) -> MasterKeyStatus {
-    let key_exists = local_master_key_path().is_ok_and(|path| path.exists());
+    let key_exists = has_explicit_master_key() || local_master_key_path().is_ok_and(|path| path.exists());
     inspect_master_key_with(stored, key_exists, |cipher| decrypt(cipher).map_err(|e| e.to_string()))
 }
 
@@ -897,10 +911,17 @@ mod tests {
         );
 
         assert_eq!(
-            parse_migrate_args(args(&["--store", "postgres://db/zedis", "--dry-run"]), None),
+            parse_migrate_args(
+                args(&["--store", "postgres://db/zedis", "--dry-run", "--master-key-file", "/k"]),
+                None
+            ),
             Ok(MigrateAction::Run(MigrateOptions {
                 store_url: "postgres://db/zedis".to_string(),
                 mode: MigrateMode::DryRun,
+                master_key: ExternalKeyFlags {
+                    file: Some("/k".to_string()),
+                    command: None,
+                },
             }))
         );
         assert_eq!(
@@ -908,6 +929,7 @@ mod tests {
             Ok(MigrateAction::Run(MigrateOptions {
                 store_url: "mysql://db/zedis".to_string(),
                 mode: MigrateMode::Check,
+                master_key: ExternalKeyFlags::default(),
             }))
         );
         assert_eq!(
@@ -915,6 +937,7 @@ mod tests {
             Ok(MigrateAction::Run(MigrateOptions {
                 store_url: "redis://127.0.0.1:6379".to_string(),
                 mode: MigrateMode::Apply,
+                master_key: ExternalKeyFlags::default(),
             }))
         );
 

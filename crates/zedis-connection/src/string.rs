@@ -76,10 +76,10 @@ pub fn encrypt(plain_text: &str) -> Result<String> {
     encrypt_with_key(master_key(), plain_text)
 }
 
-/// Core of [`encrypt`], parameterized by key so tests can produce ciphertext
-/// under the legacy key and exercise the migration fallback in [`decrypt`].
+/// Encrypt `plain_text` with an explicit 256-bit key as `[nonce (12B)][ciphertext]`
+/// encoded in standard Base64.
 #[cfg(not(target_family = "wasm"))]
-fn encrypt_with_key(key: &[u8; 32], plain_text: &str) -> Result<String> {
+pub fn encrypt_with_key(key: &[u8; 32], plain_text: &str) -> Result<String> {
     let cipher = Aes256Gcm::new(key.into());
 
     // Generate a random 96-bit nonce (number used once) via the ambient
@@ -134,12 +134,21 @@ pub fn decrypt(cipher_text: &str) -> Result<String> {
     // Try the current machine-local key first, then the legacy embedded key so
     // ciphertext written before the keychain migration still opens (it gets
     // rewritten under the current key on the next save — lazy migration).
-    decrypt_with_key(master_key(), &data).or_else(|_| decrypt_with_key(&LEGACY_MASTER_KEY, &data))
+    decrypt_decoded_with_key(master_key(), &data).or_else(|_| decrypt_decoded_with_key(&LEGACY_MASTER_KEY, &data))
+}
+
+/// Decrypt Base64 `cipher_text` strictly under `key` (no legacy fallback).
+#[cfg(not(target_family = "wasm"))]
+pub fn decrypt_with_key(key: &[u8; 32], cipher_text: &str) -> Result<String> {
+    let data = BASE64
+        .decode(cipher_text)
+        .map_err(|e| Error::Invalid { message: e.to_string() })?;
+    decrypt_decoded_with_key(key, &data)
 }
 
 /// Decrypt `data` (`[nonce (12 bytes)][ciphertext]`) under a specific key.
 #[cfg(not(target_family = "wasm"))]
-fn decrypt_with_key(key: &[u8; 32], data: &[u8]) -> Result<String> {
+fn decrypt_decoded_with_key(key: &[u8; 32], data: &[u8]) -> Result<String> {
     let plaintext_bytes = open_with_key(key, data)?;
 
     // Convert decrypted bytes to UTF-8 string
@@ -172,12 +181,10 @@ fn open_with_key(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>> {
 /// 12-byte nonce in front and the 16-byte tag behind.
 pub const ENCRYPTED_BYTES_OVERHEAD: usize = 28;
 
-/// [`encrypt`] for bytes that are not text — a `DUMP` payload — answered as
-/// bytes (`[nonce (12 bytes)][ciphertext]`), not Base64: what keeps them is
-/// a file or a column, not a string in TOML.
+/// Seal binary bytes (`[nonce (12 bytes)][ciphertext]`) under an explicit 256-bit key.
 #[cfg(not(target_family = "wasm"))]
-pub fn encrypt_bytes(plain: &[u8]) -> Result<Vec<u8>> {
-    let cipher = Aes256Gcm::new(master_key().into());
+pub fn encrypt_bytes_with_key(key: &[u8; 32], plain: &[u8]) -> Result<Vec<u8>> {
+    let cipher = Aes256Gcm::new(key.into());
     let nonce = Nonce::generate();
     let ciphertext = cipher
         .encrypt(&nonce, plain)
@@ -187,11 +194,25 @@ pub fn encrypt_bytes(plain: &[u8]) -> Result<Vec<u8>> {
     Ok(sealed)
 }
 
+/// Unseal binary bytes (`[nonce (12 bytes)][ciphertext]`) under an explicit 256-bit key.
+#[cfg(not(target_family = "wasm"))]
+pub fn decrypt_bytes_with_key(key: &[u8; 32], sealed: &[u8]) -> Result<Vec<u8>> {
+    open_with_key(key, sealed)
+}
+
+/// [`encrypt`] for bytes that are not text — a `DUMP` payload — answered as
+/// bytes (`[nonce (12 bytes)][ciphertext]`), not Base64: what keeps them is
+/// a file or a column, not a string in TOML.
+#[cfg(not(target_family = "wasm"))]
+pub fn encrypt_bytes(plain: &[u8]) -> Result<Vec<u8>> {
+    encrypt_bytes_with_key(master_key(), plain)
+}
+
 /// The bytes [`encrypt_bytes`] sealed, under the current machine-local key
 /// only: nothing was ever written this way under the legacy one.
 #[cfg(not(target_family = "wasm"))]
 pub fn decrypt_bytes(sealed: &[u8]) -> Result<Vec<u8>> {
-    open_with_key(master_key(), sealed)
+    decrypt_bytes_with_key(master_key(), sealed)
 }
 
 pub fn redis_value_to_string(v: &Value) -> String {
@@ -313,10 +334,26 @@ pub fn decrypt_share(token: &str, passphrase: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ENCRYPTED_BYTES_OVERHEAD, decrypt, decrypt_bytes, decrypt_share, encrypt, encrypt_bytes, encrypt_share,
-        encrypt_with_key, is_share_token,
+        ENCRYPTED_BYTES_OVERHEAD, decrypt, decrypt_bytes, decrypt_bytes_with_key, decrypt_share, decrypt_with_key,
+        encrypt, encrypt_bytes, encrypt_bytes_with_key, encrypt_share, encrypt_with_key, is_share_token,
     };
     use crate::master_key::LEGACY_MASTER_KEY;
+
+    #[test]
+    fn explicit_key_text_and_bytes_round_trip() {
+        let key_a = [0x11u8; 32];
+        let key_b = [0x22u8; 32];
+        let cipher = encrypt_with_key(&key_a, "secret-value").expect("encrypt");
+        assert_eq!(decrypt_with_key(&key_a, &cipher).expect("decrypt"), "secret-value");
+        assert!(decrypt_with_key(&key_b, &cipher).is_err());
+
+        let sealed = encrypt_bytes_with_key(&key_a, b"bin-payload").expect("encrypt bytes");
+        assert_eq!(
+            decrypt_bytes_with_key(&key_a, &sealed).expect("decrypt bytes"),
+            b"bin-payload"
+        );
+        assert!(decrypt_bytes_with_key(&key_b, &sealed).is_err());
+    }
 
     #[test]
     fn encrypt_decrypt_round_trip() {

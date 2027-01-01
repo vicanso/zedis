@@ -249,6 +249,11 @@ pub const THROTTLE_PRUNE: Stmt = Stmt {
 // ---- the server list ------------------------------------------------------------
 
 pub const SERVERS: Stmt = both!("SELECT doc FROM servers ORDER BY id");
+pub const SERVERS_ID_DOC: Stmt = both!("SELECT id, doc FROM servers ORDER BY id");
+pub const SERVER_ROTATE_DOC: Stmt = Stmt {
+    pg: "UPDATE servers SET version = version + 1, doc = $1 WHERE id = $2",
+    my: "UPDATE servers SET version = version + 1, doc = ? WHERE id = ?",
+};
 pub const SERVER_FOR_UPDATE: Stmt = Stmt {
     pg: "SELECT doc FROM servers WHERE id = $1 FOR UPDATE",
     my: "SELECT doc FROM servers WHERE id = ? FOR UPDATE",
@@ -320,6 +325,14 @@ pub const TRASH_META: Stmt = Stmt {
 pub const TRASH_DELETE: Stmt = Stmt {
     pg: "DELETE FROM trash WHERE server_id = $1 AND id = $2",
     my: "DELETE FROM trash WHERE server_id = ? AND id = ?",
+};
+pub const TRASH_META_UPDATE: Stmt = Stmt {
+    pg: "UPDATE trash SET meta = $1 WHERE server_id = $2 AND id = $3",
+    my: "UPDATE trash SET meta = ? WHERE server_id = ? AND id = ?",
+};
+pub const TRASH_PAYLOAD_UPDATE: Stmt = Stmt {
+    pg: "UPDATE trash_payloads SET payload = $1 WHERE server_id = $2 AND id = $3",
+    my: "UPDATE trash_payloads SET payload = ? WHERE server_id = ? AND id = ?",
 };
 pub const PAYLOAD_DELETE: Stmt = Stmt {
     pg: "DELETE FROM trash_payloads WHERE server_id = $1 AND id = $2",

@@ -346,6 +346,9 @@ cosign verify \
 | `--static <dir>` | — | Embedded release bundle (`zedis-web/www` in debug builds) | Serve web assets from a local directory instead of the compiled-in bundle |
 | `--insecure-cookie` | — | `false` (`Secure` cookies enabled) | Omit the `Secure` attribute on login cookies (plain-HTTP local trials only) |
 | `--store <url>` | `ZEDIS_BRIDGE_STORE` | Local config directory | Shared PostgreSQL 14+, MySQL 8.0.19+, or Redis/Valkey URL (prefer env var) |
+| `--master-key-file <path>` | `ZEDIS_BRIDGE_MASTER_KEY_FILE` | `<ZEDIS_CONFIG_DIR>/master.key` | Read the 256-bit master key (32-byte Base64 or 64-char hex) from an external file; fails closed |
+| `--master-key-command <cmd>` | `ZEDIS_BRIDGE_MASTER_KEY_COMMAND` | — | Execute an external KMS/Vault helper command (15s timeout) and parse stdout as the 256-bit master key |
+| — | `ZEDIS_BRIDGE_MASTER_KEY` | — | Supply the 256-bit master key via environment variable only (Base64 or hex; conflicts if combined with file/command sources) |
 | `--audit-log <path\|off>` | `ZEDIS_BRIDGE_AUDIT_LOG` | Off locally; DB table with `--store` | JSONL audit log path, or `off` to disable database audit |
 | `--audit-writes` | `ZEDIS_BRIDGE_AUDIT_WRITES` | `false` (`1` / `true` / `yes` enables) | Also audit plain Redis data writes and recycle-bin deletions |
 | `--audit-retention-days <days>` | `ZEDIS_BRIDGE_AUDIT_RETENTION_DAYS` | `365` (`0` keeps forever) | Days to retain database audit rows before automatic pruning |
@@ -366,9 +369,12 @@ cosign verify \
 
 ### Subcommands
 
+`--master-key-file` and `--master-key-command` (or `ZEDIS_BRIDGE_MASTER_KEY*`) also apply to `migrate`, `backup`, `restore`, `setup-token`, and `import-local`.
+
 - `zedis-bridge migrate [--store <url>] [--dry-run] [--check]` — inspect or apply shared-store schema migrations and verify database/Redis version floors (`PostgreSQL 14+`, `MySQL 8.0.19+`, `Redis 6.2+`, `Valkey 8.0+`) and `master.key` sealing. `--dry-run` and `--check` make zero writes (`--check` exits non-zero if migrations are pending, dirty, mismatched, or the store is uninitialized/below floor).
 - `zedis-bridge backup --output <path> [--store <url>] [--no-audit]` — export a consistent, gzip-compressed archive of accounts, invitations, signup requests, sealed server documents, scripts, page data, key notes, live sealed recycle-bin entries, metrics samples, any waiting setup token, and audit entries (`--no-audit` omits audit), stamped with a SHA-256 payload digest and a `master_key_check` ciphertext (atomic `0600` on Unix; never embeds `master.key`).
 - `zedis-bridge restore --input <path> [--store <url>] [--force]` — verify the archive's SHA-256 payload digest and active `master.key` against `master_key_check` (and any existing target `master_key_check`) **before** modifying the target store (`local`, PostgreSQL, MySQL, or Redis/Valkey). Refuses non-empty targets unless `--force` is passed.
+- `zedis-bridge rotate-key [--old-key-file <path> | --old-key-command <cmd>] [--new-key-file <path> | --new-key-command <cmd> | --generate] [--store <url>] [--dry-run]` — pre-verify that `old_key` decrypts `master_key_check`, all stored server secrets, and all live recycle-bin payloads before re-sealing everything under `new_key` and updating `master_key_check` (`--dry-run` prints verified counts with zero writes; `--generate` rotates `<data_dir>/master.key` atomically with `0600` permissions while preserving `<data_dir>/master.key.bak`).
 - `zedis-bridge setup-token [--store <url>]` — mint and print a one-time setup token in the local `setup-token` file (`ZEDIS_CONFIG_DIR`) or shared `--store` / `ZEDIS_BRIDGE_STORE` database so an administrator can be created or recovered.
 - `zedis-bridge import-local --store <url> [--from <dir>] [--audit-file <file>]` — migrate a local data directory (`--from`, else `ZEDIS_CONFIG_DIR`) and optional `--audit-file` once into an empty `--store` / `ZEDIS_BRIDGE_STORE` database using that directory's `master.key`.
 
@@ -388,3 +394,25 @@ ZEDIS_CONFIG_DIR=/var/tmp/zedis-dr zedis-bridge restore \
 - **Store `master.key` separately.** Backup archives intentionally **never** embed `master.key`: server credentials and recycle-bin payloads stay sealed with it, and the manifest only carries a `master_key_check` seal. Keep `/data/master.key` in a separate secret manager or offline vault from your backup archives; without both, secrets cannot be opened and `restore` refuses to proceed before touching the target.
 - **Disaster-recovery drills.** Regularly verify backups against a staging database or temporary `ZEDIS_CONFIG_DIR` containing the backed-up `master.key`: run `zedis-bridge restore --input <archive>` (add `--force` only when intentionally replacing an existing non-empty store), run `zedis-bridge migrate --check` if targeting SQL/Redis, and verify `/v1/ready`, account login, and server connectivity.
 - **Consistent cross-backend moves.** Because archives use one portable format, you can back up from local `/data` and restore directly into PostgreSQL/MySQL/Redis (or the reverse) using the same `master.key`. (Note: a hashed setup token exported from SQL/Redis stays valid when restored to SQL/Redis; when restoring to local `/data`, mint a fresh one with `zedis-bridge setup-token` if needed.)
+
+### External KMS/Vault key providers and key rotation
+
+Instead of reading `<ZEDIS_CONFIG_DIR>/master.key`, `zedis-bridge` (and its operational subcommands) can load the 256-bit key (32-byte Base64 or 64-char hex) from one explicit external provider:
+
+- **Mounted secret file:** `--master-key-file /run/secrets/master.key` or `ZEDIS_BRIDGE_MASTER_KEY_FILE`.
+- **KMS / Vault helper command:** `--master-key-command "vault kv get -field=master_key secret/zedis"` or `ZEDIS_BRIDGE_MASTER_KEY_COMMAND` (enforces a 15-second timeout and parses stdout).
+- **Environment variable:** `ZEDIS_BRIDGE_MASTER_KEY` (env-only so key material never appears in `ps`).
+
+Specify at most one explicit source — setting conflicting sources, an unreadable/malformed key, or a failing/timed-out command stops startup immediately with **zero fallback** to local `master.key` or legacy keys.
+
+To rotate keys safely across local `/data`, PostgreSQL, MySQL, or Redis/Valkey:
+
+```bash
+# 1. Verify old key decrypts master_key_check, every server entry, and every live trash item (zero writes)
+zedis-bridge rotate-key --dry-run --new-key-command "vault kv get -field=master_key_v2 secret/zedis"
+
+# 2. Perform the rotation (or use --generate when rotating a local master.key file)
+zedis-bridge rotate-key --new-key-command "vault kv get -field=master_key_v2 secret/zedis"
+```
+
+When rotating a local `master.key` file with `--generate`, `rotate-key` writes the old key to `master.key.bak` (`0600`) and atomically replaces `master.key` (`0600`). In multi-bridge deployments, stop/pause credential edits during rotation, update every replica to the new key / `--master-key-command`, and roll-restart the fleet.

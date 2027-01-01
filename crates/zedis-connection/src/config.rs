@@ -14,7 +14,7 @@
 
 use crate::error::Error;
 #[cfg(not(target_family = "wasm"))]
-use crate::string::{decrypt, encrypt};
+use crate::string::{decrypt, decrypt_with_key, encrypt, encrypt_with_key};
 use arc_swap::ArcSwap;
 use indexmap::IndexMap;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
@@ -69,7 +69,10 @@ pub use form::{
 };
 pub use store::{get_server, get_server_groups, get_servers, save_servers, set_servers_cache};
 #[cfg(not(target_family = "wasm"))]
-pub use store::{open_server_secrets, read_servers_file, seal_server_secrets, servers_toml_redacted};
+pub use store::{
+    open_server_secrets, read_servers_file, reencrypt_server_secrets, seal_server_secrets,
+    seal_server_secrets_with_key, servers_toml_redacted,
+};
 pub use transfer::ImportError;
 pub use uri::is_connection_uri;
 use uri::{parse_url, scheme_tls};

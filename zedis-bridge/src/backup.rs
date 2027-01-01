@@ -22,6 +22,7 @@ mod backend;
 mod tests;
 
 use crate::audit;
+use crate::master_key::{self, ExternalKeyFlags};
 use crate::redis_store::{RedisStore, is_redis_url};
 use crate::sql::{MASTER_KEY_CHECK_TEXT, STORE_ENV, SqlStore};
 use archive::{BackupManifest, open_archive, seal_archive, write_atomic_0600};
@@ -30,7 +31,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use zedis_connection::string::{decrypt, encrypt};
-use zedis_connection::{disable_keychain, install_crypto_provider};
+use zedis_connection::{disable_keychain, has_explicit_master_key, install_crypto_provider};
 use zedis_core::fs::{config_dir_override, get_or_create_config_dir};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +39,7 @@ pub(crate) struct BackupOptions {
     pub output: PathBuf,
     pub store_url: Option<String>,
     pub include_audit: bool,
+    pub master_key: ExternalKeyFlags,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +53,7 @@ pub(crate) struct RestoreOptions {
     pub input: PathBuf,
     pub store_url: Option<String>,
     pub force: bool,
+    pub master_key: ExternalKeyFlags,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,7 +73,9 @@ pub(crate) struct KeyOps {
 impl KeyOps {
     pub(crate) fn production() -> Self {
         Self {
-            local_key_exists: Box::new(|| local_master_key_path().is_ok_and(|p| p.exists())),
+            local_key_exists: Box::new(|| {
+                has_explicit_master_key() || local_master_key_path().is_ok_and(|p| p.exists())
+            }),
             encrypt_check: Box::new(|text| encrypt(text).map_err(|e| io::Error::other(e.to_string()))),
             decrypt_check: Box::new(|cipher| decrypt(cipher).map_err(|e| io::Error::other(e.to_string()))),
         }
@@ -114,6 +119,7 @@ pub async fn run_backup() -> Result<(), Box<dyn std::error::Error>> {
 
     install_crypto_provider();
     disable_keychain();
+    let _ = master_key::install_from_flags(options.master_key.clone()).await?;
 
     let data_dir = get_or_create_config_dir()?;
     let keys = KeyOps::production();
@@ -159,6 +165,7 @@ pub async fn run_restore() -> Result<(), Box<dyn std::error::Error>> {
 
     install_crypto_provider();
     disable_keychain();
+    let _ = master_key::install_from_flags(options.master_key.clone()).await?;
 
     let data_dir = get_or_create_config_dir()?;
     let keys = KeyOps::production();
@@ -193,7 +200,10 @@ pub async fn run_restore() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn print_backup_help() {
-    println!("zedis-bridge backup --output <path> [--store <url>] [--no-audit]");
+    println!(
+        "zedis-bridge backup --output <path> [--store <url>] [--no-audit] \
+         [--master-key-file <path> | --master-key-command <cmd>]"
+    );
     println!();
     println!("Exports a consistent gzip-compressed archive of accounts, invitations,");
     println!("signup requests, sealed server entries, scripts, page data, key notes,");
@@ -206,7 +216,10 @@ fn print_backup_help() {
 }
 
 fn print_restore_help() {
-    println!("zedis-bridge restore --input <path> [--store <url>] [--force]");
+    println!(
+        "zedis-bridge restore --input <path> [--store <url>] [--force] \
+         [--master-key-file <path> | --master-key-command <cmd>]"
+    );
     println!();
     println!("Verifies archive SHA-256 integrity and master.key decryption BEFORE");
     println!("touching --store ({STORE_ENV}) or the local directory (ZEDIS_CONFIG_DIR).");
@@ -234,10 +247,14 @@ where
     let mut output: Option<PathBuf> = None;
     let mut store_flag: Option<String> = None;
     let mut include_audit = true;
+    let mut master_key = ExternalKeyFlags::default();
 
     while let Some(arg) = iter.next() {
         if arg == "--help" || arg == "-h" {
             return Ok(BackupAction::Help);
+        }
+        if master_key.try_take(&arg, &mut iter)? {
+            continue;
         }
         if arg == "--no-audit" {
             include_audit = false;
@@ -269,6 +286,7 @@ where
         output,
         store_url,
         include_audit,
+        master_key,
     }))
 }
 
@@ -280,10 +298,14 @@ where
     let mut input: Option<PathBuf> = None;
     let mut store_flag: Option<String> = None;
     let mut force = false;
+    let mut master_key = ExternalKeyFlags::default();
 
     while let Some(arg) = iter.next() {
         if arg == "--help" || arg == "-h" {
             return Ok(RestoreAction::Help);
+        }
+        if master_key.try_take(&arg, &mut iter)? {
+            continue;
         }
         if arg == "--force" {
             force = true;
@@ -315,6 +337,7 @@ where
         input,
         store_url,
         force,
+        master_key,
     }))
 }
 

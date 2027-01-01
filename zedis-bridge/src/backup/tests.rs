@@ -17,6 +17,7 @@ use super::*;
 use crate::accounts::{
     AccountOp, AccountRecord, InviteKind, InviteRecord, LocalAccounts, LocalSetup, Role, SignupRecord,
 };
+use crate::master_key::ExternalKeyFlags;
 use crate::metrics::{self, LocalMetrics, now_ms as metrics_now_ms};
 use crate::page_data::{KeyNote, LocalKeyNotes, LocalPageRows, LocalScripts, ScriptRecord};
 use crate::sql::MASTER_KEY_CHECK_TEXT;
@@ -229,13 +230,17 @@ fn cli_parses_backup_and_restore_flags_and_errors() {
 
     assert_eq!(
         parse_backup_args(
-            args(&["--output", "/tmp/b.gz", "--no-audit"]),
+            args(&["--output", "/tmp/b.gz", "--no-audit", "--master-key-file", "/tmp/k"]),
             Some("postgres://db/zedis")
         ),
         Ok(BackupAction::Run(BackupOptions {
             output: PathBuf::from("/tmp/b.gz"),
             store_url: Some("postgres://db/zedis".to_string()),
             include_audit: false,
+            master_key: ExternalKeyFlags {
+                file: Some("/tmp/k".to_string()),
+                command: None,
+            },
         }))
     );
     assert_eq!(
@@ -244,6 +249,7 @@ fn cli_parses_backup_and_restore_flags_and_errors() {
             output: PathBuf::from("/tmp/b.gz"),
             store_url: Some("redis://127.0.0.1:6379".to_string()),
             include_audit: true,
+            master_key: ExternalKeyFlags::default(),
         }))
     );
     assert_eq!(
@@ -252,15 +258,23 @@ fn cli_parses_backup_and_restore_flags_and_errors() {
             output: PathBuf::from("/tmp/local.gz"),
             store_url: None,
             include_audit: true,
+            master_key: ExternalKeyFlags::default(),
         }))
     );
 
     assert_eq!(
-        parse_restore_args(args(&["--input=/tmp/b.gz", "--force"]), Some("mysql://db/zedis")),
+        parse_restore_args(
+            args(&["--input=/tmp/b.gz", "--force", "--master-key-command=vault read k"]),
+            Some("mysql://db/zedis")
+        ),
         Ok(RestoreAction::Run(RestoreOptions {
             input: PathBuf::from("/tmp/b.gz"),
             store_url: Some("mysql://db/zedis".to_string()),
             force: true,
+            master_key: ExternalKeyFlags {
+                file: None,
+                command: Some("vault read k".to_string()),
+            },
         }))
     );
 
@@ -341,6 +355,7 @@ async fn full_backup_restore_round_trip() {
             output: archive_path.clone(),
             store_url: None,
             include_audit: true,
+            master_key: ExternalKeyFlags::default(),
         },
         &keys,
     )
@@ -385,6 +400,7 @@ async fn full_backup_restore_round_trip() {
             input: archive_path,
             store_url: None,
             force: false,
+            master_key: ExternalKeyFlags::default(),
         },
         &keys,
     )
@@ -411,6 +427,7 @@ async fn backup_no_audit_omits_audit_entries() {
             output: no_audit_path.clone(),
             store_url: None,
             include_audit: false,
+            master_key: ExternalKeyFlags::default(),
         },
         &keys,
     )
@@ -425,6 +442,7 @@ async fn backup_no_audit_omits_audit_entries() {
             input: no_audit_path,
             store_url: None,
             force: false,
+            master_key: ExternalKeyFlags::default(),
         },
         &keys,
     )
@@ -458,6 +476,7 @@ async fn tampered_payload_or_sha256_rejected_without_mutating_target() {
             output: archive_path.clone(),
             store_url: None,
             include_audit: true,
+            master_key: ExternalKeyFlags::default(),
         },
         &keys,
     )
@@ -498,6 +517,7 @@ async fn tampered_payload_or_sha256_rejected_without_mutating_target() {
             input: tampered_path,
             store_url: None,
             force: true,
+            master_key: ExternalKeyFlags::default(),
         },
         &keys,
     )
@@ -528,6 +548,7 @@ async fn wrong_master_key_rejected_before_mutating_target() {
             output: archive_path.clone(),
             store_url: None,
             include_audit: true,
+            master_key: ExternalKeyFlags::default(),
         },
         &keys_a,
     )
@@ -553,6 +574,7 @@ async fn wrong_master_key_rejected_before_mutating_target() {
             input: archive_path,
             store_url: None,
             force: true,
+            master_key: ExternalKeyFlags::default(),
         },
         &keys_b,
     )
@@ -580,6 +602,7 @@ async fn non_empty_target_refused_without_force_and_replaced_with_force() {
             output: archive_path.clone(),
             store_url: None,
             include_audit: true,
+            master_key: ExternalKeyFlags::default(),
         },
         &keys,
     )
@@ -614,6 +637,7 @@ async fn non_empty_target_refused_without_force_and_replaced_with_force() {
             input: archive_path.clone(),
             store_url: None,
             force: false,
+            master_key: ExternalKeyFlags::default(),
         },
         &keys,
     )
@@ -632,6 +656,7 @@ async fn non_empty_target_refused_without_force_and_replaced_with_force() {
             input: archive_path,
             store_url: None,
             force: true,
+            master_key: ExternalKeyFlags::default(),
         },
         &keys,
     )
