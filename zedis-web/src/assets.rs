@@ -17,8 +17,10 @@
 //! The application's own files — its icons, themes, fonts and `commands.json`
 //! — are embedded in the wasm and answer at once. The component kit's icons
 //! are not: on the desktop the kit embeds them, but its browser build fetches
-//! them from `/assets/icons/…` on demand, answering with an error until the
-//! download lands. GPUI takes one `AssetSource`, so this is the one: the
+//! them from `{endpoint}/assets/icons/…` on demand (where `endpoint` includes
+//! the release build's `kit.<12-hex>` prefix when fingerprinted), answering
+//! with an error until the download lands. GPUI takes one `AssetSource`, so
+//! this is the one: the
 //! embedded set first, the fetched set behind it (ADR 9).
 //!
 //! **And nothing tells the window when an icon lands.** The kit's source puts
@@ -78,7 +80,8 @@ pub struct WebAssets {
 }
 
 impl WebAssets {
-    /// `endpoint` is the origin the kit fetches from; empty means this one.
+    /// `endpoint` is the base URL the kit fetches `{endpoint}/assets/icons/…`
+    /// from (the page root, or `{root}/kit.<12-hex>` in release builds).
     pub fn new(endpoint: &str) -> Self {
         let (wake, watch) = unbounded();
         Self {

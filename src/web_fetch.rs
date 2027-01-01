@@ -57,6 +57,28 @@ fn url_for(origin: &str, path: &str) -> String {
     url_for_with(origin, path, REVS.get())
 }
 
+/// Base endpoint for `gpui_kit::assets::Assets::new`, which fetches
+/// `{endpoint}/assets/icons/<name>.svg`.
+///
+/// Appends the manifest's `"assets/icons"` prefix (`"kit.<12-hex>"`) in release
+/// builds so icon requests carry a content hash and receive `immutable` caching;
+/// falls back to `{origin}` in un-fingerprinted dev builds.
+pub fn icons_endpoint(origin: &str) -> String {
+    icons_endpoint_with(origin, REVS.get())
+}
+
+fn icons_endpoint_with(origin: &str, revs: Option<&HashMap<String, String>>) -> String {
+    let base = origin.trim_end_matches('/');
+    match revs
+        .and_then(|map| map.get("assets/icons"))
+        .map(|prefix| prefix.trim_matches('/'))
+        .filter(|prefix| !prefix.is_empty())
+    {
+        Some(prefix) => format!("{base}/{prefix}"),
+        None => base.to_string(),
+    }
+}
+
 /// GET `{origin}/{path}` and hand the bytes to `on_done` on the main thread.
 ///
 /// `None` if the origin was never set, the request failed, or the status was
@@ -98,7 +120,7 @@ pub(crate) async fn get_bytes_async(client: Arc<dyn HttpClient>, url: String) ->
 
 #[cfg(test)]
 mod tests {
-    use super::url_for_with;
+    use super::{icons_endpoint_with, url_for_with};
     use std::collections::HashMap;
 
     #[test]
@@ -133,6 +155,29 @@ mod tests {
         assert_eq!(
             url_for_with("https://example.com", "fonts/JetBrainsMono-Regular.ttf", None),
             "https://example.com/fonts/JetBrainsMono-Regular.ttf"
+        );
+    }
+
+    #[test]
+    fn resolves_icons_endpoint_with_or_without_manifest_prefix() {
+        let revs = HashMap::from([("assets/icons".to_string(), "kit.0123456789ab".to_string())]);
+        assert_eq!(
+            icons_endpoint_with("https://zedis.vicanso.dev", Some(&revs)),
+            "https://zedis.vicanso.dev/kit.0123456789ab"
+        );
+        assert_eq!(
+            icons_endpoint_with("https://example.com/zedis/", Some(&revs)),
+            "https://example.com/zedis/kit.0123456789ab"
+        );
+
+        let empty = HashMap::new();
+        assert_eq!(
+            icons_endpoint_with("https://example.com/zedis/", Some(&empty)),
+            "https://example.com/zedis"
+        );
+        assert_eq!(
+            icons_endpoint_with("https://zedis.vicanso.dev/", None),
+            "https://zedis.vicanso.dev"
         );
     }
 }

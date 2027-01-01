@@ -50,7 +50,7 @@ fi
 
 # Clean generated bundle directories before rebuilding so stale hashed assets
 # or precompressed twins never accumulate and get embedded by RustEmbed.
-rm -rf zedis-web/www/wasm zedis-web/www/assets zedis-web/www/locales
+rm -rf zedis-web/www/wasm zedis-web/www/assets zedis-web/www/locales zedis-web/www/kit.*
 rm -f zedis-web/www/fonts/*.ttf zedis-web/www/fonts/*.ttf.gz zedis-web/www/fonts/*.ttf.br
 mkdir -p \
   zedis-web/www/wasm \
@@ -59,8 +59,10 @@ mkdir -p \
   zedis-web/www/locales \
   zedis-web/www/fonts
 
-# The kit's icons are fetched by the page (`/assets/icons/<name>.svg`), not
-# embedded, so they are copied from wherever cargo has the crate.
+# The kit's icons are fetched on demand from `{endpoint}/assets/icons/<name>.svg`,
+# not embedded. Dev builds serve them directly at `/assets/icons/…`; `--release`
+# moves the directory under `kit.<12-hex>/assets/icons/` and records `"assets/icons"`
+# in `wasm/asset-manifest.json` so icon URLs are immutably cached.
 kit_manifest=$(cargo metadata --format-version 1 2>/dev/null \
   | python3 -c 'import json,sys; m=json.load(sys.stdin); print(next(p["manifest_path"] for p in m["packages"] if p["name"]=="gpui-kit-assets"))')
 kit_dir=$(dirname "$kit_manifest")
@@ -211,11 +213,30 @@ for doc in sorted(pathlib.Path("assets/config_docs").glob("*.json")):
         doc, "assets/config_docs", doc.stem, "json"
     )
 
+# 4. Fingerprint the kit icons directory as a single tree prefix (`kit.<12-hex>`)
+# so gpui-kit's `{endpoint}/assets/icons/<name>.svg` URLs are immutably cached
+# without bloating asset-manifest.json or RustEmbed with 1,830 manifest entries.
+icons_src = www / "assets/icons"
+svg_files = sorted(icons_src.glob("*.svg"), key=lambda p: p.name)
+if not svg_files:
+    raise SystemExit(f"expected kit icons inside {icons_src}")
+icons_digest = hashlib.sha256()
+for svg in svg_files:
+    data = svg.read_bytes()
+    icons_digest.update(svg.name.encode("utf-8") + b"\0")
+    icons_digest.update(len(data).to_bytes(8, "big") + data)
+icons_prefix = f"kit.{icons_digest.hexdigest()[:12]}"
+icons_dst = www / icons_prefix / "assets"
+icons_dst.mkdir(parents=True, exist_ok=True)
+shutil.move(str(icons_src), str(icons_dst / "icons"))
+manifest["assets/icons"] = icons_prefix
+
 manifest_path = www / "wasm/asset-manifest.json"
 manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 for v in manifest.values():
-    print(v)
+    if (www / v).is_file():
+        print(v)
 PY
   )
 

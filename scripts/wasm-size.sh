@@ -20,7 +20,8 @@ for stale in \
   "$www/wasm/zedis_web.js" \
   "$www/wasm/zedis_web.d.ts" \
   "$www/wasm/zedis_web_bg.wasm.d.ts" \
-  "$www/wasm/package.json"
+  "$www/wasm/package.json" \
+  "$www/assets/icons"
 do
   if [ -e "$stale" ]; then
     echo "unexpected un-fingerprinted/npm artifact remains: $stale" >&2
@@ -45,13 +46,21 @@ max_br_bytes = int(sys.argv[6])
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 wasm_rel = manifest.get("wasm/zedis_web_bg.wasm")
 js_rel = manifest.get("wasm/zedis_web.js")
+icons_rel = manifest.get("assets/icons")
 
 if not wasm_rel or not re.fullmatch(r"wasm/zedis_web_bg\.[0-9a-f]{12}\.wasm", wasm_rel):
     raise SystemExit(f"invalid or un-fingerprinted wasm entry in {manifest_path}: {wasm_rel!r}")
 if not js_rel or not re.fullmatch(r"wasm/zedis_web\.[0-9a-f]{12}\.js", js_rel):
     raise SystemExit(f"invalid or un-fingerprinted js entry in {manifest_path}: {js_rel!r}")
+if not icons_rel or not re.fullmatch(r"kit\.[0-9a-f]{12}", icons_rel):
+    raise SystemExit(f"invalid or un-fingerprinted icons entry in {manifest_path}: {icons_rel!r}")
+icons_dir = www / icons_rel / "assets/icons"
+if not icons_dir.is_dir() or not any(icons_dir.glob("*.svg")):
+    raise SystemExit(f"missing fingerprinted kit icons directory for assets/icons: {icons_dir}")
 
 for key, rel in sorted(manifest.items()):
+    if key == "assets/icons":
+        continue
     asset = www / rel
     gz = www / f"{rel}.gz"
     br = www / f"{rel}.br"
@@ -87,7 +96,7 @@ gz_size = (www / f"{wasm_rel}.gz").stat().st_size
 br_size = (www / f"{wasm_rel}.br").stat().st_size
 mib = lambda b: f"{b / 1048576:.2f} MiB"
 
-print(f"wasm manifest ok: {wasm_rel} + {js_rel}")
+print(f"wasm manifest ok: {wasm_rel} + {js_rel} + {icons_rel}")
 print(f"  raw:    {raw_size} bytes ({mib(raw_size)})")
 print(f"  gzip:   {gz_size} bytes ({mib(gz_size)})")
 print(f"  brotli: {br_size} bytes ({mib(br_size)}) [limit {mib(max_br_bytes)}]")

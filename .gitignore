@@ -43,6 +43,7 @@ scripts/it/.env
 zedis-web/www/wasm/
 zedis-web/www/assets/
 zedis-web/www/locales/
+zedis-web/www/kit.*/
 zedis-web/www/fonts/*.ttf
 zedis-web/www/fonts/*.ttf.gz
 zedis-web/www/fonts/*.ttf.br

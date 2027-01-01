@@ -258,28 +258,41 @@ pub fn with_asset_map(html: &[u8], map: &BTreeMap<String, String>) -> Vec<u8> {
     format!("{}{json}{}", &text[..start], &text[end..]).into_bytes()
 }
 
-/// Returns `true` when the filename of `key` ends with `<stem>.<12-hex>.<ext>`.
+fn is_12_hex(hash: &str) -> bool {
+    hash.len() == 12 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Returns `true` when `key` carries a 12-hex content fingerprint either on its
+/// filename (`<stem>.<12-hex>.<ext>`) or on a parent directory segment
+/// (`<stem>.<12-hex>/…`, such as `kit.<12-hex>/assets/icons/chevron-left.svg`).
 pub fn has_fingerprint(key: &str) -> bool {
-    let Some(file) = key.rsplit('/').next() else {
+    let mut segments = key.rsplit('/');
+    let Some(file) = segments.next() else {
         return false;
     };
-    let Some((rest, ext)) = file.rsplit_once('.') else {
+    if file.is_empty() {
         return false;
-    };
-    let Some((stem, hash)) = rest.rsplit_once('.') else {
-        return false;
-    };
-    !stem.is_empty()
-        && !ext.is_empty()
-        && hash.len() == 12
-        && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+    let file_fingerprinted = file
+        .rsplit_once('.')
+        .filter(|(_, ext)| !ext.is_empty())
+        .and_then(|(rest, _)| rest.rsplit_once('.'))
+        .is_some_and(|(stem, hash)| !stem.is_empty() && is_12_hex(hash));
+    if file_fingerprinted {
+        return true;
+    }
+    segments.any(|dir| {
+        dir.rsplit_once('.')
+            .is_some_and(|(stem, hash)| !stem.is_empty() && is_12_hex(hash))
+    })
 }
 
 /// Cache policy for a static-file key.
 ///
 /// `index.html`, `wasm/asset-manifest.json`, and un-fingerprinted assets (dev
-/// bundles, kit icons) stay `no-cache` so updates are seen immediately. Files
-/// with a `<stem>.<12-hex>.<ext>` content fingerprint are immutable for a year.
+/// bundles, un-versioned kit icons) stay `no-cache` so updates are seen immediately.
+/// Files with a `<stem>.<12-hex>.<ext>` filename fingerprint or a
+/// `<stem>.<12-hex>/…` directory prefix are immutable for a year.
 pub fn cache_control_for_key(key: &str) -> &'static str {
     if key == PAGE || key == MANIFEST || !has_fingerprint(key) {
         "no-cache"
@@ -569,6 +582,16 @@ mod tests {
         assert_eq!(cache_control_for_key("wasm/asset-manifest.json"), "no-cache");
         assert_eq!(cache_control_for_key("wasm/zedis_web_bg.wasm"), "no-cache");
         assert_eq!(cache_control_for_key("assets/icons/search.svg"), "no-cache");
+        assert_eq!(
+            cache_control_for_key("kit.short/assets/icons/chevron-left.svg"),
+            "no-cache"
+        );
+        assert_eq!(
+            cache_control_for_key("kit.0123456789AZ/assets/icons/chevron-left.svg"),
+            "no-cache"
+        );
+        assert_eq!(cache_control_for_key("kit.a1b2c3d4e5f6"), "no-cache");
+        assert_eq!(cache_control_for_key("kit.a1b2c3d4e5f6/"), "no-cache");
         assert_eq!(cache_control_for_key("fonts/IBMPlexSans.short.ttf"), "no-cache");
         assert_eq!(cache_control_for_key("fonts/IBMPlexSans.0123456789AZ.ttf"), "no-cache");
 
@@ -578,6 +601,7 @@ mod tests {
             "fonts/JetBrainsMono-Regular.abcdef123456.ttf",
             "locales/zh-TW.112233445566.toml",
             "assets/config_docs/zh.001122334455.json",
+            "kit.a1b2c3d4e5f6/assets/icons/chevron-left.svg",
         ] {
             assert_eq!(
                 cache_control_for_key(immutable),

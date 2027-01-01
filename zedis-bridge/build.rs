@@ -53,6 +53,16 @@ fn has_12_hex_fingerprint(path: &str) -> bool {
         && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn has_12_hex_dir_fingerprint(path: &str) -> bool {
+    let Some((stem, hash)) = path.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && !stem.contains('/')
+        && hash.len() == 12
+        && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn main() {
     let www = Path::new(env!("CARGO_MANIFEST_DIR")).join("../zedis-web/www");
     let manifest_path = www.join("wasm/asset-manifest.json");
@@ -82,14 +92,30 @@ fn main() {
             manifest_path.display()
         )
     });
-
-    if !has_12_hex_fingerprint(&wasm_rel) || !has_12_hex_fingerprint(&js_rel) {
+    let icons_rel = manifest_value(&manifest_text, "assets/icons").unwrap_or_else(|| {
         panic!(
-            "{} must reference fingerprinted release assets (got wasm={wasm_rel:?}, js={js_rel:?}): \
+            "{} is missing \"assets/icons\": run `make web-release` first",
+            manifest_path.display()
+        )
+    });
+
+    if !has_12_hex_fingerprint(&wasm_rel) || !has_12_hex_fingerprint(&js_rel) || !has_12_hex_dir_fingerprint(&icons_rel)
+    {
+        panic!(
+            "{} must reference fingerprinted release assets (got wasm={wasm_rel:?}, js={js_rel:?}, icons={icons_rel:?}): \
              run `make web-release` first",
             manifest_path.display()
         );
     }
+
+    let icons_dir = www.join(&icons_rel).join("assets/icons");
+    println!("cargo:rerun-if-changed={}", icons_dir.display());
+    assert!(
+        icons_dir.is_dir(),
+        "release web icons directory {} listed in {} is missing: run `make web-release` first",
+        icons_dir.display(),
+        manifest_path.display()
+    );
 
     for rel in [
         format!("{wasm_rel}.gz"),

@@ -168,9 +168,11 @@ pub fn run(
     // from this origin (same as the kit icons). The page preloads the
     // active locale before `run`; the rest land after the first frame.
     zedis_gui::web_fetch::set_origin(origin.clone());
-    // The kit fetches its icons from `{origin}/assets/icons/…`: it needs an
-    // absolute base, not a relative one.
-    let web_assets = assets::WebAssets::new(&origin);
+    // The kit fetches its icons from `{endpoint}/assets/icons/…`: `icons_endpoint`
+    // appends the release manifest's `kit.<hash>` prefix when present so icons
+    // are immutably cached, and falls back to `{origin}` in dev builds.
+    let icons_base = zedis_gui::web_fetch::icons_endpoint(&origin);
+    let web_assets = assets::WebAssets::new(&icons_base);
     let icon_watch = web_assets.take_watch();
     let app = app.with_assets(web_assets);
     // `run_embedded`, not `run`. On the desktop `Platform::run` blocks for the
