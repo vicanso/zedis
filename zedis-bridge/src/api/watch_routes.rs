@@ -56,7 +56,10 @@ pub(super) async fn open_watch(
     note_server(&state, &origin, &server.id);
     let mut confirmed = None;
     if kind == WatchKind::Monitor {
-        refuse_read_only_on(&state, &account, &server, &origin, "monitor")?;
+        if let Err(err) = refuse_read_only_on(&state, &account, &server, &origin, "monitor") {
+            state.prom_metrics.record_redis_command(RedisCommandOutcome::Denied, 1);
+            return Err(err);
+        }
         let unlocked = state
             .unlocks
             .active_with(&account, &server.id, state.policy().max_unlock_window);
@@ -72,6 +75,9 @@ pub(super) async fn open_watch(
                 zedis_connection::ConfirmStrictness::TypeName => answer == server.name.trim(),
             };
             if !answered {
+                state
+                    .prom_metrics
+                    .record_redis_command(RedisCommandOutcome::ConfirmRequired, 1);
                 return Err(ApiError::ConfirmationRequired {
                     kind: zedis_connection::DangerKind::WriteLocked.i18n_key().to_string(),
                     strictness: name,
@@ -99,6 +105,14 @@ pub(super) async fn open_watch(
         .open(&account, &server.id, req.db, kind, &req.channels)
         .await;
     if kind == WatchKind::Monitor {
+        state.prom_metrics.record_redis_command(
+            if opened.is_ok() {
+                RedisCommandOutcome::Ok
+            } else {
+                RedisCommandOutcome::Error
+            },
+            1,
+        );
         state.audit.record(
             &account,
             &origin,

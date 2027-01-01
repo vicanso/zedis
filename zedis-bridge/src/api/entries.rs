@@ -616,7 +616,10 @@ pub(super) async fn kill_script(
     let mut origin = Origin::new(peer, &headers);
     let account = authorize(&state, &headers, &mut origin).await?;
     let server = visible_server(&state.accounts, &id, &account)?;
-    refuse_read_only_on(&state, &account, &server, &origin, "kill_script")?;
+    if let Err(err) = refuse_read_only_on(&state, &account, &server, &origin, "kill_script") {
+        state.prom_metrics.record_redis_command(RedisCommandOutcome::Denied, 1);
+        return Err(err);
+    }
     note_server(&state, &origin, &server.id);
     let command = match req.target {
         KillTarget::Script => "SCRIPT",
@@ -639,6 +642,14 @@ pub(super) async fn kill_script(
         })
         .await?;
     let result = kill_running(&server, req.target).await;
+    state.prom_metrics.record_redis_command(
+        if result.is_ok() {
+            RedisCommandOutcome::Ok
+        } else {
+            RedisCommandOutcome::Error
+        },
+        1,
+    );
     state.audit.record(
         &account,
         &origin,

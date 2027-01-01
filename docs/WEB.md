@@ -223,6 +223,40 @@ In the page the same list is **Account… → Online**, an administrator's secti
 
 `peer` is the socket peer, which behind a reverse proxy is the proxy; `forwarded_for` is added when the proxy wrote `X-Forwarded-For`. The count is kept in memory: after a restart each client is back with its next request. With [several bridges](#several-bridges-on-one-database) each bridge publishes its online clients to the shared store every two seconds and merges the others', so `GET /v1/clients` lists everyone online across all bridges (`process` says which bridge answered).
 
+## Operational metrics (Prometheus)
+
+`GET /v1/metrics` exports operational metrics in Prometheus text exposition format (`0.0.4`, `Content-Type: text/plain; version=0.0.4; charset=utf-8`), moving under `--base-path` when set (`/zedis/v1/metrics`).
+
+By default, scraping requires an **Administrator** account (cookie or HTTP Basic). For Prometheus or OpenTelemetry scrapers, configure a dedicated bearer secret — checked in constant time via SHA-256 and never logged — or open the endpoint on a private network:
+
+- `--metrics-token <token>` (`ZEDIS_BRIDGE_METRICS_TOKEN`): accepts `Authorization: Bearer <token>` on `GET /v1/metrics` (prefer the environment variable so the token never appears in process listings).
+- `--metrics-public` (`ZEDIS_BRIDGE_METRICS_PUBLIC=1` / `true`): allows unauthenticated scrapes of `GET /v1/metrics` (bind loopback or restrict network access at the reverse proxy).
+
+```yaml
+scrape_configs:
+  - job_name: zedis-bridge
+    metrics_path: /v1/metrics
+    authorization:
+      credentials_file: /etc/prometheus/zedis-metrics-token
+    static_configs:
+      - targets: ["127.0.0.1:7379"]
+```
+
+Exported metrics:
+
+- `zedis_bridge_info{version,store}` (`gauge`): constant `1` carrying the bridge version and active store backend (`local`, `postgres`, `mysql`, `redis`, `valkey`).
+- `zedis_bridge_uptime_seconds` (`gauge`): seconds since bridge startup.
+- `zedis_bridge_http_requests_total{method,route,status}` (`counter`): HTTP request count keyed by normalized HTTP method, Axum `MatchedPath` template (with unmatched/fallback paths folded to `"unmatched"`), and HTTP status code.
+- `zedis_bridge_http_request_duration_seconds` (`histogram`): HTTP request latency distribution per `{method,route}` (`_bucket`, `_sum`, `_count`).
+- `zedis_bridge_auth_attempts_total{outcome}` (`counter`): authentication outcomes (`ok`, `failed`, `throttled`, `no_account`, `external_ok`, `external_rejected`, `external_error`).
+- `zedis_bridge_redis_commands_total{outcome}` (`counter`): executed and gated Redis commands (`ok`, `error`, `confirm_required`, `denied`).
+- `zedis_bridge_mcp_calls_total{tool,outcome}` (`counter`): MCP `tools/call` executions keyed by registered tool name (unrecognized names folded to `"unknown"`) and outcome (`ok`, `error`, `rate_limited`).
+- `zedis_bridge_active_sessions` (`gauge`): open dedicated terminal sessions sampled on scrape.
+- `zedis_bridge_active_watches` (`gauge`): open Pub/Sub, keyspace notification, and `MONITOR` watches sampled on scrape.
+- `zedis_bridge_online_clients` (`gauge`): distinct active clients within the 5-minute online window sampled on scrape.
+- `zedis_bridge_audit_events_total` (`counter`): total audit events recorded.
+- `zedis_bridge_audit_dropped_total` (`counter`): audit events dropped due to serialization, file write, bounded store queue, or webhook delivery failure.
+
 ## Read-only access for AI assistants (MCP)
 
 `POST /v1/mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server, so Claude Code, Cursor or any other MCP client can read your Redis through the bridge — and only read. The assistant signs in as an account that **must be read-only** — with a token of that account's (below), or like a script with HTTP Basic; a full account is refused there whatever it asks. Its tools are shaped for a model rather than a terminal: `list_servers`, `scan_keys` (paged, across every master of a cluster), `inspect_key` (type, TTL, memory, encoding, length and a short preview), `server_info` and `slowlog` (parsed, per master), four that summarise rather than list — `slowlog_summary` (the slow log grouped by command, heaviest first, with the slowest entries quoted), `hotkeys` (the report of a `HOTKEYS` collection already running, Redis 8.6+; starting one changes the server, so it is left to a person), `memory_summary` (a sample of up to 5,000 keys measured with `MEMORY USAGE` and grouped by key prefix, with the largest keys) and `troubleshooting_report` (a single-shot diagnostic snapshot combining summary, per-node `INFO`, `MEMORY DOCTOR`, `LATENCY DOCTOR`, `LATENCY LATEST`, redacted slow log and core server settings) — and `read_command` for any other read-only command. Every command a tool sends goes through the same read-only allowlist as the page, plus a refusal of the commands that would change the state of the shared connection (`SELECT`, `AUTH`, `CLIENT SETNAME`, `SUBSCRIBE`, …); writes, scripts other than the `_RO` forms, administration and reads that return credentials (`CONFIG GET` of a password, `ACL LIST`) are refused with a reason the model can read. Large values are cut to a size that fits a model's context, an account may make 120 calls a minute, and **every call is one line of the audit log** — reads included, because the caller is a program acting for someone.
@@ -359,6 +393,8 @@ cosign verify \
 | `--trusted-header <name>` | `ZEDIS_BRIDGE_TRUSTED_HEADER` | — | Request header holding reverse-proxy authenticated username (requires `--trusted-proxy`) |
 | `--trusted-proxy <cidr,…>` | `ZEDIS_BRIDGE_TRUSTED_PROXY` | — | Comma-separated proxy IPs/CIDRs trusted for `--trusted-header` (requires `--trusted-header`) |
 | `--signup <mode>` | `ZEDIS_BRIDGE_SIGNUP` | `off` | Self-service account requests: `off` or `approval` |
+| `--metrics-token <token>` | `ZEDIS_BRIDGE_METRICS_TOKEN` | — | Dedicated bearer token accepted on `GET /v1/metrics` for Prometheus scrapers (prefer env var; never logged) |
+| `--metrics-public` | `ZEDIS_BRIDGE_METRICS_PUBLIC` | `false` (`1` / `true` / `yes` enables) | Allow unauthenticated scrapes of `GET /v1/metrics` (for private/loopback scrapers) |
 | `--users-file <path>` | `ZEDIS_BRIDGE_USERS_FILE` | — | Legacy TOML `[[users]]` file imported once into an empty store |
 | — | `ZEDIS_BRIDGE_SETUP_TOKEN` | Auto-generated `setup-token` file | Pre-seed the one-time setup token when no administrator exists |
 | — | `ZEDIS_BRIDGE_USERS` | — | Legacy inline `user@pass` list imported once into an empty store |

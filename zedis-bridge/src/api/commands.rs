@@ -120,17 +120,24 @@ pub(super) async fn exec(
         })
         .collect();
     for (args, verdict) in decoded.iter().zip(&verdicts) {
-        let refusal = match verdict {
+        let (metric_outcome, refusal) = match verdict {
             policy::Verdict::Allow | policy::Verdict::Confirmed { .. } => continue,
-            policy::Verdict::Deny => ApiError::Forbidden(READ_ONLY_REFUSAL.to_string()),
-            policy::Verdict::Confirm { kind, strictness } => ApiError::ConfirmationRequired {
-                kind: kind.i18n_key().to_string(),
-                strictness: match strictness {
-                    zedis_connection::ConfirmStrictness::Click => "click",
-                    zedis_connection::ConfirmStrictness::TypeName => "type_name",
+            policy::Verdict::Deny => (
+                RedisCommandOutcome::Denied,
+                ApiError::Forbidden(READ_ONLY_REFUSAL.to_string()),
+            ),
+            policy::Verdict::Confirm { kind, strictness } => (
+                RedisCommandOutcome::ConfirmRequired,
+                ApiError::ConfirmationRequired {
+                    kind: kind.i18n_key().to_string(),
+                    strictness: match strictness {
+                        zedis_connection::ConfirmStrictness::Click => "click",
+                        zedis_connection::ConfirmStrictness::TypeName => "type_name",
+                    },
                 },
-            },
+            ),
         };
+        state.prom_metrics.record_redis_command(metric_outcome, 1);
         // The refused command alone: the batch went nowhere.
         for line in audit::command_lines(&server, req.db, [(args, verdict)], false) {
             state.audit.record(&account, &origin, Event::Command(line));
@@ -175,6 +182,12 @@ pub(super) async fn exec(
         state.audit.logs_writes_with(policy.force_audit_writes),
     );
     let result = forward(&state, &account, &req, &decoded).await;
+    let outcome = if result.is_ok() {
+        RedisCommandOutcome::Ok
+    } else {
+        RedisCommandOutcome::Error
+    };
+    state.prom_metrics.record_redis_command(outcome, decoded.len() as u64);
     let error = result.as_ref().err().map(ApiError::describe);
     for mut line in lines {
         line.error.clone_from(&error);

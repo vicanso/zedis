@@ -115,6 +115,9 @@ async fn authorize_write_lock(state: &AppState, check: SentinelMutationCheck<'_>
             ConfirmStrictness::TypeName => answer == check.server.name.trim(),
         };
         if !answered {
+            state
+                .prom_metrics
+                .record_redis_command(RedisCommandOutcome::ConfirmRequired, 1);
             state.audit.record(
                 check.account,
                 check.origin,
@@ -154,6 +157,33 @@ async fn authorize_write_lock(state: &AppState, check: SentinelMutationCheck<'_>
     Ok(confirmed)
 }
 
+fn refuse_sentinel_write(
+    state: &AppState,
+    account: &str,
+    server: &RedisServer,
+    origin: &Origin,
+    action: &'static str,
+) -> ApiResult<()> {
+    if let Err(err) = refuse_read_only_on(state, account, server, origin, action) {
+        state.prom_metrics.record_redis_command(RedisCommandOutcome::Denied, 1);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn record_sentinel_read<T, E: ToString>(state: &AppState, result: Result<T, E>) -> ApiResult<T> {
+    match result {
+        Ok(value) => {
+            state.prom_metrics.record_redis_command(RedisCommandOutcome::Ok, 1);
+            Ok(value)
+        }
+        Err(err) => {
+            state.prom_metrics.record_redis_command(RedisCommandOutcome::Error, 1);
+            Err(ApiError::Upstream(err.to_string()))
+        }
+    }
+}
+
 fn record_sentinel_command(
     state: &AppState,
     account: &str,
@@ -163,6 +193,14 @@ fn record_sentinel_command(
     confirmed: Option<&'static str>,
     error: Option<String>,
 ) {
+    state.prom_metrics.record_redis_command(
+        if error.is_none() {
+            RedisCommandOutcome::Ok
+        } else {
+            RedisCommandOutcome::Error
+        },
+        1,
+    );
     state.audit.record(
         account,
         origin,
@@ -211,9 +249,7 @@ async fn sentinel_info_route(
     let server = visible_server(&state.accounts, &id, &account)?;
     note_server(&state, &origin, &server.id);
 
-    let masters = sentinel_masters(&server)
-        .await
-        .map_err(|e| ApiError::Upstream(e.to_string()))?;
+    let masters = record_sentinel_read(&state, sentinel_masters(&server).await)?;
     let wanted = server.master_name.as_deref().filter(|n| !n.is_empty());
     let chosen_master = match wanted {
         Some(wanted) => masters
@@ -245,9 +281,7 @@ async fn sentinel_masters_route(
     let server = visible_server(&state.accounts, &id, &account)?;
     note_server(&state, &origin, &server.id);
 
-    let masters = sentinel_masters(&server)
-        .await
-        .map_err(|e| ApiError::Upstream(e.to_string()))?;
+    let masters = record_sentinel_read(&state, sentinel_masters(&server).await)?;
     Ok(Json(SentinelMastersWireResponse { masters }))
 }
 
@@ -264,9 +298,7 @@ async fn sentinel_replicas_route(
     let master_name = require_non_empty(&req.master_name, "master_name")?;
     note_server(&state, &origin, &server.id);
 
-    let replicas = sentinel_replicas(&server, master_name)
-        .await
-        .map_err(|e| ApiError::Upstream(e.to_string()))?;
+    let replicas = record_sentinel_read(&state, sentinel_replicas(&server, master_name).await)?;
     Ok(Json(SentinelReplicasWireResponse { replicas }))
 }
 
@@ -283,9 +315,7 @@ async fn sentinel_sentinels_route(
     let master_name = require_non_empty(&req.master_name, "master_name")?;
     note_server(&state, &origin, &server.id);
 
-    let sentinels = sentinel_sentinels(&server, master_name)
-        .await
-        .map_err(|e| ApiError::Upstream(e.to_string()))?;
+    let sentinels = record_sentinel_read(&state, sentinel_sentinels(&server, master_name).await)?;
     Ok(Json(SentinelPeersWireResponse { sentinels }))
 }
 
@@ -302,9 +332,7 @@ async fn sentinel_ckquorum_route(
     let master_name = require_non_empty(&req.master_name, "master_name")?;
     note_server(&state, &origin, &server.id);
 
-    let replies = sentinel_ckquorum(&server, master_name)
-        .await
-        .map_err(|e| ApiError::Upstream(e.to_string()))?;
+    let replies = record_sentinel_read(&state, sentinel_ckquorum(&server, master_name).await)?;
     Ok(wire_replies(replies))
 }
 
@@ -318,7 +346,7 @@ async fn sentinel_failover_route(
     let mut origin = Origin::new(peer, &headers);
     let account = authorize(&state, &headers, &mut origin).await?;
     let server = visible_server(&state.accounts, &id, &account)?;
-    refuse_read_only_on(&state, &account, &server, &origin, "sentinel_failover")?;
+    refuse_sentinel_write(&state, &account, &server, &origin, "sentinel_failover")?;
     let master_name = require_non_empty(&req.master_name, "master_name")?;
     note_server(&state, &origin, &server.id);
 
@@ -364,7 +392,7 @@ async fn sentinel_monitor_route(
     let mut origin = Origin::new(peer, &headers);
     let account = authorize(&state, &headers, &mut origin).await?;
     let server = visible_server(&state.accounts, &id, &account)?;
-    refuse_read_only_on(&state, &account, &server, &origin, "sentinel_monitor")?;
+    refuse_sentinel_write(&state, &account, &server, &origin, "sentinel_monitor")?;
     let master_name = require_non_empty(&req.master_name, "master_name")?;
     let ip = require_non_empty(&req.ip, "ip")?;
     if req.port == 0 || req.quorum == 0 {
@@ -420,7 +448,7 @@ async fn sentinel_set_route(
     let mut origin = Origin::new(peer, &headers);
     let account = authorize(&state, &headers, &mut origin).await?;
     let server = visible_server(&state.accounts, &id, &account)?;
-    refuse_read_only_on(&state, &account, &server, &origin, "sentinel_set")?;
+    refuse_sentinel_write(&state, &account, &server, &origin, "sentinel_set")?;
     let master_name = require_non_empty(&req.master_name, "master_name")?;
     if req.options.is_empty() {
         return Err(ApiError::BadRequest("`options` must not be empty".to_string()));
@@ -483,7 +511,7 @@ async fn sentinel_remove_route(
     let mut origin = Origin::new(peer, &headers);
     let account = authorize(&state, &headers, &mut origin).await?;
     let server = visible_server(&state.accounts, &id, &account)?;
-    refuse_read_only_on(&state, &account, &server, &origin, "sentinel_remove")?;
+    refuse_sentinel_write(&state, &account, &server, &origin, "sentinel_remove")?;
     let master_name = require_non_empty(&req.master_name, "master_name")?;
     note_server(&state, &origin, &server.id);
 
@@ -529,7 +557,7 @@ async fn sentinel_reset_route(
     let mut origin = Origin::new(peer, &headers);
     let account = authorize(&state, &headers, &mut origin).await?;
     let server = visible_server(&state.accounts, &id, &account)?;
-    refuse_read_only_on(&state, &account, &server, &origin, "sentinel_reset")?;
+    refuse_sentinel_write(&state, &account, &server, &origin, "sentinel_reset")?;
     let pattern = require_non_empty(&req.pattern, "pattern")?;
     note_server(&state, &origin, &server.id);
 
@@ -575,7 +603,7 @@ async fn sentinel_flushconfig_route(
     let mut origin = Origin::new(peer, &headers);
     let account = authorize(&state, &headers, &mut origin).await?;
     let server = visible_server(&state.accounts, &id, &account)?;
-    refuse_read_only_on(&state, &account, &server, &origin, "sentinel_flushconfig")?;
+    refuse_sentinel_write(&state, &account, &server, &origin, "sentinel_flushconfig")?;
     note_server(&state, &origin, &server.id);
 
     let confirm = body.as_ref().and_then(|Json(req)| req.confirm.as_deref());

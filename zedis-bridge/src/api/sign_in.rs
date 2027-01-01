@@ -40,6 +40,7 @@ pub(super) async fn login(
     let attempt = auth::attempt_key(origin.peer_ip, &tried);
     if state.throttle.blocked(&attempt) {
         state.audit.record(&tried, &origin, Event::LoginFailed);
+        state.prom_metrics.record_auth_attempt(AuthOutcome::Throttled);
         return Err(ApiError::TooManyAttempts);
     }
     // Argon2 is slow on purpose: off the async workers.
@@ -51,15 +52,16 @@ pub(super) async fn login(
     if !accepted {
         state.throttle.failed(&attempt);
         state.audit.record(&tried, &origin, Event::LoginFailed);
+        state.prom_metrics.record_auth_attempt(AuthOutcome::Failed);
         return Err(ApiError::Unauthorized);
     }
     state.throttle.succeeded(&attempt);
     let account = req.username;
-    let id = state
-        .logins
-        .open_saved(&account, &state.accounts, req.remember)
-        .await
-        .ok_or(ApiError::Unauthorized)?;
+    let Some(id) = state.logins.open_saved(&account, &state.accounts, req.remember).await else {
+        state.prom_metrics.record_auth_attempt(AuthOutcome::Failed);
+        return Err(ApiError::Unauthorized);
+    };
+    state.prom_metrics.record_auth_attempt(AuthOutcome::Ok);
     tracing::info!(account, remember = req.remember, "login");
     state
         .audit

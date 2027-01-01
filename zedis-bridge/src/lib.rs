@@ -51,6 +51,7 @@ mod migrate_cmd;
 mod page_data;
 mod policy;
 mod presence;
+mod prom_metrics;
 mod redis_store;
 mod resp;
 mod session;
@@ -70,6 +71,7 @@ pub use extensions::{
     CommandApprovalContext, ExtensionContext, ExternalAuth, ExternalAuthOutcome, PolicySource,
 };
 pub use presence::Presence;
+pub use prom_metrics::{AuthOutcome, McpOutcome, MetricsAccess, PromMetrics, RedisCommandOutcome};
 pub use store::{Servers, StoreFuture};
 
 use accounts::{SETUP_TOKEN_ENV, SIGNUP_ENV, Setup, USERS_ENV, USERS_FILE_ENV};
@@ -109,6 +111,8 @@ pub struct BridgeServerConfig {
     pub audit_webhook_events: Option<String>,
     pub users_file: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
+    pub metrics_token: Option<String>,
+    pub metrics_public: bool,
 }
 
 impl Default for BridgeServerConfig {
@@ -131,6 +135,8 @@ impl Default for BridgeServerConfig {
             audit_webhook_events: None,
             users_file: None,
             data_dir: None,
+            metrics_token: None,
+            metrics_public: false,
         }
     }
 }
@@ -158,6 +164,10 @@ impl BridgeServerConfig {
             .or_else(|| std::env::var(audit::LOG_ENV).ok())
             .map(|setting| setting.trim().to_string())
             .filter(|setting| !setting.is_empty());
+        let metrics_public = std::env::args().any(|a| a == "--metrics-public")
+            || std::env::var(prom_metrics::PUBLIC_ENV)
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        let metrics_token = setting("--metrics-token", prom_metrics::TOKEN_ENV);
 
         Ok(Self {
             listen: flag("--listen").unwrap_or_else(|| DEFAULT_LISTEN.to_string()),
@@ -181,6 +191,8 @@ impl BridgeServerConfig {
                 .or_else(|| std::env::var(USERS_FILE_ENV).ok())
                 .map(PathBuf::from),
             data_dir: None,
+            metrics_token,
+            metrics_public,
         })
     }
 }
@@ -213,25 +225,35 @@ pub(crate) async fn open_stores(
     store: Option<&str>,
     data_dir: &Path,
     audit_retention_days: u32,
-) -> std::io::Result<store::Stores> {
+) -> std::io::Result<(store::Stores, &'static str)> {
     match store.filter(|url| !url.trim().is_empty()) {
         Some(url) if redis_store::is_redis_url(url) => {
             let store = redis_store::RedisStore::connect(url)
                 .await?
                 .with_audit_retention_days(audit_retention_days);
+            let lower = url.trim_start().to_ascii_lowercase();
+            let kind = if lower.starts_with("valkey://") || lower.starts_with("valkeys://") {
+                "valkey"
+            } else {
+                "redis"
+            };
             tracing::info!(
                 store = sql::redacted(url),
                 prefix = store.prefix(),
                 "the stores are in Redis"
             );
-            Ok(store.stores())
+            Ok((store.stores(), kind))
         }
         Some(url) => {
             let store = sql::SqlStore::connect(url).await?;
+            let kind = match store.dialect() {
+                sql::Dialect::Postgres => "postgres",
+                sql::Dialect::MySql => "mysql",
+            };
             tracing::info!(store = sql::redacted(url), dialect = ?store.dialect(), "the stores are in a database");
-            Ok(store.stores())
+            Ok((store.stores(), kind))
         }
-        None => Ok(store::Stores::local(data_dir)),
+        None => Ok((store::Stores::local(data_dir), "local")),
     }
 }
 
@@ -309,7 +331,9 @@ pub async fn serve_with_extensions(
         }
         None => get_or_create_config_dir()?,
     };
-    let stores = open_stores(config.store_url.as_deref(), &data_dir, config.audit_retention_days).await?;
+    let (stores, store_kind) = open_stores(config.store_url.as_deref(), &data_dir, config.audit_retention_days).await?;
+    let prom_metrics = PromMetrics::new(store_kind);
+    let metrics_access = MetricsAccess::new(config.metrics_public, config.metrics_token.as_deref());
     let entries = stores.servers.list().await?.len();
     tracing::info!(entries, "server list loaded");
     let accounts = Accounts::load(stores.accounts.clone()).await?;
@@ -391,6 +415,8 @@ pub async fn serve_with_extensions(
         signup: config.signup,
         store_probe: stores.peers.clone(),
         extensions,
+        prom_metrics,
+        metrics_access,
     });
     // With the peer's address, which the audit log records beside whatever
     // a proxy wrote in `X-Forwarded-For`.

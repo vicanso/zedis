@@ -280,11 +280,12 @@ impl Webhook {
     pub fn start(config: WebhookConfig) -> Self {
         let (tx, rx) = mpsc::channel(QUEUE);
         let events = Arc::new(config.events.clone());
-        tokio::spawn(send_loop(config, rx));
+        let dropped: Arc<AtomicU64> = Arc::default();
+        tokio::spawn(send_loop(config, rx, dropped.clone()));
         Self {
             tx,
             events,
-            dropped: Arc::default(),
+            dropped,
             last_drop_report: Arc::default(),
         }
     }
@@ -307,6 +308,11 @@ impl Webhook {
         self.events.iter().any(|e| e == event)
     }
 
+    /// Number of audit events dropped from the webhook queue or after retries failed.
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
     /// Queue a line. A full queue drops it — the webhook is behind, and
     /// the request is not to wait for it — and says so now and then.
     pub fn push(&self, line: Value) {
@@ -325,7 +331,7 @@ impl Webhook {
     }
 }
 
-async fn send_loop(config: WebhookConfig, mut rx: mpsc::Receiver<Value>) {
+async fn send_loop(config: WebhookConfig, mut rx: mpsc::Receiver<Value>, dropped: Arc<AtomicU64>) {
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
         // The bots answer an error in the body, often with 200; it is read
@@ -351,6 +357,7 @@ async fn send_loop(config: WebhookConfig, mut rx: mpsc::Receiver<Value>) {
             result = send(&agent, &config, &batch).await;
         }
         if let Err(e) = result {
+            dropped.fetch_add(lines as u64, Ordering::Relaxed);
             tracing::warn!(host = %config.host, lines, error = %e, "audit webhook could not deliver");
         }
     }

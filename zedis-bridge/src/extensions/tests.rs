@@ -22,6 +22,7 @@ use crate::metrics::MetricsHistory;
 use crate::page_data::PageData;
 use crate::policy::Unlocks;
 use crate::presence::Presence;
+use crate::prom_metrics::{MetricsAccess, PromMetrics};
 use crate::session::Sessions;
 use crate::store::{Servers, StoreFuture};
 use crate::trash::TrashBin;
@@ -269,6 +270,8 @@ async fn spawn_bridge(
         signup: Signup::Off,
         store_probe: None,
         extensions,
+        prom_metrics: PromMetrics::default(),
+        metrics_access: MetricsAccess::default(),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");

@@ -16,6 +16,7 @@
 //! is it alive, is its store answering, who is using it.
 
 use super::*;
+use crate::prom_metrics::{self, AuthOutcome};
 use zedis_connection::bridge_wire::{ClientServerWire, ClientWire, ClientsWireResponse};
 
 /// Unauthenticated, and says only that the bridge is up: liveness. It does
@@ -62,6 +63,38 @@ pub(super) async fn ready(State(state): State<AppState>) -> Response {
         )
             .into_response()
     }
+}
+
+/// Operational Prometheus metrics (`text/plain; version=0.0.4`).
+///
+/// Authorized if `--metrics-public` is set, OR `Authorization: Bearer <token>`
+/// matches `--metrics-token`, OR the caller authenticates as an Administrator.
+pub(super) async fn metrics_export(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !state.metrics_access.public && !state.metrics_access.matches_bearer(auth_header) {
+        let mut origin = Origin::new(peer, &headers);
+        match account_api::authorize_admin(&state, &headers, &mut origin, "metrics").await {
+            Ok(_) => {}
+            Err(ApiError::Unauthorized) => {
+                if auth::bearer_token(auth_header).is_some() {
+                    state.prom_metrics.record_auth_attempt(AuthOutcome::Failed);
+                }
+                return Err(ApiError::Unauthorized);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let body = state.prom_metrics.render(
+        state.sessions.len().await,
+        state.watches.len(),
+        state.presence.online().len(),
+        &state.audit,
+    );
+    Ok(([(axum::http::header::CONTENT_TYPE, prom_metrics::CONTENT_TYPE)], body).into_response())
 }
 
 /// The server list: each entry's settings, and which of its secrets are set.

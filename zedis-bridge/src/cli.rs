@@ -16,8 +16,8 @@
 
 use crate::accounts::{MAX_SIGNUPS, SETUP_TOKEN_ENV, SIGNUP_ENV, Setup, USERS_ENV, USERS_FILE_ENV};
 use crate::{
-    BASE_PATH_ENV, DEFAULT_LISTEN, audit, auth, flag, import, master_key, mcp, open_stores, redis_store, sql,
-    store_url, webhook,
+    BASE_PATH_ENV, DEFAULT_LISTEN, audit, auth, flag, import, master_key, mcp, open_stores, prom_metrics, redis_store,
+    sql, store_url, webhook,
 };
 use zedis_connection::{disable_keychain, install_crypto_provider};
 use zedis_core::fs::get_or_create_config_dir;
@@ -103,15 +103,13 @@ pub(crate) async fn setup_token_command() -> Result<(), Box<dyn std::error::Erro
     install_crypto_provider();
     disable_keychain();
     let _ = master_key::install_from_args(std::env::args().skip(2)).await?;
-    let setup = Setup::new(
-        open_stores(
-            store_url().as_deref(),
-            &get_or_create_config_dir()?,
-            audit::RETENTION_DAYS,
-        )
-        .await?
-        .setup,
-    );
+    let (stores, _) = open_stores(
+        store_url().as_deref(),
+        &get_or_create_config_dir()?,
+        audit::RETENTION_DAYS,
+    )
+    .await?;
+    let setup = Setup::new(stores.setup);
     let token = setup.mint().await?;
     println!("Setup token — shown once, also in {}:", setup.location());
     println!();
@@ -128,7 +126,8 @@ pub(crate) fn print_help() {
          [--insecure-cookie] [--store <url>] [--master-key-file <path> | --master-key-command <cmd>] \
          [--audit-log <file>] [--audit-writes] \
          [--audit-webhook <url> [--audit-webhook-format <name>] [--audit-webhook-events <list>]] \
-         [--trusted-header <name> --trusted-proxy <cidr,…>] [--signup approval]"
+         [--trusted-header <name> --trusted-proxy <cidr,…>] [--signup approval] \
+         [--metrics-token <token> | --metrics-public]"
     );
     println!();
     println!("POST /v1/mcp is a Model Context Protocol server for an AI assistant (Claude");
@@ -232,6 +231,15 @@ pub(crate) fn print_help() {
     println!("the shared entries it sees (by name glob or id) and where it is read-only");
     println!("(\":ro\"; where rules disagree, write wins); none is every shared entry. Its own");
     println!("entries an account always sees and writes.");
+    println!("GET /v1/metrics exports Prometheus text metrics (0.0.4): authorized for an");
+    println!(
+        "administrator, with `Authorization: Bearer …` matching --metrics-token ({}),",
+        prom_metrics::TOKEN_ENV
+    );
+    println!(
+        "or unauthenticated when --metrics-public ({}=1 / true) is set.",
+        prom_metrics::PUBLIC_ENV
+    );
     print_subcommands_help();
 }
 

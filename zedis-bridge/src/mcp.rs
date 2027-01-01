@@ -37,6 +37,7 @@ mod tools;
 use crate::api::{ApiError, AppState, ExecRequest, authorize_mcp, forward_values, note_server, visible_to};
 use crate::audit::{self, Event, Origin, ServerRef};
 use crate::policy;
+use crate::prom_metrics::McpOutcome;
 use axum::{
     body::Bytes,
     extract::{ConnectInfo, State},
@@ -469,16 +470,18 @@ fn tool_list() -> Vec<Json> {
 /// write is refused here rather than retrying it; a call that is not a
 /// tool call at all is a protocol error.
 async fn call(state: &AppState, account: &str, origin: &Origin, params: Json) -> Result<Json, RpcError> {
-    let name = params
-        .get("name")
-        .and_then(Json::as_str)
-        .ok_or_else(|| RpcError::params("tools/call names a tool"))?
-        .to_string();
-    if !TOOLS.contains(&name.as_str()) {
+    let Some(raw_name) = params.get("name").and_then(Json::as_str) else {
+        state.prom_metrics.record_mcp_call("unknown", McpOutcome::Error);
+        return Err(RpcError::params("tools/call names a tool"));
+    };
+    let name = raw_name.to_string();
+    let Some(&tool_label) = TOOLS.iter().find(|&&t| t == name.as_str()) else {
+        state.prom_metrics.record_mcp_call("unknown", McpOutcome::Error);
         return Err(RpcError::params(format!("unknown tool {name:?}")));
-    }
+    };
     let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
     if !arguments.is_object() {
+        state.prom_metrics.record_mcp_call(tool_label, McpOutcome::Error);
         return Err(RpcError::params("arguments is an object"));
     }
 
@@ -488,14 +491,24 @@ async fn call(state: &AppState, account: &str, origin: &Origin, params: Json) ->
                 note_server(state, origin, &server.id);
                 Some(server)
             }
-            Err(reason) => return Ok(finish(state, account, origin, &name, None, &arguments, Err(reason))),
+            Err(reason) => {
+                state.prom_metrics.record_mcp_call(tool_label, McpOutcome::Error);
+                return Ok(finish(state, account, origin, &name, None, &arguments, Err(reason)));
+            }
         },
         None if name == "list_servers" => None,
-        None => return Err(RpcError::params(format!("{name} takes a server"))),
+        None => {
+            state.prom_metrics.record_mcp_call(tool_label, McpOutcome::Error);
+            return Err(RpcError::params(format!("{name} takes a server")));
+        }
     };
     let outcome = if state.mcp_calls.allow(account) {
-        run_tool(state, account, &name, server.as_ref(), arguments.clone()).await
+        let res = run_tool(state, account, &name, server.as_ref(), arguments.clone()).await;
+        let metric_outcome = if res.is_ok() { McpOutcome::Ok } else { McpOutcome::Error };
+        state.prom_metrics.record_mcp_call(tool_label, metric_outcome);
+        res
     } else {
+        state.prom_metrics.record_mcp_call(tool_label, McpOutcome::RateLimited);
         Err(format!(
             "rate limit: this account may make {CALLS_PER_MINUTE} calls a minute; wait before calling again"
         ))

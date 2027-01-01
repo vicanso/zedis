@@ -52,6 +52,7 @@
 
 use crate::policy::{Verdict, words};
 use crate::presence::ClientKey;
+use crate::prom_metrics::AuditCounters;
 use crate::store::{AuditEntry, AuditLog, AuditPage, AuditQuery, StoreFuture, blocking};
 use crate::webhook::Webhook;
 
@@ -66,7 +67,10 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zedis_connection::{
     ConfirmStrictness, DangerKind, RedisServer, is_administration_command, is_write_command, redact_secrets,
@@ -99,6 +103,7 @@ pub struct Audit {
     /// `--audit-writes`: plain data writes get a line too.
     writes: bool,
     webhook: Option<Webhook>,
+    counters: AuditCounters,
 }
 
 /// The audit log in the file `--audit-log` names, a JSON object a line,
@@ -106,6 +111,7 @@ pub struct Audit {
 pub struct LocalAuditLog {
     path: PathBuf,
     file: Mutex<File>,
+    dropped: AtomicU64,
 }
 
 impl LocalAuditLog {
@@ -117,6 +123,7 @@ impl LocalAuditLog {
         Ok(Self {
             path: path.to_path_buf(),
             file: Mutex::new(file),
+            dropped: AtomicU64::default(),
         })
     }
 }
@@ -280,6 +287,7 @@ impl AuditLog for LocalAuditLog {
         // is still the file, and losing every later line over it is worse.
         let mut file = self.file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Err(e) = file.write_all(&line) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
             tracing::error!(error = %e, path = %self.path.display(), "audit line lost");
         }
     }
@@ -293,6 +301,10 @@ impl AuditLog for LocalAuditLog {
     fn prune(&self, _before_ms: i64) -> StoreFuture<u64> {
         Box::pin(async { Ok(0) })
     }
+
+    fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
 }
 
 impl Audit {
@@ -303,11 +315,7 @@ impl Audit {
     /// Open `path` for appending — created owner-only if it is new — and
     /// keep it. `writes` is `--audit-writes`.
     pub fn open(path: &Path, writes: bool) -> std::io::Result<Self> {
-        Ok(Self {
-            log: Some(Arc::new(LocalAuditLog::open(path)?)),
-            writes,
-            webhook: None,
-        })
+        Ok(Self::to(Arc::new(LocalAuditLog::open(path)?), writes))
     }
 
     /// Keep the lines in `log` — the database's (ADR 18).
@@ -315,7 +323,7 @@ impl Audit {
         Self {
             log: Some(log),
             writes,
-            webhook: None,
+            ..Self::default()
         }
     }
 
@@ -342,6 +350,16 @@ impl Audit {
         self.log.is_some() && force_audit_writes.unwrap_or(self.writes)
     }
 
+    /// Total `(recorded, dropped)` audit counts for operational metrics.
+    pub(crate) fn metrics_counts(&self) -> (u64, u64) {
+        let log_drops = self.log.as_ref().map_or(0, |l| l.dropped_count());
+        let webhook_drops = self.webhook.as_ref().map_or(0, Webhook::dropped_count);
+        (
+            self.counters.events(),
+            self.counters.dropped() + log_drops + webhook_drops,
+        )
+    }
+
     /// Append one line, and push it where the webhook wants it. Never fails
     /// the caller: a line that could not be written is an error in the
     /// process log instead.
@@ -349,6 +367,7 @@ impl Audit {
         if self.log.is_none() && self.webhook.is_none() {
             return;
         }
+        self.counters.record_event();
         let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let line = Line {
             ts: rfc3339(since.as_secs(), since.subsec_millis()),
@@ -380,7 +399,10 @@ impl Audit {
                 server: server_of(&bytes),
                 line: bytes,
             }),
-            Err(e) => tracing::error!(error = %e, "audit line could not be serialised"),
+            Err(e) => {
+                self.counters.record_dropped();
+                tracing::error!(error = %e, "audit line could not be serialised");
+            }
         }
     }
 }

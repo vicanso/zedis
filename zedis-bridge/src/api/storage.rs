@@ -222,6 +222,7 @@ pub(super) async fn remove_trash(
 mod bin_tests {
     use super::*;
     use crate::extensions::BridgeExtensions;
+    use crate::prom_metrics::{MetricsAccess, PromMetrics};
     use zedis_core::fs::override_config_dir;
 
     /// A value the page hands the bin is encrypted before it reaches the
@@ -266,6 +267,8 @@ mod bin_tests {
             signup: Signup::Off,
             store_probe: None,
             extensions: BridgeExtensions::default(),
+            prom_metrics: PromMetrics::default(),
+            metrics_access: MetricsAccess::default(),
         };
         let peer: SocketAddr = "10.0.0.7:5000".parse().expect("address");
         let mut headers = HeaderMap::new();

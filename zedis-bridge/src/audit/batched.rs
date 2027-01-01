@@ -45,27 +45,33 @@ impl BatchedAudit {
 
     pub(crate) fn with_capacity(backend: Arc<dyn AuditBackend>, queue_capacity: usize, batch_size: usize) -> Self {
         let (tx, rx) = mpsc::channel(queue_capacity.max(1));
-        tokio::spawn(write_loop(backend.clone(), rx, batch_size.max(1)));
+        let dropped: Arc<AtomicU64> = Arc::default();
+        tokio::spawn(write_loop(backend.clone(), rx, batch_size.max(1), dropped.clone()));
         Self {
             backend,
             tx,
-            dropped: Arc::default(),
+            dropped,
             last_drop_report: Mutex::default(),
         }
     }
 
-    /// Number of entries dropped since start due to a full queue.
-    #[cfg(test)]
+    /// Number of entries dropped since start due to a full queue or failed writes.
     pub(crate) fn dropped_count(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
 }
 
-async fn write_loop(backend: Arc<dyn AuditBackend>, mut rx: mpsc::Receiver<AuditEntry>, batch_size: usize) {
+async fn write_loop(
+    backend: Arc<dyn AuditBackend>,
+    mut rx: mpsc::Receiver<AuditEntry>,
+    batch_size: usize,
+    dropped: Arc<AtomicU64>,
+) {
     let mut batch = Vec::with_capacity(batch_size);
     while rx.recv_many(&mut batch, batch_size).await > 0 {
         let count = batch.len();
         if let Err(e) = backend.write_batch(std::mem::take(&mut batch)).await {
+            dropped.fetch_add(count as u64, Ordering::Relaxed);
             tracing::error!(error = %e, lost = count, "audit lines lost: the store did not take them");
         }
     }
@@ -93,6 +99,10 @@ impl AuditLog for BatchedAudit {
 
     fn prune(&self, before_ms: i64) -> StoreFuture<u64> {
         self.backend.prune(before_ms)
+    }
+
+    fn dropped_count(&self) -> u64 {
+        Self::dropped_count(self)
     }
 }
 

@@ -191,6 +191,10 @@ pub trait AuditLog: Send + Sync {
     fn append(&self, entry: AuditEntry);
     fn query(&self, query: AuditQuery) -> StoreFuture<AuditPage>;
     fn prune(&self, before_ms: i64) -> StoreFuture<u64>;
+    /// Number of audit lines dropped after enqueueing or writing failed.
+    fn dropped_count(&self) -> u64 {
+        0
+    }
 }
 
 /// The one-time token that seats an administrator (ADR 17), where every

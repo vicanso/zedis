@@ -26,6 +26,7 @@ use crate::extensions::{
 use crate::metrics::MetricsHistory;
 use crate::page_data::PageData;
 use crate::presence::{ClientKey, ONLINE_WINDOW, Presence};
+use crate::prom_metrics::{AuthOutcome, MetricsAccess, PromMetrics, RedisCommandOutcome, track_http_metrics};
 use crate::static_files::{Representation, WebBuild};
 use crate::store::{PeerStore, Servers};
 use crate::trash::TrashBin;
@@ -82,7 +83,7 @@ use entries::{
 pub use page::normalize_base_path;
 use page::web_asset;
 use sign_in::{login, logout};
-use status::{clients, health, ready};
+use status::{clients, health, metrics_export, ready};
 use storage::{get_trash, list_trash, metrics_since, put_metrics, put_trash, remove_trash};
 use watch_routes::{close_watch, open_watch, poll_watch};
 
@@ -135,6 +136,10 @@ pub struct AppState {
     pub store_probe: Option<Arc<dyn PeerStore>>,
     /// Open-core extension hooks (`AuthProvider`, `ApprovalHook`, `PolicySource`).
     pub extensions: BridgeExtensions,
+    /// Prometheus operational metrics collector.
+    pub prom_metrics: PromMetrics,
+    /// Authorization policy (`--metrics-public` / `--metrics-token`) for `GET /v1/metrics`.
+    pub metrics_access: MetricsAccess,
 }
 
 pub(crate) struct CommandApprovalCheck<'a> {
@@ -198,16 +203,23 @@ impl AppState {
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, command = check.command, "approval hook failed");
+                self.prom_metrics.record_redis_command(RedisCommandOutcome::Error, 1);
                 ApiError::Upstream(format!("approval hook failed: {e}"))
             })?;
-        let (outcome, err) = match decision {
+        let (outcome, metric_outcome, err) = match decision {
             ApprovalDecision::Allow => return Ok(()),
             ApprovalDecision::RequireApproval { reason, reference } => (
                 audit::Outcome::ConfirmRequired,
+                RedisCommandOutcome::ConfirmRequired,
                 ApiError::ApprovalRequired { reason, reference },
             ),
-            ApprovalDecision::Deny { reason } => (audit::Outcome::Denied, ApiError::ApprovalDenied { reason }),
+            ApprovalDecision::Deny { reason } => (
+                audit::Outcome::Denied,
+                RedisCommandOutcome::Denied,
+                ApiError::ApprovalDenied { reason },
+            ),
         };
+        self.prom_metrics.record_redis_command(metric_outcome, 1);
         self.audit.record(
             check.account,
             check.origin,
@@ -271,9 +283,11 @@ pub fn router(state: AppState) -> Router {
         presence: state.presence.clone(),
     };
     let extra = state.extensions.auth_provider().extra_routes(&state.base_path, &ctx);
+    let prom = state.prom_metrics.clone();
     let router = Router::new()
         .route(&at("/v1/health"), get(health))
         .route(&at("/v1/ready"), get(ready))
+        .route(&at("/v1/metrics"), get(metrics_export))
         .route(&at("/v1/login"), post(login))
         .route(&at("/v1/logout"), post(logout))
         .route(&at("/v1/servers"), get(servers).post(add_server))
@@ -329,6 +343,7 @@ pub fn router(state: AppState) -> Router {
     // page sizes what it sends by it — a value it cannot save opens
     // read-only — and two copies of a limit drift apart.
     app.layer(DefaultBodyLimit::max(BRIDGE_MAX_REQUEST_BYTES))
+        .layer(middleware::from_fn_with_state(prom, track_http_metrics))
 }
 
 /// Renew the login cookie's `Max-Age` on every request it authorized. The
@@ -557,11 +572,13 @@ pub(crate) async fn authorize(state: &AppState, headers: &HeaderMap, origin: &mu
         if !state.accounts.has(&name) {
             let tried: String = name.chars().take(MAX_TRIED_NAME).collect();
             state.audit.record(&tried, origin, Event::NoAccount);
+            state.prom_metrics.record_auth_attempt(AuthOutcome::NoAccount);
             return Err(ApiError::Forbidden(format!(
                 "the proxy signed in \"{tried}\", which has no account here"
             )));
         }
         origin.auth = Some("proxy");
+        state.prom_metrics.record_auth_attempt(AuthOutcome::Ok);
         note_client(state, ClientKey::Proxy(name.clone()), &name, origin);
         return Ok(name);
     }
@@ -576,12 +593,14 @@ pub(crate) async fn authorize(state: &AppState, headers: &HeaderMap, origin: &mu
             if !state.accounts.has(&ext.account) {
                 let tried: String = ext.account.chars().take(MAX_TRIED_NAME).collect();
                 state.audit.record(&tried, origin, Event::NoAccount);
+                state.prom_metrics.record_auth_attempt(AuthOutcome::NoAccount);
                 return Err(ApiError::Forbidden(format!(
                     "external auth signed in \"{tried}\", which has no account here"
                 )));
             }
             let method = ext.method.unwrap_or("external");
             origin.auth = Some(method);
+            state.prom_metrics.record_auth_attempt(AuthOutcome::ExternalOk);
             note_client(
                 state,
                 ClientKey::External {
@@ -594,9 +613,11 @@ pub(crate) async fn authorize(state: &AppState, headers: &HeaderMap, origin: &mu
             return Ok(ext.account);
         }
         Ok(ExternalAuthOutcome::Reject { status, message }) => {
+            state.prom_metrics.record_auth_attempt(AuthOutcome::ExternalRejected);
             return Err(ApiError::ExternalAuthRejected { status, message });
         }
         Err(err) => {
+            state.prom_metrics.record_auth_attempt(AuthOutcome::ExternalError);
             tracing::error!(error = %err, "external auth provider failed");
             return Err(ApiError::Upstream(format!("external authentication failed: {err}")));
         }
@@ -609,11 +630,13 @@ pub(crate) async fn authorize(state: &AppState, headers: &HeaderMap, origin: &mu
         // cannot burn password-hashing CPU on every subsequent request.
         if state.throttle.blocked(&attempt) {
             state.audit.record(&tried, origin, Event::LoginFailed);
+            state.prom_metrics.record_auth_attempt(AuthOutcome::Throttled);
             return Err(ApiError::TooManyAttempts);
         }
         match state.accounts.check_basic_credentials(name, password).await {
             Basic::Accepted(account) => {
                 state.throttle.succeeded(&attempt);
+                state.prom_metrics.record_auth_attempt(AuthOutcome::Ok);
                 let key = ClientKey::Basic {
                     account: account.clone(),
                     peer: origin.peer_ip,
@@ -626,16 +649,17 @@ pub(crate) async fn authorize(state: &AppState, headers: &HeaderMap, origin: &mu
             Basic::Refused(_) => {
                 state.throttle.failed(&attempt);
                 state.audit.record(&tried, origin, Event::LoginFailed);
+                state.prom_metrics.record_auth_attempt(AuthOutcome::Failed);
                 return Err(ApiError::Unauthorized);
             }
         }
     }
     let cookie = headers.get("cookie").and_then(|v| v.to_str().ok());
     let id = auth::cookie_value(cookie).ok_or(ApiError::Unauthorized)?;
-    let account = state
-        .logins
-        .account(id, &state.accounts)
-        .ok_or(ApiError::Unauthorized)?;
+    let Some(account) = state.logins.account(id, &state.accounts) else {
+        state.prom_metrics.record_auth_attempt(AuthOutcome::Failed);
+        return Err(ApiError::Unauthorized);
+    };
     note_client(state, ClientKey::Browser(auth::login_key(id)), &account, origin);
     Ok(account)
 }
@@ -668,6 +692,7 @@ pub(crate) async fn authorize_mcp(state: &AppState, headers: &HeaderMap, origin:
     let authorization = headers.get("authorization").and_then(|v| v.to_str().ok());
     if let Some((account, token)) = state.accounts.account_for_token(authorization) {
         origin.auth = Some("token");
+        state.prom_metrics.record_auth_attempt(AuthOutcome::Ok);
         let key = ClientKey::Token {
             account: account.clone(),
             token: token.clone(),
@@ -676,7 +701,11 @@ pub(crate) async fn authorize_mcp(state: &AppState, headers: &HeaderMap, origin:
         origin.token = Some(token);
         return Ok(account);
     }
-    authorize(state, headers, origin).await
+    let outcome = authorize(state, headers, origin).await;
+    if matches!(outcome, Err(ApiError::Unauthorized)) && auth::bearer_token(authorization).is_some() {
+        state.prom_metrics.record_auth_attempt(AuthOutcome::Failed);
+    }
+    outcome
 }
 
 /// What a read-only account is told, wherever it is refused. One wording,
@@ -776,6 +805,8 @@ mod mcp_auth_tests {
             signup: Signup::Off,
             store_probe: None,
             extensions: BridgeExtensions::default(),
+            prom_metrics: PromMetrics::default(),
+            metrics_access: MetricsAccess::default(),
         }
     }
 

@@ -20,6 +20,7 @@ use crate::accounts::Accounts;
 use crate::audit::Audit;
 use crate::auth::{self, hex};
 use crate::extensions::BridgeExtensions;
+use crate::prom_metrics::{MetricsAccess, PromMetrics};
 use crate::store::Servers;
 use axum::response::IntoResponse;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -56,6 +57,8 @@ fn state(dir: &StdPath) -> AppState {
         signup: crate::accounts::Signup::Off,
         store_probe: None,
         extensions: BridgeExtensions::default(),
+        prom_metrics: PromMetrics::default(),
+        metrics_access: MetricsAccess::default(),
     }
 }
 

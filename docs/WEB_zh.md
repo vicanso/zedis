@@ -223,6 +223,40 @@ $ curl -s -u alice:secret https://zedis.example.com/v1/clients
 
 `peer` 是 TCP 连接的对端，经反向代理时是代理的地址；代理写了 `X-Forwarded-For` 时会多一个 `forwarded_for`。在线数保存在内存里：bridge 重启后，每个客户端在下一次请求时重新计入。[多个 bridge](#多个-bridge-共用一个数据库) 时每个 bridge 每两秒把自己的在线客户端同步到共享存储并合并其他 bridge 的快照，因此 `GET /v1/clients` 会列出所有 bridge 上的全部在线客户端（`process` 表明是哪个 bridge 回答的）。
 
+## 运行指标（Prometheus）
+
+`GET /v1/metrics` 以 Prometheus 文本暴露格式（`0.0.4`，`Content-Type: text/plain; version=0.0.4; charset=utf-8`）导出运行指标；配置了 `--base-path` 时会随前缀一并挂载（例如 `/zedis/v1/metrics`）。
+
+默认情况下，抓取指标需要**管理员**账号（Cookie 或 HTTP Basic）。如需对接 Prometheus 或 OpenTelemetry 采集器，可配置专用抓取令牌（通过 SHA-256 常量时间比对校验，绝不会写入日志），或在受控内网中公开该端点：
+
+- `--metrics-token <token>`（`ZEDIS_BRIDGE_METRICS_TOKEN`）：允许在 `GET /v1/metrics` 使用 `Authorization: Bearer <token>` 抓取（推荐用环境变量，避免令牌暴露在进程列表中）。
+- `--metrics-public`（`ZEDIS_BRIDGE_METRICS_PUBLIC=1` / `true`）：允许免认证访问 `GET /v1/metrics`（请配合回环绑定或内网访问控制使用）。
+
+```yaml
+scrape_configs:
+  - job_name: zedis-bridge
+    metrics_path: /v1/metrics
+    authorization:
+      credentials_file: /etc/prometheus/zedis-metrics-token
+    static_configs:
+      - targets: ["127.0.0.1:7379"]
+```
+
+导出的指标如下：
+
+- `zedis_bridge_info{version,store}`（`gauge`）：恒为 `1`，标注 bridge 版本号与当前存储后端（`local`、`postgres`、`mysql`、`redis`、`valkey`）。
+- `zedis_bridge_uptime_seconds`（`gauge`）：bridge 进程启动以来的运行秒数。
+- `zedis_bridge_http_requests_total{method,route,status}`（`counter`）：HTTP 请求总数，按规范化的请求方法、Axum `MatchedPath` 路由模板（未匹配与静态兜底路径折叠为 `"unmatched"`）及状态码统计。
+- `zedis_bridge_http_request_duration_seconds`（`histogram`）：按 `{method,route}` 统计的 HTTP 请求耗时直方图（`_bucket`、`_sum`、`_count`）。
+- `zedis_bridge_auth_attempts_total{outcome}`（`counter`）：认证尝试次数，按结果分类（`ok`、`failed`、`throttled`、`no_account`、`external_ok`、`external_rejected`、`external_error`）。
+- `zedis_bridge_redis_commands_total{outcome}`（`counter`）：Redis 命令执行与策略拦截次数（`ok`、`error`、`confirm_required`、`denied`）。
+- `zedis_bridge_mcp_calls_total{tool,outcome}`（`counter`）：MCP `tools/call` 调用次数，按已注册工具名（未识别工具名折叠为 `"unknown"`）及结果（`ok`、`error`、`rate_limited`）统计。
+- `zedis_bridge_active_sessions`（`gauge`）：抓取时当前打开的独占终端会话数。
+- `zedis_bridge_active_watches`（`gauge`）：抓取时当前打开的 Pub/Sub、键空间通知及 `MONITOR` 订阅数。
+- `zedis_bridge_online_clients`（`gauge`）：抓取时最近 5 分钟活跃窗口内的去重在线客户端数。
+- `zedis_bridge_audit_events_total`（`counter`）：累计记录的审计事件数。
+- `zedis_bridge_audit_dropped_total`（`counter`）：因序列化失败、文件写入失败、存储有界队列满或 Webhook 投递失败而丢弃的审计事件数。
+
 ## 让 AI 助手只读访问（MCP）
 
 `POST /v1/mcp` 是一个 [Model Context Protocol](https://modelcontextprotocol.io) 服务端，Claude Code、Cursor 或任何 MCP 客户端都可以经由 bridge 读取你的 Redis —— 只能读。助手登录的账号**必须是只读的** —— 用这个账号的 token（见下文），或像脚本一样用 HTTP Basic；完整权限的账号在这里无论请求什么都会被拒绝。工具是按模型而不是按终端的习惯设计的：`list_servers`、`scan_keys`（分页，集群的每个 master 都会扫到）、`inspect_key`（类型、TTL、内存、编码、长度和一小段预览）、`server_info` 与 `slowlog`（按 master 解析好）；四个做汇总而不是罗列的工具——`slowlog_summary`（慢日志按命令汇总，最重的在前，并列出最慢的几条）、`hotkeys`（读取已在运行的 `HOTKEYS` 采集报告，Redis 8.6+；启动采集会改变服务器状态，所以留给人来做）、`memory_summary`（最多抽 5000 个 key，用 `MEMORY USAGE` 测量后按前缀汇总，并列出最大的 key）和 `troubleshooting_report`（一次性拉取概览、各节点 `INFO`、`MEMORY DOCTOR`、`LATENCY DOCTOR`、`LATENCY LATEST`、脱敏慢日志与关键配置的结构化排查快照）；以及兜底的 `read_command`，跑任意其它只读命令。工具发出的每条命令都要过页面用的那份只读白名单，此外还会拒绝会改动共享连接状态的命令（`SELECT`、`AUTH`、`CLIENT SETNAME`、`SUBSCRIBE` 等）；写入、`_RO` 形式以外的脚本、管理命令以及会返回凭据的读（读密码的 `CONFIG GET`、`ACL LIST`）都会被拒绝，并附上模型读得懂的原因。大值会截断到能放进模型上下文的大小，每个账号每分钟最多 120 次调用，而且**每次调用都是审计日志里的一行** —— 读也记，因为调用者是替人做事的程序。
@@ -359,6 +393,8 @@ cosign verify \
 | `--trusted-header <name>` | `ZEDIS_BRIDGE_TRUSTED_HEADER` | — | 反向代理写入已认证用户名的请求头（需与 `--trusted-proxy` 成对设置） |
 | `--trusted-proxy <cidr,…>` | `ZEDIS_BRIDGE_TRUSTED_PROXY` | — | 允许信任 `--trusted-header` 的代理 IP/CIDR 列表（需与 `--trusted-header` 成对设置） |
 | `--signup <mode>` | `ZEDIS_BRIDGE_SIGNUP` | `off` | 登录页账号申请开关：`off` 或 `approval` |
+| `--metrics-token <token>` | `ZEDIS_BRIDGE_METRICS_TOKEN` | — | 允许 Prometheus 采集器携带该 Bearer Token 访问 `GET /v1/metrics`（推荐环境变量；绝不记入日志） |
+| `--metrics-public` | `ZEDIS_BRIDGE_METRICS_PUBLIC` | `false`（`1` / `true` / `yes` 启用） | 允许免认证抓取 `GET /v1/metrics`（仅建议用于回环或内网隔离环境） |
 | `--users-file <path>` | `ZEDIS_BRIDGE_USERS_FILE` | — | 兼容旧版的 `[[users]]` TOML 文件，仅在空存储启动时一次性导入 |
 | — | `ZEDIS_BRIDGE_SETUP_TOKEN` | 自动生成并写入 `setup-token` 文件 | 在尚无管理员时预先指定一次性初始化令牌 |
 | — | `ZEDIS_BRIDGE_USERS` | — | 兼容旧版的内联用户列表（如 `user@pass,…`），仅在空存储启动时一次性导入 |
