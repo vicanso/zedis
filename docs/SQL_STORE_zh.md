@@ -232,13 +232,70 @@ docker run --rm --network zedis -v zedis-data:/data \
 docker exec zedis-pg pg_dump -U zedis -d zedis -Fc > zedis-$(date +%F).dump
 # MySQL (--no-tablespaces: a user without the PROCESS privilege needs it)
 docker exec zedis-mysql mysqldump -u zedis -pchange-me --single-transaction --no-tablespaces zedis > zedis-$(date +%F).sql
+# Redis / Valkey（在 BGSAVE 完成后备份 RDB / AOF 持久化文件）
+docker exec zedis-redis redis-cli -a change-me BGSAVE
 ```
 
-恢复时导入一个空数据库，再用同一个 `master.key` 启动各个 bridge。
+恢复时导入一个空数据库（Redis/Valkey 则恢复到空的数据目录），再用同一个 `master.key` 启动各个 bridge。
 
 ## 升级
 
 新版本可能会给表结构增加内容。新版本第一个启动的 bridge 会在数据库自己的锁（`pg_advisory_lock` / `GET_LOCK`）之下完成这一步，所以同时启动的多个 bridge 只会执行一次。之后，旧版本的 bridge 在这个数据库上会拒绝启动 —— 它不认识新的步骤 —— 所以请同时升级所有 bridge，并且先做备份：想回退就只能从备份恢复。每一步都只会新增，不会改动旧版本写入的任何东西。如果某一步执行到一半被打断 —— bridge 被停掉，或数据库连接断了；MySQL 无法撤回已经执行的那一半 —— 下次启动时会重新执行这一步，并在日志里记一条警告：每一步里的每条语句都可以安全地执行两次。
+
+### 版本兼容性矩阵
+
+| 存储引擎 | 最低支持版本 | 说明 |
+| --- | --- | --- |
+| **PostgreSQL** | `14.0+` | 使用 `pg_advisory_lock` 与 `ON CONFLICT … DO UPDATE` |
+| **MySQL** | `8.0.19+` | 使用 `GET_LOCK` 与行别名语法（`AS new ON DUPLICATE KEY UPDATE`）；不支持 MariaDB |
+| **Redis** | `6.2+` | 核心配置无 TTL 持久化；会话与历史类数据采用滑动 TTL |
+| **Valkey** | `8.0+` | 使用 `valkey://` / `valkeys://`（或 `redis://` / `rediss://`）；不支持 Valkey `7.2.x` |
+
+本地目录模式（未设置 `ZEDIS_BRIDGE_STORE`）仅读写 `/data` 目录，不需要执行 SQL 或 Redis 迁移。
+
+### 升级前预检与迁移（`zedis-bridge migrate`）
+
+滚动升级多个 bridge 之前，先用 `zedis-bridge migrate`（读取 `--store <url>` 或 `ZEDIS_BRIDGE_STORE`）做预检与迁移：
+
+- **只读预演（`--dry-run`，零写入）：** 连接存储但不自动迁移、不写入 `master_key_check`；检查数据库/Redis 版本下限，对比 `_sqlx_migrations` 与内置迁移步骤（分类为 `applied`、`dirty`、`mismatch`、`pending` 及当前二进制缺少的新版本步骤），并验证本地 `master.key` 能否解密 `store_meta.master_key_check`（Redis/Valkey 为 `{prefix}:meta`），输出结构化报告并以状态码 `0` 退出。
+- **发布前门禁检查（`--check`，零写入）：** 适合 Kubernetes `initContainers` 或 CI/CD 预检。**仅当**版本满足最低要求、Schema 已初始化且 `0` 个未完成（dirty）、`0` 个校验和不匹配、`0` 个待执行步骤、`0` 个高于当前版本的已执行步骤，且 `master.key` 校验通过（已封存时）才返回 `0`；否则打印详细原因并以非零状态码退出。
+- **执行迁移（默认模式）：** 先校验版本下限、校验和、版本兼容性与已有 `master_key_check`（若 `master.key` 不匹配则快速失败，不触碰 Schema）；通过后应用待执行的 SQL 迁移（自动恢复中断的 dirty 步骤），确保 `master_key_check` 已封存，并输出执行摘要。对 Redis/Valkey 则校验 `PING`、服务端类型与版本下限，并验证或初始化 `master_key_check`。
+
+```bash
+# 1. 使用新版本镜像做零写入预检
+docker run --rm --network zedis -v zedis-data:/data:ro \
+  -e ZEDIS_BRIDGE_STORE='postgres://zedis:change-me@zedis-pg:5432/zedis' \
+  vicanso/zedis-web:latest migrate --dry-run
+
+# 2. 执行待迁移步骤并校验/封存 master_key_check
+docker run --rm --network zedis -v zedis-data:/data \
+  -e ZEDIS_BRIDGE_STORE='postgres://zedis:change-me@zedis-pg:5432/zedis' \
+  vicanso/zedis-web:latest migrate
+
+# 3. 启动或放行副本前的严格校验门禁（就绪才返回 0）
+docker run --rm --network zedis -v zedis-data:/data:ro \
+  -e ZEDIS_BRIDGE_STORE='postgres://zedis:change-me@zedis-pg:5432/zedis' \
+  vicanso/zedis-web:latest migrate --check
+```
+
+### 多 bridge 滚动升级顺序
+
+由于旧版本 bridge 在新版本的迁移记录写入 `_sqlx_migrations` 后会拒绝启动，多副本升级请按以下顺序操作：
+
+1. **先做预检：** 用新版本镜像挂只读 `master.key` 执行 `zedis-bridge migrate --dry-run`，确认版本下限、`master.key` 一致性与待执行迁移清单。
+2. **迁移前备份：** 在应用任何迁移前，先用 `pg_dump` / `mysqldump` 备份数据库（或对 Redis/Valkey 执行 `BGSAVE` 快照），并确认独立保管的 `master.key` 备份完好。
+3. **单次执行迁移：** 通过一次性预发布 Job（或确保旧版副本不会在此时重启的 `initContainer`）运行 `zedis-bridge migrate`。Zedis 的迁移步骤仅做增量新增，已运行的旧实例可继续服务，或跨大版本时短暂停流后统一切换。
+4. **同步升级全部副本：** 将所有 `zedis-bridge` 副本一起更新到新版本镜像，继续挂载同一份 `/data/master.key` 并保持 `zedis_bridge` 会话粘滞。
+5. **验收确认：** 确认 `zedis-bridge migrate --check` 返回 `0`，且所有副本的 `/v1/ready` 返回 `200`。
+
+### 迁移前备份与回退步骤
+
+Schema 迁移只向前推进（无自动回滚脚本）。若执行迁移后必须回退到旧版本 `zedis-bridge`：
+
+1. 停止所有 `zedis-bridge` 实例，避免恢复期间继续写入。
+2. 将迁移前备份导入一个空 PostgreSQL/MySQL 数据库（Redis/Valkey 则恢复迁移前的 RDB/AOF 快照）。
+3. 使用同一份 `master.key` 重新部署旧版本 `zedis-bridge`。
+4. 放行流量前，用旧版本执行 `zedis-bridge migrate --check` 并确认 `/v1/ready` 返回 `200`。
 
 ## 启动失败时
 

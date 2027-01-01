@@ -38,6 +38,7 @@ mod handover;
 mod import;
 mod mcp;
 mod metrics;
+mod migrate_cmd;
 mod page_data;
 mod policy;
 mod presence;
@@ -210,6 +211,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if std::env::args().nth(1).as_deref() == Some("import-local") {
         return import_local_command().await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("migrate") {
+        return migrate_cmd::run().await;
     }
 
     if std::env::args().any(|a| a == "--help" || a == "-h") {
@@ -458,6 +462,14 @@ fn print_help() {
     println!("the shared entries it sees (by name glob or id) and where it is read-only");
     println!("(\":ro\"; where rules disagree, write wins); none is every shared entry. Its own");
     println!("entries an account always sees and writes.");
+    println!();
+    println!("Subcommands:");
+    println!("  migrate [--store <url>] [--dry-run] [--check]");
+    println!("      Inspect or apply shared-store schema migrations and verify DB/Redis floors.");
+    println!("  setup-token [--store <url>]");
+    println!("      Mint a one-time setup token to create or recover an administrator.");
+    println!("  import-local --store <url> [--from <dir>] [--audit-file <file>]");
+    println!("      Copy a local data directory once into an empty shared database.");
 }
 
 /// Identities from a reverse proxy: both settings or neither, because a

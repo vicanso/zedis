@@ -95,6 +95,8 @@ Three things to arrange:
 
 MySQL 8 signs in with `caching_sha2_password`; ask for TLS (`?ssl-mode=REQUIRED`) — without it the bridge sends the password RSA-encrypted, but everything after it travels in the clear. `zedis-bridge setup-token` takes the same `ZEDIS_BRIDGE_STORE` and keeps the new token in the database.
 
+**Version floors & rolling upgrades (`zedis-bridge migrate`).** Supported shared stores are **PostgreSQL 14.0+**, **MySQL 8.0.19+** (MariaDB is not supported), **Redis 6.2+**, and **Valkey 8.0+**. Before upgrading multiple bridges, inspect without writing (`zedis-bridge migrate --dry-run`), back up the database/snapshot and `master.key` separately, run `zedis-bridge migrate` once (or via an `initContainer` / pre-deploy job), roll every replica onto the new image together (older bridges refuse to start once a newer schema step is applied), and gate readiness with `zedis-bridge migrate --check` and `/v1/ready`. If you must roll back after a schema upgrade, stop all bridges, restore the pre-upgrade backup, and restart the previous release with the same `master.key` — see [Upgrading](./SQL_STORE.md#upgrading).
+
 **Moving an existing bridge.** Stop it, then copy its data directory into the empty database once — the accounts, invitations and waiting requests, logins (nobody signs in again), the server list, scripts, the page's data, the recycle bin and the Metrics history as they were, a waiting setup token and, with `--audit-file`, the audit file:
 
 ```bash
@@ -364,5 +366,6 @@ cosign verify \
 
 ### Subcommands
 
+- `zedis-bridge migrate [--store <url>] [--dry-run] [--check]` — inspect or apply shared-store schema migrations and verify database/Redis version floors (`PostgreSQL 14+`, `MySQL 8.0.19+`, `Redis 6.2+`, `Valkey 8.0+`) and `master.key` sealing. `--dry-run` and `--check` make zero writes (`--check` exits non-zero if migrations are pending, dirty, mismatched, or the store is uninitialized/below floor).
 - `zedis-bridge setup-token [--store <url>]` — mint and print a one-time setup token in the local `setup-token` file (`ZEDIS_CONFIG_DIR`) or shared `--store` / `ZEDIS_BRIDGE_STORE` database so an administrator can be created or recovered.
 - `zedis-bridge import-local --store <url> [--from <dir>] [--audit-file <file>]` — migrate a local data directory (`--from`, else `ZEDIS_CONFIG_DIR`) and optional `--audit-file` once into an empty `--store` / `ZEDIS_BRIDGE_STORE` database using that directory's `master.key`.

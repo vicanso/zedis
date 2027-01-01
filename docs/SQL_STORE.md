@@ -232,13 +232,70 @@ The database with its own tools, and `master.key` apart from it:
 docker exec zedis-pg pg_dump -U zedis -d zedis -Fc > zedis-$(date +%F).dump
 # MySQL (--no-tablespaces: a user without the PROCESS privilege needs it)
 docker exec zedis-mysql mysqldump -u zedis -pchange-me --single-transaction --no-tablespaces zedis > zedis-$(date +%F).sql
+# Redis / Valkey (copy the RDB / AOF volume after BGSAVE completes)
+docker exec zedis-redis redis-cli -a change-me BGSAVE
 ```
 
-A restore goes into an empty database; then start the bridges with the same `master.key`.
+A restore goes into an empty database (or an empty Redis/Valkey data directory for RDB/AOF snapshots); then start the bridges with the same `master.key`.
 
 ## Upgrading
 
 A release may add to the schema. The first bridge of the new release to start adds it, under the database's own lock (`pg_advisory_lock` / `GET_LOCK`), so bridges starting together do it once. A bridge of an older release then refuses to start on that database — it does not know the new step — so upgrade every bridge together, and take a backup first: going back means restoring it. A step only ever adds; nothing a release before it wrote is changed. A step cut short — the bridge stopped, or the database went away, in the middle of one; MySQL cannot take back the half that ran — is run again at the next start, with a warning in the log: every statement of a step is safe to run twice.
+
+### Version compatibility matrix
+
+| Store engine | Minimum supported version | Notes |
+| --- | --- | --- |
+| **PostgreSQL** | `14.0+` | Uses `pg_advisory_lock` and `ON CONFLICT … DO UPDATE` |
+| **MySQL** | `8.0.19+` | Uses `GET_LOCK` and row aliases (`AS new ON DUPLICATE KEY UPDATE`); MariaDB is not supported |
+| **Redis** | `6.2+` | Core config persisted without TTL; ephemeral stores use sliding TTLs |
+| **Valkey** | `8.0+` | Use `valkey://` / `valkeys://` (or `redis://` / `rediss://`); Valkey `7.2.x` is rejected |
+
+Local directory mode (`ZEDIS_BRIDGE_STORE` unset) stores files under `/data` and requires no SQL or Redis schema migration.
+
+### Preflight & schema migration (`zedis-bridge migrate`)
+
+Use `zedis-bridge migrate` with `--store <url>` or `ZEDIS_BRIDGE_STORE` before rolling out a new bridge release:
+
+- **Dry-run (`--dry-run`, zero writes):** connects without running migrations or writing `master_key_check`, checks the server version floor, inspects `_sqlx_migrations` against the embedded migrations (`applied`, `dirty`, `mismatch`, `pending`, or newer steps missing from this binary), verifies `master.key` against `store_meta.master_key_check` (or `{prefix}:meta` in Redis/Valkey), prints a report, and exits `0`.
+- **Preflight gate (`--check`, zero writes):** performs the same read-only inspection for CI pipelines or Kubernetes `initContainers`. Exits `0` **only** when the server version meets the floor, the schema is initialized with `0` dirty, `0` checksum mismatches, `0` pending steps, `0` steps missing from this binary, and `master.key` decrypts `master_key_check` (when sealed). Exits non-zero with exact failure reasons otherwise.
+- **Apply (default):** fails fast if the server version is below the floor, any checksum mismatch or newer-version step exists, or an existing `master_key_check` fails to decrypt with this process's `master.key`. Otherwise applies pending SQL migrations (recovering unfinished dirty steps), ensures `master_key_check` is sealed, and prints a summary. On Redis/Valkey, verifies `PING`, flavor/version floor, and `master_key_check`.
+
+```bash
+# 1. Read-only inspection with the new image
+docker run --rm --network zedis -v zedis-data:/data:ro \
+  -e ZEDIS_BRIDGE_STORE='postgres://zedis:change-me@zedis-pg:5432/zedis' \
+  vicanso/zedis-web:latest migrate --dry-run
+
+# 2. Apply pending migrations and verify/seal master_key_check
+docker run --rm --network zedis -v zedis-data:/data \
+  -e ZEDIS_BRIDGE_STORE='postgres://zedis:change-me@zedis-pg:5432/zedis' \
+  vicanso/zedis-web:latest migrate
+
+# 3. Strict readiness gate before starting/routing replicas (exits 0 only when ready)
+docker run --rm --network zedis -v zedis-data:/data:ro \
+  -e ZEDIS_BRIDGE_STORE='postgres://zedis:change-me@zedis-pg:5432/zedis' \
+  vicanso/zedis-web:latest migrate --check
+```
+
+### Rolling-upgrade sequence across multiple bridges
+
+Because an older bridge refuses to start once a newer release's migration is recorded in `_sqlx_migrations`, coordinate multi-bridge upgrades in this order:
+
+1. **Inspect first:** run `zedis-bridge migrate --dry-run` with the target release image and the shared `master.key` mounted. Confirm the database version meets the floor, `master.key` decrypts `master_key_check`, and check whether any pending migrations will run.
+2. **Back up before migrating:** dump the PostgreSQL/MySQL database (or trigger a Redis/Valkey `BGSAVE` snapshot) and verify your separate `master.key` backup.
+3. **Run migration once:** execute `zedis-bridge migrate` from a single pre-upgrade job (or `initContainer` while preventing old-version pods from restarting onto the upgraded schema). Existing already-running bridges keep serving during additive migrations, or drain traffic cleanly during a brief maintenance window when upgrading across major schema changes.
+4. **Upgrade all bridges together:** roll all `zedis-bridge` replicas onto the new release image with the same `/data/master.key` and `zedis_bridge` sticky sessions.
+5. **Verify:** confirm `zedis-bridge migrate --check` exits `0` and every replica's `/v1/ready` returns `200`.
+
+### Backup-before-migrate & rollback
+
+Schema migrations are forward-only (there are no automatic down migrations). If you must roll back to an earlier `zedis-bridge` release after new migrations have been applied:
+
+1. Stop all `zedis-bridge` instances so no writes occur during recovery.
+2. Restore the pre-upgrade backup into an empty PostgreSQL/MySQL database (or restore the pre-upgrade RDB/AOF snapshot on Redis/Valkey).
+3. Start the previous `zedis-bridge` release with the same `master.key`.
+4. Verify with `zedis-bridge migrate --check` (using the previous release binary) and `/v1/ready` before sending traffic.
 
 ## When it does not start
 

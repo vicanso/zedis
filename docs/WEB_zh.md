@@ -95,6 +95,8 @@ docker run -d --name zedis-web -p 127.0.0.1:7379:7379 \
 
 MySQL 8 默认使用 `caching_sha2_password` 认证；请开启 TLS（`?ssl-mode=REQUIRED`）—— 不开时 bridge 会用 RSA 加密发送密码，但之后的所有内容都是明文传输。`zedis-bridge setup-token` 读取同一个 `ZEDIS_BRIDGE_STORE`，把新的令牌存进数据库。
 
+**版本下限与滚动升级（`zedis-bridge migrate`）。** 共享存储支持 **PostgreSQL 14.0+**、**MySQL 8.0.19+**（不支持 MariaDB）、**Redis 6.2+** 与 **Valkey 8.0+**。升级多台 bridge 前，请先只读预检（`zedis-bridge migrate --dry-run`），分别备份数据库/快照与 `master.key`，通过一次性任务执行 `zedis-bridge migrate`，然后同步升级所有副本（新迁移写入后旧版本将拒绝启动），并用 `zedis-bridge migrate --check` 与 `/v1/ready` 验收。如需在迁移后回退，必须停止全部 bridge 并从迁移前备份恢复后重启旧版本 —— 详见[升级与回退步骤](./SQL_STORE_zh.md#升级)。
+
 **迁移已有的 bridge。** 先停掉它，然后把它的数据目录一次性复制进空数据库 —— 账号、邀请和待处理的申请、登录状态（不用重新登录）、服务器列表、脚本、页面数据，回收站和指标历史保持原样，等待中的初始化令牌，加上 `--audit-file` 的话还有审计文件：
 
 ```bash
@@ -364,5 +366,6 @@ cosign verify \
 
 ### 子命令
 
+- `zedis-bridge migrate [--store <url>] [--dry-run] [--check]` — 检查或执行共享存储的 Schema 迁移，校验数据库/Redis 版本下限（`PostgreSQL 14+`、`MySQL 8.0.19+`、`Redis 6.2+`、`Valkey 8.0+`）与 `master.key` 封存状态。`--dry-run` 与 `--check` 保证零写入（Schema 未初始化、存在待执行/dirty/校验和冲突步骤或版本不达标时，`--check` 以非零退出）。
 - `zedis-bridge setup-token [--store <url>]` — 在本地 `setup-token` 文件（`ZEDIS_CONFIG_DIR`）或共享 `--store` / `ZEDIS_BRIDGE_STORE` 数据库中生成并打印一次性初始化令牌，用于初始化或恢复管理员。
 - `zedis-bridge import-local --store <url> [--from <dir>] [--audit-file <file>]` — 使用源目录的 `master.key`，将本地数据目录（`--from`，默认 `ZEDIS_CONFIG_DIR`）及可选 `--audit-file` 一次性迁移到空的 `--store` / `ZEDIS_BRIDGE_STORE` 数据库中。

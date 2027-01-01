@@ -467,9 +467,8 @@ pub struct RedisStore {
 }
 
 impl RedisStore {
-    /// Connect to `url`, verify connectivity, and check `master.key` against
-    /// `{prefix}:meta`.
-    pub async fn connect(url: &str) -> io::Result<Self> {
+    /// Connect to `url` without initializing `{prefix}:meta` (`master_key_check`).
+    pub async fn connect_without_init(url: &str) -> io::Result<Self> {
         let (clean_url, prefix) = parse_redis_url(url)?;
         let client =
             redis::Client::open(clean_url.as_str()).map_err(|e| io::Error::other(format!("{}: {e}", redacted(url))))?;
@@ -477,14 +476,49 @@ impl RedisStore {
             .get_multiplexed_async_connection()
             .await
             .map_err(|e| io::Error::other(format!("{}: {e}", redacted(url))))?;
-        let store = Self {
+        Ok(Self {
             client,
             conn: Arc::new(RwLock::new(conn)),
             prefix: Arc::from(prefix),
             audit_retention_days: crate::audit::RETENTION_DAYS,
-        };
+        })
+    }
+
+    /// Connect to `url`, verify connectivity, and check `master.key` against
+    /// `{prefix}:meta`.
+    pub async fn connect(url: &str) -> io::Result<Self> {
+        let store = Self::connect_without_init(url).await?;
         store.check_master_key().await?;
         Ok(store)
+    }
+
+    pub(crate) async fn ping(&self) -> io::Result<String> {
+        self.run(|mut conn| async move { redis::cmd("PING").query_async(&mut conn).await })
+            .await
+    }
+
+    pub(crate) async fn server_info(&self) -> io::Result<String> {
+        self.run(|mut conn| async move { redis::cmd("INFO").arg("server").query_async(&mut conn).await })
+            .await
+    }
+
+    pub(crate) async fn read_master_key_check(&self) -> io::Result<Option<String>> {
+        let meta_key = self.key("meta");
+        self.run(|mut conn| {
+            let meta_key = meta_key.clone();
+            async move {
+                redis::cmd("HGET")
+                    .arg(&meta_key)
+                    .arg(MASTER_KEY_CHECK)
+                    .query_async(&mut conn)
+                    .await
+            }
+        })
+        .await
+    }
+
+    pub(crate) async fn ensure_master_key_sealed(&self) -> io::Result<()> {
+        self.check_master_key().await
     }
 
     /// Configures `--audit-retention-days` for audit writes on this Redis store

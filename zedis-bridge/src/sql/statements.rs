@@ -81,6 +81,27 @@ pub const FORGET_UNFINISHED_STEP: Stmt = Stmt {
     my: "DELETE FROM _sqlx_migrations WHERE version = ? AND success = FALSE",
 };
 
+/// Database server version string (`migrate` preflight floor check).
+pub const SERVER_VERSION: Stmt = Stmt {
+    pg: "SELECT current_setting('server_version')",
+    my: "SELECT VERSION()",
+};
+
+/// Whether a table exists in the active schema/database (`migrate` preflight).
+pub const TABLE_EXISTS: Stmt = Stmt {
+    pg: "SELECT CAST((CASE WHEN to_regclass($1) IS NOT NULL THEN 1 ELSE 0 END) AS BIGINT)",
+    my: "SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.tables \
+         WHERE table_schema = DATABASE() AND table_name = ?",
+};
+
+/// Rows in sqlx's `_sqlx_migrations` table (`migrate` preflight).
+pub const APPLIED_MIGRATIONS: Stmt = Stmt {
+    pg: "SELECT version, description, CAST((CASE WHEN success THEN 1 ELSE 0 END) AS BIGINT) AS success_int, checksum \
+         FROM _sqlx_migrations ORDER BY version",
+    my: "SELECT version, description, CAST((CASE WHEN success THEN 1 ELSE 0 END) AS SIGNED) AS success_int, checksum \
+         FROM _sqlx_migrations ORDER BY version",
+};
+
 /// What `import-local` asks before it copies: a database that has any of
 /// these is not empty, and is refused.
 pub const AUTHORED_COUNT: Stmt =
