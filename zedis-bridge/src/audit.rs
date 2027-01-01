@@ -53,18 +53,21 @@
 use crate::policy::{Verdict, words};
 use crate::presence::ClientKey;
 use crate::prom_metrics::AuditCounters;
+use crate::siem::SyslogSink;
 use crate::store::{AuditEntry, AuditLog, AuditPage, AuditQuery, StoreFuture, blocking};
 use crate::webhook::Webhook;
 
 pub(crate) mod batched;
+pub(crate) mod chain;
 use axum::http::HeaderMap;
 pub(crate) use batched::BatchedAudit;
+use chain::LocalChainWriter;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -103,6 +106,7 @@ pub struct Audit {
     /// `--audit-writes`: plain data writes get a line too.
     writes: bool,
     webhook: Option<Webhook>,
+    syslog: Option<SyslogSink>,
     counters: AuditCounters,
 }
 
@@ -110,7 +114,7 @@ pub struct Audit {
 /// appended: the local directory's `store::AuditLog` (ADR 17).
 pub struct LocalAuditLog {
     path: PathBuf,
-    file: Mutex<File>,
+    writer: Mutex<LocalChainWriter>,
     dropped: AtomicU64,
 }
 
@@ -120,9 +124,10 @@ impl LocalAuditLog {
     pub fn open(path: &Path) -> std::io::Result<Self> {
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         restrict(path);
+        let writer = LocalChainWriter::open(path, file)?;
         Ok(Self {
             path: path.to_path_buf(),
-            file: Mutex::new(file),
+            writer: Mutex::new(writer),
             dropped: AtomicU64::default(),
         })
     }
@@ -281,12 +286,10 @@ fn query_file_within(path: &Path, query: &AuditQuery, scan: u64) -> std::io::Res
 
 impl AuditLog for LocalAuditLog {
     fn append(&self, entry: AuditEntry) {
-        let mut line = entry.line;
-        line.push(b'\n');
         // A poisoned lock means another writer panicked mid-line; the file
         // is still the file, and losing every later line over it is worse.
-        let mut file = self.file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Err(e) = file.write_all(&line) {
+        let mut writer = self.writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Err(e) = writer.append_line(&entry.line) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             tracing::error!(error = %e, path = %self.path.display(), "audit line lost");
         }
@@ -339,6 +342,12 @@ impl Audit {
         self
     }
 
+    /// Stream recorded audit events to an RFC 5424 Syslog sink as well.
+    pub fn with_syslog(mut self, syslog: SyslogSink) -> Self {
+        self.syslog = Some(syslog);
+        self
+    }
+
     /// Whether plain data writes get a line too.
     pub fn logs_writes(&self) -> bool {
         self.log.is_some() && self.writes
@@ -354,9 +363,10 @@ impl Audit {
     pub(crate) fn metrics_counts(&self) -> (u64, u64) {
         let log_drops = self.log.as_ref().map_or(0, |l| l.dropped_count());
         let webhook_drops = self.webhook.as_ref().map_or(0, Webhook::dropped_count);
+        let syslog_drops = self.syslog.as_ref().map_or(0, SyslogSink::dropped_count);
         (
             self.counters.events(),
-            self.counters.dropped() + log_drops + webhook_drops,
+            self.counters.dropped() + log_drops + webhook_drops + syslog_drops,
         )
     }
 
@@ -364,7 +374,7 @@ impl Audit {
     /// the caller: a line that could not be written is an error in the
     /// process log instead.
     pub fn record(&self, account: &str, origin: &Origin, event: Event) {
-        if self.log.is_none() && self.webhook.is_none() {
+        if self.log.is_none() && self.webhook.is_none() && self.syslog.is_none() {
             return;
         }
         self.counters.record_event();
@@ -379,13 +389,21 @@ impl Audit {
             via: origin.via,
             event,
         };
-        if let Some(webhook) = &self.webhook
-            && webhook.wants(line.event.name())
-            && line.event.worth_pushing()
-        {
+        let wants_webhook = self
+            .webhook
+            .as_ref()
+            .is_some_and(|w| w.wants(line.event.name()) && line.event.worth_pushing());
+        if wants_webhook || self.syslog.is_some() {
             match serde_json::to_value(&line) {
-                Ok(value) => webhook.push(value),
-                Err(e) => tracing::error!(error = %e, "audit line could not be serialised for the webhook"),
+                Ok(value) => {
+                    if wants_webhook && let Some(webhook) = &self.webhook {
+                        webhook.push(value.clone());
+                    }
+                    if let Some(syslog) = &self.syslog {
+                        syslog.push(value);
+                    }
+                }
+                Err(e) => tracing::error!(error = %e, "audit line could not be serialised for SIEM"),
             }
         }
         let Some(log) = &self.log else {

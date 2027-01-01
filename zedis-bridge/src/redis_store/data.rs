@@ -962,4 +962,25 @@ impl RedisStore {
         })
         .await
     }
+
+    /// Reads `{prefix}:audit` entries in insertion order (`ZRANGE start stop`).
+    pub(crate) async fn audit_range_asc(&self, start: isize, stop: isize) -> io::Result<Vec<String>> {
+        let audit_key = self.key("audit");
+        let raw: Vec<String> = self
+            .run(|mut conn| {
+                let audit_key = audit_key.clone();
+                async move {
+                    redis::cmd("ZRANGE")
+                        .arg(&audit_key)
+                        .arg(start)
+                        .arg(stop)
+                        .query_async(&mut conn)
+                        .await
+                }
+            })
+            .await?;
+        raw.into_iter()
+            .map(|doc| Ok(from_json::<StoredAudit>(&doc)?.line))
+            .collect()
+    }
 }

@@ -15,6 +15,7 @@
 //! Fail-open bounded audit writer shared by all remote [`AuditBackend`] stores
 //! (SQL and Redis).
 
+use crate::audit::chain::ChainState;
 use crate::store::{AuditBackend, AuditEntry, AuditLog, AuditPage, AuditQuery, StoreFuture};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -61,16 +62,37 @@ impl BatchedAudit {
     }
 }
 
+async fn seed_chain(backend: &Arc<dyn AuditBackend>) -> ChainState {
+    match backend
+        .query(AuditQuery {
+            limit: Some(1),
+            ..AuditQuery::default()
+        })
+        .await
+    {
+        Ok(page) => ChainState::from_latest_page(&page),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not seed audit hash chain from store; starting from genesis");
+            ChainState::genesis()
+        }
+    }
+}
+
 async fn write_loop(
     backend: Arc<dyn AuditBackend>,
     mut rx: mpsc::Receiver<AuditEntry>,
     batch_size: usize,
     dropped: Arc<AtomicU64>,
 ) {
+    let mut chain = seed_chain(&backend).await;
     let mut batch = Vec::with_capacity(batch_size);
     while rx.recv_many(&mut batch, batch_size).await > 0 {
-        let count = batch.len();
-        if let Err(e) = backend.write_batch(std::mem::take(&mut batch)).await {
+        let mut to_send = std::mem::take(&mut batch);
+        for entry in &mut to_send {
+            chain.stamp_entry(entry);
+        }
+        let count = to_send.len();
+        if let Err(e) = backend.write_batch(to_send).await {
             dropped.fetch_add(count as u64, Ordering::Relaxed);
             tracing::error!(error = %e, lost = count, "audit lines lost: the store did not take them");
         }

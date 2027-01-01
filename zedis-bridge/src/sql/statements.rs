@@ -475,3 +475,7 @@ pub const AUDIT_PRUNE: Stmt = Stmt {
     pg: "DELETE FROM audit WHERE at_ms < $1",
     my: "DELETE FROM audit WHERE at_ms < ?",
 };
+pub const AUDIT_VERIFY_PAGE: Stmt = Stmt {
+    pg: "SELECT id, line FROM audit WHERE id > $1 ORDER BY id ASC LIMIT $2",
+    my: "SELECT id, line FROM audit WHERE id > ? ORDER BY id ASC LIMIT ?",
+};

@@ -39,6 +39,26 @@ pub(crate) async fn write_batch(store: &SqlStore, batch: Vec<AuditEntry>) -> io:
     tx.commit().await.map_err(db)
 }
 
+impl SqlStore {
+    /// Reads up to `limit` audit rows strictly in insertion order (`id > after_id`).
+    pub(crate) async fn audit_page_asc(&self, after_id: i64, limit: i64) -> io::Result<Vec<(i64, String)>> {
+        let rows = sqlx::query(self.sql(&st::AUDIT_VERIFY_PAGE))
+            .bind(after_id)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<i64, _>(0).map_err(db)?,
+                    row.try_get::<String, _>(1).map_err(db)?,
+                ))
+            })
+            .collect()
+    }
+}
+
 impl AuditBackend for SqlStore {
     fn write_batch(&self, batch: Vec<AuditEntry>) -> StoreFuture<()> {
         let store = self.clone();

@@ -17,7 +17,7 @@
 use crate::accounts::{MAX_SIGNUPS, SETUP_TOKEN_ENV, SIGNUP_ENV, Setup, USERS_ENV, USERS_FILE_ENV};
 use crate::{
     BASE_PATH_ENV, DEFAULT_LISTEN, audit, auth, flag, import, master_key, mcp, open_stores, prom_metrics, redis_store,
-    sql, store_url, webhook,
+    siem, sql, store_url, webhook,
 };
 use zedis_connection::{disable_keychain, install_crypto_provider};
 use zedis_core::fs::get_or_create_config_dir;
@@ -126,6 +126,7 @@ pub(crate) fn print_help() {
          [--insecure-cookie] [--store <url>] [--master-key-file <path> | --master-key-command <cmd>] \
          [--audit-log <file>] [--audit-writes] \
          [--audit-webhook <url> [--audit-webhook-format <name>] [--audit-webhook-events <list>]] \
+         [--audit-syslog <udp://host:port|tcp://host:port>] \
          [--trusted-header <name> --trusted-proxy <cidr,…>] [--signup approval] \
          [--metrics-token <token> | --metrics-public]"
     );
@@ -195,20 +196,23 @@ pub(crate) fn print_help() {
         audit::WRITES_ENV
     );
     println!("are never logged. Passwords in arguments are blanked.");
+    println!("Each persisted line carries a tamper-evident SHA-256 chain (seq/prev_hash/hash);");
+    println!("use `zedis-bridge verify-audit` to verify a log file or shared store.");
     println!(
-        "--audit-webhook <url> ({}) pushes those lines to a chat as they happen:",
+        "--audit-webhook <url> ({}) pushes those lines to a chat or SIEM:",
         webhook::URL_ENV
     );
     println!("a Feishu / Lark, DingTalk, WeCom or Slack bot (told apart by its host, or named");
     println!(
-        "with --audit-webhook-format json|feishu|dingtalk|wecom|slack, {}), or any",
+        "with --audit-webhook-format json|feishu|dingtalk|wecom|slack|splunk|otlp, {}),",
         webhook::FORMAT_ENV
     );
-    println!("other URL, which gets them as JSON. Every few seconds, one message; a signing");
+    println!("or any other URL, which gets them as JSON. Every few seconds, one message; a");
     println!(
-        "secret goes in {} (Feishu, DingTalk). By default all but sign-ins,",
+        "signing secret / Splunk HEC or OTLP bearer token goes in {} (Feishu,",
         webhook::SECRET_ENV
     );
+    println!("DingTalk, Splunk, OTLP). By default all but sign-ins,");
     println!(
         "sign-outs and MCP calls; --audit-webhook-events ({}) takes a list of",
         webhook::EVENTS_ENV
@@ -217,6 +221,11 @@ pub(crate) fn print_help() {
         "{}, or all. Plain data writes are never pushed.",
         webhook::EVENTS.join(", ")
     );
+    println!(
+        "--audit-syslog <udp://host:port|tcp://host:port> ({}) streams every",
+        siem::SYSLOG_ENV
+    );
+    println!("recorded audit event as RFC 5424 Syslog frames without blocking requests.");
     println!(
         "--trusted-header Remote-User ({}) believes the identity a reverse proxy",
         auth::TRUSTED_HEADER_ENV
@@ -261,4 +270,6 @@ fn print_subcommands_help() {
     println!("      Mint a one-time setup token to create or recover an administrator.");
     println!("  import-local --store <url> [--from <dir>] [--audit-file <file>]");
     println!("      Copy a local data directory once into an empty shared database.");
+    println!("  verify-audit [--file <path> | --store <url>]");
+    println!("      Stream an audit log file or store and verify its SHA-256 hash chain.");
 }

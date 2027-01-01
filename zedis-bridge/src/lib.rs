@@ -55,6 +55,7 @@ mod prom_metrics;
 mod redis_store;
 mod resp;
 mod session;
+mod siem;
 mod sql;
 mod static_files;
 mod store;
@@ -109,6 +110,7 @@ pub struct BridgeServerConfig {
     pub audit_webhook_format: Option<String>,
     pub audit_webhook_secret: Option<String>,
     pub audit_webhook_events: Option<String>,
+    pub audit_syslog: Option<String>,
     pub users_file: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
     pub metrics_token: Option<String>,
@@ -133,6 +135,7 @@ impl Default for BridgeServerConfig {
             audit_webhook_format: None,
             audit_webhook_secret: None,
             audit_webhook_events: None,
+            audit_syslog: None,
             users_file: None,
             data_dir: None,
             metrics_token: None,
@@ -187,6 +190,7 @@ impl BridgeServerConfig {
             audit_webhook_format: flag("--audit-webhook-format").or_else(|| std::env::var(webhook::FORMAT_ENV).ok()),
             audit_webhook_secret: flag("--audit-webhook-secret").or_else(|| std::env::var(webhook::SECRET_ENV).ok()),
             audit_webhook_events: flag("--audit-webhook-events").or_else(|| std::env::var(webhook::EVENTS_ENV).ok()),
+            audit_syslog: setting("--audit-syslog", siem::SYSLOG_ENV),
             users_file: flag("--users-file")
                 .or_else(|| std::env::var(USERS_FILE_ENV).ok())
                 .map(PathBuf::from),
@@ -293,6 +297,9 @@ pub async fn run_cli_with_extensions(extensions: BridgeExtensions) -> Result<(),
     if std::env::args().nth(1).as_deref() == Some("rotate-key") {
         return key_rotation::run().await;
     }
+    if std::env::args().nth(1).as_deref() == Some("verify-audit") {
+        return audit::chain::run_cli().await;
+    }
 
     if std::env::args().any(|a| a == "--help" || a == "-h") {
         cli::print_help();
@@ -343,6 +350,7 @@ pub async fn serve_with_extensions(
 
     let audit = open_audit(config.audit_log.as_deref(), config.audit_writes, stores.audit.clone())?;
     let audit = with_audit_webhook(audit, &config)?;
+    let audit = with_audit_syslog(audit, &config)?;
 
     import_configured_users(&accounts, &audit, config.users_file.as_deref()).await?;
     report_accounts(&accounts, &setup).await?;
@@ -529,6 +537,22 @@ fn with_audit_webhook(
         "audit webhook on"
     );
     Ok(audit.with_webhook(webhook::Webhook::start(config)))
+}
+
+fn with_audit_syslog(
+    audit: audit::Audit,
+    config: &BridgeServerConfig,
+) -> Result<audit::Audit, Box<dyn std::error::Error>> {
+    let Some(raw) = config.audit_syslog.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
+        return Ok(audit);
+    };
+    let syslog_cfg = siem::SyslogConfig::parse(raw).map_err(|e| format!("--audit-syslog: {e}"))?;
+    tracing::info!(
+        transport = syslog_cfg.transport().name(),
+        target = syslog_cfg.target(),
+        "audit syslog on"
+    );
+    Ok(audit.with_syslog(siem::SyslogSink::start(syslog_cfg)))
 }
 
 /// The accounts a deployment configured before registration, imported

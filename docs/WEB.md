@@ -168,13 +168,30 @@ A **Prod**-tagged entry starts with its writes locked, on the desktop and in the
 
 It is the log of the bridge only: what reaches Redis from `redis-cli` or an application is not in it, and it cannot tell you who changed a key — it can tell you whether anyone did so by hand. The bridge appends and never reopens the file, so rotate it with `copytruncate`.
 
+**Tamper-evident hash chain & `verify-audit`.** Every persisted audit line carries monotonic `"seq"` (`1, 2, 3…`), `"prev_hash"` (`"0" * 64` at genesis), and `"hash"` (`SHA-256` of `"{seq}:{prev_hash}:{canonical_json_without_chain_fields}"` with sorted JSON keys). On restart, `zedis-bridge` resumes the chain from the last line of `--audit-log` (or the latest row in PostgreSQL / MySQL / Redis). Verify log integrity at any time without loading large files into RAM:
+
+```bash
+zedis-bridge verify-audit --file /data/audit.log
+# Or verify a shared SQL / Redis audit store:
+zedis-bridge verify-audit --store "$ZEDIS_BRIDGE_STORE"
+```
+
+`verify-audit` permits an optional leading prefix of legacy unchained lines, then rejects any edited field, deleted/inserted/swapped row, stripped chain field, or truncated chain head with exact line number and `seq`.
+
 With a [database](#several-bridges-on-one-database) the audit is **on by default** and kept there — every bridge's lines in one table — for 365 days (`--audit-retention-days`, `ZEDIS_BRIDGE_AUDIT_RETENTION_DAYS`; `0` keeps them for ever). `--audit-log /path` writes a file instead (one per bridge), `--audit-log off` turns it off, and `--audit-writes` adds plain data writes as before. A line that cannot be written is an error in the bridge's log; the request it was about goes through.
 
 **Reading it.** An administrator reads the audit on the account page (**Account…** → *Audit*): newest first, narrowed by account and event, a page at a time, the line picked shown whole. A script asks `GET /v1/admin/audit` with any of `account`, `event`, `server` (an entry's id), `since_ms` / `until_ms` (unix milliseconds) and `limit`, and continues with `before` set to the previous page's `next`. From a file, each page reads at most the last 16 MB back from where the previous one stopped, and says so (`"stopped_early": true`); a database is searched whole.
 
-### Pushed to a chat
+### Pushed to a chat or SIEM
 
-`--audit-webhook <url>` (`ZEDIS_BRIDGE_AUDIT_WEBHOOK`) sends the lines that need a person's attention to a group chat as they happen, with or without `--audit-log`. Give it a bot's webhook address and its host picks the message — Feishu / Lark (`open.feishu.cn`, `open.larksuite.com`), DingTalk (`oapi.dingtalk.com`), WeCom (`qyapi.weixin.qq.com`), Slack (`hooks.slack.com`) — and any other URL is sent the lines themselves as JSON, `{"source":"zedis-bridge","events":[…]}`, for a receiver of your own. Behind a relay whose host says nothing, name the format: `--audit-webhook-format json|feishu|dingtalk|wecom|slack` (`ZEDIS_BRIDGE_AUDIT_WEBHOOK_FORMAT`). A Feishu or DingTalk bot with signature verification switched on needs its secret in `ZEDIS_BRIDGE_AUDIT_WEBHOOK_SECRET` (there is a `--audit-webhook-secret` flag too, but a flag is visible to every user of the machine in the process list).
+`--audit-webhook <url>` (`ZEDIS_BRIDGE_AUDIT_WEBHOOK`) sends the lines that need a person's attention to a group chat or SIEM as they happen, with or without `--audit-log`. Give it a bot's webhook address and its host picks the message — Feishu / Lark (`open.feishu.cn`, `open.larksuite.com`), DingTalk (`oapi.dingtalk.com`), WeCom (`qyapi.weixin.qq.com`), Slack (`hooks.slack.com`) — and any other URL is sent the lines themselves as JSON, `{"source":"zedis-bridge","events":[…]}`, for a receiver of your own. Behind a relay whose host says nothing, or when targeting a SIEM collector, name the format: `--audit-webhook-format json|feishu|dingtalk|wecom|slack|splunk|otlp` (`ZEDIS_BRIDGE_AUDIT_WEBHOOK_FORMAT`):
+
+- `splunk` — Splunk HTTP Event Collector (HEC) newline-delimited JSON event objects (`time`, `sourcetype: "zedis:audit"`, `source: "zedis-bridge"`, `event`). When `ZEDIS_BRIDGE_AUDIT_WEBHOOK_SECRET` (or `--audit-webhook-secret`) is set, sends `Authorization: Splunk <token>`.
+- `otlp` — OpenTelemetry Logs OTLP/HTTP JSON (`resourceLogs` → `scopeLogs` → `logRecords` with `timeUnixNano`, `severityNumber`/`severityText`, `body`, and `audit.*` attributes). When `ZEDIS_BRIDGE_AUDIT_WEBHOOK_SECRET` is set, sends `Authorization: Bearer <token>`.
+
+A Feishu or DingTalk bot with signature verification switched on also takes its secret in `ZEDIS_BRIDGE_AUDIT_WEBHOOK_SECRET` (plain `json`, `slack`, and `wecom` reject secrets).
+
+`--audit-syslog <udp://host:port|tcp://host:port>` (`ZEDIS_BRIDGE_AUDIT_SYSLOG`) additionally streams every recorded audit event in real time as RFC 5424 Syslog frames (`<134>1 <ts> <hostname> zedis-bridge <pid> <event> - <json>`) over UDP or newline-framed TCP (with automatic reconnect) using a non-blocking bounded queue (overflows increment `zedis_bridge_audit_dropped_total`).
 
 ```bash
 docker run -d --name zedis-web -p 127.0.0.1:7379:7379 \
@@ -386,10 +403,11 @@ cosign verify \
 | `--audit-log <path\|off>` | `ZEDIS_BRIDGE_AUDIT_LOG` | Off locally; DB table with `--store` | JSONL audit log path, or `off` to disable database audit |
 | `--audit-writes` | `ZEDIS_BRIDGE_AUDIT_WRITES` | `false` (`1` / `true` / `yes` enables) | Also audit plain Redis data writes and recycle-bin deletions |
 | `--audit-retention-days <days>` | `ZEDIS_BRIDGE_AUDIT_RETENTION_DAYS` | `365` (`0` keeps forever) | Days to retain database audit rows before automatic pruning |
-| `--audit-webhook <url>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK` | — | Push high-signal audit events to a Feishu/Lark, DingTalk, WeCom, Slack, or JSON webhook |
-| `--audit-webhook-format <name>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK_FORMAT` | Auto-detected by host (`json` fallback) | Override webhook payload format: `json`, `feishu`, `lark`, `dingtalk`, `wecom`, `slack` |
-| `--audit-webhook-secret <secret>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK_SECRET` | — | Signing secret for Feishu or DingTalk webhooks (prefer env var) |
+| `--audit-webhook <url>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK` | — | Push high-signal audit events to a Feishu/Lark, DingTalk, WeCom, Slack, Splunk HEC, OTLP, or JSON webhook |
+| `--audit-webhook-format <name>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK_FORMAT` | Auto-detected by host (`json` fallback) | Override webhook payload format: `json`, `feishu`, `lark`, `dingtalk`, `wecom`, `slack`, `splunk`, `otlp` |
+| `--audit-webhook-secret <secret>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK_SECRET` | — | Signing secret (Feishu/DingTalk) or HEC/Bearer token (`splunk`/`otlp`; prefer env var) |
 | `--audit-webhook-events <list>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK_EVENTS` | All except `login`, `logout`, `tool` | Comma-separated audit event filter list, or `all` |
+| `--audit-syslog <url>` | `ZEDIS_BRIDGE_AUDIT_SYSLOG` | — | Stream all recorded audit events as RFC 5424 Syslog (`udp://host:port` or `tcp://host:port`) |
 | `--trusted-header <name>` | `ZEDIS_BRIDGE_TRUSTED_HEADER` | — | Request header holding reverse-proxy authenticated username (requires `--trusted-proxy`) |
 | `--trusted-proxy <cidr,…>` | `ZEDIS_BRIDGE_TRUSTED_PROXY` | — | Comma-separated proxy IPs/CIDRs trusted for `--trusted-header` (requires `--trusted-header`) |
 | `--signup <mode>` | `ZEDIS_BRIDGE_SIGNUP` | `off` | Self-service account requests: `off` or `approval` |
@@ -413,6 +431,7 @@ cosign verify \
 - `zedis-bridge rotate-key [--old-key-file <path> | --old-key-command <cmd>] [--new-key-file <path> | --new-key-command <cmd> | --generate] [--store <url>] [--dry-run]` — pre-verify that `old_key` decrypts `master_key_check`, all stored server secrets, and all live recycle-bin payloads before re-sealing everything under `new_key` and updating `master_key_check` (`--dry-run` prints verified counts with zero writes; `--generate` rotates `<data_dir>/master.key` atomically with `0600` permissions while preserving `<data_dir>/master.key.bak`).
 - `zedis-bridge setup-token [--store <url>]` — mint and print a one-time setup token in the local `setup-token` file (`ZEDIS_CONFIG_DIR`) or shared `--store` / `ZEDIS_BRIDGE_STORE` database so an administrator can be created or recovered.
 - `zedis-bridge import-local --store <url> [--from <dir>] [--audit-file <file>]` — migrate a local data directory (`--from`, else `ZEDIS_CONFIG_DIR`) and optional `--audit-file` once into an empty `--store` / `ZEDIS_BRIDGE_STORE` database using that directory's `master.key`.
+- `zedis-bridge verify-audit [--file <path> | --store <url>]` — stream an audit JSONL file or shared PostgreSQL/MySQL/Redis audit table oldest-to-newest and verify its SHA-256 hash chain (`seq`, `prev_hash`, `hash`), allowing an optional leading prefix of legacy pre-chain entries and exiting non-zero on any modification, gap, swap, stripped field, or truncated chain head.
 
 ## Backups and disaster recovery
 

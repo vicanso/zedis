@@ -168,13 +168,30 @@ docker run --rm -v zedis-data:/data \
 
 这只是 bridge 这一扇门的日志：`redis-cli` 和应用程序直连 Redis 的操作不在里面；它回答不了"谁改了这个 key"，能回答的是"有没有人手动改过"。bridge 只追加、从不重新打开文件，轮转请用 `copytruncate`。
 
+**防篡改哈希链与 `verify-audit`。** 每条持久化的审计 JSON 行都会附加单调递增的 `"seq"`（`1, 2, 3…`）、`"prev_hash"`（创世行前驱为 64 个 `"0"`）与 `"hash"`（对 `"{seq}:{prev_hash}:{canonical_json_without_chain_fields}"` 做排序键规范化后计算的 SHA-256 摘要）。进程重启时，bridge 会自动读取 `--audit-log` 文件末尾或数据库最新一条记录续接序号与哈希；可随时以流式方式校验完整链路（无需将大文件整份读入内存）：
+
+```bash
+zedis-bridge verify-audit --file /data/audit.log
+# 或校验共享 PostgreSQL / MySQL / Redis 存储中的审计表：
+zedis-bridge verify-audit --store "$ZEDIS_BRIDGE_STORE"
+```
+
+`verify-audit` 允许文件或表开头存在早期的无链历史日志（单独统计 `legacy`），之后严格校验每条记录的连续性，任何篡改字段、删除、插入、换序、剥离链字段或截断链头的行为都会以非零状态码报错退出，并指出具体行号与 `seq`。
+
 使用[数据库](#多个-bridge-共用一个数据库)时，审计**默认开启**并存在数据库里 —— 所有 bridge 的记录在同一张表 —— 保留 365 天（`--audit-retention-days`、`ZEDIS_BRIDGE_AUDIT_RETENTION_DAYS`；`0` 表示永久保留）。`--audit-log /路径` 改为写文件（每个 bridge 各写一份），`--audit-log off` 关闭审计，`--audit-writes` 照旧追加普通数据写入。写不进去的记录会作为错误写进 bridge 自己的日志，相关的请求照常放行。
 
 **查看审计。** 管理员在账号页（**账号…** → *审计*）查看：最新的在前，可按账号和事件筛选，分页加载，选中一行显示完整内容。脚本可以调用 `GET /v1/admin/audit`，参数可选 `account`、`event`、`server`（服务器条目的 id）、`since_ms` / `until_ms`（unix 毫秒）和 `limit`，用上一页返回的 `next` 作为 `before` 继续翻页。写文件时，每一页最多从上一页停下的位置往前读 16 MB，并会注明（`"stopped_early": true`）；存在数据库里时是全量查询。
 
-### 推送到群聊
+### 推送到群聊或 SIEM
 
-`--audit-webhook <url>`（`ZEDIS_BRIDGE_AUDIT_WEBHOOK`）把需要人留意的审计行实时推送到群聊，开不开 `--audit-log` 都可以。填机器人的 webhook 地址，消息格式按域名自动识别——飞书 / Lark（`open.feishu.cn`、`open.larksuite.com`）、钉钉（`oapi.dingtalk.com`）、企业微信（`qyapi.weixin.qq.com`）、Slack（`hooks.slack.com`）；其它地址收到的是审计行本身的 JSON，`{"source":"zedis-bridge","events":[…]}`，方便接自己的程序。经过中转、从域名看不出来时，用 `--audit-webhook-format json|feishu|dingtalk|wecom|slack`（`ZEDIS_BRIDGE_AUDIT_WEBHOOK_FORMAT`）指定。飞书或钉钉机器人开了签名校验的，把密钥放进 `ZEDIS_BRIDGE_AUDIT_WEBHOOK_SECRET`（也有 `--audit-webhook-secret` 参数，但命令行参数在进程列表里本机所有用户都看得到）。
+`--audit-webhook <url>`（`ZEDIS_BRIDGE_AUDIT_WEBHOOK`）把需要人留意的审计行实时推送到群聊或 SIEM，开不开 `--audit-log` 都可以。填机器人的 webhook 地址，消息格式按域名自动识别——飞书 / Lark（`open.feishu.cn`、`open.larksuite.com`）、钉钉（`oapi.dingtalk.com`）、企业微信（`qyapi.weixin.qq.com`）、Slack（`hooks.slack.com`）；其它地址收到的是审计行本身的 JSON，`{"source":"zedis-bridge","events":[…]}`，方便接自己的程序。经过中转、从域名看不出来，或者要对接 SIEM 接收端时，用 `--audit-webhook-format json|feishu|dingtalk|wecom|slack|splunk|otlp`（`ZEDIS_BRIDGE_AUDIT_WEBHOOK_FORMAT`）指定：
+
+- `splunk` —— Splunk HTTP Event Collector（HEC）换行分隔 JSON 事件（包含 `time`、`sourcetype: "zedis:audit"`、`source: "zedis-bridge"`、`event`）。设置 `ZEDIS_BRIDGE_AUDIT_WEBHOOK_SECRET`（或 `--audit-webhook-secret`）时自动携带 `Authorization: Splunk <token>`。
+- `otlp` —— OpenTelemetry Logs OTLP/HTTP JSON 格式（`resourceLogs` → `scopeLogs` → `logRecords`，含 `timeUnixNano`、`severityNumber`/`severityText`、`body` 与 `audit.*` 属性）。设置 `ZEDIS_BRIDGE_AUDIT_WEBHOOK_SECRET` 时自动携带 `Authorization: Bearer <token>`。
+
+飞书或钉钉机器人开了签名校验的，也把密钥放进 `ZEDIS_BRIDGE_AUDIT_WEBHOOK_SECRET`（普通 `json`、`slack`、`wecom` 仍会拒绝密钥）。
+
+`--audit-syslog <udp://host:port|tcp://host:port>`（`ZEDIS_BRIDGE_AUDIT_SYSLOG`）还可通过非阻塞有界队列，将所有已记录的审计事件实时发送为 RFC 5424 Syslog 报文（`<134>1 <ts> <hostname> zedis-bridge <pid> <event> - <json>`），支持 UDP 与换行分隔且自动重连的 TCP（队列溢出或发送失败会计入 `zedis_bridge_audit_dropped_total`）。
 
 ```bash
 docker run -d --name zedis-web -p 127.0.0.1:7379:7379 \
@@ -386,10 +403,11 @@ cosign verify \
 | `--audit-log <path\|off>` | `ZEDIS_BRIDGE_AUDIT_LOG` | 本地默认关闭；配置 `--store` 后默认写入数据库 | JSONL 审计日志文件路径，或传 `off` 关闭数据库审计 |
 | `--audit-writes` | `ZEDIS_BRIDGE_AUDIT_WRITES` | `false`（`1` / `true` / `yes` 启用） | 额外记录普通 Redis 数据写命令及进入回收站的删除操作 |
 | `--audit-retention-days <days>` | `ZEDIS_BRIDGE_AUDIT_RETENTION_DAYS` | `365`（`0` 表示永久保留） | 数据库审计日志自动清理前的保留天数 |
-| `--audit-webhook <url>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK` | — | 将关键审计事件推送到飞书/Lark、钉钉、企业微信、Slack 或通用 JSON 接口 |
-| `--audit-webhook-format <name>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK_FORMAT` | 按域名自动识别（默认回退 `json`） | 指定推送格式：`json`、`feishu`、`lark`、`dingtalk`、`wecom`、`slack` |
-| `--audit-webhook-secret <secret>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK_SECRET` | — | 飞书或钉钉机器人的加签密钥（推荐用环境变量） |
+| `--audit-webhook <url>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK` | — | 将关键审计事件推送到飞书/Lark、钉钉、企业微信、Slack、Splunk HEC、OTLP 或通用 JSON 接口 |
+| `--audit-webhook-format <name>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK_FORMAT` | 按域名自动识别（默认回退 `json`） | 指定推送格式：`json`、`feishu`、`lark`、`dingtalk`、`wecom`、`slack`、`splunk`、`otlp` |
+| `--audit-webhook-secret <secret>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK_SECRET` | — | 飞书/钉钉加签密钥，或 Splunk HEC / OTLP 认证令牌（推荐用环境变量） |
 | `--audit-webhook-events <list>` | `ZEDIS_BRIDGE_AUDIT_WEBHOOK_EVENTS` | 除 `login`、`logout`、`tool` 外的全部事件 | 逗号分隔的推送事件列表，或 `all` |
+| `--audit-syslog <url>` | `ZEDIS_BRIDGE_AUDIT_SYSLOG` | — | 将所有审计事件流式发送为 RFC 5424 Syslog 报文（`udp://host:port` 或 `tcp://host:port`） |
 | `--trusted-header <name>` | `ZEDIS_BRIDGE_TRUSTED_HEADER` | — | 反向代理写入已认证用户名的请求头（需与 `--trusted-proxy` 成对设置） |
 | `--trusted-proxy <cidr,…>` | `ZEDIS_BRIDGE_TRUSTED_PROXY` | — | 允许信任 `--trusted-header` 的代理 IP/CIDR 列表（需与 `--trusted-header` 成对设置） |
 | `--signup <mode>` | `ZEDIS_BRIDGE_SIGNUP` | `off` | 登录页账号申请开关：`off` 或 `approval` |
@@ -413,6 +431,7 @@ cosign verify \
 - `zedis-bridge rotate-key [--old-key-file <path> | --old-key-command <cmd>] [--new-key-file <path> | --new-key-command <cmd> | --generate] [--store <url>] [--dry-run]` — 在做任何修改前先验证 `old_key` 能解密 `master_key_check`、全部服务器密文及全部有效回收站载荷，再用 `new_key` 重新封存并更新 `master_key_check`（`--dry-run` 仅校验并打印数量，保证零写入；对本地 `master.key` 使用 `--generate` 时，会将旧密钥备份到 `0600` 的 `master.key.bak` 并原子写入新 `0600` `master.key`）。
 - `zedis-bridge setup-token [--store <url>]` — 在本地 `setup-token` 文件（`ZEDIS_CONFIG_DIR`）或共享 `--store` / `ZEDIS_BRIDGE_STORE` 数据库中生成并打印一次性初始化令牌，用于初始化或恢复管理员。
 - `zedis-bridge import-local --store <url> [--from <dir>] [--audit-file <file>]` — 使用源目录的 `master.key`，将本地数据目录（`--from`，默认 `ZEDIS_CONFIG_DIR`）及可选 `--audit-file` 一次性迁移到空的 `--store` / `ZEDIS_BRIDGE_STORE` 数据库中。
+- `zedis-bridge verify-audit [--file <path> | --store <url>]` — 按从旧到新顺序流式校验本地审计 JSONL 文件或共享 PostgreSQL/MySQL/Redis 审计表的 SHA-256 防篡改哈希链（`seq`、`prev_hash`、`hash`），允许前置无链历史日志，一旦检测到篡改、缺失、换序、剥离字段或截断链头即以非零退出。
 
 ## 备份与灾备演练
 

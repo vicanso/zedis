@@ -34,6 +34,7 @@
 //! once more and then reported in the process log. The URL carries the
 //! bot's key, so only its host is ever logged.
 
+use crate::siem;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -126,6 +127,10 @@ pub enum Format {
     Feishu,
     DingTalk,
     WeCom,
+    /// Splunk HEC newline-delimited event JSON.
+    Splunk,
+    /// OpenTelemetry Logs OTLP/HTTP JSON.
+    Otlp,
 }
 
 impl Format {
@@ -136,6 +141,8 @@ impl Format {
             "feishu" | "lark" => Some(Self::Feishu),
             "dingtalk" => Some(Self::DingTalk),
             "wecom" => Some(Self::WeCom),
+            "splunk" => Some(Self::Splunk),
+            "otlp" => Some(Self::Otlp),
             _ => None,
         }
     }
@@ -147,12 +154,14 @@ impl Format {
             Self::Feishu => "feishu",
             Self::DingTalk => "dingtalk",
             Self::WeCom => "wecom",
+            Self::Splunk => "splunk",
+            Self::Otlp => "otlp",
         }
     }
 
-    /// Whether the bot checks a signature, which is what a secret is for.
-    fn signs(self) -> bool {
-        matches!(self, Self::Feishu | Self::DingTalk)
+    /// Whether the webhook carries a signing secret or bearer/Splunk auth token.
+    fn accepts_secret(self) -> bool {
+        matches!(self, Self::Feishu | Self::DingTalk | Self::Splunk | Self::Otlp)
     }
 
     /// The format a bot's address implies; an address that is no known
@@ -191,7 +200,7 @@ impl WebhookConfig {
         let host = host_of(&url).ok_or("the audit webhook is an http:// or https:// URL")?;
         let format = match format.map(str::trim).filter(|f| !f.is_empty()) {
             Some(name) => Format::from_name(name).ok_or_else(|| {
-                format!("unknown audit webhook format {name:?}: json, slack, feishu, dingtalk, wecom")
+                format!("unknown audit webhook format {name:?}: json, slack, feishu, dingtalk, wecom, splunk, otlp")
             })?,
             None => Format::for_host(&host),
         };
@@ -219,9 +228,9 @@ impl WebhookConfig {
         let secret = secret.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         // A secret the message cannot carry would be dropped, and the
         // deployment would believe its messages signed.
-        if secret.is_some() && !format.signs() {
+        if secret.is_some() && !format.accepts_secret() {
             return Err(format!(
-                "a {} webhook is not signed; the secret is for feishu and dingtalk",
+                "a {} webhook does not accept a secret; the secret is for feishu, dingtalk, splunk, and otlp",
                 format.name()
             ));
         }
@@ -365,14 +374,14 @@ async fn send_loop(config: WebhookConfig, mut rx: mpsc::Receiver<Value>, dropped
 
 async fn send(agent: &ureq::Agent, config: &Arc<WebhookConfig>, batch: &[Value]) -> Result<(), String> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    let (url, body) = request(config, batch, now);
+    let (url, body, auth_header) = build_request(config, batch, now);
     let agent = agent.clone();
     tokio::task::spawn_blocking(move || {
-        let mut response = agent
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .send(body.as_str())
-            .map_err(|e| e.to_string())?;
+        let mut req = agent.post(&url).header("Content-Type", "application/json");
+        if let Some(auth) = &auth_header {
+            req = req.header("Authorization", auth);
+        }
+        let mut response = req.send(body.as_str()).map_err(|e| e.to_string())?;
         let status = response.status();
         let text = response.body_mut().read_to_string().unwrap_or_default();
         if !status.is_success() {
@@ -406,9 +415,14 @@ fn bot_error(body: &str) -> Option<String> {
     })
 }
 
-/// The URL and body one message is sent as, `now` signing it where the bot
-/// checks a signature.
+#[cfg(test)]
 fn request(config: &WebhookConfig, batch: &[Value], now: Duration) -> (String, String) {
+    let (url, body, _) = build_request(config, batch, now);
+    (url, body)
+}
+
+/// The URL, body, and optional `Authorization` header one message is sent as.
+fn build_request(config: &WebhookConfig, batch: &[Value], now: Duration) -> (String, String, Option<String>) {
     let text = || {
         let mut text = String::from("[zedis-bridge audit, times in UTC]");
         for line in batch {
@@ -418,10 +432,11 @@ fn request(config: &WebhookConfig, batch: &[Value], now: Duration) -> (String, S
         text
     };
     let mut url = config.url.clone();
+    let mut auth_header = None;
     let body = match config.format {
-        Format::Json => json!({ "source": "zedis-bridge", "events": batch }),
-        Format::Slack => json!({ "text": text() }),
-        Format::WeCom => json!({ "msgtype": "text", "text": { "content": text() } }),
+        Format::Json => json!({ "source": "zedis-bridge", "events": batch }).to_string(),
+        Format::Slack => json!({ "text": text() }).to_string(),
+        Format::WeCom => json!({ "msgtype": "text", "text": { "content": text() } }).to_string(),
         Format::DingTalk => {
             if let Some(secret) = &config.secret {
                 let timestamp = now.as_millis().to_string();
@@ -432,7 +447,7 @@ fn request(config: &WebhookConfig, batch: &[Value], now: Duration) -> (String, S
                 let joiner = if url.contains('?') { '&' } else { '?' };
                 url = format!("{url}{joiner}timestamp={timestamp}&sign={}", percent_encode(&sign));
             }
-            json!({ "msgtype": "text", "text": { "content": text() } })
+            json!({ "msgtype": "text", "text": { "content": text() } }).to_string()
         }
         Format::Feishu => {
             let mut body = json!({ "msg_type": "text", "content": { "text": text() } });
@@ -444,10 +459,18 @@ fn request(config: &WebhookConfig, batch: &[Value], now: Duration) -> (String, S
                 body["timestamp"] = json!(timestamp);
                 body["sign"] = json!(sign);
             }
-            body
+            body.to_string()
+        }
+        Format::Splunk => {
+            auth_header = config.secret.as_deref().map(|s| format!("Splunk {s}"));
+            siem::format_splunk_hec(batch, now)
+        }
+        Format::Otlp => {
+            auth_header = config.secret.as_deref().map(|s| format!("Bearer {s}"));
+            siem::format_otlp_logs(batch, now)
         }
     };
-    (url, body.to_string())
+    (url, body, auth_header)
 }
 
 /// One line as a person reads it in a chat: when, who, what.
@@ -805,5 +828,45 @@ mod tests {
         );
         assert!(bot_error(r#"{"errcode":93000,"errmsg":"invalid webhook url"}"#).is_some());
         assert_eq!(bot_error("ok"), None, "Slack answers plain text");
+    }
+
+    #[test]
+    fn splunk_and_otlp_webhooks_accept_secret_and_emit_expected_headers_and_bodies() {
+        let batch = [command_line()];
+        let now = Duration::from_secs(1_700_000_000);
+
+        let splunk_cfg = WebhookConfig::new(
+            "https://splunk.example.com:8088/services/collector/event",
+            Some("splunk"),
+            Some("hec-token-xyz".into()),
+            None,
+        )
+        .expect("splunk config");
+        assert!(splunk_cfg.signed());
+        let (url, body, auth) = build_request(&splunk_cfg, &batch, now);
+        assert!(url.contains("/services/collector/event"));
+        assert_eq!(auth.as_deref(), Some("Splunk hec-token-xyz"));
+        let splunk_json: Value = serde_json::from_str(&body).expect("splunk json");
+        assert_eq!(splunk_json["sourcetype"], "zedis:audit");
+        assert_eq!(splunk_json["source"], "zedis-bridge");
+        assert_eq!(splunk_json["event"]["command"], "CONFIG");
+
+        let otlp_cfg = WebhookConfig::new(
+            "https://otel.example.com/v1/logs",
+            Some("otlp"),
+            Some("bearer-tok".into()),
+            None,
+        )
+        .expect("otlp config");
+        assert!(otlp_cfg.signed());
+        let (_, otlp_body, otlp_auth) = build_request(&otlp_cfg, &batch, now);
+        assert_eq!(otlp_auth.as_deref(), Some("Bearer bearer-tok"));
+        let otlp_json: Value = serde_json::from_str(&otlp_body).expect("otlp json");
+        assert!(otlp_json["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0].is_object());
+
+        assert!(
+            WebhookConfig::new("https://slack.example/hook", Some("slack"), Some("s".into()), None).is_err(),
+            "slack still rejects secret"
+        );
     }
 }
