@@ -29,6 +29,10 @@
 
 use super::config::{ImportError, RedisServer, SERVER_TYPE_CLUSTER, SERVER_TYPE_SENTINEL};
 
+mod zip;
+
+pub use zip::{MAX_ZIP_EXTRACT_BYTES, decode_import_bytes, extract_import_text_from_zip};
+
 /// Trim a string field into `Option`, dropping empties.
 fn opt(value: &str) -> Option<String> {
     let value = value.trim();

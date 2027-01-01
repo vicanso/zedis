@@ -201,6 +201,7 @@ pub use hash_fields::{
 };
 pub use hotkeys::{HotkeyEntry, HotkeysReport};
 pub use hyperloglog::{HllEncoding, HllInfo, hll_info, pf_add, pf_merge};
+pub use import_clients::{MAX_ZIP_EXTRACT_BYTES, decode_import_bytes, extract_import_text_from_zip};
 pub use key_ops::{FromEnd, KeyOp, KeyOpOutcome, run_key_op};
 pub use key_sample::{KeySample, KeySampleLimits, SampledPayload, format_key_sample_text, sample_key_value};
 pub use keyspace::{

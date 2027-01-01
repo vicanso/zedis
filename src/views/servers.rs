@@ -22,9 +22,8 @@ use crate::connection::{
 };
 use crate::error::Error;
 use crate::helpers::{
-    EditorAction, PickFailure, card_background, decrypt_share, format_duration_units, format_unix_secs,
-    get_mono_font_family, has_file_dialogs, humanize_keystroke, is_share_token, opens_files, resolve_path,
-    resolve_tag_chip, saves_files, unix_ts,
+    EditorAction, card_background, format_duration_units, format_unix_secs, get_mono_font_family, has_file_dialogs,
+    humanize_keystroke, resolve_tag_chip, saves_files, unix_ts,
 };
 use crate::states::{
     CLONE_SERVER_QUERY, EDIT_SERVER_QUERY, GlobalEvent, NotificationAction, Route, ZedisGlobalStore,
@@ -32,11 +31,11 @@ use crate::states::{
     i18n_servers, update_app_state_and_save,
 };
 use crate::views::placeholders::Placeholders;
-use crate::views::{ZedisExportServersDialog, export_filename, export_to_file_global, open_file};
+use crate::views::{ZedisExportServersDialog, export_filename, export_to_file_global};
 use crate::views::{focus_button, open_connection_diagnostics};
 use gpui::{
-    Action, Anchor, AnyElement, App, ClipboardItem, Entity, ExternalPaths, FocusHandle, Focusable, Hsla, Role,
-    SharedString, Subscription, Window, div, prelude::*, px,
+    Action, Anchor, AnyElement, App, ClipboardItem, Entity, FocusHandle, Focusable, Hsla, Role, SharedString,
+    Subscription, Window, div, prelude::*, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -58,7 +57,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::mem::take;
 use std::time::Duration;
 use substring::Substring;
 use tracing::{info, warn};
@@ -69,10 +67,12 @@ use zedis_ui::{ZedisFormField, ZedisFormFieldType, ZedisFormOptions};
 // The form, quick connect hero, card grid, and import/export dialogs are their own files.
 mod form;
 mod grid;
+mod import_dialog;
 mod quick_connect;
 mod transfer;
 
 use grid::{PageLook, group_section};
+use import_dialog::import_error_message;
 
 // Constants for UI layout
 const DEFAULT_REDIS_PORT: u16 = 6379;
@@ -272,9 +272,6 @@ pub struct ZedisServers {
     /// Re-words the placeholders above after a language change (#198).
     placeholders: Placeholders,
     _subscriptions: Vec<Subscription>,
-    /// Live subscription on the import dialog's text input — replaced each
-    /// time the dialog opens so a pasted file path is read back into the box.
-    import_input_sub: Option<Subscription>,
 }
 
 /// Toolbar search predicate: name / host / description, case-insensitive.
@@ -391,7 +388,6 @@ impl ZedisServers {
             quick_connect_error: None,
             placeholders,
             _subscriptions: subscriptions,
-            import_input_sub: None,
         }
     }
 
@@ -420,253 +416,6 @@ impl ZedisServers {
                 state.connect_server(id.clone(), db, cx);
             });
         });
-    }
-}
-
-/// Body of the paste-to-import dialog, hoisted into its own view so it can
-/// re-render on input changes: the passphrase row reveals itself only when
-/// the pasted content is an encrypted share token; plain-JSON imports render
-/// exactly as before.
-struct ImportServersBody {
-    json_state: Entity<TextareaState>,
-    pass_state: Entity<InputState>,
-    /// One-shot flag: focus the paste box on the first render only, so the
-    /// user can paste right away without clicking into the input.
-    should_focus: bool,
-    _subscriptions: Vec<Subscription>,
-}
-
-impl ImportServersBody {
-    fn new(json_state: Entity<TextareaState>, pass_state: Entity<InputState>, cx: &mut Context<Self>) -> Self {
-        // Re-render whenever the pasted content changes so the passphrase row
-        // appears the moment a share token lands in the box.
-        let sub = cx.subscribe(&json_state, |_, _, _: &InputEvent, cx| cx.notify());
-        Self {
-            json_state,
-            pass_state,
-            should_focus: true,
-            _subscriptions: vec![sub],
-        }
-    }
-}
-
-impl ImportServersBody {
-    /// Load a picked export into the paste box, as a dropped file is.
-    fn choose_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let accept = IMPORT_FILE_EXTENSIONS.map(|ext| format!(".{ext}")).join(",");
-        let picked = open_file(cx, &accept, MAX_IMPORT_FILE_BYTES);
-        cx.spawn_in(window, async move |this, cx| {
-            let Some(picked) = picked.await else {
-                return;
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                let loaded = picked
-                    .map_err(|failure| match failure {
-                        PickFailure::TooLarge { .. } => FileImportError::TooLarge,
-                        PickFailure::Unreadable(e) => FileImportError::ReadFailed(e),
-                    })
-                    .and_then(|file| {
-                        let known = std::path::Path::new(&file.name).extension().is_some_and(|ext| {
-                            IMPORT_FILE_EXTENSIONS
-                                .iter()
-                                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
-                        });
-                        let text = String::from_utf8(file.bytes).map_err(|_| FileImportError::NotUtf8)?;
-                        Ok(known.then_some(text))
-                    });
-                match loaded {
-                    Ok(Some(text)) => {
-                        this.json_state
-                            .update(cx, |state, cx| state.set_value(SharedString::from(text), window, cx));
-                    }
-                    Ok(None) => {
-                        window
-                            .push_notification(Notification::warning(i18n_servers(cx, "import_drop_unsupported")), cx);
-                    }
-                    Err(e) => {
-                        window.push_notification(
-                            Notification::error(SharedString::from(format!(
-                                "{}: {}",
-                                i18n_servers(cx, "import_error_prefix"),
-                                import_file_error_message(cx, &e)
-                            ))),
-                            cx,
-                        );
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-}
-
-impl Render for ImportServersBody {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if take(&mut self.should_focus) {
-            self.json_state.update(cx, |state, cx| state.focus(window, cx));
-        }
-        let needs_pass = is_share_token(self.json_state.read(cx).value().as_ref());
-        let hint_color = cx.theme().yellow;
-        let drop_state = self.json_state.clone();
-        gpui_kit::component::v_flex()
-            .gap_2()
-            .w_full()
-            // Drop a file onto the dialog to load it — dropping carries
-            // the full path (unlike a copy-paste, which is often just
-            // the filename). Reuses the extension-allowlist / size-cap read.
-            .on_drop::<ExternalPaths>(move |dropped, window, cx| {
-                let Some(path) = dropped.paths().first() else {
-                    return;
-                };
-                let path_str = path.to_string_lossy().to_string();
-                match resolve_import_input(&path_str) {
-                    // A .json file was read — its contents differ from the path.
-                    Ok(content) if content != path_str => {
-                        drop_state.update(cx, |s, cx| s.set_value(SharedString::from(content), window, cx));
-                    }
-                    // Dropped a file with an unsupported extension.
-                    Ok(_) => {
-                        window
-                            .push_notification(Notification::warning(i18n_servers(cx, "import_drop_unsupported")), cx);
-                    }
-                    Err(e) => {
-                        window.push_notification(
-                            Notification::error(SharedString::from(format!(
-                                "{}: {}",
-                                i18n_servers(cx, "import_error_prefix"),
-                                import_file_error_message(cx, &e)
-                            ))),
-                            cx,
-                        );
-                    }
-                }
-            })
-            // A page takes what is pasted; a path it cannot read and a file
-            // dropped on it never arrives, so its hint names neither.
-            .child(
-                Label::new(i18n_servers(
-                    cx,
-                    if has_file_dialogs() {
-                        "import_hint"
-                    } else {
-                        "import_hint_web"
-                    },
-                ))
-                .text_xs(),
-            )
-            // A page has no path to paste and no file to drop: a picker in
-            // their place, read with the same extensions and size cap.
-            .when(!has_file_dialogs() && opens_files(), |this| {
-                this.child(
-                    h_flex().child(
-                        Button::new(IMPORT_CHOOSE_FILE_ID)
-                            .small()
-                            .outline()
-                            .icon(IconName::FolderOpen)
-                            .label(i18n_servers(cx, "import_choose_file"))
-                            .on_click(cx.listener(|this, _, window, cx| this.choose_file(window, cx))),
-                    ),
-                )
-            })
-            .child(Textarea::new(&self.json_state).appearance(true))
-            .when(needs_pass, |this| {
-                this.child(
-                    Label::new(i18n_servers(cx, "import_passphrase_hint"))
-                        .text_xs()
-                        .text_color(hint_color),
-                )
-                .child(Input::new(&self.pass_state).appearance(true))
-            })
-    }
-}
-
-/// The import dialog's file picker, in a page.
-const IMPORT_CHOOSE_FILE_ID: &str = "servers-import-choose-file";
-
-/// Largest file the paste-a-path import shortcut will read. Connection exports
-/// are KB-sized, so this is a generous ceiling that simply guards against
-/// pasting a path to some huge unrelated file.
-const MAX_IMPORT_FILE_BYTES: u64 = 5 * 1024 * 1024;
-
-/// A failure resolving a pasted file path (distinct from a parse error).
-#[derive(Debug)]
-enum FileImportError {
-    /// The file exists but exceeds [`MAX_IMPORT_FILE_BYTES`].
-    TooLarge,
-    /// The file is not valid UTF-8 text.
-    NotUtf8,
-    /// The file exists but couldn't be read (detail = io error).
-    ReadFailed(String),
-}
-
-/// If `raw` (trimmed) is a single-line path to an existing `.json` file within
-/// the size cap, read and return its contents; otherwise return `raw` unchanged
-/// so it is parsed as literal JSON / URI. Multi-line, empty, or non-`.json`
-/// input never touches the filesystem, so normal pasted JSON costs nothing.
-/// File extensions the import dialog will read from a dropped file or a
-/// pasted path — one per supported client export.
-const IMPORT_FILE_EXTENSIONS: [&str; 4] = ["json", "ano", "yaml", "yml"];
-
-fn resolve_import_input(raw: &str) -> Result<String, FileImportError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') {
-        return Ok(raw.to_string());
-    }
-    // Only a path with a known export extension triggers a read: `.json`
-    // (Zedis / Redis Insight), `.ano` (Another Redis Desktop Manager) and
-    // `.yaml` / `.yml` (Tiny RDM's connections.yaml). Anything else —
-    // URIs, hand-typed JSON, an unrelated existing file — stays literal.
-    let is_import_path = std::path::Path::new(trimmed).extension().is_some_and(|ext| {
-        IMPORT_FILE_EXTENSIONS
-            .iter()
-            .any(|allowed| ext.eq_ignore_ascii_case(allowed))
-    });
-    if !is_import_path {
-        return Ok(raw.to_string());
-    }
-    // Reuse the shared resolver: expands `~`/`~/` via get_home_dir and
-    // absolutizes, the same way SSH key / proto paths are handled.
-    let path = resolve_path(trimmed);
-    match std::fs::metadata(&path) {
-        Ok(meta) if meta.is_file() => {
-            if meta.len() > MAX_IMPORT_FILE_BYTES {
-                return Err(FileImportError::TooLarge);
-            }
-            std::fs::read_to_string(&path).map_err(|e| FileImportError::ReadFailed(e.to_string()))
-        }
-        // Not an existing file (missing, or a directory) — treat as literal text.
-        _ => Ok(raw.to_string()),
-    }
-}
-
-/// Localize a [`FileImportError`] for the paste-to-import dialog.
-fn import_file_error_message(cx: &gpui::App, err: &FileImportError) -> SharedString {
-    match err {
-        FileImportError::TooLarge => format!(
-            "{} (≤ {} MiB)",
-            i18n_servers(cx, "import_file_too_large"),
-            MAX_IMPORT_FILE_BYTES / 1024 / 1024
-        )
-        .into(),
-        FileImportError::NotUtf8 => i18n_servers(cx, "import_file_not_utf8"),
-        FileImportError::ReadFailed(e) => format!("{}: {e}", i18n_servers(cx, "import_file_read_failed")).into(),
-    }
-}
-
-/// Localize an [`ImportError`] for the paste-to-import dialog. Detail-carrying
-/// variants append the parser's own message, which can't be meaningfully
-/// translated.
-fn import_error_message(cx: &gpui::App, err: &ImportError) -> SharedString {
-    match err {
-        ImportError::InvalidJson(d) => format!("{}: {d}", i18n_servers(cx, "import_err_invalid_json")).into(),
-        ImportError::InvalidUri(d) => format!("{}: {d}", i18n_servers(cx, "import_err_invalid_uri")).into(),
-        ImportError::UnsupportedScheme(s) => {
-            format!("{} {s}", i18n_servers(cx, "import_err_unsupported_scheme")).into()
-        }
-        ImportError::MissingName => i18n_servers(cx, "import_err_missing_name"),
-        ImportError::MissingHost => i18n_servers(cx, "import_err_missing_host"),
-        ImportError::InvalidPort => i18n_servers(cx, "import_err_invalid_port"),
-        ImportError::EmptyRedisInsight => i18n_servers(cx, "import_err_empty_insight"),
     }
 }
 
@@ -1237,27 +986,6 @@ mod page_tests {
             assert!(window.try_find("group-header-__none__").is_some());
         })
         .expect("the window is open");
-    }
-}
-
-#[cfg(test)]
-mod path_import_tests {
-    use super::resolve_import_input;
-
-    #[test]
-    fn literal_text_is_passed_through_untouched() {
-        // Multi-line JSON is never treated as a path (no filesystem touch).
-        let json = "{\n  \"name\": \"x\"\n}";
-        assert_eq!(resolve_import_input(json).expect("multiline"), json);
-        // A single-line URI that isn't an existing file is returned verbatim.
-        let uri = "redis://h:6379";
-        assert_eq!(resolve_import_input(uri).expect("uri"), uri);
-        // A single-line path that doesn't exist falls back to literal text.
-        let missing = "/no/such/zedis-import-9d3f.json";
-        assert_eq!(resolve_import_input(missing).expect("missing"), missing);
-        // An existing non-.json file is NOT read — only .json paths are slurped.
-        let non_json = "/etc/hosts";
-        assert_eq!(resolve_import_input(non_json).expect("non-json"), non_json);
     }
 }
 

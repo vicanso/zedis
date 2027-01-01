@@ -12438,6 +12438,7 @@ dependencies = [
  "arc-swap",
  "argon2",
  "base64 0.23.1",
+ "flate2",
  "futures",
  "getrandom 0.4.3",
  "indexmap",

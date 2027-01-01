@@ -78,6 +78,14 @@ pub enum ImportError {
     InvalidPort,
     /// A Redis Insight payload was recognized but held no databases.
     EmptyRedisInsight,
+    /// An imported file or extracted entry is not valid UTF-8 text.
+    NotUtf8,
+    /// A `.zip` archive is malformed or uses an unsupported ZIP feature.
+    InvalidZip(String),
+    /// A `.zip` archive contained no supported connection export file.
+    EmptyZip,
+    /// An entry inside a `.zip` archive exceeds the maximum extracted size.
+    ZipTooLarge,
 }
 
 impl RedisServer {
