@@ -944,9 +944,14 @@ fn spawn_store_write(what: &'static str, write: StoreFuture<()>) {
 /// `a=b; c=d` list, and the parsing rules that matter here are that a value
 /// may contain `=` and that surrounding spaces are not part of it.
 pub fn cookie_value(header: Option<&str>) -> Option<&str> {
+    cookie_named(header, COOKIE_NAME)
+}
+
+/// The value of `target` in a `Cookie:` header.
+pub(crate) fn cookie_named<'a>(header: Option<&'a str>, target: &str) -> Option<&'a str> {
     header?.split(';').find_map(|pair| {
         let (name, value) = pair.split_once('=')?;
-        (name.trim() == COOKIE_NAME).then(|| value.trim())
+        (name.trim() == target).then(|| value.trim())
     })
 }
 
@@ -984,6 +989,24 @@ impl CookiePolicy {
     /// The `Set-Cookie` value that removes it.
     pub fn clear(&self) -> String {
         self.header("", 0)
+    }
+
+    /// The `Set-Cookie` value that installs a short-lived `SameSite=Lax` cookie
+    /// (for cross-site OIDC authorization callbacks).
+    pub(crate) fn set_lax(&self, name: &str, value: &str, max_age_secs: u64) -> String {
+        let mut cookie = format!(
+            "{name}={value}; HttpOnly; SameSite=Lax; Path={}; Max-Age={max_age_secs}",
+            self.path
+        );
+        if self.secure {
+            cookie.push_str("; Secure");
+        }
+        cookie
+    }
+
+    /// The `Set-Cookie` value that clears a `SameSite=Lax` cookie.
+    pub(crate) fn clear_lax(&self, name: &str) -> String {
+        self.set_lax(name, "", 0)
     }
 
     fn header(&self, id: &str, max_age: u64) -> String {

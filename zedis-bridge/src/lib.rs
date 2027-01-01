@@ -48,6 +48,7 @@ mod master_key;
 mod mcp;
 mod metrics;
 mod migrate_cmd;
+mod oidc;
 mod page_data;
 mod policy;
 mod presence;
@@ -72,6 +73,7 @@ pub use extensions::{
     ApprovalContext, ApprovalDecision, ApprovalHook, AuthProvider, BridgeExtensions, BridgePolicy,
     CommandApprovalContext, ExtensionContext, ExternalAuth, ExternalAuthOutcome, PolicySource,
 };
+pub use oidc::OidcSettings;
 pub use presence::Presence;
 pub use prom_metrics::{AuthOutcome, McpOutcome, MetricsAccess, PromMetrics, RedisCommandOutcome};
 pub use store::{Servers, StoreFuture};
@@ -116,6 +118,7 @@ pub struct BridgeServerConfig {
     pub data_dir: Option<PathBuf>,
     pub metrics_token: Option<String>,
     pub metrics_public: bool,
+    pub oidc: OidcSettings,
 }
 
 impl Default for BridgeServerConfig {
@@ -141,6 +144,7 @@ impl Default for BridgeServerConfig {
             data_dir: None,
             metrics_token: None,
             metrics_public: false,
+            oidc: OidcSettings::default(),
         }
     }
 }
@@ -198,6 +202,7 @@ impl BridgeServerConfig {
             data_dir: None,
             metrics_token,
             metrics_public,
+            oidc: OidcSettings::from_env_and_args(),
         })
     }
 }
@@ -328,6 +333,10 @@ pub async fn serve_with_extensions(
 
     let base_path = api::normalize_base_path(&config.base_path)?;
     let trusted = trusted_proxy(config.trusted_header.clone(), config.trusted_proxy.clone())?;
+    let oidc = oidc::OidcService::from_settings(&config.oidc)?;
+    if let Some(oidc) = &oidc {
+        tracing::info!(label = oidc.label(), "OIDC login enabled");
+    }
     if config.signup.is_open() {
         tracing::info!("anyone may ask for an account: administrators approve or reject each on the account page");
     }
@@ -347,7 +356,7 @@ pub async fn serve_with_extensions(
     let accounts = Accounts::load(stores.accounts.clone()).await?;
     let setup = Setup::new(stores.setup.clone());
 
-    report_proxy(trusted.as_ref(), &accounts);
+    report_proxy(trusted.as_ref(), oidc.as_ref(), &accounts);
 
     let audit = open_audit(config.audit_log.as_deref(), config.audit_writes, stores.audit.clone())?;
     let audit = with_audit_webhook(audit, &config)?;
@@ -426,6 +435,7 @@ pub async fn serve_with_extensions(
         extensions,
         prom_metrics,
         metrics_access,
+        oidc,
     });
     // With the peer's address, which the audit log records beside whatever
     // a proxy wrote in `X-Forwarded-For`.
@@ -457,22 +467,27 @@ fn trusted_proxy(
     Ok(trusted)
 }
 
-/// Whom the reverse proxy signs in, or — with no proxy — the accounts that
-/// cannot sign in at all.
-fn report_proxy(trusted: Option<&auth::TrustedProxy>, accounts: &Accounts) {
+/// Whom the reverse proxy or OIDC signs in, or — with neither — the
+/// accounts that cannot sign in at all.
+fn report_proxy(trusted: Option<&auth::TrustedProxy>, oidc: Option<&Arc<oidc::OidcService>>, accounts: &Accounts) {
     let passwordless = accounts.passwordless();
-    match trusted {
-        Some(proxy) => tracing::info!(
+    match (trusted, oidc) {
+        (Some(proxy), _) => tracing::info!(
             header = proxy.header(),
             networks = %proxy.networks(),
             proxy_only_accounts = passwordless.len(),
             "identities from the reverse proxy are trusted"
         ),
-        None if !passwordless.is_empty() => tracing::warn!(
-            accounts = passwordless.join(", "),
-            "accounts without a password cannot sign in without --trusted-header"
+        (None, Some(oidc)) => tracing::info!(
+            label = oidc.label(),
+            passwordless_accounts = passwordless.len(),
+            "passwordless accounts sign in through OIDC"
         ),
-        None => {}
+        (None, None) if !passwordless.is_empty() => tracing::warn!(
+            accounts = passwordless.join(", "),
+            "accounts without a password cannot sign in without --trusted-header or --oidc-issuer"
+        ),
+        (None, None) => {}
     }
 }
 

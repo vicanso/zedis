@@ -25,6 +25,7 @@
   textarea { resize: vertical; }
   button { margin-top: .75rem; padding: .5rem 1rem; border: 0; border-radius: .375rem; background: #1f6feb; color: #fff;
            font: inherit; cursor: pointer; }
+  button.secondary { width: 100%; background: transparent; color: inherit; border: 1px solid var(--line); }
   button:disabled { opacity: .5; cursor: default; }
   .msg { margin-top: .75rem; white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: .85rem; }
   .bad { color: var(--bad); }
@@ -92,6 +93,7 @@
     </div>
   </form>
   <div class="msg bad" id="login-msg"></div>
+  <button id="oidc-login" class="secondary" type="button" hidden></button>
   <button id="to-setup" class="link" type="button" data-i18n="setup_title" hidden>Create the administrator</button>
   <!-- Only where the bridge takes requests (`--signup approval`). -->
   <button id="to-signup" class="link" type="button" data-i18n="signup_link" hidden>Request an account</button>
@@ -669,22 +671,32 @@
   }
 
   // What the page offers besides signing in: creating the administrator,
-  // and asking for an account where the bridge takes requests.
+  // asking for an account where the bridge takes requests, and native OIDC.
   async function offers() {
     try {
       const res = await api("/v1/setup");
-      if (!res.ok) return { open: false, signup: false };
+      if (!res.ok) return { open: false, signup: false, oidcLabel: null };
       const body = await res.json();
-      return { open: body.open === true, signup: body.signup === true };
+      return {
+        open: body.open === true,
+        signup: body.signup === true,
+        oidcLabel: typeof body.oidc_label === "string" && body.oidc_label ? body.oidc_label : null,
+      };
     } catch {
-      return { open: false, signup: false };
+      return { open: false, signup: false, oidcLabel: null };
     }
   }
 
   async function showSignIn() {
-    const { open, signup } = await offers();
+    const { open, signup, oidcLabel } = await offers();
     $("to-setup").hidden = !open;
     $("to-signup").hidden = !signup;
+    if (oidcLabel) {
+      $("oidc-login").textContent = t("sign_in_with", { provider: oidcLabel });
+      $("oidc-login").hidden = false;
+    } else {
+      $("oidc-login").hidden = true;
+    }
     setMfaStep(false);
     if (open) {
       show("setup");
@@ -694,6 +706,9 @@
       $("username").focus();
     }
   }
+  $("oidc-login").onclick = () => {
+    window.location.assign("./v1/auth/oidc/start");
+  };
   $("to-setup").onclick = () => {
     setMfaStep(false);
     show("setup");

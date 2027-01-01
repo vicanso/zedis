@@ -79,7 +79,7 @@ impl rustls::client::danger::ServerCertVerifier for InsecureServerCertVerifier {
     deprecated,
     reason = "Zedis standardizes on ring across redis/tokio-rustls/ureq/russh; rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum KX"
 )]
-fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
+pub(crate) fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 

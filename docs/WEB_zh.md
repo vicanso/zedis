@@ -154,6 +154,23 @@ docker run --rm -v zedis-data:/data \
 
 代理必须做到两件事：转发的每个请求都剥掉或覆盖这个头；并且是访问 bridge 的唯一入口——如果 bridge 还能被直连，地址检查就形同虚设。各家代理只有头名不同：Authelia 是 `Remote-User`，oauth2-proxy 是 `X-Auth-Request-User`（需开 `--set-xauthrequest`），Cloudflare Access 是 `Cf-Access-Authenticated-User-Email`，Tailscale 是 `Tailscale-User-Login`。不配这两项时，这个头根本不会被读取。
 
+### 原生 OpenID Connect（OIDC）登录
+
+如果不想再额外部署认证反向代理，bridge 也可以直接作为 OIDC 客户端：采用 **Authorization Code + PKCE（`S256`）** 流程，通过 `/.well-known/openid-configuration` 自动发现端点，使用 **JWKS 验签**（支持 `RS256`、`RS384`、`RS512`、`ES256`、`ES384`，遇到未知 `kid` 时按冷却间隔刷新 JWKS），严格校验 `iss`、`aud`、`azp`、`exp`、`nbf` 与恒定时间 `nonce`，并支持**按需自动建号（JIT）**与**组到角色映射**：
+
+```bash
+-e ZEDIS_BRIDGE_OIDC_ISSUER=https://idp.example.com/realms/prod
+-e ZEDIS_BRIDGE_OIDC_CLIENT_ID=zedis-web
+-e ZEDIS_BRIDGE_OIDC_CLIENT_SECRET=…           # 公开 PKCE 客户端可不设
+-e ZEDIS_BRIDGE_OIDC_REDIRECT_URL=https://zedis.example.com/v1/auth/oidc/callback
+-e ZEDIS_BRIDGE_OIDC_LABEL="企业 SSO"
+-e ZEDIS_BRIDGE_OIDC_JIT=true
+-e ZEDIS_BRIDGE_OIDC_DEFAULT_ROLE=read_only
+-e ZEDIS_BRIDGE_OIDC_ROLE_MAP="admins=admin,devs=full,viewers=read_only"
+```
+
+启用后，`GET /v1/setup` 会返回 `oidc_label`，登录页随之显示 **使用 &lt;label&gt; 登录** 按钮（走相对路径 `./v1/auth/oidc/start` → `./v1/auth/oidc/callback`，兼容 `--base-path`）；流程会将一次性 `state` 与 `nonce` 绑定在有效期 5 分钟（上限 1,000 个挂起请求）的 `HttpOnly; SameSite=Lax` 状态 Cookie 上，回调验签通过后再签发常规 `HttpOnly; SameSite=Strict` 登录 Cookie。当用户属于多个已映射的组时取最高权限（`admin` > `full` > `read_only`），并在后续登录时同步更新已有账号的角色；未命中映射的新账号使用 `--oidc-default-role`，而未开启 `--oidc-jit` 时未知身份会被拒绝（`403`，记为 `no_account`）。
+
 ## 生产环境的写入锁
 
 打了 **Prod** 标签的条目，桌面和浏览器里写入都默认锁定（任何条目都可以在“安全”标签页的“写入”里选：跟随标签 / 允许 / 锁定 / 只读）。点状态栏的锁并输入服务器名，写入会解锁 **15 分钟**——按钮上显示剩余时间，到点自动重新锁上。浏览器里这 15 分钟由 bridge 按账号分别计时（`POST` / `DELETE /v1/servers/{id}/unlock`，审计记为 `unlocked` / `locked`），解锁时段之外的写入和破坏性命令一样收到 `428`，脚本和页面一视同仁。从浏览器发往这类条目的 Lua 脚本或函数调用（`EVAL` / `EVALSHA` / `FCALL`，`_RO` 形式除外）每次都要确认，解锁期间也一样，Prod 上还要输入服务器名——因为从命令本身看不出脚本会写什么。升级后，已有的 Prod 条目也会默认锁定；不想要就把它的“写入”改为“允许”。
@@ -411,6 +428,17 @@ cosign verify \
 | `--trusted-header <name>` | `ZEDIS_BRIDGE_TRUSTED_HEADER` | — | 反向代理写入已认证用户名的请求头（需与 `--trusted-proxy` 成对设置） |
 | `--trusted-proxy <cidr,…>` | `ZEDIS_BRIDGE_TRUSTED_PROXY` | — | 允许信任 `--trusted-header` 的代理 IP/CIDR 列表（需与 `--trusted-header` 成对设置） |
 | `--signup <mode>` | `ZEDIS_BRIDGE_SIGNUP` | `off` | 登录页账号申请开关：`off` 或 `approval` |
+| `--oidc-issuer <url>` | `ZEDIS_BRIDGE_OIDC_ISSUER` | — | OIDC 提供方 Issuer 根地址（用于拉取 `/.well-known/openid-configuration`） |
+| `--oidc-client-id <id>` | `ZEDIS_BRIDGE_OIDC_CLIENT_ID` | — | OIDC Client ID |
+| `--oidc-client-secret <secret>` | `ZEDIS_BRIDGE_OIDC_CLIENT_SECRET` | — | OIDC Client Secret（公开 PKCE 客户端可留空；日志与 Debug 自动脱敏） |
+| `--oidc-redirect-url <url>` | `ZEDIS_BRIDGE_OIDC_REDIRECT_URL` | — | 精确的 OIDC 回调 URL（`…/v1/auth/oidc/callback`） |
+| `--oidc-label <text>` | `ZEDIS_BRIDGE_OIDC_LABEL` | `SSO` | 登录页按钮显示的提供方名称（`使用 <label> 登录`） |
+| `--oidc-scopes <list>` | `ZEDIS_BRIDGE_OIDC_SCOPES` | `openid email profile` | 空格分隔的 OIDC 授权作用域 |
+| `--oidc-username-claim <name>` | `ZEDIS_BRIDGE_OIDC_USERNAME_CLAIM` | `email` | 映射为 Zedis 账号名的 ID Token 声明字段 |
+| `--oidc-groups-claim <name>` | `ZEDIS_BRIDGE_OIDC_GROUPS_CLAIM` | `groups` | 用于组到角色映射的 ID Token 声明字段 |
+| `--oidc-jit` | `ZEDIS_BRIDGE_OIDC_JIT` | `false` | 自动为首次登录的未知 OIDC 用户创建无密码账号 |
+| `--oidc-default-role <role>` | `ZEDIS_BRIDGE_OIDC_DEFAULT_ROLE` | `read_only` | JIT 新建账号默认角色（`admin`、`full`、`read_only`） |
+| `--oidc-role-map <spec>` | `ZEDIS_BRIDGE_OIDC_ROLE_MAP` | — | 逗号分隔的 `组名=角色` 映射表（多组命中取最高权限） |
 | `--metrics-token <token>` | `ZEDIS_BRIDGE_METRICS_TOKEN` | — | 允许 Prometheus 采集器携带该 Bearer Token 访问 `GET /v1/metrics`（推荐环境变量；绝不记入日志） |
 | `--metrics-public` | `ZEDIS_BRIDGE_METRICS_PUBLIC` | `false`（`1` / `true` / `yes` 启用） | 允许免认证抓取 `GET /v1/metrics`（仅建议用于回环或内网隔离环境） |
 | `--users-file <path>` | `ZEDIS_BRIDGE_USERS_FILE` | — | 兼容旧版的 `[[users]]` TOML 文件，仅在空存储启动时一次性导入 |

@@ -173,6 +173,7 @@ mod tests {
             extensions: BridgeExtensions::default(),
             prom_metrics: PromMetrics::default(),
             metrics_access: MetricsAccess::default(),
+            oidc: None,
         }
     }
 

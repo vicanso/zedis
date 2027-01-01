@@ -267,6 +267,7 @@ async fn spawn_bridge(
         extensions,
         prom_metrics: PromMetrics::new("local"),
         metrics_access,
+        oidc: None,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");

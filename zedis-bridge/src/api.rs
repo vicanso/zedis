@@ -24,6 +24,7 @@ use crate::extensions::{
     ApprovalDecision, BridgeExtensions, BridgePolicy, CommandApprovalContext, ExtensionContext, ExternalAuthOutcome,
 };
 use crate::metrics::MetricsHistory;
+use crate::oidc::{self, OidcService};
 use crate::page_data::PageData;
 use crate::presence::{ClientKey, ONLINE_WINDOW, Presence};
 use crate::prom_metrics::{AuthOutcome, MetricsAccess, PromMetrics, RedisCommandOutcome, track_http_metrics};
@@ -140,6 +141,8 @@ pub struct AppState {
     pub prom_metrics: PromMetrics,
     /// Authorization policy (`--metrics-public` / `--metrics-token`) for `GET /v1/metrics`.
     pub metrics_access: MetricsAccess,
+    /// Native OIDC login (`--oidc-issuer`, PKCE + JWKS + optional JIT).
+    pub oidc: Option<Arc<OidcService>>,
 }
 
 pub(crate) struct CommandApprovalCheck<'a> {
@@ -290,6 +293,8 @@ pub fn router(state: AppState) -> Router {
         .route(&at("/v1/metrics"), get(metrics_export))
         .route(&at("/v1/login"), post(login))
         .route(&at("/v1/logout"), post(logout))
+        .route(&at("/v1/auth/oidc/start"), get(oidc::start))
+        .route(&at("/v1/auth/oidc/callback"), get(oidc::callback))
         .route(&at("/v1/servers"), get(servers).post(add_server))
         .route(&at("/v1/servers/diagnose"), post(diagnose_draft_server))
         .route(&at("/v1/servers/{id}"), delete(delete_server).put(update_server))
@@ -824,6 +829,7 @@ mod mcp_auth_tests {
             extensions: BridgeExtensions::default(),
             prom_metrics: PromMetrics::default(),
             metrics_access: MetricsAccess::default(),
+            oidc: None,
         }
     }
 

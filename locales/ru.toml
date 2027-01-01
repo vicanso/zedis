@@ -3334,6 +3334,7 @@ mfa_code_placeholder = "6-значный код или xxxx-xxxx"
 mfa_verify = "Проверить"
 mfa_back = "Назад"
 mfa_wrong_code = "Код подтверждения неверен."
+sign_in_with = "Войти через %{provider}"
 
 # The account page of the web version (src/views/account.rs, ADR 17): a
 # dialog over the page, opened by Account… in the title-bar menu.

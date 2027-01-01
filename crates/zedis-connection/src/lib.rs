@@ -47,6 +47,7 @@ native_only!(
     async_connection,
     diagnostics,
     master_key,
+    oidc_sig,
     ssh_cluster_connection,
     ssh_stream,
     ssh_tunnel,
@@ -242,6 +243,8 @@ pub use monitor_replay::{
     run_monitor_replay_paced,
 };
 pub use multi_search::{MultiSearchHit, MultiSearchServerResult, multi_search_exact, multi_search_scan};
+#[cfg(not(target_family = "wasm"))]
+pub use oidc_sig::{sign_pkcs8_jws, verify_jwk_signature};
 pub use panel_ops::{
     cluster_slot_stats, command_stats, hotkeys_report, hotkeys_reset, hotkeys_start, hotkeys_stop, key_bytes,
     key_size_distributions, maxmemory_policy, pubsub_channels, sample_memory_usage, scan_values_round, value_preview,

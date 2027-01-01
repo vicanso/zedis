@@ -154,6 +154,23 @@ Such an account is registered with an invitation that has **Signs in through the
 
 Two things the proxy must do: strip or overwrite that header on every request it forwards, and be the only way to reach the bridge — a bridge that is also reachable directly is one where the address check protects nothing. The header name is the only thing that differs between proxies: Authelia sends `Remote-User`, oauth2-proxy `X-Auth-Request-User` (with `--set-xauthrequest`), Cloudflare Access `Cf-Access-Authenticated-User-Email`, Tailscale `Tailscale-User-Login`. Without these two settings the header is never read.
 
+### Native OpenID Connect (OIDC)
+
+When deploying without an external authenticating proxy, the bridge also speaks OIDC directly using Authorization Code flow with **PKCE (`S256`)**, OpenID discovery (`/.well-known/openid-configuration`), **JWKS signature verification** (`RS256`, `RS384`, `RS512`, `ES256`, `ES384` with `kid`-miss cooldown refresh), `iss`/`aud`/`azp`/`exp`/`nbf`/`nonce` validation, optional **JIT account provisioning**, and **group-to-role mapping**:
+
+```bash
+-e ZEDIS_BRIDGE_OIDC_ISSUER=https://idp.example.com/realms/prod
+-e ZEDIS_BRIDGE_OIDC_CLIENT_ID=zedis-web
+-e ZEDIS_BRIDGE_OIDC_CLIENT_SECRET=…           # optional for public PKCE clients
+-e ZEDIS_BRIDGE_OIDC_REDIRECT_URL=https://zedis.example.com/v1/auth/oidc/callback
+-e ZEDIS_BRIDGE_OIDC_LABEL="Corp SSO"
+-e ZEDIS_BRIDGE_OIDC_JIT=true
+-e ZEDIS_BRIDGE_OIDC_DEFAULT_ROLE=read_only
+-e ZEDIS_BRIDGE_OIDC_ROLE_MAP="admins=admin,devs=full,viewers=read_only"
+```
+
+When enabled, `GET /v1/setup` publishes `oidc_label` and the sign-in page shows **Sign in with &lt;label&gt;** (`./v1/auth/oidc/start` → `./v1/auth/oidc/callback`), binding a single-use `state` and `nonce` to a short-lived `HttpOnly; SameSite=Lax` state cookie (5-minute TTL, capped at 1,000 pending logins) before issuing the normal `HttpOnly; SameSite=Strict` login cookie. When multiple groups match `--oidc-role-map`, the highest privilege wins (`admin` > `full` > `read_only`), updating an existing account's role on change (or assigning `--oidc-default-role` to newly JIT-provisioned accounts). With `--oidc-jit` disabled, unknown identities are refused (`403`, `no_account`).
+
 ## Locked writes on production
 
 A **Prod**-tagged entry starts with its writes locked, on the desktop and in the browser alike (any entry can start that way, through the *Writes* choice on its Safety tab — follow the tag, allowed, locked, read-only). The lock button in the status bar asks for the server's name and then unlocks writes for a **15-minute window** — the button shows the time left, and the entry locks again by itself. In the browser the bridge keeps the same window per account (`POST` / `DELETE /v1/servers/{id}/unlock`, audited as `unlocked` / `locked`) and refuses a write outside it with the same `428` a destructive command gets, so a script is held to the same rule as the page. A Lua script or function call (`EVAL` / `EVALSHA` / `FCALL`, not the `_RO` forms) sent to such an entry from the browser has to be confirmed every time, inside the window too and by typing the server's name on Prod, because what a script writes cannot be seen from the command that runs it. After an upgrade an existing Prod entry starts locked too; set its *Writes* to *Allowed* if that is not wanted.
@@ -411,6 +428,17 @@ cosign verify \
 | `--trusted-header <name>` | `ZEDIS_BRIDGE_TRUSTED_HEADER` | — | Request header holding reverse-proxy authenticated username (requires `--trusted-proxy`) |
 | `--trusted-proxy <cidr,…>` | `ZEDIS_BRIDGE_TRUSTED_PROXY` | — | Comma-separated proxy IPs/CIDRs trusted for `--trusted-header` (requires `--trusted-header`) |
 | `--signup <mode>` | `ZEDIS_BRIDGE_SIGNUP` | `off` | Self-service account requests: `off` or `approval` |
+| `--oidc-issuer <url>` | `ZEDIS_BRIDGE_OIDC_ISSUER` | — | OIDC provider issuer base URL (`/.well-known/openid-configuration`) |
+| `--oidc-client-id <id>` | `ZEDIS_BRIDGE_OIDC_CLIENT_ID` | — | OIDC client identifier |
+| `--oidc-client-secret <secret>` | `ZEDIS_BRIDGE_OIDC_CLIENT_SECRET` | — | OIDC client secret (optional for public PKCE clients; redacted from logs/Debug) |
+| `--oidc-redirect-url <url>` | `ZEDIS_BRIDGE_OIDC_REDIRECT_URL` | — | Exact OIDC callback URL (`…/v1/auth/oidc/callback`) |
+| `--oidc-label <text>` | `ZEDIS_BRIDGE_OIDC_LABEL` | `SSO` | Sign-in button provider label (`Sign in with <label>`) |
+| `--oidc-scopes <list>` | `ZEDIS_BRIDGE_OIDC_SCOPES` | `openid email profile` | Space-separated OIDC authorization scopes |
+| `--oidc-username-claim <name>` | `ZEDIS_BRIDGE_OIDC_USERNAME_CLAIM` | `email` | ID-token claim mapped to the Zedis account name |
+| `--oidc-groups-claim <name>` | `ZEDIS_BRIDGE_OIDC_GROUPS_CLAIM` | `groups` | ID-token claim holding group names for role mapping |
+| `--oidc-jit` | `ZEDIS_BRIDGE_OIDC_JIT` | `false` | Automatically provision unknown OIDC users as passwordless accounts |
+| `--oidc-default-role <role>` | `ZEDIS_BRIDGE_OIDC_DEFAULT_ROLE` | `read_only` | Default role for newly JIT-provisioned accounts (`admin`, `full`, `read_only`) |
+| `--oidc-role-map <spec>` | `ZEDIS_BRIDGE_OIDC_ROLE_MAP` | — | Comma-separated `group=role` rules (highest matching role wins) |
 | `--metrics-token <token>` | `ZEDIS_BRIDGE_METRICS_TOKEN` | — | Dedicated bearer token accepted on `GET /v1/metrics` for Prometheus scrapers (prefer env var; never logged) |
 | `--metrics-public` | `ZEDIS_BRIDGE_METRICS_PUBLIC` | `false` (`1` / `true` / `yes` enables) | Allow unauthenticated scrapes of `GET /v1/metrics` (for private/loopback scrapers) |
 | `--users-file <path>` | `ZEDIS_BRIDGE_USERS_FILE` | — | Legacy TOML `[[users]]` file imported once into an empty store |

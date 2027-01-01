@@ -3335,6 +3335,7 @@ mfa_code_placeholder = "Code à 6 chiffres ou xxxx-xxxx"
 mfa_verify = "Vérifier"
 mfa_back = "Retour"
 mfa_wrong_code = "Ce code de vérification n'est pas exact."
+sign_in_with = "Se connecter avec %{provider}"
 
 # The account page of the web version (src/views/account.rs, ADR 17): a
 # dialog over the page, opened by Account… in the title-bar menu.

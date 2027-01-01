@@ -16,8 +16,8 @@
 
 use crate::accounts::{MAX_SIGNUPS, SETUP_TOKEN_ENV, SIGNUP_ENV, Setup, USERS_ENV, USERS_FILE_ENV};
 use crate::{
-    BASE_PATH_ENV, DEFAULT_LISTEN, audit, auth, flag, import, master_key, mcp, open_stores, prom_metrics, redis_store,
-    siem, sql, store_url, webhook,
+    BASE_PATH_ENV, DEFAULT_LISTEN, audit, auth, flag, import, master_key, mcp, oidc, open_stores, prom_metrics,
+    redis_store, siem, sql, store_url, webhook,
 };
 use zedis_connection::{disable_keychain, install_crypto_provider};
 use zedis_core::fs::get_or_create_config_dir;
@@ -128,6 +128,7 @@ pub(crate) fn print_help() {
          [--audit-webhook <url> [--audit-webhook-format <name>] [--audit-webhook-events <list>]] \
          [--audit-syslog <udp://host:port|tcp://host:port>] \
          [--trusted-header <name> --trusted-proxy <cidr,…>] [--signup approval] \
+         [--oidc-issuer <url> --oidc-client-id <id> --oidc-redirect-url <url>] \
          [--metrics-token <token> | --metrics-public]"
     );
     println!();
@@ -248,6 +249,37 @@ pub(crate) fn print_help() {
     println!(
         "or unauthenticated when --metrics-public ({}=1 / true) is set.",
         prom_metrics::PUBLIC_ENV
+    );
+    println!(
+        "Native OIDC login: --oidc-issuer ({}), --oidc-client-id ({}),",
+        oidc::ISSUER_ENV,
+        oidc::CLIENT_ID_ENV
+    );
+    println!(
+        "--oidc-client-secret ({}), --oidc-redirect-url ({}),",
+        oidc::CLIENT_SECRET_ENV,
+        oidc::REDIRECT_URL_ENV
+    );
+    println!(
+        "--oidc-label ({}, default {:?}), --oidc-scopes ({}, default {:?}),",
+        oidc::LABEL_ENV,
+        oidc::DEFAULT_LABEL,
+        oidc::SCOPES_ENV,
+        oidc::DEFAULT_SCOPES
+    );
+    println!(
+        "--oidc-username-claim ({}, default {:?}), --oidc-groups-claim ({}, default {:?}),",
+        oidc::USERNAME_CLAIM_ENV,
+        oidc::DEFAULT_USERNAME_CLAIM,
+        oidc::GROUPS_CLAIM_ENV,
+        oidc::DEFAULT_GROUPS_CLAIM
+    );
+    println!(
+        "--oidc-jit ({}), --oidc-default-role ({}, default {:?}), --oidc-role-map ({}).",
+        oidc::JIT_ENV,
+        oidc::DEFAULT_ROLE_ENV,
+        oidc::DEFAULT_ROLE_STR,
+        oidc::ROLE_MAP_ENV
     );
     print_subcommands_help();
 }

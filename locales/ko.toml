@@ -3337,6 +3337,7 @@ mfa_code_placeholder = "6자리 코드 또는 xxxx-xxxx"
 mfa_verify = "확인"
 mfa_back = "뒤로"
 mfa_wrong_code = "인증 코드가 올바르지 않습니다."
+sign_in_with = "%{provider}로 로그인"
 
 # The account page of the web version (src/views/account.rs, ADR 17): a
 # dialog over the page, opened by Account… in the title-bar menu.

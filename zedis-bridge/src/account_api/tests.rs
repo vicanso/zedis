@@ -51,6 +51,7 @@ fn state(dir: &std::path::Path) -> AppState {
         extensions: BridgeExtensions::default(),
         prom_metrics: PromMetrics::default(),
         metrics_access: MetricsAccess::default(),
+        oidc: None,
     }
 }
 

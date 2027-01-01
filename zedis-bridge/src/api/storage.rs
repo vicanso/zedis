@@ -269,6 +269,7 @@ mod bin_tests {
             extensions: BridgeExtensions::default(),
             prom_metrics: PromMetrics::default(),
             metrics_access: MetricsAccess::default(),
+            oidc: None,
         };
         let peer: SocketAddr = "10.0.0.7:5000".parse().expect("address");
         let mut headers = HeaderMap::new();

@@ -35,12 +35,16 @@ pub(super) struct SetupState {
     pub(super) open: bool,
     /// Whether it offers *Request an account* (`--signup approval`).
     pub(super) signup: bool,
+    /// Label of the native OIDC button (`--oidc-label`), when OIDC is enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) oidc_label: Option<String>,
 }
 
 pub(super) async fn setup_state(State(state): State<AppState>) -> Json<SetupState> {
     Json(SetupState {
         open: state.setup.open(&state.accounts).await,
         signup: state.signup.is_open(),
+        oidc_label: state.oidc.as_ref().map(|o| o.label().to_string()),
     })
 }
 
