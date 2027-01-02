@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::dialog::{ZedisFormDialogCancelHandler, ZedisFormDialogSubmitHandler};
 use super::{FORM_COLUMNS, ZedisForm, ZedisFormAddFieldsMode};
 use gpui::{AnyElement, App, Pixels, SharedString, StyleRefinement, Window, prelude::*};
-use gpui_kit::component::WindowExt;
 use indexmap::IndexMap;
 use std::rc::Rc;
 
@@ -90,6 +90,10 @@ pub struct ZedisFormField {
     /// without a key). Same semantics as `visible_on`: hidden and excluded
     /// from submission while the condition is not met.
     pub(super) visible_on_filled: Option<SharedString>,
+    /// Disables this field (and skips required/custom validation) whenever the
+    /// referenced Checkbox field is unchecked, keeping its layout visible and
+    /// preserving any stored value across temporary toggles.
+    pub(super) enabled_when_checked: Option<SharedString>,
     pub(super) suffix_builder: Option<ZedisFormFieldSuffixBuilder>,
     /// Submit the text exactly as typed. Off by default, where the form
     /// trims — right for settings, names and numbers, wrong for a field
@@ -132,6 +136,7 @@ impl ZedisFormField {
             readonly: false,
             visible_on: None,
             visible_on_filled: None,
+            enabled_when_checked: None,
             style: StyleRefinement::default(),
             fill: false,
             suffix_builder: None,
@@ -244,6 +249,13 @@ impl ZedisFormField {
         self
     }
 
+    /// Enable this field only while the Checkbox field named `name` is checked.
+    /// While unchecked the field stays visible (disabled) and skips validation.
+    pub fn enabled_when_checked(mut self, name: impl Into<SharedString>) -> Self {
+        self.enabled_when_checked = Some(name.into());
+        self
+    }
+
     /// Attach a suffix element to the input (e.g. an icon action button).
     /// The builder receives `Context<ZedisForm>` so it can create listeners.
     /// Only applies to `Input`-type fields.
@@ -323,9 +335,10 @@ pub struct ZedisFormOptions {
     pub(super) on_submit: Option<ZedisFormSubmitHandler>,
     pub(super) on_cancel: Option<ZedisFormCancelHandler>,
     pub(super) foot_actions: Option<ZedisFormActionsBuilder>,
-    dialog_submit: Option<ZedisFormDialogSubmitHandler>,
-    dialog_width: Option<Pixels>,
-    dialog_max_height: Option<Pixels>,
+    pub(super) dialog_submit: Option<ZedisFormDialogSubmitHandler>,
+    pub(super) dialog_cancel: Option<ZedisFormDialogCancelHandler>,
+    pub(super) dialog_width: Option<Pixels>,
+    pub(super) dialog_max_height: Option<Pixels>,
     pub(super) support_add_fields: bool,
     /// When set, the add-fields section is only shown when the referenced
     /// RadioGroup's selected index is in the given list.
@@ -362,6 +375,7 @@ impl Default for ZedisFormOptions {
             on_cancel: None,
             foot_actions: None,
             dialog_submit: None,
+            dialog_cancel: None,
             dialog_width: None,
             dialog_max_height: None,
             support_add_fields: false,
@@ -576,126 +590,3 @@ impl ZedisFormOptions {
 }
 
 impl FluentBuilder for ZedisFormOptions {}
-
-/// Handler closure invoked on dialog form submission.
-/// Receives field values as an `IndexMap`, and should return `true` if the
-/// submission was handled successfully (the dialog will be closed automatically).
-type ZedisFormDialogSubmitHandler =
-    Rc<dyn Fn(IndexMap<SharedString, SharedString>, &mut Window, &mut App) -> bool + 'static>;
-
-impl ZedisFormOptions {
-    /// Opens this form inside a modal dialog overlay.
-    ///
-    /// This is a convenience method that wraps the form in a `window.open_dialog`
-    /// call, automatically handling dialog close on submit/cancel.
-    ///
-    /// The submit handler receives `IndexMap<SharedString, SharedString>` and
-    /// `&mut App` (not `&mut Context<ZedisForm>`), making it easier to use from
-    /// any context without needing a reference to the form entity.
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// ZedisFormOptions::new(vec![
-    ///     ZedisFormField::new("name", "Name").placeholder("Enter name").focus(),
-    ///     ZedisFormField::new("age", "Age").field_type(ZedisFormFieldType::InputNumber),
-    /// ])
-    /// .title("Add User")
-    /// .on_dialog_submit(move |values, window, cx| {
-    ///     let name = values.get("name").cloned().unwrap_or_default();
-    ///     // ... handle submission ...
-    ///     true
-    /// })
-    /// .open_dialog(window, cx);
-    /// ```
-    pub fn on_dialog_submit(
-        mut self,
-        handler: impl Fn(IndexMap<SharedString, SharedString>, &mut Window, &mut App) -> bool + 'static,
-    ) -> Self {
-        self.dialog_submit = Some(Rc::new(handler));
-        self
-    }
-
-    /// Set the width of the dialog.
-    pub fn dialog_width(mut self, width: Pixels) -> Self {
-        self.dialog_width = Some(width);
-        self
-    }
-
-    /// Cap the **entire dialog panel** (title + scroll body + footer), not just
-    /// the form fields. The dialog body already scrolls; this only sets `max_h`
-    /// on the panel so that scrollbar can engage.
-    pub fn dialog_max_height(mut self, max_height: Pixels) -> Self {
-        self.dialog_max_height = Some(max_height);
-        self
-    }
-
-    pub fn open_dialog(mut self, window: &mut Window, cx: &mut App) {
-        // Wrap the dialog-level submit handler into a form-level on_submit.
-        // The wrapper auto-closes the dialog when the handler returns true.
-        if let Some(dialog_handler) = self.dialog_submit.take() {
-            self.on_submit = Some(Rc::new(move |values, window, cx| {
-                if dialog_handler(values, window, cx) {
-                    window.close_dialog(cx);
-                    return true;
-                }
-                false
-            }));
-        }
-
-        // Set on_cancel to close the dialog.
-        self.on_cancel = Some(Rc::new(|window, cx| {
-            window.close_dialog(cx);
-            true
-        }));
-
-        let title = self.title.clone();
-        self.title = None;
-        let dialog_width = self.dialog_width.take();
-        let max_height = self.dialog_max_height.take();
-        // Create the form entity once; the dialog closure (called every frame)
-        // just clones the entity handle.
-        let form = cx.new(|cx| {
-            let mut f = ZedisForm::new("dialog-form", self, window, cx);
-            f.in_dialog = true;
-            f
-        });
-
-        window.open_dialog(cx, move |dialog, window, cx| {
-            let mut d = dialog.overlay(true).overlay_closable(true);
-            if let Some(w) = dialog_width {
-                d = d.width(w);
-            }
-            // Apply max_h on the *dialog panel* so its built-in body
-            // `overflow_y_scrollbar` can engage. Nesting a max_h wrapper
-            // around the form and giving the form its own scrollbar
-            // produces a dead side track (content height equals the
-            // scroll viewport, so nothing scrolls) — the broken bar on
-            // the add/edit server dialog.
-            if let Some(mh) = max_height {
-                d = d.max_h(mh);
-            }
-            if let Some(t) = &title {
-                d = d.title(t.clone());
-            }
-            // Action row lives in the dialog footer (sibling of the scroll
-            // body) so cancel/confirm/foot_actions stay pinned while fields
-            // scroll — same pattern as the update dialog.
-            let footer = form.update(cx, |form, cx| form.render_action_bar(window, cx));
-            // Override the Dialog's default on_ok (which closes on Enter)
-            // to trigger form validation and submit instead.
-            let form_for_ok = form.clone();
-            let mut d = d.child(form.clone()).on_ok(move |_, window, cx| {
-                form_for_ok.update(cx, |form, cx| {
-                    form.submit(window, cx);
-                });
-                // Don't close here — the submit handler closes on success.
-                false
-            });
-            if let Some(footer) = footer {
-                d = d.footer(footer);
-            }
-            d
-        });
-    }
-}

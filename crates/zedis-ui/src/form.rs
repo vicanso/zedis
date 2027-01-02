@@ -13,7 +13,10 @@
 // limitations under the License.
 
 mod add_fields;
+mod dialog;
 mod field;
+#[cfg(test)]
+mod tests;
 
 use crate::select::ZedisSelectOption;
 pub use add_fields::*;
@@ -22,6 +25,7 @@ use field::{ZedisFormCancelHandler, ZedisFormSubmitHandler};
 use gpui::{
     AnyElement, App, ElementId, Entity, FontWeight, Render, SharedString, Subscription, Window, div, prelude::*, rems,
 };
+use gpui_kit::TestSupportExt;
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -104,7 +108,7 @@ impl ZedisFormFieldState {
     /// Moves the caret to the end of a text field, so the auto-focused field
     /// opens ready to append rather than to overwrite. A no-op elsewhere.
     fn focus_at_end(&self, window: &mut Window, cx: &mut App) {
-        let end = Position::new(0, u32::MAX);
+        let end = Position::new(u32::MAX, u32::MAX);
         match self {
             Self::Input(state) => state.update(cx, |state, cx| state.set_cursor_position(end, window, cx)),
             Self::Textarea(state) => state.update(cx, |state, cx| state.set_cursor_position(end, window, cx)),
@@ -128,6 +132,8 @@ pub struct ZedisForm {
     cancel_label: SharedString,
     /// One-shot flag: focus the designated field on the first render only.
     should_focus: bool,
+    /// Pending field name to focus after rendering a tab switch on validation error.
+    pending_focus_field: Option<SharedString>,
     field_states: Vec<(ZedisFormField, ZedisFormFieldState)>,
     add_field_states: Vec<(Entity<InputState>, Entity<InputState>)>,
     add_field_subscriptions: Vec<[Subscription; 2]>,
@@ -146,11 +152,12 @@ pub struct ZedisForm {
     on_submit: Option<ZedisFormSubmitHandler>,
     on_cancel: Option<ZedisFormCancelHandler>,
     foot_actions: Option<ZedisFormActionsBuilder>,
-    tabs: Option<Vec<SharedString>>,
+    pub(super) tabs: Option<Vec<SharedString>>,
     _subscriptions: Vec<Subscription>,
     pub is_processing: bool,
     disabled: bool,
     read_only: bool,
+    initial_values: HashMap<SharedString, SharedString>,
     read_only_baselines: HashMap<SharedString, SharedString>,
     pub(super) in_dialog: bool,
     fill_height: bool,
@@ -327,6 +334,11 @@ impl ZedisForm {
             }
         }
 
+        let initial_values = field_states
+            .iter()
+            .map(|(field, state)| (field.name.clone(), state.value(cx)))
+            .collect();
+
         let mut this = Self {
             id,
             field_states,
@@ -342,6 +354,7 @@ impl ZedisForm {
             confirm_tooltip: options.confirm_tooltip,
             tab_selected_index: cx.new(|_cx| 0),
             should_focus: true,
+            pending_focus_field: None,
             foot_actions: options.foot_actions,
             add_field_states: Vec::with_capacity(1),
             add_field_subscriptions: Vec::with_capacity(1),
@@ -357,6 +370,7 @@ impl ZedisForm {
             is_processing: false,
             disabled: false,
             read_only,
+            initial_values,
             read_only_baselines,
             in_dialog: false,
             fill_height: options.fill_height,
@@ -394,6 +408,9 @@ impl ZedisForm {
                     field.tab_index.is_none()
                 };
                 on_tab
+                    && !self.disabled
+                    && !field.readonly
+                    && !self.is_field_disabled_by_toggle(field, cx)
                     && self.should_render_field(field, tab_index, cx)
                     && !matches!(
                         state,
@@ -481,6 +498,63 @@ impl ZedisForm {
             .unwrap_or(0)
     }
 
+    /// Returns whether a Checkbox field is currently checked.
+    fn checkbox_checked(&self, name: &str, cx: &App) -> bool {
+        self.field_states
+            .iter()
+            .find_map(|(f, s)| {
+                if f.name.as_ref() != name {
+                    return None;
+                }
+                match s {
+                    ZedisFormFieldState::Checkbox(state) => Some(*state.read(cx)),
+                    _ => None,
+                }
+            })
+            .unwrap_or(false)
+    }
+
+    /// Returns whether `field` is currently disabled because its controlling
+    /// checkbox (`enabled_when_checked`) is unchecked.
+    fn is_field_disabled_by_toggle(&self, field: &ZedisFormField, cx: &App) -> bool {
+        field
+            .enabled_when_checked
+            .as_ref()
+            .is_some_and(|toggle| !self.checkbox_checked(toggle.as_ref(), cx))
+    }
+
+    /// Handle toggling a checkbox: clear its own error plus any dependent errors
+    /// if unchecked, and refresh the form so dependent controls update immediately.
+    fn handle_checkbox_change(&mut self, toggle_name: &str, cx: &mut Context<Self>) {
+        self.errors.shift_remove(toggle_name);
+        if !self.checkbox_checked(toggle_name, cx) {
+            for (field, _) in &self.field_states {
+                if field.enabled_when_checked.as_deref() == Some(toggle_name) {
+                    self.errors.shift_remove(&field.name);
+                }
+            }
+        }
+        if self.in_dialog {
+            cx.refresh_windows();
+        }
+        cx.notify();
+    }
+
+    /// Returns `true` when any field differs from its initial value or any
+    /// dynamic add-field row holds text.
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        self.field_states.iter().any(|(field, state)| {
+            self.initial_values
+                .get(&field.name)
+                .is_some_and(|initial| state.value(cx) != *initial)
+        }) || self.has_non_empty_add_fields(cx)
+    }
+
+    /// Current per-field validation errors.
+    pub fn errors(&self) -> &IndexMap<SharedString, SharedString> {
+        &self.errors
+    }
+
     /// Handle text widget edits: snap back to the initial value when `read_only`,
     /// or clear the field's validation error when editable.
     fn handle_text_change(&mut self, name: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
@@ -494,6 +568,9 @@ impl ZedisForm {
             return;
         }
         self.on_value_change(name.clone(), cx);
+        if self.in_dialog && self.tabs.is_none() {
+            cx.refresh_windows();
+        }
     }
 
     /// Clear the validation error for a specific field when its value changes.
@@ -518,18 +595,21 @@ impl ZedisForm {
                 continue;
             }
             let value = submitted_value(state.value(cx).as_ref(), field.verbatim);
+            let skip_validation = self.is_field_disabled_by_toggle(field, cx);
 
-            if field.required && value.is_empty() {
-                self.errors.insert(field.name.clone(), self.required_msg.clone());
-                has_errors = true;
-                continue;
-            }
+            if !skip_validation {
+                if field.required && value.is_empty() {
+                    self.errors.insert(field.name.clone(), self.required_msg.clone());
+                    has_errors = true;
+                    continue;
+                }
 
-            if let Some(validate_fn) = &field.validate
-                && let Some(err_msg) = validate_fn(&value)
-            {
-                self.errors.insert(field.name.clone(), err_msg);
-                has_errors = true;
+                if let Some(validate_fn) = &field.validate
+                    && let Some(err_msg) = validate_fn(&value)
+                {
+                    self.errors.insert(field.name.clone(), err_msg);
+                    has_errors = true;
+                }
             }
             values.insert(field.name.clone(), value.into());
         }
@@ -542,33 +622,57 @@ impl ZedisForm {
         Some(values)
     }
 
+    /// Validate all fields, and on failure switch to the tab containing the
+    /// first errored field and focus that field.
+    pub fn try_get_values_with_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<IndexMap<SharedString, SharedString>> {
+        let values = self.try_get_values(cx);
+        if values.is_none() {
+            self.focus_first_error(window, cx);
+        }
+        values
+    }
+
+    /// Switch to the tab holding the first errored field (if multi-tab) and
+    /// focus that field directly (both immediately and on the post-switch render).
+    fn focus_first_error(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((first_field, first_state)) = self
+            .field_states
+            .iter()
+            .find(|(f, _)| self.errors.contains_key(&f.name))
+        else {
+            return;
+        };
+        let target_name = first_field.name.clone();
+        let target_tab = first_field.tab_index;
+
+        if self.tabs.is_some()
+            && let Some(target_tab) = target_tab
+            && *self.tab_selected_index.read(cx) != target_tab
+        {
+            self.tab_selected_index.update(cx, |state, cx| {
+                *state = target_tab;
+                cx.notify();
+            });
+        }
+        first_state.focus_at_end(window, cx);
+        self.pending_focus_field = Some(target_name);
+        if self.in_dialog {
+            window.refresh();
+        }
+        cx.notify();
+    }
+
     /// Validate all fields, collect their values, and invoke the submit handler.
-    /// Runs required-checks first, then custom validators per field.
+    /// Switches to and focuses the first errored field on validation failure.
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.disabled || self.read_only || self.is_processing {
             return;
         }
-        let Some(values) = self.try_get_values(cx) else {
-            if self.tabs.is_some() {
-                let active_tab = *self.tab_selected_index.read(cx);
-                let active_has_error = self
-                    .field_states
-                    .iter()
-                    .any(|(f, _)| f.tab_index == Some(active_tab) && self.errors.contains_key(&f.name));
-                if !active_has_error
-                    && let Some(target_tab) = self
-                        .field_states
-                        .iter()
-                        .find(|(f, _)| self.errors.contains_key(&f.name))
-                        .and_then(|(f, _)| f.tab_index)
-                {
-                    self.tab_selected_index.update(cx, |state, cx| {
-                        *state = target_tab;
-                        cx.notify();
-                    });
-                    self.focus_first_field_of_tab(target_tab, window, cx);
-                }
-            }
+        let Some(values) = self.try_get_values_with_focus(window, cx) else {
             return;
         };
         let Some(on_submit) = &self.on_submit else {
@@ -692,9 +796,36 @@ impl ZedisForm {
             if let Some(value) = values.get(&field.name) {
                 self.read_only_baselines.insert(field.name.clone(), value.clone());
                 state.set_value(value, window, cx);
+                self.initial_values.insert(field.name.clone(), state.value(cx));
             }
         }
+        self.pending_focus_field = None;
         self.should_focus = true;
+    }
+
+    /// Render the validation error summary `Alert::error` when any field has an error.
+    pub(super) fn render_error_alert(&self, _cx: &App) -> Option<AnyElement> {
+        if self.errors.is_empty() {
+            return None;
+        }
+        let parent_id = Arc::new(self.id.clone());
+        let alert_id = ElementId::NamedChild(parent_id.clone(), "alert".into());
+        let inner_id = ElementId::NamedChild(parent_id, "alert-banner".into());
+        let labels: IndexMap<SharedString, SharedString> = self
+            .field_states
+            .iter()
+            .filter(|(f, _)| !f.label.is_empty())
+            .map(|(f, _)| (f.name.clone(), f.label.clone()))
+            .collect();
+        let error_text = format_validation_errors_with_labels(&self.errors, &labels);
+        Some(
+            div()
+                .id(alert_id)
+                .test_support()
+                .w_full()
+                .child(Alert::error(inner_id, error_text))
+                .into_any_element(),
+        )
     }
 
     /// Read the current value of a field by name without triggering validation.
@@ -775,6 +906,11 @@ impl Render for ZedisForm {
                 }
             }
         }
+        if let Some(focus_name) = self.pending_focus_field.take()
+            && let Some((_, state)) = self.field_states.iter().find(|(f, _)| f.name == focus_name)
+        {
+            state.focus_at_end(window, cx);
+        }
 
         // The fields are collected first: the form grid in a scroll
         // container is the usual home, a flex column that fills the parent
@@ -829,11 +965,19 @@ impl Render for ZedisForm {
             items.push(FormItem::field(row().child(tab_bar)));
         }
 
+        // Inline forms display errors right below the header/tabs so the user
+        // sees them without scrolling; dialog forms pin them in Dialog::content.
+        if !self.in_dialog
+            && let Some(alert) = self.render_error_alert(cx)
+        {
+            items.push(FormItem::field(row().child(alert)));
+        }
+
         let errors = &self.errors;
-        let new_field = |item: &ZedisFormField| {
+        let new_field = |item: &ZedisFormField, required: bool| {
             field()
                 .col_span(item.span.unwrap_or(FORM_COLUMNS))
-                .required(item.required)
+                .required(required)
                 .label(item.label.clone())
                 .when_some(errors.get(&item.name), |f, err| f.error(err.clone()))
         };
@@ -848,14 +992,17 @@ impl Render for ZedisForm {
                 continue;
             }
 
-            let field_disabled = form_disabled || field.readonly;
+            let toggle_disabled = self.is_field_disabled_by_toggle(field, cx);
+            let field_required = field.required && !toggle_disabled;
+            let field_disabled = form_disabled || field.readonly || toggle_disabled;
 
             match field_state {
                 ZedisFormFieldState::Input(state) => {
                     if field.field_type == ZedisFormFieldType::InputNumber {
-                        items.push(FormItem::field(
-                            new_field(field).child(NumberInput::new(state).disabled(field_disabled || self.read_only)),
-                        ));
+                        items
+                            .push(FormItem::field(new_field(field, field_required).child(
+                                NumberInput::new(state).disabled(field_disabled || self.read_only),
+                            )));
                     } else {
                         let mut input = Input::new(state)
                             .id(ElementId::NamedChild(
@@ -912,7 +1059,7 @@ impl Render for ZedisForm {
                                 })
                             });
                         }
-                        items.push(FormItem::field(new_field(field).child(input)));
+                        items.push(FormItem::field(new_field(field, field_required).child(input)));
                     }
                 }
                 ZedisFormFieldState::Textarea(state) => {
@@ -920,6 +1067,8 @@ impl Render for ZedisForm {
                     // no counterpart here — gpui-component keeps them on
                     // `Input` alone.
                     let mut textarea = Textarea::new(state)
+                        .aria_label(field.label.clone())
+                        .accessibility_id(format!("{}-field-{}", self.id, field.name))
                         .disabled(field_disabled)
                         .readonly(self.read_only)
                         .refine_style(&field.style);
@@ -955,7 +1104,7 @@ impl Render for ZedisForm {
                             })
                         });
                     }
-                    items.push(FormItem::field(new_field(field).child(textarea)));
+                    items.push(FormItem::field(new_field(field, field_required).child(textarea)));
                 }
                 ZedisFormFieldState::Editor(state) => {
                     let editor = Editor::new(state).disabled(field_disabled).readonly(self.read_only);
@@ -964,22 +1113,28 @@ impl Render for ZedisForm {
                         items.push(FormItem::Fill(fill_field(field, control, cx)));
                     } else {
                         items.push(FormItem::field(
-                            new_field(field).child(editor.refine_style(&field.style)),
+                            new_field(field, field_required).child(editor.refine_style(&field.style)),
                         ));
                     }
                 }
                 ZedisFormFieldState::Checkbox(state) => {
                     let id = ElementId::NamedChild(parent_id.clone(), format!("field-{}", field.name).into());
                     let state_clone = state.clone();
+                    let form_entity = cx.entity().clone();
+                    let field_name = field.name.clone();
                     items.push(FormItem::field(
-                        new_field(field).child(
+                        new_field(field, field_required).child(
                             Checkbox::new(id)
                                 .label(field.placeholder.clone())
                                 .checked(*state.read(cx))
                                 .disabled(field_disabled || self.read_only)
-                                .on_click(move |check, _, cx| {
+                                .on_click(move |check, _window, cx| {
                                     state_clone.update(cx, |state, _| {
                                         *state = *check;
+                                    });
+                                    let toggle_name = field_name.clone();
+                                    form_entity.update(cx, |this, cx| {
+                                        this.handle_checkbox_change(toggle_name.as_ref(), cx);
                                     });
                                 }),
                         ),
@@ -994,7 +1149,7 @@ impl Render for ZedisForm {
                     let options = field.options.clone().unwrap_or_default();
                     let disabled = field_disabled || self.read_only;
                     items.push(FormItem::field(
-                        new_field(field).child(
+                        new_field(field, field_required).child(
                             if field.stacked {
                                 RadioGroup::vertical(id)
                             } else {
@@ -1019,7 +1174,7 @@ impl Render for ZedisForm {
                 ZedisFormFieldState::Select(state) => {
                     let id = ElementId::NamedChild(parent_id.clone(), format!("field-{}", field.name).into());
                     items.push(FormItem::field(
-                        new_field(field).child(
+                        new_field(field, field_required).child(
                             Select::new(state)
                                 .id(id)
                                 .accessibility_label(field.label.clone())
@@ -1032,20 +1187,6 @@ impl Render for ZedisForm {
 
         for add_item in self.render_add_fields_section(form_disabled || self.read_only, cx) {
             items.push(FormItem::field(add_item));
-        }
-
-        // Render validation errors as plain text so `Alert` exposes them to the
-        // accessibility tree (`TextView::markdown` emits no a11y nodes).
-        if !self.errors.is_empty() {
-            let alert_id = ElementId::NamedChild(parent_id.clone(), "alert".into());
-            let labels: IndexMap<SharedString, SharedString> = self
-                .field_states
-                .iter()
-                .filter(|(f, _)| !f.label.is_empty())
-                .map(|(f, _)| (f.name.clone(), f.label.clone()))
-                .collect();
-            let error_text = format_validation_errors_with_labels(&self.errors, &labels);
-            items.push(FormItem::field(row().child(Alert::error(alert_id, error_text))));
         }
 
         // Inline forms keep the action bar in-body. Dialog forms hoist it to
@@ -1146,7 +1287,7 @@ fn fill_field(field: &ZedisFormField, control: AnyElement, cx: &App) -> AnyEleme
 
 /// Formats validation errors as a bulleted plain-text list, preferring localized
 /// display labels over raw field keys when available.
-fn format_validation_errors_with_labels(
+pub(super) fn format_validation_errors_with_labels(
     errors: &IndexMap<SharedString, SharedString>,
     labels: &IndexMap<SharedString, SharedString>,
 ) -> SharedString {
@@ -1161,240 +1302,11 @@ fn format_validation_errors_with_labels(
         .into()
 }
 
-#[cfg(test)]
-fn format_validation_errors(errors: &IndexMap<SharedString, SharedString>) -> SharedString {
-    format_validation_errors_with_labels(errors, &IndexMap::new())
-}
-
 /// The text a field submits: trimmed, unless the field is verbatim.
-fn submitted_value(raw: &str, verbatim: bool) -> String {
+pub(super) fn submitted_value(raw: &str, verbatim: bool) -> String {
     if verbatim {
         raw.to_string()
     } else {
         raw.trim().to_string()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::submitted_value;
-
-    #[test]
-    fn only_a_verbatim_field_keeps_its_surrounding_whitespace() {
-        // A setting or a number is trimmed, as it always was.
-        assert_eq!(submitted_value("  6379 \n", false), "6379");
-        // A value is data: an indented YAML line and its final newline stay.
-        assert_eq!(submitted_value("  a: 1\n", true), "  a: 1\n");
-        assert_eq!(submitted_value("name ", true), "name ");
-    }
-
-    #[gpui::test]
-    fn read_only_form_keeps_text_full_contrast_and_snaps_back_edits(cx: &mut gpui::TestAppContext) {
-        use super::*;
-        use gpui::{AppContext, px, size};
-        use gpui_kit::component::Root;
-        use gpui_kit::test::TestWindowExt;
-        use std::cell::{Cell, RefCell};
-        use std::rc::Rc;
-
-        cx.update(|cx| {
-            gpui_kit::component::init(cx);
-            cx.set_reduce_motion(true);
-        });
-
-        let submitted = Rc::new(Cell::new(false));
-        let submitted_flag = submitted.clone();
-        let form_holder: Rc<RefCell<Option<Entity<ZedisForm>>>> = Rc::new(RefCell::new(None));
-        let holder_for_window = form_holder.clone();
-
-        let handle = cx.open_window(size(px(700.), px(500.)), |window, cx| {
-            let fields = vec![
-                ZedisFormField::new("name", "Name")
-                    .default_value("alpha")
-                    .field_type(ZedisFormFieldType::Input),
-                ZedisFormField::new("notes", "Notes")
-                    .default_value("line 1")
-                    .field_type(ZedisFormFieldType::AutoGrow(2, 4)),
-                ZedisFormField::new("payload", "Payload")
-                    .default_value("{\"ok\":true}")
-                    .field_type(ZedisFormFieldType::Editor),
-                ZedisFormField::new("flag", "Flag")
-                    .default_value("true")
-                    .field_type(ZedisFormFieldType::Checkbox),
-                ZedisFormField::new("kind", "Kind")
-                    .default_value("0")
-                    .options(vec!["One".into(), "Two".into()])
-                    .field_type(ZedisFormFieldType::Select),
-            ];
-            let opts = ZedisFormOptions::new(fields).read_only().on_submit(move |_, _, _| {
-                submitted_flag.set(true);
-                true
-            });
-            let form = cx.new(|cx| ZedisForm::new("ro-form", opts, window, cx));
-            *holder_for_window.borrow_mut() = Some(form.clone());
-            Root::new(form, window, cx)
-        });
-        cx.run_until_parked();
-
-        let form = form_holder.borrow().as_ref().expect("form initialized").clone();
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            // Single-line input stays full-contrast (not disabled) while checkbox and select disable.
-            let parent = Arc::new(ElementId::from("ro-form"));
-            let name_id = ElementId::NamedChild(parent.clone(), "field-name".into());
-            assert_eq!(window.find(name_id.clone()).disabled(), None);
-            assert_eq!(
-                window
-                    .find(ElementId::NamedChild(parent.clone(), "field-flag".into()))
-                    .disabled(),
-                Some(true)
-            );
-            assert_eq!(
-                window
-                    .find(ElementId::NamedChild(parent, "field-kind".into()))
-                    .disabled(),
-                Some(true)
-            );
-
-            // Attempt user edits and form submission; both must be rejected.
-            window.click(name_id, cx);
-            window.input("mutated", cx);
-            window.press("backspace", cx);
-            form.update(cx, |f, cx| f.submit(window, cx));
-        })
-        .expect("window open");
-        cx.run_until_parked();
-
-        cx.update_window(handle.into(), |_, _window, cx| {
-            assert_eq!(form.read(cx).get_field_value("name", cx), "alpha");
-            assert_eq!(form.read(cx).get_field_value("notes", cx), "line 1");
-            assert_eq!(form.read(cx).get_field_value("payload", cx), "{\"ok\":true}");
-            assert!(!submitted.get(), "read_only form must ignore submit");
-        })
-        .expect("window open");
-    }
-
-    #[test]
-    fn formats_validation_errors_as_plain_text_bullets() {
-        use super::*;
-
-        let mut errors = IndexMap::new();
-        errors.insert(SharedString::from("port"), SharedString::from("Invalid port"));
-        errors.insert(SharedString::from("host"), SharedString::from("Required"));
-        errors.insert(SharedString::from("database"), SharedString::from("Out of range"));
-
-        let formatted = format_validation_errors(&errors);
-        assert_eq!(
-            formatted,
-            "• port: Invalid port\n• host: Required\n• database: Out of range"
-        );
-
-        errors.shift_remove(&SharedString::from("host"));
-        assert_eq!(
-            format_validation_errors(&errors),
-            "• port: Invalid port\n• database: Out of range"
-        );
-    }
-
-    #[gpui::test]
-    fn validation_alert_exposes_error_text_in_accessibility_tree(cx: &mut gpui::TestAppContext) {
-        use super::*;
-        use gpui::{AppContext, px, size};
-        use gpui_kit::component::Root;
-        use gpui_kit::test::TestWindowExt;
-        use std::cell::RefCell;
-        use std::rc::Rc;
-
-        cx.update(|cx| {
-            gpui_kit::component::init(cx);
-            cx.set_reduce_motion(true);
-        });
-
-        let form_holder: Rc<RefCell<Option<Entity<ZedisForm>>>> = Rc::new(RefCell::new(None));
-        let holder_for_window = form_holder.clone();
-
-        let handle = cx.open_window(size(px(700.), px(500.)), |window, cx| {
-            let fields = vec![
-                ZedisFormField::new("host", "Host")
-                    .required()
-                    .field_type(ZedisFormFieldType::Input),
-            ];
-            let opts = ZedisFormOptions::new(fields).on_submit(|_, _, _| true);
-            let form = cx.new(|cx| ZedisForm::new("a11y-form", opts, window, cx));
-            *holder_for_window.borrow_mut() = Some(form.clone());
-            Root::new(form, window, cx)
-        });
-        cx.run_until_parked();
-
-        let form = form_holder.borrow().as_ref().expect("form initialized").clone();
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            form.update(cx, |f, cx| f.submit(window, cx));
-        })
-        .expect("window open");
-        cx.run_until_parked();
-
-        let mut vcx = gpui::VisualTestContext::from_window(handle.into(), cx);
-        vcx.simulate_accessibility_activation();
-        vcx.update(|window, cx| {
-            window.render_frame(cx);
-            let tree = window.debug_a11y_tree_json().expect("accessibility tree");
-            assert!(
-                tree.contains("• Host: Required"),
-                "expected localized field label in alert error text, got: {tree}"
-            );
-        });
-    }
-
-    #[gpui::test]
-    fn multi_tab_submit_switches_to_first_tab_with_validation_error(cx: &mut gpui::TestAppContext) {
-        use super::*;
-        use gpui::{AppContext, px, size};
-        use gpui_kit::component::Root;
-        use gpui_kit::test::TestWindowExt;
-        use std::cell::RefCell;
-        use std::rc::Rc;
-
-        cx.update(|cx| {
-            gpui_kit::component::init(cx);
-            cx.set_reduce_motion(true);
-        });
-
-        let form_holder: Rc<RefCell<Option<Entity<ZedisForm>>>> = Rc::new(RefCell::new(None));
-        let holder_for_window = form_holder.clone();
-
-        let handle = cx.open_window(size(px(700.), px(500.)), |window, cx| {
-            let fields = vec![
-                ZedisFormField::new("name", "Name")
-                    .default_value("Prod")
-                    .tab_index(0)
-                    .field_type(ZedisFormFieldType::Input),
-                ZedisFormField::new("ssh_addr", "SSH Host")
-                    .required()
-                    .tab_index(1)
-                    .field_type(ZedisFormFieldType::Input),
-            ];
-            let opts = ZedisFormOptions::new(fields)
-                .tabs(vec!["General".into(), "SSH".into()])
-                .on_submit(|_, _, _| true);
-            let form = cx.new(|cx| ZedisForm::new("tabbed-form", opts, window, cx));
-            *holder_for_window.borrow_mut() = Some(form.clone());
-            Root::new(form, window, cx)
-        });
-        cx.run_until_parked();
-
-        let form = form_holder.borrow().as_ref().expect("form initialized").clone();
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            assert_eq!(*form.read(cx).tab_selected_index.read(cx), 0);
-            form.update(cx, |f, cx| f.submit(window, cx));
-            window.render_frame(cx);
-            assert_eq!(
-                *form.read(cx).tab_selected_index.read(cx),
-                1,
-                "submit must switch to the inactive tab holding the invalid field"
-            );
-        })
-        .expect("window open");
     }
 }
