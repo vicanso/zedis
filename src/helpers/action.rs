@@ -110,6 +110,10 @@ pub enum PaletteAction {
     Toggle,
 }
 
+/// Toggle the navigation sidebar between expanded and icon-only rail (`⌘B` / `Ctrl+B`).
+#[derive(Clone, Copy, PartialEq, Debug, Deserialize, JsonSchema, Action)]
+pub struct ToggleSidebar;
+
 /// Multi-database search palette (⌘⇧F): search a key across a selected
 /// set of connections. Global, focus-independent — mirrors `PaletteAction`.
 #[derive(Clone, Copy, PartialEq, Debug, Deserialize, JsonSchema, Action)]
@@ -714,6 +718,13 @@ static HOT_KEYS: &[HotKey] = &[
         default: "secondary-/",
         reference: Some((GROUP_GENERAL, "keyboard_shortcuts")),
         bind: |keystroke, cx| bind_keystroke(keystroke, ShortcutsAction::Toggle, None, cx),
+        bind_skip_prompt: None,
+    },
+    HotKey {
+        id: "toggle_sidebar",
+        default: "secondary-b",
+        reference: Some((GROUP_GENERAL, "toggle_sidebar")),
+        bind: |keystroke, cx| bind_keystroke(keystroke, ToggleSidebar, None, cx),
         bind_skip_prompt: None,
     },
     // ⌘, — where every Mac app keeps its settings.

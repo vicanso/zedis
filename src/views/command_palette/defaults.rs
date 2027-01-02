@@ -34,6 +34,7 @@ pub(super) fn push_new_tab_item(items: &mut Vec<PaletteItem>, section: Option<Pa
     items.push(PaletteItem {
         label,
         hint: SharedString::default(),
+        shortcut: Some("new_tab"),
         search,
         prescore: None,
         section,
@@ -54,6 +55,7 @@ pub(super) fn push_servers(items: &mut Vec<PaletteItem>, section: Option<Palette
         items.push(PaletteItem {
             label: server.name.clone().into(),
             hint: hint.into(),
+            shortcut: None,
             search,
             prescore: None,
             section,
@@ -80,6 +82,7 @@ pub(super) fn build_empty_general_items(
                 items.push(PaletteItem {
                     label: key.clone(),
                     hint,
+                    shortcut: None,
                     search: key.to_string(),
                     prescore: None,
                     section: Some(PaletteSection::RecentKeys),
@@ -114,6 +117,7 @@ pub(super) fn build_empty_general_items(
                 items.push(PaletteItem {
                     label: label.clone(),
                     hint,
+                    shortcut: None,
                     search: label.to_string(),
                     prescore: None,
                     section: Some(PaletteSection::QuickActions),
@@ -126,6 +130,7 @@ pub(super) fn build_empty_general_items(
         items.push(PaletteItem {
             label: settings_label.clone(),
             hint: SharedString::default(),
+            shortcut: Some("settings"),
             search: settings_label.to_string(),
             prescore: None,
             section: Some(PaletteSection::QuickActions),
@@ -144,6 +149,7 @@ pub(super) fn build_empty_general_items(
     items.push(PaletteItem {
         label: settings_label.clone(),
         hint: SharedString::default(),
+        shortcut: Some("settings"),
         search: settings_label.to_string(),
         prescore: None,
         section: Some(PaletteSection::QuickActions),
@@ -153,6 +159,7 @@ pub(super) fn build_empty_general_items(
     items.push(PaletteItem {
         label: shortcuts_label.clone(),
         hint: SharedString::default(),
+        shortcut: Some("keyboard_shortcuts"),
         search: shortcuts_label.to_string(),
         prescore: None,
         section: Some(PaletteSection::QuickActions),
@@ -165,6 +172,7 @@ pub(super) fn build_empty_general_items(
         items.push(PaletteItem {
             label: about_label.clone(),
             hint: SharedString::default(),
+            shortcut: None,
             search: format!("{about_label} {about_keywords}"),
             prescore: None,
             section: Some(PaletteSection::QuickActions),

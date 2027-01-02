@@ -17,13 +17,33 @@
 use super::ZedisCommandPalette;
 #[cfg(not(target_family = "wasm"))]
 use super::items::AppChore;
-use super::items::PaletteCommand;
-use crate::helpers::ShortcutsAction;
+use super::items::{PaletteCommand, WriteAccessCommand};
 #[cfg(not(target_family = "wasm"))]
 use crate::helpers::{DiagnosticsAction, MemuAction, UpdateAction};
-use crate::states::{Route, ServerView, SettingsAction, ZedisGlobalStore};
+use crate::helpers::{MultiSearchAction, ShortcutsAction};
+use crate::states::{Route, ServerView, SettingsAction, ZedisGlobalStore, toggle_sidebar_collapsed_and_save};
 use crate::views::key_tree::db_select::open_switch_db_dialog;
-use gpui::{Context, Window, prelude::*};
+use crate::views::{activate_or_toggle_terminal, confirm_unlock_writes};
+use gpui::{Action, Context, Window, prelude::*};
+
+fn dispatched_action(command: &PaletteCommand) -> Option<Box<dyn Action>> {
+    match command {
+        PaletteCommand::ShowShortcuts => Some(Box::new(ShortcutsAction::Toggle)),
+        PaletteCommand::OpenSettings => Some(Box::new(SettingsAction::Editor)),
+        PaletteCommand::MultiSearch => Some(Box::new(MultiSearchAction::Toggle)),
+        PaletteCommand::OpenProtos => Some(Box::new(SettingsAction::Protos)),
+        PaletteCommand::OpenScripts => Some(Box::new(SettingsAction::Scripts)),
+        PaletteCommand::Tool(action) => Some(Box::new(*action)),
+        #[cfg(not(target_family = "wasm"))]
+        PaletteCommand::AppChore(chore) => Some(match chore {
+            AppChore::About => Box::new(MemuAction::About),
+            AppChore::CheckUpdates => Box::new(UpdateAction::Check),
+            AppChore::OpenLogs => Box::new(MemuAction::OpenLogs),
+            AppChore::ExportDiagnostics => Box::new(DiagnosticsAction::Export),
+        }),
+        _ => None,
+    }
+}
 
 impl ZedisCommandPalette {
     pub(super) fn execute(
@@ -34,36 +54,36 @@ impl ZedisCommandPalette {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(action) = dispatched_action(command) {
+            self.close(cx);
+            window.dispatch_action(action, cx);
+            return;
+        }
         let command = command.clone();
-        // The shortcuts overlay is owned by the `Zedis` root, not the
-        // palette; close here and let its global action handler open it.
-        if let PaletteCommand::ShowShortcuts = command {
-            self.close(cx);
-            window.dispatch_action(Box::new(ShortcutsAction::Toggle), cx);
+        if let PaletteCommand::ToggleSidebar = command {
+            toggle_sidebar_collapsed_and_save(cx);
+            self.dismiss(cx);
             return;
         }
-        // The Settings window is opened by the root's handler too.
-        if let PaletteCommand::OpenSettings = command {
+        if let PaletteCommand::ToggleTerminal = command {
+            activate_or_toggle_terminal(Some(&self.server_state), cx);
             self.close(cx);
-            window.dispatch_action(Box::new(SettingsAction::Editor), cx);
             return;
         }
-        // So are the Tools menu's dialogs and windows.
-        if let PaletteCommand::Tool(action) = command {
-            self.close(cx);
-            window.dispatch_action(Box::new(action), cx);
-            return;
-        }
-        // And the application's chores: the root answers About and the logs
-        // folder, the global handlers the update check and the diagnostics.
-        #[cfg(not(target_family = "wasm"))]
-        if let PaletteCommand::AppChore(chore) = command {
-            self.close(cx);
-            match chore {
-                AppChore::About => window.dispatch_action(Box::new(MemuAction::About), cx),
-                AppChore::CheckUpdates => window.dispatch_action(Box::new(UpdateAction::Check), cx),
-                AppChore::OpenLogs => window.dispatch_action(Box::new(MemuAction::OpenLogs), cx),
-                AppChore::ExportDiagnostics => window.dispatch_action(Box::new(DiagnosticsAction::Export), cx),
+        if let PaletteCommand::WriteAccess(access_cmd) = command {
+            match access_cmd {
+                WriteAccessCommand::LockWrites => {
+                    self.server_state.update(cx, |state, cx| state.lock_writes(cx));
+                    self.dismiss(cx);
+                }
+                WriteAccessCommand::UnlockWrites => {
+                    self.close(cx);
+                    confirm_unlock_writes(self.server_state.clone(), None, None, window, cx, |_, _| {});
+                }
+                WriteAccessCommand::EnableReadOnly | WriteAccessCommand::DisableReadOnly => {
+                    self.server_state.update(cx, |state, cx| state.toggle_readonly(cx));
+                    self.dismiss(cx);
+                }
             }
             return;
         }
@@ -100,6 +120,14 @@ impl ZedisCommandPalette {
                 PaletteCommand::NewTab => {
                     state.open_server_in_new_tab(String::new(), 0, cx);
                 }
+                PaletteCommand::NewConnection => {
+                    state.new_server(cx);
+                }
+                PaletteCommand::EditConnection => {
+                    if !active_server_id.is_empty() {
+                        state.edit_server(&active_server_id, cx);
+                    }
+                }
                 PaletteCommand::Route(route) => {
                     // Mirror the sidebar Home button: returning to Home leaves
                     // the server context, so clear the selected connection
@@ -121,13 +149,19 @@ impl ZedisCommandPalette {
                     }
                 }
                 // Handled above (early return); arms kept for exhaustiveness.
-                PaletteCommand::ShowShortcuts => {}
-                PaletteCommand::OpenSettings => {}
-                PaletteCommand::Tool(_) => {}
+                PaletteCommand::ShowShortcuts
+                | PaletteCommand::OpenSettings
+                | PaletteCommand::MultiSearch
+                | PaletteCommand::OpenProtos
+                | PaletteCommand::OpenScripts
+                | PaletteCommand::ToggleTerminal
+                | PaletteCommand::ToggleSidebar
+                | PaletteCommand::WriteAccess(_)
+                | PaletteCommand::Tool(_)
+                | PaletteCommand::Key(_)
+                | PaletteCommand::OpenSwitchDatabaseDialog => {}
                 #[cfg(not(target_family = "wasm"))]
                 PaletteCommand::AppChore(_) => {}
-                PaletteCommand::Key(_) => {}
-                PaletteCommand::OpenSwitchDatabaseDialog => {}
             });
         });
         self.close(cx);

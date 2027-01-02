@@ -144,6 +144,17 @@ pub const fn has_alert_webhooks() -> bool {
     false
 }
 
+/// External subprocess custom-decoder plugins (`ZedisScriptEditor`);
+/// spawns local helper executables so desktop-only (ADR 9).
+#[cfg(not(target_family = "wasm"))]
+pub const fn has_script_decoders() -> bool {
+    true
+}
+#[cfg(target_family = "wasm")]
+pub const fn has_script_decoders() -> bool {
+    false
+}
+
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
@@ -161,5 +172,6 @@ mod tests {
         assert!(kills_runaway_scripts());
         assert!(has_ai_assistant());
         assert!(has_alert_webhooks());
+        assert!(has_script_decoders());
     }
 }

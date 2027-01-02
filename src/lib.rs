@@ -35,9 +35,9 @@ use crate::db::{ScriptManager, init_database, open_failure_kind};
 use crate::dialogs::evaluate_whats_new_on_launch;
 #[cfg(not(target_family = "wasm"))]
 use crate::helpers::{
-    BuildVariant, CrashContext, InstanceMessage, InstanceRole, UpdateAction, WorkspaceTabAction, claim_instance,
-    get_or_create_config_dir, init_logger, install_panic_hook, instance_messages, is_app_store_build, logs_dir,
-    platform_info, post_instance_message, register_editing_rules, register_extra_languages, release_instance,
+    BuildVariant, CrashContext, InstanceMessage, InstanceRole, ToggleSidebar, UpdateAction, WorkspaceTabAction,
+    claim_instance, get_or_create_config_dir, init_logger, install_panic_hook, instance_messages, is_app_store_build,
+    logs_dir, platform_info, post_instance_message, register_editing_rules, register_extra_languages, release_instance,
     set_configured_proxy, take_instance_server, take_pending_crash,
 };
 use crate::helpers::{
@@ -855,6 +855,7 @@ fn app_menus() -> Vec<Menu> {
             vec![
                 MenuItem::action("Command Palette", PaletteAction::Toggle),
                 MenuItem::action("Recent Keys", RecentKeysAction::Toggle),
+                MenuItem::action("Toggle Sidebar", ToggleSidebar),
                 MenuItem::action("Toggle Terminal", EditorAction::Cmd),
                 MenuItem::separator(),
                 MenuItem::action("Zoom In", ZoomAction::In),

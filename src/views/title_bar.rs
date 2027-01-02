@@ -24,7 +24,7 @@ use crate::helpers::hot_key_label;
 use crate::helpers::{DiagnosticsAction, UpdateAction, hot_key_table, humanize_keystroke, is_app_store_build};
 use crate::helpers::{
     MemuAction, MultiSearchAction, PaletteAction, ShortcutsAction, get_mono_font_family, prod_banner_colors,
-    resolve_tag_chip,
+    resolve_tag_chip, with_hot_key,
 };
 use crate::states::i18n_shortcuts;
 use crate::views::update_prompt;
@@ -32,7 +32,7 @@ use crate::{
     connection::{get_server, signed_in_to_bridge},
     states::{
         GlobalEvent, LocaleAction, Route, SelectThemeAction, SettingsAction, ThemeAction, ZedisGlobalStore,
-        i18n_sidebar, i18n_status_bar, update_session_and_save,
+        i18n_sidebar, i18n_status_bar, toggle_sidebar_collapsed_and_save,
     },
 };
 use gpui::{Anchor, App, Context, Decorations, Div, Rems, SharedString, Subscription, Window, prelude::*, rems};
@@ -368,63 +368,52 @@ impl ZedisTitleBar {
     /// and its files. They used to be listed in the browser too, each of
     /// them silent when picked.
     #[cfg(not(target_family = "wasm"))]
-    fn application_items(this: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
-        this
-            // Settings: the configuration sub-views, grouped into one submenu
-            // so the top-level menu stays short.
-            .submenu_with_icon(
-                Some(Icon::new(IconName::Settings2)),
-                i18n_sidebar(cx, "settings"),
-                window,
-                cx,
-                |submenu, _window, _cx| {
-                    submenu
-                        .menu_element_with_icon(
-                            Icon::new(IconName::SwatchBook),
-                            Box::new(SettingsAction::Protos),
-                            move |_window, cx| Label::new(i18n_sidebar(cx, "proto_settings")),
-                        )
-                        .menu_element_with_icon(
-                            Icon::new(IconName::Binary),
-                            Box::new(SettingsAction::Scripts),
-                            move |_window, cx| Label::new(i18n_sidebar(cx, "script_settings")),
-                        )
-                        .menu_element_with_icon(
-                            Icon::new(IconName::Settings2),
-                            Box::new(SettingsAction::Editor),
-                            move |_window, cx| Label::new(i18n_sidebar(cx, "other_settings")),
-                        )
-                },
+    fn application_items(this: PopupMenu, _window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
+        this.menu_with_icon(
+            format!("{}…", i18n_sidebar(cx, "settings")),
+            Icon::new(IconName::Settings2),
+            Box::new(SettingsAction::Editor),
+        )
+        .menu_with_icon(
+            format!("{}…", i18n_sidebar(cx, "proto_settings")),
+            Icon::new(IconName::SwatchBook),
+            Box::new(SettingsAction::Protos),
+        )
+        .menu_with_icon(
+            format!("{}…", i18n_sidebar(cx, "script_settings")),
+            Icon::new(IconName::Binary),
+            Box::new(SettingsAction::Scripts),
+        )
+        .separator()
+        // App Store builds update via the App Store — hide the manual check.
+        .when(!is_app_store_build(), |this| {
+            this.menu_with_icon(
+                i18n_sidebar(cx, "check_updates"),
+                Icon::new(IconName::RefreshCw),
+                Box::new(UpdateAction::Check),
             )
-            // App Store builds update via the App Store — hide the manual check.
-            .when(!is_app_store_build(), |this| {
-                this.menu_with_icon(
-                    i18n_sidebar(cx, "check_updates"),
-                    Icon::new(IconName::RefreshCw),
-                    Box::new(UpdateAction::Check),
-                )
-            })
-            .menu_with_icon(
-                i18n_sidebar(cx, "open_logs"),
-                Icon::new(IconName::HardDrive),
-                Box::new(MemuAction::OpenLogs),
-            )
-            .menu_with_icon(
-                i18n_sidebar(cx, "export_diagnostics"),
-                Icon::new(IconName::Download),
-                Box::new(DiagnosticsAction::Export),
-            )
-            .menu_with_icon(
-                i18n_sidebar(cx, "about"),
-                Icon::new(IconName::Info),
-                Box::new(MemuAction::About),
-            )
-            .item(
-                PopupMenuItem::new("GitHub")
-                    .icon(IconName::Github)
-                    .on_click(|_, _, cx| cx.open_url("https://github.com/vicanso/zedis")),
-            )
-            .separator()
+        })
+        .menu_with_icon(
+            i18n_sidebar(cx, "open_logs"),
+            Icon::new(IconName::HardDrive),
+            Box::new(MemuAction::OpenLogs),
+        )
+        .menu_with_icon(
+            i18n_sidebar(cx, "export_diagnostics"),
+            Icon::new(IconName::Download),
+            Box::new(DiagnosticsAction::Export),
+        )
+        .menu_with_icon(
+            i18n_sidebar(cx, "about"),
+            Icon::new(IconName::Info),
+            Box::new(MemuAction::About),
+        )
+        .item(
+            PopupMenuItem::new("GitHub")
+                .icon(IconName::Github)
+                .on_click(|_, _, cx| cx.open_url("https://github.com/vicanso/zedis")),
+        )
+        .separator()
     }
 
     /// What a page keeps of all that is Settings itself, as a dialog over
@@ -452,24 +441,14 @@ impl ZedisTitleBar {
     }
 }
 
-fn toggle_sidebar_collapsed(cx: &mut App) {
-    let next = !cx.global::<ZedisGlobalStore>().read(cx).sidebar_collapsed();
-    cx.global::<ZedisGlobalStore>().clone().update(cx, |state, cx| {
-        state.set_sidebar_collapsed(next);
-        cx.notify();
-    });
-    update_session_and_save(cx, "toggle_sidebar_collapsed", move |state, _| {
-        state.set_sidebar_collapsed(next);
-    });
-}
-
 fn sidebar_toggle_button(cx: &App) -> Button {
     let sidebar_collapsed = cx.global::<ZedisGlobalStore>().read(cx).sidebar_collapsed();
-    let tooltip = if sidebar_collapsed {
+    let label = if sidebar_collapsed {
         i18n_sidebar(cx, "expand")
     } else {
         i18n_sidebar(cx, "collapse")
     };
+    let tooltip = with_hot_key("toggle_sidebar", &label);
     Button::new(SIDEBAR_RAIL_TOGGLE_ID)
         .ghost()
         .small()
@@ -480,7 +459,7 @@ fn sidebar_toggle_button(cx: &App) -> Button {
             IconName::PanelLeftClose
         })
         .tooltip(tooltip)
-        .on_click(|_, _window, cx| toggle_sidebar_collapsed(cx))
+        .on_click(|_, _window, cx| toggle_sidebar_collapsed_and_save(cx))
 }
 
 /// The title bar's left slot on desktop: carries the sidebar toggle
@@ -958,10 +937,45 @@ mod tests {
             };
             let expected_palette = if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" };
             let expected_shortcuts = if cfg!(target_os = "macos") { "⌘/" } else { "Ctrl+/" };
-            for expected in [expected_palette, expected_multi, expected_shortcuts] {
+            let expected_settings_kbd = if cfg!(target_os = "macos") { "⌘," } else { "Ctrl+," };
+            for expected in [
+                expected_palette,
+                expected_multi,
+                expected_shortcuts,
+                expected_settings_kbd,
+            ] {
                 assert!(
                     menu_texts.iter().any(|text| text == expected),
                     "expected shortcut {expected:?} in settings menu, got {menu_texts:?}"
+                );
+            }
+            let menu_labels: Vec<String> = window
+                .within("popup-menu")
+                .find_all_by_role(Role::MenuItem)
+                .into_iter()
+                .filter_map(|node| node.label().map(str::to_string))
+                .collect();
+            let plain_settings = i18n_sidebar(cx, "settings").to_string();
+            let ellipsized_settings = format!("{plain_settings}…");
+            let protos_label = format!("{}…", i18n_sidebar(cx, "proto_settings"));
+            assert!(
+                menu_labels.iter().any(|text| text == &ellipsized_settings),
+                "expected flattened {ellipsized_settings:?} in gear menu, got {menu_labels:?}"
+            );
+            assert!(
+                menu_labels.iter().any(|text| text == &protos_label),
+                "expected flattened {protos_label:?} in gear menu, got {menu_labels:?}"
+            );
+            assert!(
+                !menu_labels.iter().any(|text| text == &plain_settings),
+                "nested {plain_settings:?} submenu must be flattened, got {menu_labels:?}"
+            );
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let scripts_label = format!("{}…", i18n_sidebar(cx, "script_settings"));
+                assert!(
+                    menu_labels.iter().any(|text| text == &scripts_label),
+                    "expected flattened {scripts_label:?} in gear menu, got {menu_labels:?}"
                 );
             }
         })
@@ -970,6 +984,8 @@ mod tests {
 
     #[gpui::test]
     fn sidebar_toggle_in_title_bar_keeps_one_anchor_and_supports_keyboard(cx: &mut TestAppContext) {
+        use crate::helpers::with_hot_key;
+
         init_ui(cx);
         let handle = cx.open_window(size(px(1100.), px(600.)), |window, cx| {
             let view = cx.new(|cx| ZedisTitleBar::new(window, cx));
@@ -994,10 +1010,8 @@ mod tests {
 
         let (expanded_x, expanded_y, expanded_state, expanded_label) = anchor(cx);
         assert_eq!(expanded_state, Some(true));
-        assert_eq!(
-            expanded_label.as_deref(),
-            Some(cx.read(|cx| i18n_sidebar(cx, "collapse")).as_ref())
-        );
+        let expected_collapse = with_hot_key("toggle_sidebar", &cx.read(|cx| i18n_sidebar(cx, "collapse")));
+        assert_eq!(expanded_label.as_deref(), Some(expected_collapse.as_str()));
 
         cx.update_window(window_handle, |_, window, cx| {
             window.click(SIDEBAR_RAIL_TOGGLE_ID, cx);
@@ -1008,10 +1022,8 @@ mod tests {
 
         let (rail_x, rail_y, rail_state, rail_label) = anchor(cx);
         assert_eq!(rail_state, Some(false));
-        assert_eq!(
-            rail_label.as_deref(),
-            Some(cx.read(|cx| i18n_sidebar(cx, "expand")).as_ref())
-        );
+        let expected_expand = with_hot_key("toggle_sidebar", &cx.read(|cx| i18n_sidebar(cx, "expand")));
+        assert_eq!(rail_label.as_deref(), Some(expected_expand.as_str()));
         assert!(
             (expanded_x - rail_x).abs() <= px(0.5) && (expanded_y - rail_y).abs() <= px(0.5),
             "expanded ({expanded_x:?}, {expanded_y:?}) vs rail ({rail_x:?}, {rail_y:?})"

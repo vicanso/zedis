@@ -83,6 +83,19 @@ pub use user_prefs::UserPreferences;
 use workspace_session::PendingSessionRestore;
 pub use workspace_session::{MAX_WORKSPACE_TABS, ReadySessionRestore, WorkspaceSession};
 
+/// Flip the sidebar's collapsed/expanded state in the global store and
+/// persist the change to the workspace session.
+pub fn toggle_sidebar_collapsed_and_save(cx: &mut App) {
+    let next = !cx.global::<ZedisGlobalStore>().read(cx).sidebar_collapsed();
+    cx.global::<ZedisGlobalStore>().clone().update(cx, |state, cx| {
+        state.set_sidebar_collapsed(next);
+        cx.notify();
+    });
+    update_session_and_save(cx, "toggle_sidebar_collapsed", move |state, _| {
+        state.set_sidebar_collapsed(next);
+    });
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub enum FontSize {
     Small,

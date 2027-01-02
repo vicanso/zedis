@@ -109,7 +109,7 @@ impl Zedis {
         let multi_search = cx.new(|cx| ZedisMultiSearch::new(page_focus.clone(), window, cx));
         #[cfg(not(target_family = "wasm"))]
         let desktop = DesktopOnly::new(window, cx);
-        let shortcuts_overlay = cx.new(|cx| ZedisShortcutsOverlay::new(page_focus, cx));
+        let shortcuts_overlay = cx.new(|cx| ZedisShortcutsOverlay::new(page_focus, window, cx));
         let global_state = cx.global::<ZedisGlobalStore>().state();
         cx.subscribe_in(&global_state, window, |this, _global_state, event, window, cx| {
             handlers::on_global_event(this, event, window, cx)
@@ -302,6 +302,7 @@ impl Render for Zedis {
             .on_action(cx.listener(handlers::on_sidebar_server))
             .on_action(cx.listener(handlers::on_workspace_tab))
             .on_action(cx.listener(handlers::on_zoom))
+            .on_action(cx.listener(handlers::on_toggle_sidebar))
             .on_action(cx.listener(handlers::on_window))
             .on_action(cx.listener(handlers::on_menu))
             .on_action(cx.listener(handlers::on_editor))

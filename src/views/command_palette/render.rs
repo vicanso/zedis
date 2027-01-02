@@ -16,7 +16,7 @@
 //! projection with section headers, keyboard navigation, and scope legend.
 
 use super::{COMMAND_PALETTE_BACKDROP_ID, PaletteCommand, PaletteItem, PaletteSection, Scope, ZedisCommandPalette};
-use crate::helpers::get_mono_font_family;
+use crate::helpers::{get_mono_font_family, hot_key_label};
 use crate::states::i18n_command_palette;
 use crate::views::OverlayLayout;
 use crate::views::overlay_handoff::{
@@ -112,6 +112,9 @@ impl ZedisCommandPalette {
                         .flex_none()
                         .child(Label::new(it.hint.clone()).text_xs().text_color(muted)),
                 )
+            })
+            .when_some(it.shortcut.and_then(hot_key_label), |this, label| {
+                this.child(Kbd::label(label).outline().flex_none())
             })
             // Pressed shows on mouse-down; the command runs on a
             // click (down and up on this row), so dragging off

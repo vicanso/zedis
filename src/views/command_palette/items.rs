@@ -135,6 +135,22 @@ pub(super) enum PaletteCommand {
     /// own, and `Route::Settings` draws the connections page — going
     /// there is what "Open Settings" used to do instead.
     OpenSettings,
+    /// Toggle the bottom Redis terminal pane (navigates to Editor when needed).
+    ToggleTerminal,
+    /// Collapse or expand the left workspace sidebar.
+    ToggleSidebar,
+    /// Open the modal New Connection dialog over the current view.
+    NewConnection,
+    /// Open the modal Edit Connection dialog for the active server.
+    EditConnection,
+    /// Lock writes, confirm temporary unlock, or toggle session read-only mode.
+    WriteAccess(WriteAccessCommand),
+    /// Open the Multi-Database Search dialog (⌘⇧F).
+    MultiSearch,
+    /// Open the Protobuf schemas window/dialog.
+    OpenProtos,
+    /// Open the Custom decoders window (desktop only).
+    OpenScripts,
     /// A Tools-menu entry that opens a dialog or a window rather than a
     /// page — the recycle bin, import, export, compare, the capability
     /// matrix. Handed to the root's `ServerToolsAction` handler, the same
@@ -147,6 +163,15 @@ pub(super) enum PaletteCommand {
     /// neither the variant nor the rows (#240).
     #[cfg(not(target_family = "wasm"))]
     AppChore(AppChore),
+}
+
+/// Write-access action available for the active connection.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum WriteAccessCommand {
+    LockWrites,
+    UnlockWrites,
+    EnableReadOnly,
+    DisableReadOnly,
 }
 
 /// The application items of the title-bar menu, as the palette lists them.
@@ -163,6 +188,8 @@ pub(super) struct PaletteItem {
     pub(super) label: SharedString,
     /// Secondary muted text (host:port for servers, empty for commands).
     pub(super) hint: SharedString,
+    /// Optional hotkey id from `HOT_KEYS` drawn as a trailing keycap hint.
+    pub(super) shortcut: Option<&'static str>,
     /// String the fuzzy query is scored against.
     pub(super) search: String,
     /// Score already computed against the *current* query during

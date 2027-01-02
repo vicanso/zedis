@@ -19,12 +19,13 @@ use super::tabs::PendingNewTab;
 use super::{MAX_TABS, TabAction, Zedis};
 use crate::connection::{DangerKind, get_server};
 use crate::helpers::{
-    DEFAULT_UI_FONT_SIZE, DiagnosticsAction, EditorAction, MemuAction, NavAction, SidebarServerAction,
+    DEFAULT_UI_FONT_SIZE, DiagnosticsAction, EditorAction, MemuAction, NavAction, SidebarServerAction, ToggleSidebar,
     UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, WindowAction, WorkspaceTabAction, ZoomAction, apply_default_ui_font_size,
 };
 use crate::states::{
     GlobalEvent, LocaleAction, NotificationCategory, Route, SelectThemeAction, ServerToolsAction, ServerView,
-    SettingsAction, ThemeAction, ZedisGlobalStore, save_ui_locale, update_app_state_and_save,
+    SettingsAction, ThemeAction, ZedisGlobalStore, save_ui_locale, toggle_sidebar_collapsed_and_save,
+    update_app_state_and_save,
 };
 #[cfg(not(target_family = "wasm"))]
 use crate::views::open_scripts;
@@ -293,6 +294,11 @@ pub(super) fn on_zoom(_this: &mut Zedis, e: &ZoomAction, _window: &mut Window, c
     update_app_state_and_save(cx, "zoom", move |state, _| {
         state.set_font_rem_px(Some(next));
     });
+}
+
+/// ⌘B / Ctrl+B: toggle sidebar collapsed/expanded and save session.
+pub(super) fn on_toggle_sidebar(_this: &mut Zedis, _: &ToggleSidebar, _window: &mut Window, cx: &mut Context<Zedis>) {
+    toggle_sidebar_collapsed_and_save(cx);
 }
 
 /// The macOS Window menu's commands.

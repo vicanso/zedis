@@ -25,10 +25,16 @@ use crate::views::overlay_handoff::{
     HeldFocus, OverlayEntrance, OverlayHandoff, finish_overlay_backdrop, overlay_backdrop, overlay_dismiss_button,
     style_overlay_panel,
 };
-use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Window, div, prelude::*};
+use crate::views::placeholders::Placeholders;
+use gpui::{
+    App, Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent, ScrollHandle, SharedString, Subscription, Window,
+    div, prelude::*,
+};
 use gpui_kit::TestSupportExt;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
-use gpui_kit::component::{ActiveTheme, StyledExt, h_flex, kbd::Kbd, label::Label, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, StyledExt, h_flex, kbd::Kbd, label::Label, v_flex};
 
 /// The dim layer behind the panel; a click on it closes the overlay.
 const SHORTCUTS_BACKDROP_ID: &str = "shortcuts-overlay-backdrop";
@@ -37,11 +43,13 @@ const SHORTCUTS_LIST_ID: &str = "zedis-shortcuts-list";
 
 pub struct ZedisShortcutsOverlay {
     open: bool,
+    query: Entity<InputState>,
+    placeholders: Placeholders,
     focus_handle: FocusHandle,
-    /// Set when opened; the next `render` consumes it to focus the
-    /// backdrop so it captures Esc. `toggle` runs from a focus-
-    /// independent global action handler with no `Window`, so focusing
-    /// is deferred to render (same pattern as the command palette).
+    /// Set when opened; the next `render` consumes it to reset and focus
+    /// the filter input. `toggle` runs from a focus-independent global
+    /// action handler with no `Window`, so focusing is deferred to render
+    /// (same pattern as the command palette).
     pending_focus: bool,
     /// What had the focus when the overlay opened: it gets it back.
     prev_focus: Option<FocusHandle>,
@@ -56,12 +64,56 @@ pub struct ZedisShortcutsOverlay {
     handoff: OverlayHandoff,
     /// Scroll handle for the (possibly overflowing) shortcuts list.
     scroll_handle: ScrollHandle,
+    _subscription: Subscription,
+}
+
+/// Filter all reference groups by case-insensitive whitespace tokens across
+/// the localized description, humanized key chord, raw keystroke, and group heading.
+fn filtered_shortcut_groups(query: &str, cx: &App) -> Vec<(SharedString, Vec<(String, SharedString)>)> {
+    let normalized = query.trim().to_lowercase();
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    let mut out = Vec::new();
+    for group in shortcut_reference() {
+        let group_title = i18n_shortcuts(cx, group.title_key);
+        let group_lower = group_title.to_lowercase();
+        let items: Vec<(String, SharedString)> = group
+            .items
+            .into_iter()
+            .filter_map(|(keystroke, desc_key)| {
+                let desc = i18n_shortcuts(cx, desc_key);
+                if tokens.is_empty() {
+                    return Some((keystroke, desc));
+                }
+                let drawn = humanize_keystroke(&keystroke);
+                let haystack = format!("{desc} {drawn} {keystroke} {group_lower}").to_lowercase();
+                tokens
+                    .iter()
+                    .all(|token| haystack.contains(token))
+                    .then_some((keystroke, desc))
+            })
+            .collect();
+        if !items.is_empty() {
+            out.push((group_title, items));
+        }
+    }
+    out
 }
 
 impl ZedisShortcutsOverlay {
-    pub fn new(page_focus: FocusHandle, cx: &mut Context<Self>) -> Self {
+    pub fn new(page_focus: FocusHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let query = cx.new(|cx| InputState::new(window, cx));
+        let mut placeholders = Placeholders::new(cx);
+        placeholders.add(&query, |cx| i18n_shortcuts(cx, "filter_placeholder"), window, cx);
+        let subscription = cx.subscribe(&query, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.scroll_handle.set_offset(gpui::Point::default());
+                cx.notify();
+            }
+        });
         Self {
             open: false,
+            query,
+            placeholders,
             focus_handle: cx.focus_handle(),
             pending_focus: false,
             prev_focus: None,
@@ -69,6 +121,7 @@ impl ZedisShortcutsOverlay {
             pending_restore: false,
             handoff: OverlayHandoff::default(),
             scroll_handle: ScrollHandle::new(),
+            _subscription: subscription,
         }
     }
 
@@ -134,6 +187,59 @@ impl ZedisShortcutsOverlay {
             None => self.page_focus.focus(window, cx),
         }
     }
+
+    fn render_shortcuts_list(&self, layout: OverlayLayout, fg: Hsla, muted: Hsla, cx: &App) -> impl IntoElement {
+        let query_str = self.query.read(cx).value().to_string();
+        let groups = filtered_shortcut_groups(&query_str, cx);
+
+        // Grouped list: a muted section heading, then a row per binding
+        // (description on the left, keystroke chip on the right).
+        let mut list = v_flex()
+            .id(SHORTCUTS_LIST_ID)
+            .test_support()
+            .w_full()
+            .gap_3()
+            .p_3()
+            // Clear of the scrollbar laid over the list's right edge (its
+            // track is 16px): at `p_3` the key chips sat under it.
+            .pr_6()
+            .max_h(layout.list_max_h(6.0))
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll_handle);
+        if groups.is_empty() {
+            return list.child(
+                h_flex()
+                    .w_full()
+                    .justify_center()
+                    .py_3()
+                    .child(Label::new(i18n_shortcuts(cx, "empty")).text_sm().text_color(muted)),
+            );
+        }
+        let mut row_ix = 0_usize;
+        for (g_ix, (group_title, items)) in groups.into_iter().enumerate() {
+            let mut section = v_flex()
+                .id(("shortcuts-group", g_ix))
+                .w_full()
+                .gap_1()
+                .child(Label::new(group_title).text_xs().text_color(muted));
+            for (keystroke, desc) in items {
+                section = section.child(
+                    h_flex()
+                        .id(("shortcuts-item", row_ix))
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .py_0p5()
+                        .child(Label::new(desc).text_sm().text_color(fg).flex_1().min_w_0().truncate())
+                        .child(Kbd::label(humanize_keystroke(&keystroke)).outline().flex_none()),
+                );
+                row_ix += 1;
+            }
+            list = list.child(section);
+        }
+        list
+    }
 }
 
 impl Focusable for ZedisShortcutsOverlay {
@@ -154,12 +260,18 @@ impl Render for ZedisShortcutsOverlay {
         }
         let entrance_epoch = self.handoff.sync_open(true);
 
+        // Keep the placeholder synced with UI locale changes.
+        self.placeholders.follow(window, cx);
+
         // Deferred from `toggle` (global action handler has no Window):
-        // focus the backdrop so it captures Esc on the first render.
+        // clear any prior filter and focus the search field on open.
         if self.pending_focus {
             self.pending_focus = false;
             self.prev_focus = self.handoff.opener_focus(|| window.focused(cx));
-            self.focus_handle.focus(window, cx);
+            self.query.update(cx, |state, cx| {
+                state.set_value(SharedString::default(), window, cx);
+                state.focus(window, cx);
+            });
         }
 
         let theme = cx.theme();
@@ -169,49 +281,7 @@ impl Render for ZedisShortcutsOverlay {
 
         let layout = OverlayLayout::for_viewport(window, 35.0, 46.0);
         let entrance = OverlayEntrance::sample("shortcuts-overlay-entrance", entrance_epoch, window, cx);
-
-        // Grouped list: a muted section heading, then a row per binding
-        // (description on the left, keystroke chip on the right).
-        let mut list = v_flex()
-            .id(SHORTCUTS_LIST_ID)
-            .test_support()
-            .w_full()
-            .gap_3()
-            .p_3()
-            // Clear of the scrollbar laid over the list's right edge (its
-            // track is 16px): at `p_3` the key chips sat under it.
-            .pr_6()
-            .max_h(layout.list_max_h(3.2))
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll_handle);
-        for (g_ix, group) in shortcut_reference().into_iter().enumerate() {
-            let mut section = v_flex().id(("shortcuts-group", g_ix)).w_full().gap_1().child(
-                Label::new(i18n_shortcuts(cx, group.title_key))
-                    .text_xs()
-                    .text_color(muted),
-            );
-            for (i_ix, (keystroke, desc_key)) in group.items.into_iter().enumerate() {
-                section = section.child(
-                    h_flex()
-                        .id(("shortcuts-item", i_ix))
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_4()
-                        .py_0p5()
-                        .child(
-                            Label::new(i18n_shortcuts(cx, desc_key))
-                                .text_sm()
-                                .text_color(fg)
-                                .flex_1()
-                                .min_w_0()
-                                .truncate(),
-                        )
-                        .child(Kbd::label(humanize_keystroke(&keystroke)).outline().flex_none()),
-                );
-            }
-            list = list.child(section);
-        }
+        let list = self.render_shortcuts_list(layout, fg, muted, cx);
 
         let backdrop = overlay_backdrop(SHORTCUTS_BACKDROP_ID, &self.focus_handle, entrance)
             // A click (down and up) on the dim backdrop closes; the panel
@@ -219,7 +289,15 @@ impl Render for ZedisShortcutsOverlay {
             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
             .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key.as_str() == "escape" {
-                    this.close(window, cx);
+                    if !this.query.read(cx).value().is_empty() {
+                        this.query.update(cx, |state, cx| {
+                            state.set_value(SharedString::default(), window, cx);
+                        });
+                        this.scroll_handle.set_offset(gpui::Point::default());
+                        cx.notify();
+                    } else {
+                        this.close(window, cx);
+                    }
                     cx.stop_propagation();
                 }
             }));
@@ -227,22 +305,32 @@ impl Render for ZedisShortcutsOverlay {
         let panel = style_overlay_panel(v_flex().id(SHORTCUTS_PANEL_ID).test_support(), layout, entrance, cx)
             .overflow_hidden()
             .child(
-                h_flex()
+                v_flex()
                     .w_full()
-                    .items_center()
-                    .justify_between()
                     .px_3()
                     .py_2()
+                    .gap_2()
                     .border_b_1()
                     .border_color(border)
-                    .child(Label::new(i18n_shortcuts(cx, "title")).font_semibold())
-                    .child(overlay_dismiss_button(
-                        "shortcuts-esc-dismiss",
-                        move |window, cx| {
-                            entity.update(cx, |this, cx| this.close(window, cx));
-                        },
-                        cx,
-                    )),
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(Label::new(i18n_shortcuts(cx, "title")).font_semibold())
+                            .child(overlay_dismiss_button(
+                                "shortcuts-esc-dismiss",
+                                move |window, cx| {
+                                    entity.update(cx, |this, cx| this.close(window, cx));
+                                },
+                                cx,
+                            )),
+                    )
+                    .child(
+                        Input::new(&self.query)
+                            .prefix(Icon::new(IconName::Search).text_color(muted))
+                            .cleanable(true),
+                    ),
             )
             .child(
                 // Relative wrapper so the absolutely-positioned
@@ -277,7 +365,7 @@ mod tests {
         let mut overlay = None;
         let window_handle = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
             let page_focus = cx.focus_handle();
-            let view = cx.new(|cx| ZedisShortcutsOverlay::new(page_focus, cx));
+            let view = cx.new(|cx| ZedisShortcutsOverlay::new(page_focus, window, cx));
             overlay = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -316,5 +404,81 @@ mod tests {
             }
         })
         .expect("20px 960x600 frame");
+    }
+
+    #[gpui::test]
+    fn shortcuts_overlay_filters_by_label_or_chord_and_escape_clears_before_closing(cx: &mut TestAppContext) {
+        use gpui_kit::base::test_support::texts;
+
+        init_ui(cx);
+        let mut overlay = None;
+        let window_handle = cx.open_window(size(px(1024.), px(720.)), |window, cx| {
+            let page_focus = cx.focus_handle();
+            let view = cx.new(|cx| ZedisShortcutsOverlay::new(page_focus, window, cx));
+            overlay = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let handle: gpui::AnyWindowHandle = window_handle.into();
+        let overlay = overlay.expect("overlay built");
+
+        overlay.update(cx, |o, cx| o.toggle(cx));
+        cx.run_until_parked();
+
+        // Initial render focuses the search field and shows full list.
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("toggle sidebar", cx);
+            window.render_frame(cx);
+            let rendered: Vec<String> = texts(window).into_iter().map(|t| t.text().to_string()).collect();
+            let expected_desc = i18n_shortcuts(cx, "toggle_sidebar").to_string();
+            let other_desc = i18n_shortcuts(cx, "command_palette").to_string();
+            assert!(rendered.iter().any(|t| t == &expected_desc), "{rendered:?}");
+            assert!(!rendered.iter().any(|t| t == &other_desc), "{rendered:?}");
+        })
+        .expect("filter by label");
+
+        // First Escape clears the non-empty filter while keeping the overlay open.
+        cx.update_window(handle, |_, window, cx| {
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .expect("first escape");
+        cx.run_until_parked();
+        assert!(overlay.read_with(cx, |o, _| o.is_open()));
+        assert_eq!(overlay.read_with(cx, |o, cx| o.query.read(cx).value().to_string()), "");
+
+        // Filter by humanized chord matches the corresponding shortcut; empty match shows empty hint.
+        let sidebar_chord = humanize_keystroke("secondary-b");
+        cx.update_window(handle, |_, window, cx| {
+            window.input(&sidebar_chord, cx);
+            window.render_frame(cx);
+            let rendered: Vec<String> = texts(window).into_iter().map(|t| t.text().to_string()).collect();
+            let expected_desc = i18n_shortcuts(cx, "toggle_sidebar").to_string();
+            assert!(rendered.iter().any(|t| t == &expected_desc), "{rendered:?}");
+
+            window.input("-nonexistent", cx);
+            window.render_frame(cx);
+            let rendered: Vec<String> = texts(window).into_iter().map(|t| t.text().to_string()).collect();
+            let empty_msg = i18n_shortcuts(cx, "empty").to_string();
+            assert!(rendered.iter().any(|t| t == &empty_msg), "{rendered:?}");
+        })
+        .expect("filter by chord and empty state");
+
+        // Clear filter then press Escape again to close the overlay.
+        cx.update_window(handle, |_, window, cx| {
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .expect("escape clears filter");
+        cx.run_until_parked();
+        assert!(overlay.read_with(cx, |o, _| o.is_open()));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .expect("second escape closes");
+        cx.run_until_parked();
+        assert!(!overlay.read_with(cx, |o, _| o.is_open()));
     }
 }

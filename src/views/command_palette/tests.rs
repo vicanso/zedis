@@ -715,3 +715,259 @@ fn new_tab_command_and_secondary_enter_open_tabs(cx: &mut TestAppContext) {
 
     set_servers_cache(before);
 }
+
+#[gpui::test]
+fn commands_include_terminal_sidebar_connection_search_settings_and_render_shortcut_hints(cx: &mut TestAppContext) {
+    use super::items::PaletteCommand;
+    use crate::helpers::{has_script_decoders, hot_key_label};
+    use gpui_kit::base::test_support::texts;
+
+    init_ui(cx);
+    let server_state = cx.new(|_| ZedisServerState::default());
+    let mut palette = None;
+    let handle: gpui::AnyWindowHandle = cx
+        .open_window(size(px(720.), px(520.)), |window, cx| {
+            let page_focus = cx.focus_handle();
+            let view = cx.new(|cx| ZedisCommandPalette::new(server_state.clone(), page_focus, window, cx));
+            palette = Some(view.clone());
+            Root::new(view, window, cx)
+        })
+        .into();
+    let palette = palette.expect("palette built");
+
+    // On Home (no active server): global commands exist, server-only ones stay hidden.
+    cx.update(|cx| {
+        let store = cx.global::<ZedisGlobalStore>().clone();
+        store.update(cx, |state, cx| state.clear_selected_server(cx));
+    });
+    palette.update(cx, |palette, cx| {
+        let items = palette.build_items(Scope::Commands, "", cx);
+        assert!(
+            items
+                .iter()
+                .any(|it| matches!(it.command, PaletteCommand::ToggleSidebar))
+        );
+        assert!(items.iter().any(|it| matches!(it.command, PaletteCommand::MultiSearch)));
+        assert!(
+            items
+                .iter()
+                .any(|it| matches!(it.command, PaletteCommand::NewConnection))
+        );
+        assert!(items.iter().any(|it| matches!(it.command, PaletteCommand::OpenProtos)));
+        assert_eq!(
+            items.iter().any(|it| matches!(it.command, PaletteCommand::OpenScripts)),
+            has_script_decoders()
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|it| matches!(it.command, PaletteCommand::ToggleTerminal))
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|it| matches!(it.command, PaletteCommand::EditConnection))
+        );
+    });
+
+    // On an active server route: connection commands & trailing shortcut hints render for matching queries.
+    cx.update(|cx| {
+        let store = cx.global::<ZedisGlobalStore>().clone();
+        store.update(cx, |state, cx| {
+            state.go_to(
+                Route::Server {
+                    id: "srv-cmd-cov".into(),
+                    db: 0,
+                    view: ServerView::Editor,
+                },
+                cx,
+            );
+        });
+    });
+    palette.update(cx, |palette, cx| palette.toggle(cx));
+    cx.run_until_parked();
+
+    let expected_terminal_kbd = hot_key_label("terminal").expect("terminal hotkey label");
+    let expected_sidebar_kbd = hot_key_label("toggle_sidebar").expect("toggle_sidebar hotkey label");
+
+    cx.update_window(handle, |_, window, cx| {
+        let query = palette.read(cx).query.clone();
+        query.update(cx, |state, cx| state.set_value("terminal", window, cx));
+        window.render_frame(cx);
+        let rendered: Vec<String> = texts(window).into_iter().map(|t| t.text().to_string()).collect();
+        let terminal_label = i18n_command_palette(cx, "cmd_toggle_terminal").to_string();
+        assert!(rendered.iter().any(|t| t == &terminal_label), "{rendered:?}");
+        assert!(rendered.iter().any(|t| t == &expected_terminal_kbd), "{rendered:?}");
+    })
+    .expect("render terminal query");
+
+    // Toggle terminal from Editor route flips terminal pane open.
+    assert!(!server_state.read_with(cx, |s, _| s.is_terminal()));
+    cx.update_window(handle, |_, window, cx| {
+        window.press("enter", cx);
+    })
+    .expect("run Toggle terminal");
+    cx.run_until_parked();
+    assert!(server_state.read_with(cx, |s, _| s.is_terminal()));
+
+    // Query "sidebar" shows Toggle sidebar + trailing ⌘B / Ctrl+B hint, and running it collapses sidebar.
+    palette.update(cx, |palette, cx| palette.toggle(cx));
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| cx.global::<ZedisGlobalStore>().read(cx).sidebar_collapsed()));
+    cx.update_window(handle, |_, window, cx| {
+        let query = palette.read(cx).query.clone();
+        query.update(cx, |state, cx| state.set_value("sidebar", window, cx));
+        window.render_frame(cx);
+        let rendered: Vec<String> = texts(window).into_iter().map(|t| t.text().to_string()).collect();
+        let sidebar_label = i18n_command_palette(cx, "cmd_toggle_sidebar").to_string();
+        assert!(rendered.iter().any(|t| t == &sidebar_label), "{rendered:?}");
+        assert!(rendered.iter().any(|t| t == &expected_sidebar_kbd), "{rendered:?}");
+        window.press("enter", cx);
+    })
+    .expect("run Toggle sidebar");
+    cx.run_until_parked();
+    assert!(cx.read(|cx| cx.global::<ZedisGlobalStore>().read(cx).sidebar_collapsed()));
+}
+
+#[gpui::test]
+fn command_palette_write_access_follows_lock_unlock_readonly_and_strict_readonly(cx: &mut TestAppContext) {
+    use super::items::{PaletteCommand, WriteAccessCommand};
+    use crate::connection::{AccessMode, RedisServer, ScriptedRespCarrier, register_test_server};
+    use gpui_kit::component::WindowExt;
+
+    init_ui(cx);
+    let normal_server = RedisServer {
+        name: "palette-write-normal".into(),
+        host: "127.0.0.1".into(),
+        port: 6379,
+        write_lock: None,
+        ..Default::default()
+    };
+    let normal_guard = register_test_server(normal_server, ScriptedRespCarrier::standalone("7.2.4"));
+    let normal_id = normal_guard.server_id().to_string();
+
+    let locked_server = RedisServer {
+        name: "palette-write-access".into(),
+        host: "127.0.0.1".into(),
+        port: 6379,
+        write_lock: Some(true),
+        ..Default::default()
+    };
+    let carrier = ScriptedRespCarrier::standalone("7.2.4");
+    let guard = register_test_server(locked_server, carrier);
+    let locked_id = guard.server_id().to_string();
+
+    cx.update(|cx| {
+        let store = cx.global::<ZedisGlobalStore>().clone();
+        store.update(cx, |state, cx| {
+            state.go_to(
+                Route::Server {
+                    id: normal_id.clone().into(),
+                    db: 0,
+                    view: ServerView::Editor,
+                },
+                cx,
+            );
+        });
+    });
+    let server_state = cx.new(|_| ZedisServerState::default());
+    server_state.update(cx, |state, cx| state.select(normal_id.into(), 0, cx));
+
+    let mut palette = None;
+    let handle: gpui::AnyWindowHandle = cx
+        .open_window(size(px(640.), px(480.)), |window, cx| {
+            let page_focus = cx.focus_handle();
+            let view = cx.new(|cx| ZedisCommandPalette::new(server_state.clone(), page_focus, window, cx));
+            palette = Some(view.clone());
+            Root::new(view, window, cx)
+        })
+        .into();
+    let palette = palette.expect("palette built");
+
+    let write_access_cmds = |cx: &mut TestAppContext| {
+        palette.update(cx, |palette, cx| {
+            palette
+                .build_items(Scope::Commands, "", cx)
+                .into_iter()
+                .filter_map(|it| match it.command {
+                    PaletteCommand::WriteAccess(cmd) => Some(cmd),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // 1) Normal ReadWrite starts writable -> EnableReadOnly, execute flips to DisableReadOnly.
+    assert_eq!(write_access_cmds(cx), vec![WriteAccessCommand::EnableReadOnly]);
+    cx.update_window(handle, |_, window, cx| {
+        palette.update(cx, |this, cx| {
+            this.execute(
+                &PaletteCommand::WriteAccess(WriteAccessCommand::EnableReadOnly),
+                false,
+                false,
+                window,
+                cx,
+            );
+        });
+    })
+    .expect("toggle readonly on");
+    assert!(server_state.read_with(cx, |s, _| s.readonly()));
+    assert_eq!(write_access_cmds(cx), vec![WriteAccessCommand::DisableReadOnly]);
+
+    // 2) Write-locked server in SafeMode -> UnlockWrites, executing opens confirmation dialog.
+    cx.update(|cx| {
+        let store = cx.global::<ZedisGlobalStore>().clone();
+        store.update(cx, |state, cx| {
+            state.go_to(
+                Route::Server {
+                    id: locked_id.clone().into(),
+                    db: 0,
+                    view: ServerView::Editor,
+                },
+                cx,
+            );
+        });
+    });
+    server_state.update(cx, |state, cx| {
+        state.select(locked_id.into(), 0, cx);
+        state.set_access_mode_for_test(AccessMode::SafeMode);
+    });
+    assert_eq!(write_access_cmds(cx), vec![WriteAccessCommand::UnlockWrites]);
+    cx.update_window(handle, |_, window, cx| {
+        palette.update(cx, |this, cx| {
+            this.execute(
+                &PaletteCommand::WriteAccess(WriteAccessCommand::UnlockWrites),
+                false,
+                false,
+                window,
+                cx,
+            );
+        });
+        assert!(window.has_active_dialog(cx));
+        window.close_dialog(cx);
+    })
+    .expect("open unlock writes confirm");
+
+    // 3) Temporarily unlocked -> LockWrites, executing locks writes back.
+    server_state.update(cx, |state, cx| state.unlock_writes(cx));
+    assert_eq!(write_access_cmds(cx), vec![WriteAccessCommand::LockWrites]);
+    cx.update_window(handle, |_, window, cx| {
+        palette.update(cx, |this, cx| {
+            this.execute(
+                &PaletteCommand::WriteAccess(WriteAccessCommand::LockWrites),
+                false,
+                false,
+                window,
+                cx,
+            );
+        });
+    })
+    .expect("lock writes back");
+    assert!(server_state.read_with(cx, |s, _| s.is_write_locked()));
+
+    // 4) StrictReadOnly hides WriteAccess command entirely.
+    server_state.update(cx, |state, _| {
+        state.set_access_mode_for_test(AccessMode::StrictReadOnly)
+    });
+    assert!(write_access_cmds(cx).is_empty());
+}

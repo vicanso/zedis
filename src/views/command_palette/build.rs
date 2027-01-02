@@ -18,11 +18,11 @@ use super::ZedisCommandPalette;
 use super::defaults::{build_empty_general_items, push_new_tab_item, push_servers};
 #[cfg(not(target_family = "wasm"))]
 use super::items::AppChore;
-use super::items::{CMD_SIGIL, FAV_SIGIL, PaletteCommand, PaletteItem, Scope, top_matching_keys};
-use crate::helpers::{fuzzy_score_prepared, prepare_fuzzy_query};
+use super::items::{CMD_SIGIL, FAV_SIGIL, PaletteCommand, PaletteItem, Scope, WriteAccessCommand, top_matching_keys};
+use crate::helpers::{fuzzy_score_prepared, has_script_decoders, prepare_fuzzy_query};
 use crate::states::{
     MetricsTab, RedisKeySpaceStats, Route, ServerView, ToolCatalog, ToolGateSnapshot, ZedisGlobalStore,
-    i18n_command_palette, i18n_shortcuts,
+    account_is_read_only, i18n_command_palette, i18n_shortcuts,
 };
 use crate::views::key_tree::db_select::{selectable_db_indices, should_show_db_switcher};
 #[cfg(not(target_family = "wasm"))]
@@ -52,6 +52,7 @@ pub(super) fn push_database_commands(items: &mut Vec<PaletteItem>, src: &DbComma
         items.push(PaletteItem {
             label,
             hint: SharedString::default(),
+            shortcut: None,
             search,
             prescore: None,
             section: None,
@@ -63,6 +64,7 @@ pub(super) fn push_database_commands(items: &mut Vec<PaletteItem>, src: &DbComma
     items.push(PaletteItem {
         label: switch_label,
         hint: SharedString::default(),
+        shortcut: None,
         search: switch_search,
         prescore: None,
         section: None,
@@ -113,6 +115,7 @@ impl ZedisCommandPalette {
                         items.push(PaletteItem {
                             label: format!("★ {key}").into(),
                             hint: SharedString::default(),
+                            shortcut: None,
                             search: key.to_string(),
                             prescore: None,
                             section: None,
@@ -145,6 +148,7 @@ impl ZedisCommandPalette {
                         items.push(PaletteItem {
                             label: key.clone(),
                             hint: type_hint.into(),
+                            shortcut: None,
                             search: key.to_string(),
                             // Carry the score so `ranked` doesn't fuzzy-match
                             // the same key against the same query again.
@@ -180,6 +184,7 @@ impl ZedisCommandPalette {
             items.push(PaletteItem {
                 label: home_label.clone(),
                 hint: SharedString::default(),
+                shortcut: None,
                 search: home_label.to_string(),
                 prescore: None,
                 section: None,
@@ -191,15 +196,7 @@ impl ZedisCommandPalette {
             Self::push_server_route_commands(items, id, db, current_route, &gates, cx);
         }
         push_new_tab_item(items, None, cx);
-        let settings_label = i18n_command_palette(cx, "cmd_settings");
-        items.push(PaletteItem {
-            label: settings_label.clone(),
-            hint: SharedString::default(),
-            search: settings_label.to_string(),
-            prescore: None,
-            section: None,
-            command: PaletteCommand::OpenSettings,
-        });
+        self.push_workspace_and_settings_commands(items, conn.is_some(), cx);
         #[cfg(not(target_family = "wasm"))]
         self.push_app_chores(items, cx);
         // Pub/Sub mode and non-route Tools menu actions share the catalog's gates.
@@ -210,11 +207,132 @@ impl ZedisCommandPalette {
         items.push(PaletteItem {
             label: shortcuts_label.clone(),
             hint: SharedString::default(),
+            shortcut: Some("keyboard_shortcuts"),
             search: shortcuts_label.to_string(),
             prescore: None,
             section: None,
             command: PaletteCommand::ShowShortcuts,
         });
+    }
+
+    fn push_workspace_and_settings_commands(
+        &self,
+        items: &mut Vec<PaletteItem>,
+        has_connection: bool,
+        cx: &Context<Self>,
+    ) {
+        let mut push =
+            |label: SharedString, shortcut: Option<&'static str>, keywords: &str, command: PaletteCommand| {
+                let search = if keywords.is_empty() {
+                    label.to_string()
+                } else {
+                    format!("{label} {keywords}")
+                };
+                items.push(PaletteItem {
+                    label,
+                    hint: SharedString::default(),
+                    shortcut,
+                    search,
+                    prescore: None,
+                    section: None,
+                    command,
+                });
+            };
+
+        let can_manage_connections = !account_is_read_only();
+        if has_connection {
+            push(
+                i18n_command_palette(cx, "cmd_toggle_terminal"),
+                Some("terminal"),
+                "terminal console cli shell cmd",
+                PaletteCommand::ToggleTerminal,
+            );
+        }
+        push(
+            i18n_command_palette(cx, "cmd_toggle_sidebar"),
+            Some("toggle_sidebar"),
+            "sidebar collapse expand panel navigation",
+            PaletteCommand::ToggleSidebar,
+        );
+        if can_manage_connections {
+            push(
+                i18n_command_palette(cx, "cmd_new_connection"),
+                None,
+                "new add server connection",
+                PaletteCommand::NewConnection,
+            );
+        }
+        if has_connection && can_manage_connections {
+            push(
+                i18n_command_palette(cx, "cmd_edit_connection"),
+                None,
+                "edit current connection server settings",
+                PaletteCommand::EditConnection,
+            );
+        }
+        if has_connection {
+            let s = self.server_state.read(cx);
+            if !s.is_strict_readonly() {
+                let (cmd, key, keywords) = if s.write_locked() && !s.strict_readonly() && s.unlock_remaining().is_some()
+                {
+                    (
+                        WriteAccessCommand::LockWrites,
+                        "cmd_lock_writes",
+                        "lock writes safe mode readonly",
+                    )
+                } else if s.is_write_locked() {
+                    (
+                        WriteAccessCommand::UnlockWrites,
+                        "cmd_unlock_writes",
+                        "unlock writes safe mode readonly",
+                    )
+                } else if s.readonly() {
+                    (
+                        WriteAccessCommand::DisableReadOnly,
+                        "cmd_disable_readonly",
+                        "readonly read-only writable disable enable writes",
+                    )
+                } else {
+                    (
+                        WriteAccessCommand::EnableReadOnly,
+                        "cmd_enable_readonly",
+                        "readonly read-only enable lock writes",
+                    )
+                };
+                push(
+                    i18n_command_palette(cx, key),
+                    None,
+                    keywords,
+                    PaletteCommand::WriteAccess(cmd),
+                );
+            }
+        }
+        push(
+            i18n_shortcuts(cx, "multi_search"),
+            Some("multi_search"),
+            "multi database search find all everywhere",
+            PaletteCommand::MultiSearch,
+        );
+        push(
+            i18n_command_palette(cx, "cmd_settings"),
+            Some("settings"),
+            "settings preferences",
+            PaletteCommand::OpenSettings,
+        );
+        push(
+            i18n_command_palette(cx, "cmd_protos"),
+            None,
+            "protobuf proto schema",
+            PaletteCommand::OpenProtos,
+        );
+        if has_script_decoders() {
+            push(
+                i18n_command_palette(cx, "cmd_scripts"),
+                None,
+                "custom decoders script lua",
+                PaletteCommand::OpenScripts,
+            );
+        }
     }
 
     fn push_server_route_commands(
@@ -241,6 +359,7 @@ impl ZedisCommandPalette {
             items.push(PaletteItem {
                 label: label.clone(),
                 hint,
+                shortcut: None,
                 search: label.to_string(),
                 prescore: None,
                 section: None,
@@ -257,6 +376,7 @@ impl ZedisCommandPalette {
                 items.push(PaletteItem {
                     label: label.clone(),
                     hint: hint.clone(),
+                    shortcut: None,
                     search: label.to_string(),
                     prescore: None,
                     section: None,
@@ -271,6 +391,7 @@ impl ZedisCommandPalette {
             items.push(PaletteItem {
                 label: tool.label,
                 hint: SharedString::default(),
+                shortcut: None,
                 search: tool.search,
                 prescore: None,
                 section: None,
@@ -331,6 +452,7 @@ impl ZedisCommandPalette {
             items.push(PaletteItem {
                 label,
                 hint: SharedString::default(),
+                shortcut: None,
                 search,
                 prescore: None,
                 section: None,

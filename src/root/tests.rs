@@ -17,7 +17,9 @@ use super::*;
 use crate::connection::{RedisServer, get_servers, set_servers_cache};
 #[cfg(not(target_family = "wasm"))]
 use crate::dialogs::{WHATS_NEW_DIALOG_NOTES_ID, WHATS_NEW_NOTIFICATION_ACTION_ID};
-use crate::helpers::{DEFAULT_UI_FONT_SIZE, MemuAction, NavAction, WorkspaceTabAction, ZoomAction};
+use crate::helpers::{
+    DEFAULT_UI_FONT_SIZE, MemuAction, NavAction, ToggleSidebar, WorkspaceTabAction, ZoomAction, new_hot_keys,
+};
 use crate::states::{
     GlobalEvent, LocaleAction, Route, ServerToolsAction, ServerView, SettingsAction, ThemeAction, ZedisAppState,
     ZedisGlobalStore, get_active_alerts_snapshot,
@@ -2013,4 +2015,28 @@ fn item_13_multi_tab_and_add_connection_discoverability(cx: &mut TestAppContext)
     );
 
     set_servers_cache(before);
+}
+
+#[gpui::test]
+fn toggle_sidebar_action_and_hotkey_toggle_collapsed_state(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.update(|cx| cx.bind_keys(new_hot_keys(cx)));
+    let (handle, root) = open_root(cx);
+
+    assert!(!stored(cx, |s| s.sidebar_collapsed()));
+
+    // Pressing secondary-b (⌘B / Ctrl+B) toggles sidebar collapsed state.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let focus = root.read(cx).active_content().read(cx).focus_handle();
+        focus.focus(window, cx);
+        window.press("secondary-b", cx);
+    })
+    .expect("press secondary-b");
+    cx.run_until_parked();
+    assert!(stored(cx, |s| s.sidebar_collapsed()));
+
+    // Dispatching ToggleSidebar directly restores expanded sidebar.
+    send(cx, handle, &root, ToggleSidebar);
+    assert!(!stored(cx, |s| s.sidebar_collapsed()));
 }
