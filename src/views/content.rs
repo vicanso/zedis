@@ -24,15 +24,16 @@ use crate::{
         content_area_width, i18n_common, update_session_and_save_quiet_debounced,
     },
     views::{
-        EditorEvent, UnsavedChecker, ZedisAclManager, ZedisClientsManager, ZedisConfigEditor, ZedisEditor,
-        ZedisFunctionEditor, ZedisHotkeys, ZedisKeyTree, ZedisLuaScriptLibrary, ZedisMemoryAnalysis, ZedisMetrics,
-        ZedisPersistence, ZedisPubsubEditor, ZedisSearchManager, ZedisServers, ZedisSlowlogEditor, ZedisStatusBar,
-        ZedisTerminal, ZedisTimeSeriesExplorer, ZedisUnsupportedPanel, ZedisValueSearch,
+        EditorEvent, TerminalViewEvent, UnsavedChecker, ZedisAclManager, ZedisClientsManager, ZedisConfigEditor,
+        ZedisEditor, ZedisFunctionEditor, ZedisHotkeys, ZedisKeyTree, ZedisLuaScriptLibrary, ZedisMemoryAnalysis,
+        ZedisMetrics, ZedisPersistence, ZedisPubsubEditor, ZedisSearchManager, ZedisServers, ZedisSlowlogEditor,
+        ZedisStatusBar, ZedisTerminal, ZedisTimeSeriesExplorer, ZedisUnsupportedPanel, ZedisValueSearch,
+        activate_or_toggle_terminal,
     },
 };
 use gpui::{
-    AnyView, App, Entity, EventEmitter, FocusHandle, Focusable, Pixels, Role, Subscription, Window, div, prelude::*,
-    px, rems,
+    AnyElement, AnyView, App, Entity, EventEmitter, FocusHandle, Focusable, Pixels, Role, Subscription, Window, div,
+    prelude::*, px, rems,
 };
 use gpui_kit::component::{
     resizable::{ResizableState, h_resizable, resizable_panel},
@@ -157,6 +158,7 @@ pub struct ZedisContent {
     was_busy: bool,
     last_dirty_emitted: bool,
     editor_dirty_subscription: Option<Subscription>,
+    terminal_subscription: Option<Subscription>,
 
     /// Event subscriptions for reactive updates
     _subscriptions: Vec<Subscription>,
@@ -186,6 +188,7 @@ impl ZedisContent {
         self.value_editor.take();
         self.editor_dirty_subscription = None;
         self.terminal.take();
+        self.terminal_subscription = None;
         self.emit_dirty_changed_if_toggled(cx);
     }
 
@@ -205,6 +208,10 @@ impl ZedisContent {
         let keep_server_workspace = route.is_server() || matches!(route, Route::Protos | Route::Scripts);
         if !keep_server_workspace {
             self.drop_editor_suite(cx);
+        } else if route.server_view() != Some(ServerView::Editor)
+            && let Some(terminal) = &self.terminal
+        {
+            terminal.update(cx, |terminal, cx| terminal.set_maximized(false, cx));
         }
         if route != Route::Protos {
             self.proto_editor.take();
@@ -475,6 +482,7 @@ impl ZedisContent {
             was_busy: false,
             last_dirty_emitted: false,
             editor_dirty_subscription: None,
+            terminal_subscription: None,
             proto_editor: None,
             #[cfg(not(target_family = "wasm"))]
             script_editor: None,
@@ -746,6 +754,20 @@ impl ZedisContent {
         )
     }
 
+    fn ensure_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<ZedisTerminal> {
+        let server_state = self.server_state.clone();
+        self.terminal
+            .get_or_insert_with(|| {
+                debug!("Creating new terminal view");
+                let entity = cx.new(|cx| ZedisTerminal::new(server_state, window, cx));
+                self.terminal_subscription = Some(cx.subscribe(&entity, |_, _, _: &TerminalViewEvent, cx| {
+                    cx.notify();
+                }));
+                entity
+            })
+            .clone()
+    }
+
     /// Render the main editor interface with resizable panels
     ///
     /// Layout:
@@ -753,8 +775,15 @@ impl ZedisContent {
     /// - Right panel: Value editor or terminal for the selected key
     ///
     /// The key tree width is user-adjustable and persisted to disk.
-    fn render_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let server_state = self.server_state.clone();
+        let is_terminal = server_state.read(cx).is_terminal();
+        if is_terminal {
+            let terminal = self.ensure_terminal(window, cx);
+            if terminal.read(cx).is_maximized() {
+                return div().size_full().child(terminal).into_any_element();
+            }
+        }
 
         let key_tree = self
             .key_tree
@@ -787,15 +816,8 @@ impl ZedisContent {
             }
         }
 
-        let right_panel_content = if server_state.read(cx).is_terminal() {
-            let terminal = self
-                .terminal
-                .get_or_insert_with(|| {
-                    debug!("Creating new terminal view");
-                    cx.new(|cx| ZedisTerminal::new(server_state.clone(), window, cx))
-                })
-                .clone();
-            terminal.into_any_element()
+        let right_panel_content = if is_terminal {
+            self.ensure_terminal(window, cx).into_any_element()
         } else {
             let value_editor = self
                 .value_editor
@@ -838,6 +860,7 @@ impl ZedisContent {
                     state.set_key_tree_width(width);
                 });
             }))
+            .into_any_element()
     }
 }
 
@@ -945,9 +968,7 @@ impl Render for ZedisContent {
                             });
                         }
                         EditorAction::Cmd => {
-                            this.server_state.update(cx, |state, cx| {
-                                state.toggle_terminal(cx);
-                            });
+                            activate_or_toggle_terminal(Some(&this.server_state), cx);
                         }
                         _ => {
                             cx.propagate();

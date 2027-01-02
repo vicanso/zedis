@@ -337,7 +337,7 @@ pub(super) fn on_editor(this: &mut Zedis, e: &EditorAction, window: &mut Window,
 /// global keybinding only reaches here when no deeper handler
 /// (focused input, open dialog, command palette) claimed the
 /// keystroke; no-op on routes without a back affordance.
-pub(super) fn on_nav(_this: &mut Zedis, _e: &NavAction, window: &mut Window, cx: &mut Context<Zedis>) {
+pub(super) fn on_nav(this: &mut Zedis, _e: &NavAction, window: &mut Window, cx: &mut Context<Zedis>) {
     // Esc first dismisses an open dialog (the server editor,
     // import/export, a confirm alert, …). This binding lives in the
     // `Workspace` context and consumes Esc without propagating, so
@@ -349,17 +349,23 @@ pub(super) fn on_nav(_this: &mut Zedis, _e: &NavAction, window: &mut Window, cx:
         window.close_dialog(cx);
         return;
     }
+    let route = cx.global::<ZedisGlobalStore>().read(cx).route();
+    if matches!(
+        route,
+        Route::Server {
+            view: ServerView::Editor,
+            ..
+        }
+    ) {
+        let server_state = this.active_content().read(cx).server_state();
+        if server_state.read(cx).is_terminal() {
+            server_state.update(cx, |state, cx| state.set_terminal(false, cx));
+        }
+        return;
+    }
     cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
         store.update(cx, |state, cx| {
-            if !matches!(
-                state.route(),
-                Route::Home
-                    | Route::Settings
-                    | Route::Server {
-                        view: ServerView::Editor,
-                        ..
-                    }
-            ) {
+            if !matches!(state.route(), Route::Home | Route::Settings) {
                 let has_server = state.route().server().is_some()
                     || state.selected_server().is_some_and(|(id, _)| get_server(id).is_ok());
                 if has_server {

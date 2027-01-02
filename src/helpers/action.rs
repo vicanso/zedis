@@ -145,6 +145,8 @@ pub enum TerminalAction {
     CopyAll,
     Save,
     Clear,
+    /// Dismiss terminal overlays/suggestions first, or close the terminal pane when unconsumed.
+    Escape,
 }
 
 /// UI zoom (⌘+ / ⌘- / ⌘0): steps the UI font size Settings also drives, so
@@ -1027,6 +1029,9 @@ pub fn new_hot_keys(cx: &App) -> Vec<KeyBinding> {
         // Esc inside a secondary window closes it once inner dialogs,
         // popups, inputs, and sub-editor edit views have passed it up.
         KeyBinding::new("escape", SecondaryWindowAction::Close, Some("SecondaryWindow")),
+        // Esc inside Terminal dismisses reverse search or command autocomplete first,
+        // and closes the terminal pane when unconsumed.
+        KeyBinding::new("escape", TerminalAction::Escape, Some("Terminal")),
         // Scoped to the JSONPath bar so it only overrides `tab` there;
         // the handler propagates when no completion menu is open, so
         // normal focus movement still works.

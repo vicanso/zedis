@@ -27,14 +27,17 @@ use crate::{
     error::Error,
     helpers::{TerminalAction, get_mono_font_family, humanize_keystroke, starts_with_ignore_ascii_case},
     states::{
-        ServerEvent, WriteGate, ZedisGlobalStore, ZedisServerState, command_history, i18n_common, i18n_terminal,
-        record_command, update_app_state_and_save_quiet,
+        ServerEvent, ServerView, WriteGate, ZedisGlobalStore, ZedisServerState, command_history, i18n_common,
+        i18n_terminal, record_command, update_app_state_and_save_quiet,
     },
     views::{bridge_danger, confirm_dangerous_command, confirm_unlock_writes},
 };
 #[cfg(not(target_family = "wasm"))]
 use gpui::Task;
-use gpui::{App, ClipboardItem, Entity, SharedString, Subscription, Window, div, prelude::*, px, rems};
+use gpui::{
+    App, ClipboardItem, Entity, EventEmitter, FocusHandle, Focusable, SharedString, Subscription, Window, div,
+    prelude::*, px, rems,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Icon, Selectable, Sizable, WindowExt,
@@ -48,6 +51,7 @@ use gpui_kit::component::{
     kbd::Kbd,
     label::Label,
     notification::Notification,
+    separator::Separator,
     v_flex,
 };
 use rust_i18n::t;
@@ -72,6 +76,39 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 const CMD_LABEL: &str = "$";
 const CMD_CLEAR: &str = "clear";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const TERM_MAXIMIZE_BTN_ID: &str = "term-toggle-maximize";
+pub(crate) const TERM_CLOSE_BTN_ID: &str = "term-close";
+
+pub enum TerminalViewEvent {
+    MaximizeChanged,
+}
+
+/// Shared terminal activation for Sidebar, StatusBar, and `⌘J` (`EditorAction::Cmd`).
+///
+/// On a non-Editor panel, keeps/sets `terminal = true` and navigates to `ServerView::Editor`;
+/// when already on `ServerView::Editor`, toggles the terminal pane.
+pub(in crate::views) fn activate_or_toggle_terminal(server_state: Option<&Entity<ZedisServerState>>, cx: &mut App) {
+    let on_editor = cx
+        .try_global::<ZedisGlobalStore>()
+        .and_then(|store| store.read(cx).route().server_view())
+        == Some(ServerView::Editor);
+    if let Some(state) = server_state {
+        if on_editor {
+            state.update(cx, |state, cx| state.toggle_terminal(cx));
+        } else {
+            state.update(cx, |state, cx| state.set_terminal(true, cx));
+        }
+    }
+    if !on_editor {
+        cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
+            store.update(cx, |state, cx| {
+                if state.route().server_view() != Some(ServerView::Editor) {
+                    state.toggle_view(ServerView::Editor, cx);
+                }
+            });
+        });
+    }
+}
 
 /// The banner a cleared terminal starts with: the logo, and the name under
 /// it rather than beside it. Beside the logo's middle row it made a line of
@@ -87,6 +124,8 @@ ZEDIS Native Redis GUI v{VERSION}
 
 pub struct ZedisTerminal {
     server_state: Entity<ZedisServerState>,
+    focus_handle: FocusHandle,
+    maximized: bool,
     cmd_output_state: Entity<EditorState>,
     /// What the output pane shows, as blocks (see [`TranscriptEntry`]).
     transcript: Vec<Block>,
@@ -218,13 +257,18 @@ impl ZedisTerminal {
                 ServerEvent::ServerSelected(_) => {
                     this.drop_connection();
                     this.reset_cmd_state(cx);
+                    this.set_maximized(false, cx);
                 }
                 ServerEvent::ServerInfoUpdated => {
                     this.update_redis_commands(cx);
                 }
-                ServerEvent::TerminalToggled(toggled) if *toggled => {
-                    this.should_focus_input = true;
-                    cx.notify();
+                ServerEvent::TerminalToggled(toggled) => {
+                    if *toggled {
+                        this.should_focus_input = true;
+                        cx.notify();
+                    } else {
+                        this.set_maximized(false, cx);
+                    }
                 }
                 _ => {}
             }),
@@ -263,6 +307,8 @@ impl ZedisTerminal {
         let reply_format = cx.global::<ZedisGlobalStore>().read(cx).terminal_reply_format();
         let mut this = Self {
             server_state,
+            focus_handle: cx.focus_handle(),
+            maximized: false,
             cmd_output_state,
             transcript: Vec::new(),
             cmd_output_text: String::new(),
@@ -290,7 +336,388 @@ impl ZedisTerminal {
         this.update_redis_commands(cx);
         this
     }
+
+    pub(crate) fn is_maximized(&self) -> bool {
+        self.maximized
+    }
+
+    pub(crate) fn set_maximized(&mut self, maximized: bool, cx: &mut Context<Self>) {
+        if self.maximized == maximized {
+            return;
+        }
+        self.maximized = maximized;
+        cx.emit(TerminalViewEvent::MaximizeChanged);
+        cx.notify();
+    }
+
+    fn toggle_maximize(&mut self, cx: &mut Context<Self>) {
+        self.set_maximized(!self.maximized, cx);
+    }
+
+    fn close_terminal(&mut self, cx: &mut Context<Self>) {
+        self.set_maximized(false, cx);
+        self.server_state.update(cx, |state, cx| {
+            state.set_terminal(false, cx);
+        });
+    }
+
+    fn step_cmd_history_or_suggestion(&mut self, is_up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reverse_search.is_some() {
+            self.step_reverse_search(is_up, cx);
+            cx.stop_propagation();
+            return;
+        }
+        let input = self.cmd_input_state.read(cx).value();
+        if input.is_empty() || self.cmd_history_index.is_some() {
+            self.handle_cmd_history(is_up, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.cmd_suggestions.is_empty() {
+            return;
+        }
+        let max = self.cmd_suggestions.len() - 1;
+        let new_index = if is_up {
+            if let Some(current) = self.cmd_suggestion_index {
+                if current > 0 { current - 1 } else { max }
+            } else {
+                max
+            }
+        } else if let Some(current) = self.cmd_suggestion_index {
+            (current + 1).min(max)
+        } else {
+            0
+        };
+        self.cmd_suggestion_index = Some(new_index);
+        if let Some(cmd) = self.cmd_suggestions.get(new_index) {
+            let cmd: SharedString = cmd.clone().into();
+            self.cmd_input_state.update(cx, |state, cx| {
+                state.set_value(cmd, window, cx);
+                state.set_cursor_position(Position::new(0, u32::MAX), window, cx);
+            });
+        }
+        cx.notify();
+        cx.stop_propagation();
+    }
+
+    fn render_output_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let reply_format = self.reply_format;
+        let maximized = self.maximized;
+        let toolbar_border = cx.theme().border;
+        let max_icon = if maximized {
+            IconName::Minimize
+        } else {
+            IconName::Maximize
+        };
+        let max_tooltip = if maximized {
+            i18n_terminal(cx, "restore_tooltip")
+        } else {
+            i18n_terminal(cx, "maximize_tooltip")
+        };
+        let close_label = i18n_terminal(cx, "close_tooltip");
+        let close_tooltip: SharedString = format!("{close_label} ({})", humanize_keystroke("escape")).into();
+
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(toolbar_border)
+            .child(
+                ButtonGroup::new("term-reply-format")
+                    .compact()
+                    .small()
+                    .outline()
+                    .children(ReplyFormat::ALL.into_iter().enumerate().map(|(ix, format)| {
+                        Button::new(("term-reply-format", ix))
+                            .label(reply_format_label(format, cx))
+                            .selected(format == reply_format)
+                    }))
+                    .on_click(cx.listener(|this, clicks: &Vec<usize>, _window, cx| {
+                        if let Some(format) = clicks.first().and_then(|ix| ReplyFormat::ALL.get(*ix)) {
+                            this.set_reply_format(*format, cx);
+                        }
+                    })),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("term-copy-output")
+                            .label(i18n_terminal(cx, "copy_output"))
+                            .ghost()
+                            .small()
+                            .tooltip(i18n_terminal(cx, "copy_output_tooltip"))
+                            .on_click(cx.listener(|this, _, window, cx| this.copy_output(window, cx))),
+                    )
+                    .when(saves_files(), |this| {
+                        this.child(
+                            Button::new("term-save-output")
+                                .label(i18n_terminal(cx, "save_output"))
+                                .ghost()
+                                .small()
+                                .tooltip(i18n_terminal(cx, "save_output_tooltip"))
+                                .on_click(cx.listener(|this, _, window, cx| this.save_output(window, cx))),
+                        )
+                    })
+                    .child(
+                        Button::new("term-clear-output")
+                            .label(i18n_terminal(cx, "clear"))
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.reset_cmd_state(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(Separator::vertical().h_4().flex_shrink_0())
+                    .child(
+                        Button::new(TERM_MAXIMIZE_BTN_ID)
+                            .ghost()
+                            .small()
+                            .selected(maximized)
+                            .aria_selected(maximized)
+                            .icon(max_icon)
+                            .accessibility_label(max_tooltip.clone())
+                            .tooltip(max_tooltip)
+                            .on_click(cx.listener(|this, _, _window, cx| this.toggle_maximize(cx))),
+                    )
+                    .child(
+                        Button::new(TERM_CLOSE_BTN_ID)
+                            .ghost()
+                            .small()
+                            .icon(IconName::X)
+                            .accessibility_label(close_label)
+                            .tooltip(close_tooltip)
+                            .on_click(cx.listener(|this, _, _window, cx| this.close_terminal(cx))),
+                    ),
+            )
+    }
+
+    fn render_suggestions(&self, font_family: &SharedString, cx: &App) -> Option<impl IntoElement + use<>> {
+        if self.cmd_suggestions.is_empty() {
+            return None;
+        }
+        let border = cx.theme().border;
+        let bg = cx.theme().background;
+        let list_active = cx.theme().list_active;
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let radius = cx.theme().radius;
+
+        Some(
+            div()
+                .w_full()
+                .bg(bg)
+                .border_t_1()
+                .border_color(border)
+                .p_1()
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .children(self.cmd_suggestions.iter().enumerate().map(|(idx, cmd)| {
+                            let is_selected = self.cmd_suggestion_index == Some(idx);
+                            let text = format!("{}: {cmd}", idx + 1);
+                            let (summary, syntax) = get_command_description(cmd).unwrap_or_default();
+                            let doc_url = command_doc_url(cmd);
+                            let make_label = |kind: &'static str, text: SharedString| {
+                                Label::new(text)
+                                    .id(kind)
+                                    .font_family(font_family.clone())
+                                    .text_sm()
+                                    .text_color(muted)
+                            };
+                            h_flex()
+                                .id(("term-cmd-suggestion", idx))
+                                .px_2()
+                                .py_1()
+                                .rounded(radius)
+                                .items_start()
+                                .justify_between()
+                                .gap_2()
+                                .when(is_selected, |this| this.bg(list_active))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .child(Label::new(text).font_family(font_family.clone()).text_color(fg))
+                                        .child(make_label("syntax", syntax.into()))
+                                        .child(make_label("summary", summary.into())),
+                                )
+                                .child(
+                                    // Hardcoded English like the rest of this panel.
+                                    Button::new(SharedString::from(format!("term-cmd-doc-{cmd}")))
+                                        .icon(Icon::new(IconName::ExternalLink))
+                                        .ghost()
+                                        .small()
+                                        .tooltip(format!("{cmd} docs — {doc_url}"))
+                                        .on_click(move |_, _window, cx| cx.open_url(&doc_url)),
+                                )
+                        })),
+                ),
+        )
+    }
+
+    fn render_bottom_bar(&mut self, font_family: &SharedString, cx: &mut Context<Self>) -> impl IntoElement {
+        let handle_move_up = cx.listener(|this, _: &MoveUp, window, cx| {
+            this.step_cmd_history_or_suggestion(true, window, cx);
+        });
+        let handle_move_down = cx.listener(|this, _: &MoveDown, window, cx| {
+            this.step_cmd_history_or_suggestion(false, window, cx);
+        });
+        let handle_other_keys = cx.listener(|this, _: &gpui::KeyDownEvent, _window, _cx| {
+            this.cmd_history_index = None;
+        });
+        // Captured (fires before the focused input) so Ctrl+R and reverse-search
+        // Esc work regardless of what InputState binds them to.
+        let handle_capture_keys = cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+            let ks = &event.keystroke;
+            if ks.modifiers.control && ks.key == "r" {
+                this.enter_or_advance_reverse_search(window, cx);
+                cx.stop_propagation();
+            } else if this.reverse_search.is_some() && ks.key == "escape" {
+                this.cancel_reverse_search(window, cx);
+                cx.stop_propagation();
+            }
+        });
+
+        let batch_mode = self.batch_mode;
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let search_active = self.reverse_search.is_some();
+        let current_match = self.current_reverse_match();
+        let panel_db = self.server_state.read(cx).db();
+        let prompt_db = self.terminal_db.filter(|db| *db != panel_db);
+
+        let row_body = if search_active {
+            let match_label = match &current_match {
+                Some(m) => Label::new(m.clone()).text_color(cx.theme().foreground),
+                None => Label::new(i18n_terminal(cx, "no_match")).text_color(muted),
+            };
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .child(
+                    Label::new("(reverse-i-search)`")
+                        .font_family(font_family.clone())
+                        .text_color(muted),
+                )
+                .child(
+                    div().min_w(px(60.)).child(
+                        Input::new(&self.search_input_state)
+                            .font_family(font_family.clone())
+                            .appearance(false),
+                    ),
+                )
+                .child(Label::new("`:").font_family(font_family.clone()).text_color(muted))
+                .child(match_label.font_family(font_family.clone()))
+                .child(div().flex_1())
+                .child(
+                    Label::new(i18n_terminal(cx, "history_search_hint"))
+                        .text_xs()
+                        .text_color(muted),
+                )
+        } else {
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_1()
+                .pl_2()
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .items_center()
+                        .gap_1()
+                        .child(Label::new(CMD_LABEL).text_color(cx.theme().yellow))
+                        .when_some(prompt_db, |this, db| {
+                            this.child(
+                                Label::new(format!("[{db}]"))
+                                    .font_family(font_family.clone())
+                                    .text_color(muted),
+                            )
+                        })
+                        .child(
+                            Textarea::new(&self.cmd_input_state)
+                                .flex_1()
+                                .font_family(font_family.clone())
+                                .appearance(false),
+                        ),
+                )
+                .child(
+                    Button::new("term-mode-batch")
+                        .label(i18n_terminal(cx, "batch"))
+                        .ghost()
+                        .small()
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_batch_mode(window, cx))),
+                )
+        };
+        let repl_row = div()
+            .w_full()
+            .border_t_1()
+            .border_color(border)
+            .capture_action(handle_move_up)
+            .capture_action(handle_move_down)
+            .capture_key_down(handle_capture_keys)
+            .on_key_down(handle_other_keys)
+            .child(row_body);
+
+        v_flex()
+            .w_full()
+            .when(batch_mode, |this| {
+                this.child(
+                    div().w_full().h(rems(11.25)).border_t_1().border_color(border).child(
+                        Editor::new(&self.batch_input_state)
+                            .w_full()
+                            .h_full()
+                            .font_family(font_family.clone())
+                            .appearance(false),
+                    ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(border)
+                        .child(
+                            Button::new("term-batch-run")
+                                .label(i18n_terminal(cx, "run"))
+                                .primary()
+                                .small()
+                                .on_click(cx.listener(|this, _, window, cx| this.run_batch(window, cx))),
+                        )
+                        .child(Kbd::label(humanize_keystroke("secondary-enter")).outline())
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("term-mode-repl")
+                                .label("REPL")
+                                .ghost()
+                                .small()
+                                .on_click(cx.listener(|this, _, window, cx| this.toggle_batch_mode(window, cx))),
+                        ),
+                )
+            })
+            .when(!batch_mode, |this| {
+                this.children(self.render_suggestions(font_family, cx)).child(repl_row)
+            })
+    }
 }
+
+impl Focusable for ZedisTerminal {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EventEmitter<TerminalViewEvent> for ZedisTerminal {}
 
 impl Render for ZedisTerminal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -319,139 +746,14 @@ impl Render for ZedisTerminal {
 
         let font_family: SharedString = get_mono_font_family().into();
 
-        let handle_cmd_arrow = |this: &mut Self, is_up: bool, window: &mut Window, cx: &mut Context<Self>| {
-            // While the reverse-search overlay is open the arrows step through
-            // its matches (↑ older, ↓ newer) instead of driving REPL
-            // completion/history.
-            if this.reverse_search.is_some() {
-                this.step_reverse_search(is_up, cx);
-                cx.stop_propagation();
-                return;
-            }
-            let input = this.cmd_input_state.read(cx).value();
-            if input.is_empty() || this.cmd_history_index.is_some() {
-                this.handle_cmd_history(is_up, window, cx);
-                cx.stop_propagation();
-                return;
-            }
-            if this.cmd_suggestions.is_empty() {
-                return;
-            }
-            let max = this.cmd_suggestions.len() - 1;
-            let new_index = if is_up {
-                if let Some(current) = this.cmd_suggestion_index {
-                    if current > 0 { current - 1 } else { max }
-                } else {
-                    max
-                }
-            } else if let Some(current) = this.cmd_suggestion_index {
-                (current + 1).min(max)
-            } else {
-                0
-            };
-            this.cmd_suggestion_index = Some(new_index);
-            if let Some(cmd) = this.cmd_suggestions.get(new_index) {
-                let cmd: SharedString = cmd.clone().into();
-                this.cmd_input_state.update(cx, |state, cx| {
-                    state.set_value(cmd, window, cx);
-                    state.set_cursor_position(Position::new(0, u32::MAX), window, cx);
-                });
-            }
-            cx.notify();
-            cx.stop_propagation();
-        };
-
-        let handle_move_up = cx.listener(move |this, _: &MoveUp, window, cx| {
-            handle_cmd_arrow(this, true, window, cx);
-        });
-        let handle_move_down = cx.listener(move |this, _: &MoveDown, window, cx| {
-            handle_cmd_arrow(this, false, window, cx);
-        });
-        let handle_other_keys = cx.listener(|this, _: &gpui::KeyDownEvent, _window, _cx| {
-            this.cmd_history_index = None;
-        });
-        // Captured (fires before the focused input) so Ctrl+R and Esc work
-        // regardless of what the InputState binds them to. Ctrl+R opens the
-        // reverse search and steps through matches; Esc closes it.
-        let handle_capture_keys = cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-            let ks = &event.keystroke;
-            if ks.modifiers.control && ks.key == "r" {
-                this.enter_or_advance_reverse_search(window, cx);
-                cx.stop_propagation();
-            } else if this.reverse_search.is_some() && ks.key == "escape" {
-                this.cancel_reverse_search(window, cx);
-                cx.stop_propagation();
-            }
-        });
-
-        let reply_format = self.reply_format;
-        let toolbar_border = cx.theme().border;
-        // Above the output: how replies are drawn, and what to do with the
-        // whole transcript. Labels, not icons — three quiet commands beside
-        // a segmented choice.
-        let output_toolbar = h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .px_2()
-            .py_1()
-            .border_b_1()
-            .border_color(toolbar_border)
-            .child(
-                ButtonGroup::new("term-reply-format")
-                    .compact()
-                    .small()
-                    .outline()
-                    .children(ReplyFormat::ALL.into_iter().enumerate().map(|(ix, format)| {
-                        Button::new(("term-reply-format", ix))
-                            .label(reply_format_label(format, cx))
-                            .selected(format == reply_format)
-                    }))
-                    .on_click(cx.listener(|this, clicks: &Vec<usize>, _window, cx| {
-                        if let Some(format) = clicks.first().and_then(|ix| ReplyFormat::ALL.get(*ix)) {
-                            this.set_reply_format(*format, cx);
-                        }
-                    })),
-            )
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(
-                        Button::new("term-copy-output")
-                            .label(i18n_terminal(cx, "copy_output"))
-                            .ghost()
-                            .small()
-                            .tooltip(i18n_terminal(cx, "copy_output_tooltip"))
-                            .on_click(cx.listener(|this, _, window, cx| this.copy_output(window, cx))),
-                    )
-                    // A file in Downloads, revealed in the file manager.
-                    .when(saves_files(), |this| {
-                        this.child(
-                            Button::new("term-save-output")
-                                .label(i18n_terminal(cx, "save_output"))
-                                .ghost()
-                                .small()
-                                .tooltip(i18n_terminal(cx, "save_output_tooltip"))
-                                .on_click(cx.listener(|this, _, window, cx| this.save_output(window, cx))),
-                        )
-                    })
-                    .child(
-                        Button::new("term-clear-output")
-                            .label(i18n_terminal(cx, "clear"))
-                            .ghost()
-                            .small()
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.reset_cmd_state(cx);
-                                cx.notify();
-                            })),
-                    ),
-            );
-
         v_flex()
+            .id("zedis-terminal")
             .w_full()
             .h_full()
+            .track_focus(&self.focus_handle)
+            .key_context("Terminal")
             .on_action(cx.listener(|this, action: &TerminalAction, window, cx| this.handle_action(action, window, cx)))
-            .child(output_toolbar)
+            .child(self.render_output_toolbar(cx))
             .child(
                 div().flex_1().min_h_0().w_full().relative().child(
                     div().absolute().inset_0().size_full().overflow_hidden().child(
@@ -482,207 +784,7 @@ impl Render for ZedisTerminal {
                     ),
                 ),
             )
-            .child({
-                let batch_mode = self.batch_mode;
-                let border = cx.theme().border;
-
-                let muted = cx.theme().muted_foreground;
-                let search_active = self.reverse_search.is_some();
-                let current_match = self.current_reverse_match();
-                // `[n]` after the prompt, redis-cli style, once a `SELECT`
-                // typed here has parted the terminal from the key tree's db.
-                let panel_db = self.server_state.read(cx).db();
-                let prompt_db = self.terminal_db.filter(|db| *db != panel_db);
-
-                // The bottom row: normally the single-line REPL (completion +
-                // history + Batch toggle); while reverse-search is active it is
-                // replaced in place by the `(reverse-i-search)` overlay. Built
-                // unconditionally so the captured arrow/key handlers (and the
-                // Ctrl+R capture that *opens* search) are always consumed.
-                let row_body = if search_active {
-                    // (reverse-i-search)`<query>`: <matched command>
-                    let match_label = match &current_match {
-                        Some(m) => Label::new(m.clone()).text_color(cx.theme().foreground),
-                        None => Label::new(i18n_terminal(cx, "no_match")).text_color(muted),
-                    };
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_1()
-                        .px_2()
-                        .py_1()
-                        .child(
-                            Label::new("(reverse-i-search)`")
-                                .font_family(font_family.clone())
-                                .text_color(muted),
-                        )
-                        .child(
-                            div().min_w(px(60.)).child(
-                                Input::new(&self.search_input_state)
-                                    .font_family(font_family.clone())
-                                    .appearance(false),
-                            ),
-                        )
-                        .child(Label::new("`:").font_family(font_family.clone()).text_color(muted))
-                        .child(match_label.font_family(font_family.clone()))
-                        .child(div().flex_1())
-                        .child(
-                            Label::new(i18n_terminal(cx, "history_search_hint"))
-                                .text_xs()
-                                .text_color(muted),
-                        )
-                } else {
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_1()
-                        // The prompt starts where the search row's text does
-                        // (`px_2`): it sat against the pane's edge while the
-                        // Batch button kept its own padding off the other.
-                        .pl_2()
-                        .child(
-                            // `prefix` is an `Input` adornment and a
-                            // `Textarea` has none, so the `>` marker sits
-                            // beside the box instead of inside its frame —
-                            // identical on screen, since the box draws no
-                            // frame here anyway.
-                            h_flex()
-                                .flex_1()
-                                .items_center()
-                                .gap_1()
-                                .child(Label::new(CMD_LABEL).text_color(cx.theme().yellow))
-                                .when_some(prompt_db, |this, db| {
-                                    this.child(
-                                        Label::new(format!("[{db}]"))
-                                            .font_family(font_family.clone())
-                                            .text_color(muted),
-                                    )
-                                })
-                                .child(
-                                    Textarea::new(&self.cmd_input_state)
-                                        .flex_1()
-                                        .font_family(font_family.clone())
-                                        .appearance(false),
-                                ),
-                        )
-                        .child(
-                            Button::new("term-mode-batch")
-                                .label(i18n_terminal(cx, "batch"))
-                                .ghost()
-                                .small()
-                                .on_click(cx.listener(|this, _, window, cx| this.toggle_batch_mode(window, cx))),
-                        )
-                };
-                let repl_row = div()
-                    .w_full()
-                    .border_t_1()
-                    .border_color(border)
-                    .capture_action(handle_move_up)
-                    .capture_action(handle_move_down)
-                    .capture_key_down(handle_capture_keys)
-                    .on_key_down(handle_other_keys)
-                    .child(row_body);
-
-                v_flex()
-                    .w_full()
-                    .when(batch_mode, |this| {
-                        this.child(
-                            div().w_full().h(rems(11.25)).border_t_1().border_color(border).child(
-                                Editor::new(&self.batch_input_state)
-                                    .w_full()
-                                    .h_full()
-                                    .font_family(font_family.clone())
-                                    .appearance(false),
-                            ),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .gap_2()
-                                .px_2()
-                                .py_1()
-                                .border_t_1()
-                                .border_color(border)
-                                .child(
-                                    Button::new("term-batch-run")
-                                        .label(i18n_terminal(cx, "run"))
-                                        .primary()
-                                        .small()
-                                        .on_click(cx.listener(|this, _, window, cx| this.run_batch(window, cx))),
-                                )
-                                .child(
-                                    // The input's own `secondary` Enter: ⌘ on a
-                                    // Mac keyboard, Ctrl elsewhere — one of the
-                                    // two, not both spelled out.
-                                    Kbd::label(humanize_keystroke("secondary-enter")).outline(),
-                                )
-                                .child(div().flex_1())
-                                .child(
-                                    Button::new("term-mode-repl").label("REPL").ghost().small().on_click(
-                                        cx.listener(|this, _, window, cx| this.toggle_batch_mode(window, cx)),
-                                    ),
-                                ),
-                        )
-                    })
-                    .when(!batch_mode, |this| {
-                        this.when(!self.cmd_suggestions.is_empty(), |this| {
-                            this.child(
-                                div()
-                                    .w_full()
-                                    .bg(cx.theme().background)
-                                    .border_t_1()
-                                    .border_color(border)
-                                    .p_1()
-                                    .child(v_flex().gap_0p5().children(self.cmd_suggestions.iter().enumerate().map(
-                                        |(idx, cmd)| {
-                                            let is_selected = self.cmd_suggestion_index == Some(idx);
-                                            let text = format!("{}: {cmd}", idx + 1);
-                                            let (summary, syntax) = get_command_description(cmd).unwrap_or_default();
-                                            let doc_url = command_doc_url(cmd);
-                                            let make_label = |kind: &'static str, text: SharedString| {
-                                                Label::new(text)
-                                                    .id(kind)
-                                                    .font_family(font_family.clone())
-                                                    .text_sm()
-                                                    .text_color(cx.theme().muted_foreground)
-                                            };
-                                            h_flex()
-                                                .id(("term-cmd-suggestion", idx))
-                                                .px_2()
-                                                .py_1()
-                                                .rounded(cx.theme().radius)
-                                                .items_start()
-                                                .justify_between()
-                                                .gap_2()
-                                                .when(is_selected, |this| this.bg(cx.theme().list_active))
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .child(
-                                                            Label::new(text)
-                                                                .font_family(font_family.clone())
-                                                                .text_color(cx.theme().foreground),
-                                                        )
-                                                        .child(make_label("syntax", syntax.into()))
-                                                        .child(make_label("summary", summary.into())),
-                                                )
-                                                .child(
-                                                    // Hardcoded English like the rest of this panel.
-                                                    Button::new(SharedString::from(format!("term-cmd-doc-{cmd}")))
-                                                        .icon(Icon::new(IconName::ExternalLink))
-                                                        .ghost()
-                                                        .small()
-                                                        .tooltip(format!("{cmd} docs — {doc_url}"))
-                                                        .on_click(move |_, _window, cx| cx.open_url(&doc_url)),
-                                                )
-                                        },
-                                    ))),
-                            )
-                        })
-                        .child(repl_row)
-                    })
-            })
+            .child(self.render_bottom_bar(&font_family, cx))
     }
 }
 
@@ -691,6 +793,7 @@ mod tests {
     use super::execution::{BLOCKING_REJECT_MSG, first_write_line, refusal, strip_redis_cli_prefix};
     use super::transcript::{Block, LineReply, TranscriptEntry, transcript_entries_for};
     use super::{ReplyFormat, TerminalReply, VERSION, ZEDIS_LOGO};
+    use gpui::TestAppContext;
 
     /// The banner fits the terminal of the smallest window, about forty-five
     /// columns: a wider line wraps through the logo (#203).
@@ -862,5 +965,102 @@ mod tests {
         assert_eq!(strip_redis_cli_prefix("get redis-cli"), "get redis-cli");
         assert_eq!(strip_redis_cli_prefix("redis-cli-tool run"), "redis-cli-tool run");
         assert_eq!(strip_redis_cli_prefix("GET foo"), "GET foo");
+    }
+
+    #[gpui::test]
+    fn escape_dismisses_reverse_search_and_suggestions_before_closing_terminal(cx: &mut TestAppContext) {
+        use super::{TERM_CLOSE_BTN_ID, TERM_MAXIMIZE_BTN_ID, ZedisServerState, ZedisTerminal};
+        use crate::helpers::new_hot_keys;
+        use crate::test_support::init_ui;
+        use gpui::{AppContext, Entity, px, size};
+        use gpui_kit::component::Root;
+        use gpui_kit::test::TestWindowExt;
+
+        init_ui(cx);
+        cx.update(|cx| cx.bind_keys(new_hot_keys(cx)));
+
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |s, cx| s.set_terminal(true, cx));
+
+        let mut term_slot: Option<Entity<ZedisTerminal>> = None;
+        let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+            let term = cx.new(|cx| ZedisTerminal::new(server_state.clone(), window, cx));
+            term_slot = Some(term.clone());
+            Root::new(term, window, cx)
+        });
+        let term = term_slot.expect("terminal created");
+        term.update(cx, |view, _| {
+            view.redis_commands = vec!["GET".into(), "GETDEL".into(), "SET".into()];
+        });
+        cx.run_until_parked();
+
+        // Focus REPL input, trigger autocomplete suggestions with `ge`, verify first Esc clears suggestions only.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find(TERM_MAXIMIZE_BTN_ID).visible());
+            assert!(window.find(TERM_CLOSE_BTN_ID).visible());
+            let input = term.read(cx).cmd_input_state.clone();
+            input.update(cx, |state, cx| state.focus(window, cx));
+            window.render_frame(cx);
+            window.input("ge", cx);
+        })
+        .expect("type ge");
+        cx.run_until_parked();
+
+        term.read_with(cx, |view, _| {
+            assert!(!view.cmd_suggestions.is_empty(), "expected suggestions for `ge`");
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("escape", cx);
+        })
+        .expect("escape clears suggestions");
+        cx.run_until_parked();
+        term.read_with(cx, |view, cx| {
+            assert!(view.cmd_suggestions.is_empty(), "Esc must clear suggestions");
+            assert!(
+                server_state.read(cx).is_terminal(),
+                "Esc clearing suggestions keeps terminal open"
+            );
+        });
+
+        // Open reverse-i-search with Ctrl+R, verify Esc cancels reverse search without closing terminal.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("ctrl-r", cx);
+        })
+        .expect("ctrl-r opens reverse search");
+        cx.run_until_parked();
+        term.read_with(cx, |view, _| {
+            assert!(view.reverse_search.is_some());
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("escape", cx);
+        })
+        .expect("escape closes reverse search");
+        cx.run_until_parked();
+        term.read_with(cx, |view, cx| {
+            assert!(view.reverse_search.is_none());
+            assert!(
+                server_state.read(cx).is_terminal(),
+                "Esc closing reverse search keeps terminal open"
+            );
+        });
+
+        // Unconsumed Esc inside Terminal closes the terminal pane.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let input = term.read(cx).cmd_input_state.clone();
+            input.update(cx, |state, cx| state.focus(window, cx));
+            window.render_frame(cx);
+            window.press("escape", cx);
+        })
+        .expect("unconsumed escape closes terminal");
+        cx.run_until_parked();
+        assert!(
+            !server_state.read_with(cx, |s, _| s.is_terminal()),
+            "unconsumed Esc must close terminal"
+        );
     }
 }

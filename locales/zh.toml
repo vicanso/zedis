@@ -3298,6 +3298,9 @@ watch_aborted = "（事务已中止：WATCH 监视的键已被修改）"
 format_text = "文本"
 format_table = "表格"
 format_json = "JSON"
+maximize_tooltip = "最大化终端"
+restore_tooltip = "恢复布局"
+close_tooltip = "关闭终端"
 
 # The bridge's sign-in page (zedis-web/www/index.html), read by its own
 # script — the web version's sign-in, setup and registration (ADR 17).

@@ -18,7 +18,7 @@ use crate::states::{
     ServerView, SidebarShortcut, ToolCatalog, ToolGateSnapshot, ToolVerdict, ZedisGlobalStore, ZedisServerState,
     i18n_sidebar, update_app_state_and_save,
 };
-use crate::views::ZedisStatusBar;
+use crate::views::{ZedisStatusBar, activate_or_toggle_terminal};
 use gpui::{Anchor, AnyElement, App, ClickEvent, Entity, SharedString, Window, div, prelude::*};
 use gpui_kit::TestSupportExt;
 use gpui_kit::assets::IconName;
@@ -91,26 +91,13 @@ fn go_to_server_view(view: ServerView, cx: &mut App) {
 fn activate_tool(shortcut: SidebarShortcut, server_state: Option<Entity<ZedisServerState>>, cx: &mut App) {
     match shortcut {
         SidebarShortcut::Keys | SidebarShortcut::Panel(ServerView::Editor) => {
-            if let Some(state) = server_state
-                && state.read(cx).is_terminal()
-            {
-                state.update(cx, |state, cx| state.toggle_terminal(cx));
+            if let Some(state) = server_state {
+                state.update(cx, |state, cx| state.set_terminal(false, cx));
             }
             go_to_server_view(ServerView::Editor, cx);
         }
         SidebarShortcut::Terminal => {
-            let on_editor = cx.global::<ZedisGlobalStore>().read(cx).route().server_view() == Some(ServerView::Editor);
-            if let Some(state) = server_state {
-                let is_terminal = state.read(cx).is_terminal();
-                // Keep terminal open when returning from another panel; toggle only when
-                // already on the editor view or opening from closed state.
-                if on_editor || !is_terminal {
-                    state.update(cx, |state, cx| state.toggle_terminal(cx));
-                }
-            }
-            if !on_editor {
-                go_to_server_view(ServerView::Editor, cx);
-            }
+            activate_or_toggle_terminal(server_state.as_ref(), cx);
         }
         SidebarShortcut::Panel(view) => {
             go_to_server_view(view, cx);

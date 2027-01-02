@@ -3299,6 +3299,9 @@ watch_aborted = "(트랜잭션 중단됨: WATCH 중인 키가 변경되었습니
 format_text = "텍스트"
 format_table = "테이블"
 format_json = "JSON"
+maximize_tooltip = "터미널 최대화"
+restore_tooltip = "레이아웃 복원"
+close_tooltip = "터미널 닫기"
 
 # The bridge's sign-in page (zedis-web/www/index.html), read by its own
 # script — the web version's sign-in, setup and registration (ADR 17).

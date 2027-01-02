@@ -3297,6 +3297,9 @@ watch_aborted = "(transaction annulée : une clé sous WATCH a changé)"
 format_text = "Texte"
 format_table = "Tableau"
 format_json = "JSON"
+maximize_tooltip = "Agrandir le terminal"
+restore_tooltip = "Restaurer la disposition"
+close_tooltip = "Fermer le terminal"
 
 # The bridge's sign-in page (zedis-web/www/index.html), read by its own
 # script — the web version's sign-in, setup and registration (ADR 17).

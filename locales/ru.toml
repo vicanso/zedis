@@ -3296,6 +3296,9 @@ watch_aborted = "(транзакция прервана: изменился кл
 format_text = "Текст"
 format_table = "Таблица"
 format_json = "JSON"
+maximize_tooltip = "Развернуть терминал"
+restore_tooltip = "Восстановить раскладку"
+close_tooltip = "Закрыть терминал"
 
 # The bridge's sign-in page (zedis-web/www/index.html), read by its own
 # script — the web version's sign-in, setup and registration (ADR 17).

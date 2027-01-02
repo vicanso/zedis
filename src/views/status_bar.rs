@@ -31,13 +31,13 @@ use crate::{
         ToolCatalog, ToolGateSnapshot, ZedisGlobalStore, ZedisServerState, content_area_width, i18n_common,
         i18n_sidebar, i18n_status_bar,
     },
-    views::{UnsavedChecker, confirm_unlock_writes, open_connection_diagnostics},
+    views::{UnsavedChecker, activate_or_toggle_terminal, confirm_unlock_writes, open_connection_diagnostics},
 };
 use gpui::{Anchor, App, ClipboardItem, Entity, Hsla, SharedString, Subscription, Task, Window, div, prelude::*, rems};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
     label::Label,
@@ -284,6 +284,7 @@ impl ZedisStatusBar {
                     }
                     this.state.error = None;
                 }
+                ServerEvent::TerminalToggled(_) => {}
                 _ => {
                     return;
                 }
@@ -292,11 +293,15 @@ impl ZedisStatusBar {
         }));
 
         if let Some(global_state) = cx.try_global::<ZedisGlobalStore>().map(ZedisGlobalStore::state) {
-            subscriptions.push(cx.subscribe(&global_state, |this, _store, event, cx| {
-                if let GlobalEvent::SlowlogShowOwnChanged(_) = event {
+            subscriptions.push(cx.subscribe(&global_state, |this, _store, event, cx| match event {
+                GlobalEvent::SlowlogShowOwnChanged(_) => {
                     this.refresh_slow_log_summary(cx);
                     cx.notify();
                 }
+                GlobalEvent::RouteChanged(_) => {
+                    cx.notify();
+                }
+                _ => {}
             }));
         }
 

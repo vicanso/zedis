@@ -242,18 +242,29 @@ impl ZedisStatusBar {
                                 ),
                         )
                     })
-                    .child(
+                    .child({
+                        let is_terminal = self.server_state.read(cx).is_terminal();
+                        let on_editor = cx
+                            .try_global::<ZedisGlobalStore>()
+                            .and_then(|store| store.read(cx).route().server_view())
+                            == Some(ServerView::Editor);
+                        let terminal_active = is_terminal && on_editor;
                         Button::new("zedis-status-bar-server-terminal")
                             .ghost()
                             .small()
+                            .selected(terminal_active)
+                            .aria_selected(terminal_active)
+                            .aria_expanded(terminal_active)
                             .tooltip(terminal_tooltip)
-                            .icon(Icon::new(IconName::SquareTerminal).text_color(status_text))
+                            .icon(Icon::new(IconName::SquareTerminal).text_color(if terminal_active {
+                                cx.theme().foreground
+                            } else {
+                                status_text
+                            }))
                             .on_click(cx.listener(|this, _, _window, cx| {
-                                this.server_state.update(cx, |state, cx| {
-                                    state.toggle_terminal(cx);
-                                });
-                            })),
-                    )
+                                activate_or_toggle_terminal(Some(&this.server_state), cx);
+                            }))
+                    })
                     .when(self.db_select.read(cx).should_show(cx), |this| {
                         this.child(self.db_select.clone())
                     })

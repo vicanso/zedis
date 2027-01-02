@@ -202,7 +202,10 @@ pub(crate) use sidebar::open_new_group_dialog;
 pub use slowlog_editor::ZedisSlowlogEditor;
 pub use status_bar::ZedisStatusBar;
 pub use stream_editor::ZedisStreamEditor;
-pub use terminal::ZedisTerminal;
+pub(in crate::views) use terminal::activate_or_toggle_terminal;
+#[cfg(test)]
+pub(crate) use terminal::{TERM_CLOSE_BTN_ID, TERM_MAXIMIZE_BTN_ID};
+pub use terminal::{TerminalViewEvent, ZedisTerminal};
 pub use timeseries_editor::ZedisTimeSeriesEditor;
 pub use title_bar::ZedisTitleBar;
 pub use topology::ZedisTopology;

@@ -338,6 +338,17 @@ impl ZedisTerminal {
                 self.reset_cmd_state(cx);
                 cx.notify();
             }
+            TerminalAction::Escape => {
+                if self.reverse_search.is_some() {
+                    self.cancel_reverse_search(window, cx);
+                } else if !self.batch_mode && !self.cmd_suggestions.is_empty() {
+                    self.cmd_suggestions.clear();
+                    self.cmd_suggestion_index = None;
+                    cx.notify();
+                } else {
+                    self.close_terminal(cx);
+                }
+            }
         }
     }
 }

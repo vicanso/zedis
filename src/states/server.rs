@@ -210,6 +210,13 @@ impl ZedisServerState {
         cx.emit(ServerEvent::TerminalToggled(self.terminal));
     }
 
+    pub fn set_terminal(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.terminal != open || open {
+            self.terminal = open;
+            cx.emit(ServerEvent::TerminalToggled(open));
+        }
+    }
+
     /// Check if the server is currently busy with an operation.
     ///
     /// Only `Loading` counts as busy — `Failed` must render the normal

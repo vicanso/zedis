@@ -1526,3 +1526,126 @@ fn status_bar_db_switcher_works_across_server_views_and_guards_unsaved_edits(cx:
 
     set_servers_cache(before);
 }
+
+#[gpui::test]
+fn terminal_activation_from_tool_panels_and_maximize_close_controls(cx: &mut TestAppContext) {
+    use crate::helpers::EditorAction;
+    use crate::views::{TERM_CLOSE_BTN_ID, TERM_MAXIMIZE_BTN_ID};
+
+    init_ui(cx);
+    let _list = hold_the_server_list();
+    let before = get_servers().unwrap_or_default();
+    set_servers_cache(Vec::new());
+
+    let (handle, root) = open_root(cx);
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |state, cx| state.connect_server("srv-term-ux".into(), 0, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        root.update(cx, |root, cx| {
+            root.active_content()
+                .read(cx)
+                .server_state()
+                .update(cx, |state, _| state.bind_failed_server_for_test("srv-term-ux", 0));
+        });
+    });
+
+    // 1) Navigate to Metrics, verify status bar Terminal button starts unselected,
+    //    clicking it switches to Editor with Terminal open and selected.
+    send(cx, handle, &root, ServerToolsAction::Metrics);
+    assert_eq!(stored(cx, |s| s.route().server_view()), Some(ServerView::Metrics));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("zedis-status-bar-server-terminal").selected(), Some(false));
+        window.click("zedis-status-bar-server-terminal", cx);
+    })
+    .expect("click status bar terminal from metrics");
+    cx.run_until_parked();
+
+    let server_state = root.read_with(cx, |r, cx| r.active_content().read(cx).server_state());
+    assert_eq!(stored(cx, |s| s.route().server_view()), Some(ServerView::Editor));
+    assert!(server_state.read_with(cx, |s, _| s.is_terminal()));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("zedis-status-bar-server-terminal").selected(), Some(true));
+        assert!(window.find("key-tree-more-dropdown").visible());
+        assert!(window.find(TERM_MAXIMIZE_BTN_ID).visible());
+        assert_eq!(window.find(TERM_MAXIMIZE_BTN_ID).selected(), Some(false));
+        assert!(window.find(TERM_CLOSE_BTN_ID).visible());
+    })
+    .expect("terminal open in editor");
+
+    // 2) Maximize hides Key Tree and expands Terminal; Restore brings Key Tree back.
+    cx.update_window(handle, |_, window, cx| {
+        window.click(TERM_MAXIMIZE_BTN_ID, cx);
+    })
+    .expect("click maximize");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(TERM_MAXIMIZE_BTN_ID).selected(), Some(true));
+        assert!(window.try_find("key-tree-more-dropdown").is_none());
+        window.click(TERM_MAXIMIZE_BTN_ID, cx);
+    })
+    .expect("click restore");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(TERM_MAXIMIZE_BTN_ID).selected(), Some(false));
+        assert!(window.find("key-tree-more-dropdown").visible());
+    })
+    .expect("key tree restored");
+
+    // 3) Maximize, switch away to Metrics (button unselected while off Editor), then Cmd+J
+    //    returns to Editor with Terminal open and Key Tree restored (un-maximized).
+    cx.update_window(handle, |_, window, cx| {
+        window.click(TERM_MAXIMIZE_BTN_ID, cx);
+    })
+    .expect("maximize again");
+    cx.run_until_parked();
+    send(cx, handle, &root, ServerToolsAction::Metrics);
+    assert_eq!(stored(cx, |s| s.route().server_view()), Some(ServerView::Metrics));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("zedis-status-bar-server-terminal").selected(), Some(false));
+    })
+    .expect("terminal button unselected on metrics");
+
+    send(cx, handle, &root, EditorAction::Cmd);
+    assert_eq!(stored(cx, |s| s.route().server_view()), Some(ServerView::Editor));
+    assert!(server_state.read_with(cx, |s, _| s.is_terminal()));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("key-tree-more-dropdown").visible());
+        assert_eq!(window.find(TERM_MAXIMIZE_BTN_ID).selected(), Some(false));
+        assert_eq!(window.find("zedis-status-bar-server-terminal").selected(), Some(true));
+    })
+    .expect("Cmd+J returns to Editor with terminal open and key tree un-maximized");
+
+    // 4) Close button returns to Value Editor; NavAction::Back also closes Terminal when open.
+    cx.update_window(handle, |_, window, cx| {
+        window.click(TERM_CLOSE_BTN_ID, cx);
+    })
+    .expect("click terminal close");
+    cx.run_until_parked();
+    assert!(!server_state.read_with(cx, |s, _| s.is_terminal()));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("zedis-status-bar-server-terminal").selected(), Some(false));
+    })
+    .expect("terminal closed by button");
+
+    // Re-open with Cmd+J from Metrics while terminal was closed, then close with NavAction::Back.
+    send(cx, handle, &root, ServerToolsAction::Metrics);
+    send(cx, handle, &root, EditorAction::Cmd);
+    assert_eq!(stored(cx, |s| s.route().server_view()), Some(ServerView::Editor));
+    assert!(server_state.read_with(cx, |s, _| s.is_terminal()));
+    send(cx, handle, &root, NavAction::Back);
+    assert_eq!(stored(cx, |s| s.route().server_view()), Some(ServerView::Editor));
+    assert!(!server_state.read_with(cx, |s, _| s.is_terminal()));
+
+    set_servers_cache(before);
+}
