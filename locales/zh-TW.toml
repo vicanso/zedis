@@ -375,6 +375,9 @@ diag_hint_redis = "連接埠已接受連線但 Redis 交握失敗——該連接
 diag_capabilities_limited = "%{count} 個命令受限"
 no_matching_connections = "沒有相符的連線"
 clear_search = "清除搜尋"
+discard_unsaved_title = "捨棄未儲存的變更？"
+discard_unsaved_body = "此操作會捨棄並取代目前未儲存的變更。"
+discard_unsaved_confirm = "捨棄"
 
 [editor]
 title = "鍵編輯器"
@@ -583,6 +586,12 @@ preview_next_chunk = "下一塊（256 KB）"
 wrapper_save_notice = "將以 %{chain} 儲存；儲存的位元組將會改變"
 wrapper_verify_failed = "重新編碼後的值未通過往返驗證，未寫入任何資料"
 wrapper_history_mismatch = "歷史版本與目前包裝格式不符；請切換至 Hex 檢視還原或比對"
+revert = "還原"
+revert_tooltip = "捨棄未儲存的變更並恢復為已載入的值"
+unsaved_badge = "未儲存"
+unsaved_tooltip = "此鍵包含未儲存的變更"
+auto_refresh_paused_short = "已暫停"
+auto_refresh_paused_tooltip = "存在未儲存的變更時自動重新整理已暫停"
 
 [key_tree]
 copy_key_tooltip = "複製鍵名"

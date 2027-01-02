@@ -19,7 +19,7 @@ use gpui::{App, Context, SharedString, Window, prelude::*};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::form::Field;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable, Sizable, h_flex};
 use indexmap::IndexMap;
 
@@ -239,6 +239,7 @@ impl ZedisForm {
             return;
         }
         self.add_field_states.clear();
+        self.add_field_subscriptions.clear();
         let initial_rows = self.active_add_fields_mode(cx).map_or(0, |mode| mode.initial_rows());
         for _ in 0..initial_rows {
             self.add_field(window, cx);
@@ -341,6 +342,9 @@ impl ZedisForm {
 
     pub fn remove_add_field(&mut self, index: usize, cx: &mut Context<Self>) {
         self.add_field_states.remove(index);
+        if index < self.add_field_subscriptions.len() {
+            let _ = self.add_field_subscriptions.remove(index);
+        }
         cx.notify();
     }
 
@@ -354,16 +358,42 @@ impl ZedisForm {
             }) => (field_placeholder, value_placeholder),
             None => (self.add_field_placeholder.clone(), self.add_value_placeholder.clone()),
         };
-        self.add_field_states.push((
-            cx.new(|cx| InputState::new(window, cx).placeholder(field_placeholder)),
-            cx.new(|cx| InputState::new(window, cx).placeholder(value_placeholder)),
-        ));
+        let field_state = cx.new(|cx| InputState::new(window, cx).placeholder(field_placeholder));
+        let value_state = cx.new(|cx| InputState::new(window, cx).placeholder(value_placeholder));
+        let field_sub = cx.subscribe(&field_state, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let value_sub = cx.subscribe(&value_state, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        self.add_field_states.push((field_state, value_state));
+        self.add_field_subscriptions.push([field_sub, value_sub]);
         cx.notify();
     }
 
     /// Return the current number of dynamic add-field rows.
     pub fn add_field_count(&self) -> usize {
         self.add_field_states.len()
+    }
+
+    /// Returns `true` when any visible dynamic add-field row has a non-empty field or value.
+    pub fn has_non_empty_add_fields(&self, cx: &App) -> bool {
+        let Some(mode) = self.active_add_fields_mode(cx) else {
+            return false;
+        };
+        let is_single = mode.is_single();
+        self.add_field_states.iter().any(|(field_state, value_state)| {
+            let value_dirty = !value_state.read(cx).value().is_empty();
+            if is_single {
+                value_dirty
+            } else {
+                value_dirty || !field_state.read(cx).value().is_empty()
+            }
+        })
     }
 
     /// Set the value of a dynamic add-field row by index.

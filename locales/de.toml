@@ -375,6 +375,9 @@ diag_hint_redis = "Der Port hat die Verbindung akzeptiert, aber der Redis-Handsh
 diag_capabilities_limited = "%{count} Befehle eingeschränkt"
 no_matching_connections = "Keine passenden Verbindungen"
 clear_search = "Suche löschen"
+discard_unsaved_title = "Ungespeicherte Änderungen verwerfen?"
+discard_unsaved_body = "Dadurch werden Ihre aktuellen ungespeicherten Änderungen ersetzt."
+discard_unsaved_confirm = "Verwerfen"
 
 [editor]
 title = "Schlüssel-Editor"
@@ -583,6 +586,12 @@ preview_next_chunk = "Nächster 256-KB-Block"
 wrapper_save_notice = "Speichert als %{chain}; die gespeicherten Bytes weichen ab"
 wrapper_verify_failed = "Der neu kodierte Wert hat die Round-Trip-Prüfung nicht bestanden; es wurde nichts geschrieben"
 wrapper_history_mismatch = "Die historische Version passt nicht zum aktuellen Wrapper; zum Wiederherstellen oder Vergleichen zu Hex wechseln"
+revert = "Zurücksetzen"
+revert_tooltip = "Ungespeicherte Änderungen verwerfen und geladenen Wert wiederherstellen"
+unsaved_badge = "Ungespeichert"
+unsaved_tooltip = "Dieser Schlüssel hat ungespeicherte Änderungen"
+auto_refresh_paused_short = "pausiert"
+auto_refresh_paused_tooltip = "Automatische Aktualisierung pausiert bei ungespeicherten Änderungen"
 
 [key_tree]
 copy_key_tooltip = "Key-Namen kopieren"

@@ -375,6 +375,9 @@ diag_hint_redis = "A porta aceitou a conexão, mas o handshake do Redis falhou �
 diag_capabilities_limited = "%{count} comandos limitados"
 no_matching_connections = "Nenhuma conexão correspondente"
 clear_search = "Limpar busca"
+discard_unsaved_title = "Descartar alterações não salvas?"
+discard_unsaved_body = "Isso substituirá suas alterações não salvas atuais."
+discard_unsaved_confirm = "Descartar"
 
 [editor]
 title = "Editor de chaves"
@@ -583,6 +586,12 @@ preview_next_chunk = "Próximo bloco de 256 KB"
 wrapper_save_notice = "Salva como %{chain}; os bytes armazenados serão diferentes"
 wrapper_verify_failed = "O valor codificado falhou na verificação de ida e volta; nada foi gravado"
 wrapper_history_mismatch = "A versão histórica não corresponde ao wrapper atual; mude para Hex para restaurá-la ou compará-la"
+revert = "Reverter"
+revert_tooltip = "Descartar alterações não salvas e restaurar o valor carregado"
+unsaved_badge = "Não salvo"
+unsaved_tooltip = "Esta chave possui alterações não salvas"
+auto_refresh_paused_short = "pausado"
+auto_refresh_paused_tooltip = "A atualização automática fica pausada enquanto houver alterações não salvas"
 
 [key_tree]
 copy_key_tooltip = "Copiar nome da chave"

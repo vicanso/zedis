@@ -1223,3 +1223,131 @@ fn protos_and_scripts_are_non_destructive_and_escape_never_strands(cx: &mut Test
 
     set_servers_cache(before);
 }
+
+#[gpui::test]
+fn dirty_workspace_tab_shows_indicator_and_guards_tab_close(cx: &mut TestAppContext) {
+    use crate::states::{DataFormat, KeyType, RedisBytesValue, RedisValue, RedisValueData};
+    use std::sync::Arc;
+
+    init_ui(cx);
+    let _list = hold_the_server_list();
+    let before = get_servers().unwrap_or_default();
+    set_servers_cache(Vec::new());
+
+    let (handle, root) = open_root(cx);
+    open_in_new_tabs(cx, handle, &["srv-dirty", "srv-clean"], true);
+    assert_eq!(root.read_with(cx, |r, _| r.tabs.len()), 3);
+
+    // Closing a clean tab is instant with zero dialog.
+    let clean_tab_id = root.read_with(cx, |r, _| r.tabs[2].content.entity_id().as_u64() as usize);
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("content-tab-close", clean_tab_id), cx);
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+    })
+    .expect("close clean tab");
+    cx.run_until_parked();
+    assert_eq!(root.read_with(cx, |r, _| r.tabs.len()), 2);
+
+    // Activate tab 0 (Home/srv-dirty), open server editor route with a value, and mark dirty.
+    cx.update_window(handle, |_, window, cx| {
+        root.update(cx, |r, cx| {
+            r.activate_tab(0, Some(window), cx);
+            r.project_active_tab(cx);
+        });
+    })
+    .expect("activate tab 0");
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |state, cx| state.connect_server("srv-dirty".into(), 0, cx));
+    });
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        root.read(cx)
+            .active_content()
+            .read(cx)
+            .server_state()
+            .update(cx, |s, cx| {
+                s.select_key("k:tab".into(), cx);
+            });
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        use crate::states::ServerEvent;
+        root.read(cx)
+            .active_content()
+            .read(cx)
+            .server_state()
+            .update(cx, |s, cx| {
+                s.show_value_for_test(RedisValue {
+                    key_type: KeyType::String,
+                    data: Some(RedisValueData::Bytes(Arc::new(RedisBytesValue {
+                        format: DataFormat::Text,
+                        bytes: "tab-origin".into(),
+                        text: Some("tab-origin".into()),
+                        ..Default::default()
+                    }))),
+                    ..Default::default()
+                });
+                cx.emit(ServerEvent::ValueLoaded);
+            });
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .expect("render editor in tab 0");
+
+    let tab0_id = root.read_with(cx, |r, cx| {
+        let content = r.tabs[0].content.clone();
+        let editor = content
+            .read(cx)
+            .value_editor_for_test()
+            .expect("value editor initialized");
+        let bytes_editor = editor
+            .read(cx)
+            .bytes_editor_for_test()
+            .expect("bytes editor initialized");
+        (content.entity_id().as_u64() as usize, bytes_editor)
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let editor_state = tab0_id.1.read(cx).editor_state_for_test();
+        editor_state.update(cx, |state, cx| state.focus(window, cx));
+        window.render_frame(cx);
+        window.input("-dirty", cx);
+    })
+    .expect("modify tab 0 bytes editor");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(root.read(cx).tabs[0].content.read(cx).has_unsaved_edits(cx));
+        assert!(window.find(("content-tab-dirty", tab0_id.0)).visible());
+
+        // Clicking tab close button prompts; Cancel preserves tab 0 and its edits.
+        window.click(("content-tab-close", tab0_id.0), cx);
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx), "dirty tab close must confirm");
+        window.click("zedis-dialog-cancel", cx);
+    })
+    .expect("cancel dirty tab close");
+    cx.run_until_parked();
+    assert_eq!(root.read_with(cx, |r, _| r.tabs.len()), 2);
+
+    // Cmd+W (MemuAction::Close) on dirty active tab prompts; OK closes tab.
+    send(cx, handle, &root, MemuAction::Close);
+    assert!(dialog_open(cx, handle));
+    cx.update_window(handle, |_, window, cx| {
+        window.click("zedis-dialog-ok", cx);
+    })
+    .expect("confirm close dirty tab");
+    cx.run_until_parked();
+    assert_eq!(root.read_with(cx, |r, _| r.tabs.len()), 1);
+
+    set_servers_cache(before);
+}

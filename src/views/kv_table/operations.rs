@@ -179,7 +179,20 @@ impl ZedisKvTable {
         if !self.mode.contains(KvTableMode::ADD) {
             return;
         }
+        if self.is_form_dirty(cx) {
+            let table = cx.entity().downgrade();
+            confirm_discard_unsaved_edits(window, cx, move |window, cx| {
+                let Some(table) = table.upgrade() else {
+                    return;
+                };
+                table.update(cx, |this, cx| this.open_add_row_confirmed(window, cx));
+            });
+        } else {
+            self.open_add_row_confirmed(window, cx);
+        }
+    }
 
+    fn open_add_row_confirmed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.edit_row = Some(usize::MAX);
         self.list_push_mode_state.update(cx, |state, _| {
             *state = 0;
@@ -201,16 +214,39 @@ impl ZedisKvTable {
             });
         });
         self.editor_form = None;
+        self.editor_form_subscription = None;
         self.original_values.clear();
-        self.values_modified = false;
+        self.sync_form_dirty(cx);
+        cx.notify();
     }
 
     /// Clears the keyword box and shows every loaded row again.
     pub fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.keyword_state
-            .update(cx, |input, cx| input.set_value(SharedString::default(), window, cx));
-        if !self.applied_keyword.is_empty() || self.projection.has_active_keyword() {
+        let has_active_filter = !self.applied_keyword.is_empty() || self.projection.has_active_keyword();
+        if !has_active_filter {
+            self.keyword_state
+                .update(cx, |input, cx| input.set_value(SharedString::default(), window, cx));
+            return;
+        }
+        if !self.is_adding_row() && self.is_form_dirty(cx) {
+            let table = cx.entity().downgrade();
+            confirm_discard_unsaved_edits(window, cx, move |window, cx| {
+                let Some(table) = table.upgrade() else {
+                    return;
+                };
+                table.update(cx, |this, cx| {
+                    this.keyword_state
+                        .update(cx, |input, cx| input.set_value(SharedString::default(), window, cx));
+                    this.handle_filter(cx);
+                    this.sync_form_dirty(cx);
+                    cx.notify();
+                });
+            });
+        } else {
+            self.keyword_state
+                .update(cx, |input, cx| input.set_value(SharedString::default(), window, cx));
             self.handle_filter(cx);
+            self.sync_form_dirty(cx);
         }
     }
 
@@ -218,6 +254,29 @@ impl ZedisKvTable {
     pub fn select_row(&mut self, row_ix: usize, cx: &mut Context<Self>) {
         self.table_state
             .update(cx, |state, cx| state.set_selected_row(row_ix, cx));
+    }
+
+    /// Filter rows interactively, confirming before discarding unsaved edits in an open edit drawer.
+    pub(super) fn request_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.mode.contains(KvTableMode::FILTER) {
+            return;
+        }
+        if !self.is_adding_row() && self.is_form_dirty(cx) {
+            let table = cx.entity().downgrade();
+            confirm_discard_unsaved_edits(window, cx, move |_window, cx| {
+                let Some(table) = table.upgrade() else {
+                    return;
+                };
+                table.update(cx, |this, cx| {
+                    this.handle_filter(cx);
+                    this.sync_form_dirty(cx);
+                    cx.notify();
+                });
+            });
+        } else {
+            self.handle_filter(cx);
+            self.sync_form_dirty(cx);
+        }
     }
 
     /// Triggers a filter operation using the current keyword from the input field.
@@ -237,6 +296,7 @@ impl ZedisKvTable {
         self.loading = true;
         if !self.is_adding_row() {
             self.close_row_editor();
+            self.sync_form_dirty(cx);
         }
         self.table_state.update(cx, |state, _| {
             state.delegate_mut().clear_selection();

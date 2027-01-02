@@ -130,6 +130,7 @@ pub struct ZedisForm {
     should_focus: bool,
     field_states: Vec<(ZedisFormField, ZedisFormFieldState)>,
     add_field_states: Vec<(Entity<InputState>, Entity<InputState>)>,
+    add_field_subscriptions: Vec<[Subscription; 2]>,
     add_field_placeholder: SharedString,
     add_value_placeholder: SharedString,
     add_button_label: Option<SharedString>,
@@ -343,6 +344,7 @@ impl ZedisForm {
             should_focus: true,
             foot_actions: options.foot_actions,
             add_field_states: Vec::with_capacity(1),
+            add_field_subscriptions: Vec::with_capacity(1),
             add_field_placeholder: options.add_field_placeholder,
             add_value_placeholder: options.add_value_placeholder,
             add_button_label: options.add_button_label,
@@ -706,6 +708,19 @@ impl ZedisForm {
                 Some(s.value(cx))
             })
             .unwrap_or_default()
+    }
+
+    /// Read a field's latest value, honoring any queued [`Self::schedule_field_update`].
+    pub fn effective_field_value(&self, name: &str, cx: &App) -> SharedString {
+        if let Some((_, pending)) = self
+            .pending_field_updates
+            .iter()
+            .rev()
+            .find(|(n, _)| n.as_ref() == name)
+        {
+            return pending.clone();
+        }
+        self.get_field_value(name, cx)
     }
 
     /// Offer `text`, pasted into the field `name`, to that field's

@@ -2690,3 +2690,348 @@ fn entry_panel_wraps_binary_hex_hint_for_non_editable_binary_element(cx: &mut Te
     })
     .expect("verify wrapped binary hex hint");
 }
+
+#[gpui::test]
+fn dirty_edit_drawer_guards_row_click_escape_and_filter(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+    let key = "hash:dirty:guard";
+    let carrier = ScriptedRespCarrier::standalone("7.2.4");
+    carrier.on_command(&["TYPE", key], b"+hash\r\n".to_vec());
+    carrier.on_command(&["HLEN", key], b":2\r\n".to_vec());
+    carrier.on_command(
+        &["HSCAN", key],
+        resp_array(&[
+            &resp_bulk(b"0"),
+            &resp_array(&[
+                &resp_bulk(b"f1"),
+                &resp_bulk(b"v1"),
+                &resp_bulk(b"f2"),
+                &resp_bulk(b"v2"),
+            ]),
+        ]),
+    );
+
+    let (_guard, handle, _server_state, table) = setup_collection_table(
+        cx,
+        &carrier,
+        key,
+        |cx| hash_columns(false, cx),
+        |v| v.hash_value().is_some_and(|h| h.values().len() == 2),
+    );
+    select_row_and_render(cx, handle, &table, 0);
+
+    // Clean row switch and clean Escape are instant with zero dialogs.
+    cx.update_window(handle, |_, window, cx| {
+        assert!(!table.read(cx).is_form_dirty(cx));
+        table.update(cx, |t, cx| t.request_select_row(1, window, cx));
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        assert_eq!(table.read(cx).edit_row, Some(1));
+
+        window.dispatch_keystroke(Keystroke::parse("escape").expect("escape"), cx);
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        assert_eq!(table.read(cx).edit_row, None);
+    })
+    .expect("clean row switch and escape");
+    cx.run_until_parked();
+
+    // Re-open row 0 and modify Value field -> dirty drawer guards row switch.
+    select_row_and_render(cx, handle, &table, 0);
+    cx.update_window(handle, |_, window, cx| {
+        let form = table.read(cx).editor_form.clone().expect("edit form open");
+        form.update(cx, |f, cx| f.set_field_value("Value", "v1-dirty", window, cx));
+        window.render_frame(cx);
+        assert!(table.read(cx).is_form_dirty(cx));
+
+        table.update(cx, |t, cx| t.request_select_row(1, window, cx));
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx), "dirty row click must confirm");
+        window.click("zedis-dialog-cancel", cx);
+    })
+    .expect("cancel row switch");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(table.read(cx).edit_row, Some(0));
+        let val = table
+            .read(cx)
+            .editor_form
+            .as_ref()
+            .expect("form kept")
+            .read(cx)
+            .get_field_value("Value", cx);
+        assert_eq!(val, "v1-dirty");
+
+        // Confirm discard switches to row 1 cleanly.
+        table.update(cx, |t, cx| t.request_select_row(1, window, cx));
+        window.render_frame(cx);
+        window.click("zedis-dialog-ok", cx);
+    })
+    .expect("confirm row switch");
+    cx.run_until_parked();
+
+    // Edit row 1 -> Escape opens confirm; Cancel keeps draft; OK closes drawer.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert_eq!(table.read(cx).edit_row, Some(1));
+        assert!(!table.read(cx).is_form_dirty(cx));
+        let form = table.read(cx).editor_form.clone().expect("row 1 form open");
+        form.update(cx, |f, cx| f.set_field_value("Value", "v2-dirty", window, cx));
+        window.render_frame(cx);
+        assert!(table.read(cx).is_form_dirty(cx));
+
+        window.dispatch_keystroke(Keystroke::parse("escape").expect("escape"), cx);
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx), "dirty Escape must confirm");
+        window.click("zedis-dialog-cancel", cx);
+    })
+    .expect("cancel dirty escape");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(table.read(cx).edit_row, Some(1));
+        window.dispatch_keystroke(Keystroke::parse("escape").expect("escape"), cx);
+        window.render_frame(cx);
+        window.click("zedis-dialog-ok", cx);
+    })
+    .expect("confirm dirty escape");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(table.read(cx).edit_row, None);
+        assert!(!table.read(cx).is_form_dirty(cx));
+    })
+    .expect("drawer closed after confirm");
+
+    // Re-open row 0, edit Value, and trigger filter -> guards before replacing/closing drawer.
+    select_row_and_render(cx, handle, &table, 0);
+    cx.update_window(handle, |_, window, cx| {
+        let form = table.read(cx).editor_form.clone().expect("row 0 form");
+        form.update(cx, |f, cx| f.set_field_value("Value", "v1-filter-dirty", window, cx));
+        table.read(cx).keyword_state.clone().update(cx, |input, cx| {
+            input.set_value("f2", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("kv-table-search-btn", cx);
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx), "dirty filter must confirm");
+        window.click("zedis-dialog-cancel", cx);
+    })
+    .expect("cancel dirty filter");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(table.read(cx).edit_row, Some(0));
+        window.click("kv-table-search-btn", cx);
+        window.render_frame(cx);
+        window.click("zedis-dialog-ok", cx);
+    })
+    .expect("confirm dirty filter");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(table.read(cx).edit_row, None);
+    })
+    .expect("drawer closed after confirmed filter");
+}
+
+#[gpui::test]
+fn add_drawer_dirty_tracks_static_and_dynamic_fields(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+    let key = "hash:add:dirty";
+    let carrier = ScriptedRespCarrier::standalone("7.2.4");
+    carrier.on_command(&["TYPE", key], b"+hash\r\n".to_vec());
+    carrier.on_command(&["HLEN", key], b":1\r\n".to_vec());
+    carrier.on_command(
+        &["HSCAN", key],
+        resp_array(&[&resp_bulk(b"0"), &resp_array(&[&resp_bulk(b"f1"), &resp_bulk(b"v1")])]),
+    );
+
+    let (_guard, handle, _server_state, table) = setup_collection_table(
+        cx,
+        &carrier,
+        key,
+        |cx| hash_columns(false, cx),
+        |v| v.hash_value().is_some_and(|h| h.values().len() == 1),
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("add-value-btn", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(table.read(cx).is_adding_row());
+        assert!(!table.read(cx).is_form_dirty(cx), "empty add form is clean");
+
+        // Clean Add drawer closes immediately on Escape.
+        window.dispatch_keystroke(Keystroke::parse("escape").expect("escape"), cx);
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        assert_eq!(table.read(cx).edit_row, None);
+
+        // Open Add drawer again and fill dynamic add-field row.
+        window.click("add-value-btn", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let form = table.read(cx).editor_form.clone().expect("add form");
+        form.update(cx, |f, cx| {
+            f.add_field(window, cx);
+            f.set_add_field_values(0, "extra_field", "extra_val", window, cx);
+        });
+        window.render_frame(cx);
+        assert!(table.read(cx).is_form_dirty(cx));
+
+        window.dispatch_keystroke(Keystroke::parse("escape").expect("escape"), cx);
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx), "dirty add drawer must confirm on Escape");
+        window.click("zedis-dialog-ok", cx);
+    })
+    .expect("add drawer dirty protection");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(table.read(cx).edit_row, None);
+    })
+    .expect("add drawer closed after confirm");
+}
+
+#[gpui::test]
+fn data_table_escape_and_open_row_respect_dirty_drawer(cx: &mut TestAppContext) {
+    use crate::helpers::KvTableAction;
+
+    init_ui(cx);
+    cx.update(|cx| cx.bind_keys(new_hot_keys(cx)));
+    cx.executor().allow_parking();
+    let key = "hash:table:escape";
+    let carrier = ScriptedRespCarrier::standalone("7.2.4");
+    carrier.on_command(&["TYPE", key], b"+hash\r\n".to_vec());
+    carrier.on_command(&["HLEN", key], b":2\r\n".to_vec());
+    carrier.on_command(
+        &["HSCAN", key],
+        resp_array(&[
+            &resp_bulk(b"0"),
+            &resp_array(&[
+                &resp_bulk(b"f1"),
+                &resp_bulk(b"v1"),
+                &resp_bulk(b"f2"),
+                &resp_bulk(b"v2"),
+            ]),
+        ]),
+    );
+
+    let (_guard, handle, _server_state, table) = setup_collection_table(
+        cx,
+        &carrier,
+        key,
+        |cx| hash_columns(false, cx),
+        |v| v.hash_value().is_some_and(|h| h.values().len() == 2),
+    );
+    table.update(cx, |t, cx| t.select_row(0, cx));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("render selected row");
+
+    // Dirty the drawer, focus the DataTable itself, and press Escape:
+    // DataTable::Cancel -> ClearSelection must prompt instead of dropping edits.
+    cx.update_window(handle, |_, window, cx| {
+        let form = table.read(cx).editor_form.clone().expect("edit form open");
+        form.update(cx, |f, cx| f.set_field_value("Value", "v1-table-esc-dirty", window, cx));
+        table.read(cx).table_state.focus_handle(cx).focus(window, cx);
+        window.render_frame(cx);
+        assert_eq!(table.read(cx).table_state.read(cx).selected_row(), Some(0));
+
+        window.dispatch_keystroke(Keystroke::parse("escape").expect("escape"), cx);
+    })
+    .expect("escape while DataTable focused");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "Escape while DataTable holds focus must confirm before clearing dirty drawer"
+        );
+        window.click("zedis-dialog-cancel", cx);
+    })
+    .expect("cancel DataTable escape dialog");
+    cx.run_until_parked();
+
+    // Cancel preserves the open dirty drawer, draft text, and restores row 0 selection.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(table.read(cx).edit_row, Some(0));
+        assert_eq!(table.read(cx).table_state.read(cx).selected_row(), Some(0));
+        assert!(table.read(cx).is_form_dirty(cx));
+        let val = table
+            .read(cx)
+            .editor_form
+            .as_ref()
+            .expect("form preserved")
+            .read(cx)
+            .get_field_value("Value", cx);
+        assert_eq!(val, "v1-table-esc-dirty");
+
+        // Navigating down onto row 1 prompts once; Cancel keeps row 0 open.
+        table.read(cx).table_state.focus_handle(cx).focus(window, cx);
+        window.dispatch_action(Box::new(KvTableAction::Down), cx);
+    })
+    .expect("down action while dirty");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        window.click("zedis-dialog-cancel", cx);
+    })
+    .expect("cancel down action dialog");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(table.read(cx).edit_row, Some(0));
+        assert_eq!(table.read(cx).table_state.read(cx).selected_row(), Some(0));
+
+        // Pressing Escape on focused DataTable again and confirming Discard closes drawer cleanly.
+        table.read(cx).table_state.focus_handle(cx).focus(window, cx);
+        window.dispatch_keystroke(Keystroke::parse("escape").expect("escape"), cx);
+    })
+    .expect("escape again on focused DataTable");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        window.click("zedis-dialog-ok", cx);
+    })
+    .expect("confirm DataTable escape discard");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(table.read(cx).edit_row, None);
+        assert!(!table.read(cx).is_form_dirty(cx));
+
+        // Clean OpenRow opens row 0 cleanly via single SelectRow event.
+        table.read(cx).table_state.focus_handle(cx).focus(window, cx);
+        window.dispatch_action(Box::new(KvTableAction::OpenRow), cx);
+    })
+    .expect("clean OpenRow after confirm");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        assert_eq!(table.read(cx).edit_row, Some(0));
+    })
+    .expect("verify clean OpenRow");
+}

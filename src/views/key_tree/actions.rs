@@ -306,7 +306,7 @@ fn on_tree_target_action(
         KeyTreeAction::EditKeyTag(key) => edit_key_tag(this, key, window, cx),
         KeyTreeAction::BatchTagSelectedKeys => tag_picks(this, window, cx),
         KeyTreeAction::SelectFavoriteKey(key) | KeyTreeAction::SelectRecentKey(key) => {
-            this.select_item(key.clone(), false, false, false, cx);
+            this.select_item(key.clone(), false, false, false, window, cx);
         }
         KeyTreeAction::CopyKeyName(key) => {
             cx.write_to_clipboard(ClipboardItem::new_string(key.to_string()));
@@ -349,10 +349,26 @@ fn on_tree_target_action(
         }
         KeyTreeAction::RenameKey(key) => {
             let key = key.clone();
-            this.server_state.update(cx, |state, cx| {
-                state.select_key(key, cx);
-                state.emit_editor_action(EditorAction::Rename, cx);
-            });
+            let different_key = this.server_state.read(cx).key().as_ref() != Some(&key);
+            if different_key && this.has_unsaved_edits(cx) {
+                let tree = cx.entity().downgrade();
+                confirm_discard_unsaved_edits(window, cx, move |_window, cx| {
+                    let Some(tree) = tree.upgrade() else {
+                        return;
+                    };
+                    tree.update(cx, |this, cx| {
+                        this.server_state.update(cx, |state, cx| {
+                            state.select_key(key, cx);
+                            state.emit_editor_action(EditorAction::Rename, cx);
+                        });
+                    });
+                });
+            } else {
+                this.server_state.update(cx, |state, cx| {
+                    state.select_key(key, cx);
+                    state.emit_editor_action(EditorAction::Rename, cx);
+                });
+            }
         }
         KeyTreeAction::ToggleFavoriteKey(key) => toggle_favorite(this, key, cx),
         KeyTreeAction::ClearFavorites => clear_favorites(this, cx),
@@ -465,13 +481,13 @@ fn step_tree_selection(this: &mut ZedisKeyTree, up: bool, window: &mut Window, c
         Some(ix)
     });
     if let Some(ix) = next_ix {
-        this.select_item_by_index(&ix, false, cx);
+        this.select_item_by_index(&ix, false, window, cx);
         cx.notify();
     }
     cx.stop_propagation();
 }
 
-fn confirm_tree_selection(this: &mut ZedisKeyTree, cx: &mut Context<ZedisKeyTree>) {
+fn confirm_tree_selection(this: &mut ZedisKeyTree, window: &mut Window, cx: &mut Context<ZedisKeyTree>) {
     let target = this.key_tree_list_state.read_with(cx, |state, cx| {
         if let Some(ix) = state.selected_index() {
             return Some(ix);
@@ -492,7 +508,7 @@ fn confirm_tree_selection(this: &mut ZedisKeyTree, cx: &mut Context<ZedisKeyTree
         }
     });
     if let Some(ix) = target {
-        this.select_item_by_index(&ix, true, cx);
+        this.select_item_by_index(&ix, true, window, cx);
         cx.stop_propagation();
     } else {
         cx.propagate();
@@ -525,7 +541,7 @@ fn on_tree_nav_action(
                 cx.propagate();
                 return;
             }
-            confirm_tree_selection(this, cx);
+            confirm_tree_selection(this, window, cx);
         }
         KeyTreeNavAction::TogglePick => {
             if !tree_focused {
@@ -677,7 +693,7 @@ fn on_tree_key_down(
                     state.scroll_to_item(first, ScrollStrategy::Top, window, cx);
                     cx.notify();
                 });
-                this.select_item_by_index(&first, false, cx);
+                this.select_item_by_index(&first, false, window, cx);
                 cx.stop_propagation();
             }
         }
@@ -762,7 +778,7 @@ fn handle_tree_horizontal_arrow(
 
     if right {
         if is_folder && !expanded {
-            this.select_item(id, true, true, false, cx);
+            this.select_item(id, true, true, false, window, cx);
             cx.stop_propagation();
         } else if is_folder && expanded && next_is_child {
             let next_ix = IndexPath::new(row + 1);
@@ -771,11 +787,11 @@ fn handle_tree_horizontal_arrow(
                 state.scroll_to_item(next_ix, ScrollStrategy::Center, window, cx);
                 cx.notify();
             });
-            this.select_item_by_index(&next_ix, false, cx);
+            this.select_item_by_index(&next_ix, false, window, cx);
             cx.stop_propagation();
         }
     } else if is_folder && expanded {
-        this.select_item(id, true, true, true, cx);
+        this.select_item(id, true, true, true, window, cx);
         cx.stop_propagation();
     } else if let Some(parent_row) = parent_ix {
         let parent_ix = IndexPath::new(parent_row);

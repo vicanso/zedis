@@ -375,6 +375,9 @@ diag_hint_redis = "Порт принял подключение, но рукоп
 diag_capabilities_limited = "%{count} команд ограничено"
 no_matching_connections = "Нет подходящих подключений"
 clear_search = "Очистить поиск"
+discard_unsaved_title = "Отменить несохранённые изменения?"
+discard_unsaved_body = "Текущие несохранённые изменения будут заменены."
+discard_unsaved_confirm = "Отменить изменения"
 
 [editor]
 title = "Редактор ключей"
@@ -583,6 +586,12 @@ preview_next_chunk = "Следующий блок 256 КБ"
 wrapper_save_notice = "Сохраняется как %{chain}; сохранённые байты будут отличаться"
 wrapper_verify_failed = "Закодированное значение не прошло проверку обратного декодирования; запись отменена"
 wrapper_history_mismatch = "Историческая версия не соответствует текущей обёртке; переключитесь в Hex для восстановления или сравнения"
+revert = "Сбросить"
+revert_tooltip = "Отменить несохранённые изменения и вернуть загруженное значение"
+unsaved_badge = "Не сохранено"
+unsaved_tooltip = "У этого ключа есть несохранённые изменения"
+auto_refresh_paused_short = "пауза"
+auto_refresh_paused_tooltip = "Автообновление приостановлено, пока есть несохранённые изменения"
 
 [key_tree]
 copy_key_tooltip = "Скопировать имя ключа"

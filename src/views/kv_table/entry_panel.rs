@@ -18,6 +18,7 @@
 mod detail;
 mod form;
 
+use super::dispatch::{STREAM_IDMP_IID_FIELD, STREAM_IDMP_PRODUCER_FIELD};
 use super::*;
 pub(super) use detail::PreviewMode;
 #[cfg(test)]
@@ -56,6 +57,7 @@ impl ZedisKvTable {
         self.edit_raw_mode = false;
         self.edit_row = None;
         self.editor_form = None;
+        self.editor_form_subscription = None;
         self.edit_element = None;
         self.edit_element_detail = None;
         self.edit_element_id = None;
@@ -81,6 +83,134 @@ impl ZedisKvTable {
             });
         if !unchanged {
             self.close_row_editor();
+        }
+    }
+
+    /// Returns `true` when the active drawer form (Adding or Editing) holds unsubmitted edits.
+    pub fn is_form_dirty(&self, cx: &App) -> bool {
+        if self.edit_row.is_none() || self.values_should_fill {
+            return false;
+        }
+        let Some(form) = &self.editor_form else {
+            return false;
+        };
+        let form = form.read(cx);
+        if self.is_adding_row() {
+            let static_dirty = self
+                .columns
+                .iter()
+                .filter(|col| col.column_type == KvTableColumnType::Value)
+                .any(|col| !form.effective_field_value(&col.name, cx).is_empty());
+            if static_dirty || form.has_non_empty_add_fields(cx) {
+                return true;
+            }
+            if self.projection.key_type() == KeyType::Stream {
+                return !form.effective_field_value(STREAM_IDMP_PRODUCER_FIELD, cx).is_empty()
+                    || !form.effective_field_value(STREAM_IDMP_IID_FIELD, cx).is_empty();
+            }
+            return false;
+        }
+
+        if !self.mode.contains(KvTableMode::UPDATE)
+            || self.projection.spec().readonly_on_edit
+            || !Capability::MutateContainer.allowed(self.readonly)
+        {
+            return false;
+        }
+
+        let seed_values = self.decoded_seed_values();
+        self.columns
+            .iter()
+            .filter(|col| col.column_type == KvTableColumnType::Value)
+            .any(|col| {
+                let current = form.effective_field_value(&col.name, cx);
+                let baseline = if self.edit_element_column.as_ref() == Some(&col.name)
+                    && let Some(element) = &self.edit_element
+                {
+                    element.edit_text_for_detail(self.edit_element_detail.as_ref(), self.edit_raw_mode)
+                } else {
+                    seed_values.get(&col.name).cloned().unwrap_or_default()
+                };
+                current != baseline
+            })
+    }
+
+    pub(super) fn sync_form_dirty(&mut self, cx: &mut Context<Self>) {
+        let dirty = self.is_form_dirty(cx);
+        if dirty != self.last_form_dirty {
+            self.last_form_dirty = dirty;
+            cx.emit(KvTableEvent::FormDirtyChanged);
+        }
+    }
+
+    fn confirm_discard_restoring_selection(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_discard: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        let restore_row = self.edit_row.filter(|&row| row != usize::MAX);
+        let table = cx.entity().downgrade();
+        let cancel_table = table.clone();
+        confirm_discard_unsaved_edits_with_cancel(
+            window,
+            cx,
+            move |_window, cx| {
+                let Some(table) = table.upgrade() else {
+                    return;
+                };
+                table.update(cx, |this, cx| {
+                    on_discard(this, cx);
+                    this.sync_form_dirty(cx);
+                    cx.notify();
+                });
+            },
+            move |_window, cx| {
+                let Some(table) = cancel_table.upgrade() else {
+                    return;
+                };
+                table.update(cx, |this, cx| {
+                    if let Some(row) = restore_row {
+                        this.suppress_table_select_row = Some(row);
+                        this.table_state.update(cx, |state, cx| {
+                            state.set_selected_row(row, cx);
+                        });
+                    }
+                    cx.notify();
+                });
+            },
+        );
+    }
+
+    /// Guard `DataTable`'s inner `Escape` (`ClearSelection`) when the entry drawer is dirty.
+    pub(super) fn handle_table_clear_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_form_dirty(cx) {
+            self.edit_row = None;
+            self.sync_form_dirty(cx);
+            return;
+        }
+        self.confirm_discard_restoring_selection(window, cx, |this, _| {
+            this.close_row_editor();
+        });
+    }
+
+    /// Switch the entry drawer to `row_ix`, prompting first if the open drawer has unsaved edits.
+    pub(super) fn request_select_row(&mut self, row_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit_row == Some(row_ix) {
+            if self.is_form_dirty(cx) {
+                return;
+            }
+            self.handle_select_row(row_ix, cx);
+            self.sync_form_dirty(cx);
+            return;
+        }
+        if self.is_form_dirty(cx) {
+            self.confirm_discard_restoring_selection(window, cx, move |this, cx| {
+                this.handle_select_row(row_ix, cx);
+            });
+        } else {
+            self.handle_select_row(row_ix, cx);
+            self.sync_form_dirty(cx);
         }
     }
 
@@ -158,7 +288,7 @@ impl ZedisKvTable {
 
         self.refresh_element_detail(&server_id, key_opt.as_deref().unwrap_or(""), false, cx);
         self.editor_form = None;
-        self.values_modified = false;
+        self.editor_form_subscription = None;
     }
 }
 

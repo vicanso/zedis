@@ -375,6 +375,9 @@ diag_hint_redis = "The port accepted the connection but the Redis handshake fail
 diag_capabilities_limited = "%{count} commands limited"
 no_matching_connections = "No matching connections"
 clear_search = "Clear search"
+discard_unsaved_title = "Discard unsaved edits?"
+discard_unsaved_body = "This replaces your current unsaved edits."
+discard_unsaved_confirm = "Discard"
 
 [editor]
 title = "Key editor"
@@ -583,6 +586,12 @@ preview_next_chunk = "Next 256 KB chunk"
 wrapper_save_notice = "Saves as %{chain}; stored bytes will differ"
 wrapper_verify_failed = "Encoded value failed round-trip verification; nothing was written"
 wrapper_history_mismatch = "Historical version does not match the current wrapper; switch to Hex to restore or diff it"
+revert = "Revert"
+revert_tooltip = "Discard unsaved edits and restore the loaded value"
+unsaved_badge = "Unsaved"
+unsaved_tooltip = "This key has unsaved edits"
+auto_refresh_paused_short = "paused"
+auto_refresh_paused_tooltip = "Auto refresh is paused while this key has unsaved edits"
 
 [key_tree]
 copy_key_tooltip = "Copy key name"

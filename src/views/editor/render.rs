@@ -400,7 +400,7 @@ impl ZedisEditor {
             return self.render_value_too_large(size, cx).into_any_element();
         }
         let Some(value) = self.server_state.read(cx).value() else {
-            self.reset_editors(KeyType::Unknown);
+            self.reset_editors(KeyType::Unknown, cx);
             return div().into_any_element();
         };
 
@@ -414,7 +414,7 @@ impl ZedisEditor {
         // Switching keys: drop the previous editor immediately. Empty for
         // 300ms so a local GET does not flash grey bars; then the skeleton.
         if value.is_pending_first_load() {
-            self.reset_editors(value.key_type());
+            self.reset_editors(value.key_type(), cx);
             if pending_load_shows_skeleton(self.is_selected_key_recently()) {
                 return self.render_value_loading(cx).into_any_element();
             }
@@ -427,7 +427,7 @@ impl ZedisEditor {
         if let KeyType::Module(id) = value.key_type() {
             let size = value.size;
             let has_dump = value.bytes_value().is_some();
-            self.reset_editors(KeyType::String);
+            self.reset_editors(KeyType::String, cx);
             return self
                 .render_module_value(id, size, has_dump, window, cx)
                 .into_any_element();
@@ -454,7 +454,7 @@ impl ZedisEditor {
 
         match value.key_type() {
             KeyType::List => {
-                self.reset_editors(KeyType::List);
+                self.reset_editors(KeyType::List, cx);
                 let table = self.collection_editor_table(
                     KeyType::List,
                     |this, window, cx| new_list_kv_table(this.server_state.clone(), window, cx),
@@ -464,7 +464,7 @@ impl ZedisEditor {
                 table.into_any_element()
             }
             KeyType::Set => {
-                self.reset_editors(KeyType::Set);
+                self.reset_editors(KeyType::Set, cx);
                 let table = self.collection_editor_table(
                     KeyType::Set,
                     |this, window, cx| new_set_kv_table(this.server_state.clone(), window, cx),
@@ -474,7 +474,7 @@ impl ZedisEditor {
                 table.into_any_element()
             }
             KeyType::Zset => {
-                self.reset_editors(KeyType::Zset);
+                self.reset_editors(KeyType::Zset, cx);
                 let map_mode = self.zset_map_mode && self.zset_is_geo == Some(true);
 
                 if map_mode {
@@ -586,7 +586,7 @@ impl ZedisEditor {
                 }
             }
             KeyType::Hash => {
-                self.reset_editors(KeyType::Hash);
+                self.reset_editors(KeyType::Hash, cx);
                 let table = self.collection_editor_table(
                     KeyType::Hash,
                     |this, window, cx| new_hash_kv_table(this.server_state.clone(), window, cx),
@@ -596,7 +596,7 @@ impl ZedisEditor {
                 table.into_any_element()
             }
             KeyType::Stream => {
-                self.reset_editors(KeyType::Stream);
+                self.reset_editors(KeyType::Stream, cx);
                 let editor = self.stream_editor.get_or_insert_with(|| {
                     debug!("Creating new stream editor");
                     cx.new(|cx| ZedisStreamEditor::new(self.server_state.clone(), window, cx))
@@ -604,7 +604,7 @@ impl ZedisEditor {
                 editor.clone().into_any_element()
             }
             KeyType::Channel => {
-                self.reset_editors(KeyType::Channel);
+                self.reset_editors(KeyType::Channel, cx);
                 let editor = self.pubsub_editor.get_or_insert_with(|| {
                     debug!("Creating new pubsub editor");
                     cx.new(|cx| ZedisPubsubEditor::new(self.server_state.clone(), window, cx))
@@ -612,7 +612,7 @@ impl ZedisEditor {
                 editor.clone().into_any_element()
             }
             KeyType::TimeSeries => {
-                self.reset_editors(KeyType::TimeSeries);
+                self.reset_editors(KeyType::TimeSeries, cx);
                 let editor = self.timeseries_editor.get_or_insert_with(|| {
                     debug!("Creating new time series editor");
                     cx.new(|cx| ZedisTimeSeriesEditor::new(self.server_state.clone(), window, cx))
@@ -620,7 +620,7 @@ impl ZedisEditor {
                 editor.clone().into_any_element()
             }
             KeyType::Probabilistic(kind) => {
-                self.reset_editors(KeyType::Probabilistic(kind));
+                self.reset_editors(KeyType::Probabilistic(kind), cx);
                 let editor = self.probabilistic_editor.get_or_insert_with(|| {
                     debug!("Creating new probabilistic editor");
                     cx.new(|cx| ZedisProbabilisticEditor::new(self.server_state.clone(), kind, window, cx))
@@ -628,7 +628,7 @@ impl ZedisEditor {
                 editor.clone().into_any_element()
             }
             KeyType::Vectorset => {
-                self.reset_editors(KeyType::Vectorset);
+                self.reset_editors(KeyType::Vectorset, cx);
                 let editor = self.vector_set_editor.get_or_insert_with(|| {
                     debug!("Creating new vector set editor");
                     cx.new(|cx| ZedisVectorSetEditor::new(self.server_state.clone(), window, cx))
@@ -636,7 +636,7 @@ impl ZedisEditor {
                 editor.clone().into_any_element()
             }
             KeyType::Array => {
-                self.reset_editors(KeyType::Array);
+                self.reset_editors(KeyType::Array, cx);
                 let editor = self.array_editor.get_or_insert_with(|| {
                     debug!("Creating new array editor");
                     cx.new(|cx| ZedisArrayEditor::new(self.server_state.clone(), window, cx))
@@ -645,7 +645,7 @@ impl ZedisEditor {
             }
             _ => {
                 // Default to bytes editor for String type and other types
-                self.reset_editors(KeyType::String);
+                self.reset_editors(KeyType::String, cx);
 
                 // A string key holding an HLL sketch gets the dedicated
                 // read-only card instead of the (binary-garbage) bytes view.
@@ -687,6 +687,10 @@ impl ZedisEditor {
                         cx.subscribe(&editor, |this, _, event: &BytesEditorEvent, cx| match event {
                             BytesEditorEvent::ViewBitmap => {
                                 this.bitmap_override = Some(true);
+                                cx.notify();
+                            }
+                            BytesEditorEvent::ModifiedChanged => {
+                                this.emit_dirty_changed_if_toggled(cx);
                                 cx.notify();
                             }
                         })
@@ -917,6 +921,9 @@ impl Render for ZedisEditor {
         }
         if let Some(key) = self.pending_delete_conflict.take() {
             self.push_delete_conflict_notification(key, window, cx);
+        }
+        if std::mem::take(&mut self.pending_reload_confirm) {
+            self.confirm_reload(window, cx);
         }
 
         let viewer_notice = viewer_failure.map(|failure| {

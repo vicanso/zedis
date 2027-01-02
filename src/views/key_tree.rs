@@ -14,7 +14,7 @@
 
 use crate::connection::get_server;
 use crate::views::placeholders::Placeholders;
-use crate::views::{ExportSource, open_key_export};
+use crate::views::{ExportSource, UnsavedChecker, confirm_discard_unsaved_edits, open_key_export};
 use crate::{
     components::KeyTypeBadge,
     connection::{Capability, ServerCommand, account_is_read_only_on},
@@ -255,6 +255,7 @@ pub struct ZedisKeyTree {
 
     /// Header database selector (and shared DB list logic)
     db_select: Entity<db_select::KeyTreeDbSelect>,
+    unsaved_checker: Option<UnsavedChecker>,
 
     /// Delegate for the key tree list
     // key_tree_delegate: Entity<KeyTreeDelegate>,
@@ -644,7 +645,19 @@ impl ZedisKeyTree {
         .detach();
     }
 
-    fn select_item_by_index(&mut self, ix: &IndexPath, toggle: bool, cx: &mut Context<Self>) {
+    /// Wire a workspace predicate so interactive key and DB switches confirm
+    /// before discarding unsaved editor changes.
+    pub(in crate::views) fn set_unsaved_checker(&mut self, checker: Option<UnsavedChecker>, cx: &mut Context<Self>) {
+        self.unsaved_checker = checker.clone();
+        self.db_select
+            .update(cx, |select, _| select.set_unsaved_checker(checker));
+    }
+
+    pub(super) fn has_unsaved_edits(&self, cx: &App) -> bool {
+        self.unsaved_checker.as_ref().is_some_and(|checker| checker(cx))
+    }
+
+    fn select_item_by_index(&mut self, ix: &IndexPath, toggle: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some((id, is_folder, load_more, is_expanded)) = self.key_tree_list_state.update(cx, |state, _cx| {
             let item = state.delegate().items.get(ix.row)?;
             Some((item.id.clone(), item.is_folder, item.load_more.clone(), item.expanded))
@@ -663,7 +676,17 @@ impl ZedisKeyTree {
             }
             return;
         }
-        self.select_item(id, is_folder, toggle, is_expanded, cx);
+        self.select_item(id, is_folder, toggle, is_expanded, window, cx);
+    }
+
+    fn commit_select_key(&mut self, item_id: SharedString, cx: &mut Context<Self>) {
+        self.set_selected_folder(None, cx);
+        if !item_id.is_empty() {
+            self.state.suppress_next_scroll_key = Some(item_id.clone());
+        }
+        self.server_state.update(cx, |state, cx| {
+            state.select_key(item_id, cx);
+        });
     }
 
     fn select_item(
@@ -672,6 +695,7 @@ impl ZedisKeyTree {
         is_folder: bool,
         toggle: bool,
         is_expanded: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if is_folder {
@@ -702,16 +726,23 @@ impl ZedisKeyTree {
             }
             self.update_key_tree(true, cx);
         } else {
-            self.set_selected_folder(None, cx);
             let is_selected = self.server_state.read(cx).key().as_ref() == Some(&item_id);
-            // Select Key
-            if !is_selected {
-                if !item_id.is_empty() {
-                    self.state.suppress_next_scroll_key = Some(item_id.clone());
-                }
-                self.server_state.update(cx, |state, cx| {
-                    state.select_key(item_id.clone(), cx);
+            if is_selected || item_id.is_empty() {
+                self.set_selected_folder(None, cx);
+                return;
+            }
+            if self.has_unsaved_edits(cx) {
+                let tree = cx.entity().downgrade();
+                confirm_discard_unsaved_edits(window, cx, move |_window, cx| {
+                    let Some(tree) = tree.upgrade() else {
+                        return;
+                    };
+                    tree.update(cx, |this, cx| {
+                        this.commit_select_key(item_id, cx);
+                    });
                 });
+            } else {
+                self.commit_select_key(item_id, cx);
             }
         }
     }

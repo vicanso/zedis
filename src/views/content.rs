@@ -24,20 +24,22 @@ use crate::{
         i18n_common, update_session_and_save_quiet_debounced,
     },
     views::{
-        ZedisAclManager, ZedisClientsManager, ZedisConfigEditor, ZedisEditor, ZedisFunctionEditor, ZedisHotkeys,
-        ZedisKeyTree, ZedisLuaScriptLibrary, ZedisMemoryAnalysis, ZedisMetrics, ZedisPersistence, ZedisSearchManager,
-        ZedisServers, ZedisSlowlogEditor, ZedisStatusBar, ZedisTerminal, ZedisTimeSeriesExplorer,
-        ZedisUnsupportedPanel, ZedisValueSearch,
+        EditorEvent, UnsavedChecker, ZedisAclManager, ZedisClientsManager, ZedisConfigEditor, ZedisEditor,
+        ZedisFunctionEditor, ZedisHotkeys, ZedisKeyTree, ZedisLuaScriptLibrary, ZedisMemoryAnalysis, ZedisMetrics,
+        ZedisPersistence, ZedisSearchManager, ZedisServers, ZedisSlowlogEditor, ZedisStatusBar, ZedisTerminal,
+        ZedisTimeSeriesExplorer, ZedisUnsupportedPanel, ZedisValueSearch,
     },
 };
 use gpui::{
-    AnyView, App, Entity, FocusHandle, Focusable, Pixels, Role, Subscription, Window, div, prelude::*, px, rems,
+    AnyView, App, Entity, EventEmitter, FocusHandle, Focusable, Pixels, Role, Subscription, Window, div, prelude::*,
+    px, rems,
 };
 use gpui_kit::component::{
     resizable::{ResizableState, h_resizable, resizable_panel},
     v_flex,
 };
 use std::collections::HashMap;
+use std::rc::Rc;
 use tracing::{debug, info};
 use zedis_ui::ZedisSkeletonLoading;
 
@@ -102,6 +104,13 @@ impl PanelSlot {
 /// (key tree + value editor + terminal) is kept for the whole server session
 /// so switching to Metrics/Slowlog and back preserves expand state, scroll,
 /// multi-select, and the search box — and is only dropped when leaving
+/// Events emitted by [`ZedisContent`] to its enclosing workspace tab.
+pub enum ContentEvent {
+    DirtyChanged,
+}
+
+impl EventEmitter<ContentEvent> for ZedisContent {}
+
 /// server routes entirely or when the active connection `(id, db)` changes.
 pub struct ZedisContent {
     /// Reference to the server state containing Redis connection and data
@@ -146,26 +155,45 @@ pub struct ZedisContent {
     /// `ServerEvent::ServerInfoUpdated` only triggers a re-render when the busy
     /// gate actually flips.
     was_busy: bool,
+    last_dirty_emitted: bool,
+    editor_dirty_subscription: Option<Subscription>,
 
     /// Event subscriptions for reactive updates
     _subscriptions: Vec<Subscription>,
 }
 
 impl ZedisContent {
+    /// Returns `true` when this tab's value editor currently holds unsaved edits.
+    pub fn has_unsaved_edits(&self, cx: &App) -> bool {
+        self.value_editor
+            .as_ref()
+            .is_some_and(|editor| editor.read(cx).has_unsaved_edits(cx))
+    }
+
+    fn emit_dirty_changed_if_toggled(&mut self, cx: &mut Context<Self>) {
+        let dirty = self.has_unsaved_edits(cx);
+        if dirty != self.last_dirty_emitted {
+            self.last_dirty_emitted = dirty;
+            cx.emit(ContentEvent::DirtyChanged);
+        }
+    }
+
     /// Drop key tree / value editor / terminal. Called when leaving server
     /// routes entirely, or when the active `(server_id, db)` changes so UI
     /// state from the previous connection cannot leak.
-    fn drop_editor_suite(&mut self) {
+    fn drop_editor_suite(&mut self, cx: &mut Context<Self>) {
         self.key_tree.take();
         self.value_editor.take();
+        self.editor_dirty_subscription = None;
         self.terminal.take();
+        self.emit_dirty_changed_if_toggled(cx);
     }
 
     fn drop_tool_views(&mut self) {
         self.tool_views.clear();
     }
 
-    fn clear_views(&mut self) {
+    fn clear_views(&mut self, cx: &mut Context<Self>) {
         let route = self.current_route.clone();
         if route != Route::Home {
             self.servers.take();
@@ -176,7 +204,7 @@ impl ZedisContent {
         // leaving to Home / Settings.
         let keep_server_workspace = route.is_server() || matches!(route, Route::Protos | Route::Scripts);
         if !keep_server_workspace {
-            self.drop_editor_suite();
+            self.drop_editor_suite(cx);
         }
         if route != Route::Protos {
             self.proto_editor.take();
@@ -286,7 +314,7 @@ impl ZedisContent {
                         return;
                     }
                     this.current_route = route.clone();
-                    this.clear_views();
+                    this.clear_views(cx);
                     this.revisit_kept_panel(cx);
                     // clear_views drops the previously focused view, so the
                     // window is left with no focus target — global
@@ -307,7 +335,7 @@ impl ZedisContent {
                     if server_id.is_empty() {
                         // Disconnect / Home: drop the suite and any cached
                         // tool views so a later reconnect starts clean.
-                        this.drop_editor_suite();
+                        this.drop_editor_suite(cx);
                         this.drop_tool_views();
                         this.was_busy = this.server_state.read(cx).is_busy();
                         cx.notify();
@@ -325,7 +353,7 @@ impl ZedisContent {
                     // Fresh `(server, db)` ⇒ fresh editor suite and tool views
                     // so kept panels never leak state across servers or DBs.
                     if connection_changed {
-                        this.drop_editor_suite();
+                        this.drop_editor_suite(cx);
                         this.drop_tool_views();
                     }
                     // Multi-database search handoff: if the palette queued a
@@ -415,6 +443,8 @@ impl ZedisContent {
             focus_handle,
             active: true,
             was_busy: false,
+            last_dirty_emitted: false,
+            editor_dirty_subscription: None,
             proto_editor: None,
             #[cfg(not(target_family = "wasm"))]
             script_editor: None,
@@ -503,6 +533,11 @@ impl ZedisContent {
                 self.focus_handle.focus(window, cx);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn value_editor_for_test(&self) -> Option<Entity<ZedisEditor>> {
+        self.value_editor.clone()
     }
 
     #[cfg(test)]
@@ -684,7 +719,14 @@ impl ZedisContent {
             .key_tree
             .get_or_insert_with(|| {
                 debug!("Creating new key tree view");
-                cx.new(|cx| ZedisKeyTree::new(server_state.clone(), window, cx))
+                let content_weak = cx.entity().downgrade();
+                let unsaved_checker: UnsavedChecker =
+                    Rc::new(move |cx| content_weak.upgrade().is_some_and(|c| c.read(cx).has_unsaved_edits(cx)));
+                cx.new(|cx| {
+                    let mut tree = ZedisKeyTree::new(server_state.clone(), window, cx);
+                    tree.set_unsaved_checker(Some(unsaved_checker), cx);
+                    tree
+                })
             })
             .clone();
 
@@ -720,7 +762,11 @@ impl ZedisContent {
                 .value_editor
                 .get_or_insert_with(|| {
                     debug!("Creating new value editor view");
-                    cx.new(|cx| ZedisEditor::new(server_state.clone(), window, cx))
+                    let editor = cx.new(|cx| ZedisEditor::new(server_state.clone(), window, cx));
+                    self.editor_dirty_subscription = Some(cx.subscribe(&editor, |this, _, event, cx| match event {
+                        EditorEvent::DirtyChanged => this.emit_dirty_changed_if_toggled(cx),
+                    }));
+                    editor
                 })
                 .clone();
             value_editor.into_any_element()

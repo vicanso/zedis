@@ -64,6 +64,7 @@ const DEFAULT_TAB_SIZE: usize = 2;
 /// Events emitted by [`ZedisBytesEditor`] to its parent [`ZedisEditor`].
 pub enum BytesEditorEvent {
     ViewBitmap,
+    ModifiedChanged,
 }
 
 impl EventEmitter<BytesEditorEvent> for ZedisBytesEditor {}
@@ -295,10 +296,10 @@ impl ZedisBytesEditor {
 
                 if this.readonly && modified {
                     editor.update(cx, |state, cx| state.set_value(original, window, cx));
-                    this.value_modified = false;
+                    this.set_value_modified(false, cx);
                     return;
                 }
-                this.value_modified = modified;
+                this.set_value_modified(modified, cx);
                 this.json_tree_stale = true;
                 cx.notify();
             }
@@ -323,7 +324,7 @@ impl ZedisBytesEditor {
                     this.editor.update(cx, |state, cx| state.set_value(text, window, cx));
                     this.suppress_editor_change = false;
                     this.should_update_editor = false;
-                    this.value_modified = true;
+                    this.set_value_modified(true, cx);
                     cx.notify();
                 }
                 JsonTreeEvent::QueryPath(path) => {
@@ -466,6 +467,37 @@ impl ZedisBytesEditor {
     /// Check if the current editor value differs from the original Redis value
     pub fn is_value_modified(&self) -> bool {
         self.value_modified
+    }
+
+    #[cfg(test)]
+    pub(crate) fn editor_state_for_test(&self) -> Entity<EditorState> {
+        self.editor.clone()
+    }
+
+    pub(super) fn set_value_modified(&mut self, modified: bool, cx: &mut Context<Self>) {
+        if self.value_modified == modified {
+            return;
+        }
+        self.value_modified = modified;
+        cx.emit(BytesEditorEvent::ModifiedChanged);
+    }
+
+    /// Discard unsaved edits and restore the editor text to the last loaded value.
+    pub fn revert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(original) = self.data.to_string() else {
+            return;
+        };
+        self.suppress_editor_change = true;
+        self.editor
+            .update(cx, |state, cx| state.set_value(original, window, cx));
+        self.suppress_editor_change = false;
+        self.should_update_editor = false;
+        self.json_tree_stale = true;
+        self.set_value_modified(false, cx);
+        if self.is_json_value && self.json_tree_mode {
+            self.sync_json_tree(cx);
+        }
+        cx.notify();
     }
 
     /// Open the search panel straight into replace mode — the key bar

@@ -119,12 +119,15 @@ pub use clients_manager::ZedisClientsManager;
 pub use command_palette::ZedisCommandPalette;
 pub use config_editor::ZedisConfigEditor;
 pub use connection_diagnostics::open_connection_diagnostics;
-pub use content::ZedisContent;
+pub use content::{ContentEvent, ZedisContent};
 pub use copy_key_dialog::{CopyDialogPurpose, ZedisCopyKeyDialog};
 pub use danger_confirm::{
     BridgeMonitor, bridge_asks_first, bridge_danger, bridge_monitor, confirm_dangerous_command, confirm_delete_key,
 };
-pub use editor::ZedisEditor;
+pub use editor::{EditorEvent, ZedisEditor};
+pub(crate) use editor::{
+    UnsavedChecker, confirm_discard_unsaved_edits, confirm_discard_unsaved_edits_with_cancel, guard_unsaved_edits,
+};
 pub use expire_at_dialog::ZedisExpireAtDialog;
 pub use export::{CopyPreset, ExportSource, open_key_copy, open_key_export, open_key_import};
 pub(crate) use export::{export_filename, export_filename_with, export_to_file, export_to_file_global, open_file};
@@ -147,7 +150,7 @@ pub use key_timeline_dialog::{open_key_timeline_dialog, open_key_timeline_dialog
 pub use key_tree::ZedisKeyTree;
 pub(crate) use key_tree::{open_pattern_ops_dialog_for_ttl, open_pattern_ops_dialog_with_pattern};
 pub use keyspace_notifications::ZedisKeyspaceNotifications;
-pub use kv_table::ZedisKvTable;
+pub use kv_table::{KvTableEvent, ZedisKvTable};
 pub(crate) use lcs_dialog::open_lcs_dialog;
 pub use list_editor::new_list_kv_table;
 pub use lua_script_library::ZedisLuaScriptLibrary;

@@ -375,6 +375,9 @@ diag_hint_redis = "Le port a accepté la connexion mais l'échange Redis a écho
 diag_capabilities_limited = "%{count} commandes limitées"
 no_matching_connections = "Aucune connexion correspondante"
 clear_search = "Effacer la recherche"
+discard_unsaved_title = "Ignorer les modifications non enregistrées ?"
+discard_unsaved_body = "Cette action remplacera vos modifications non enregistrées."
+discard_unsaved_confirm = "Ignorer"
 
 [editor]
 title = "Éditeur de clés"
@@ -583,6 +586,12 @@ preview_next_chunk = "Bloc suivant de 256 Ko"
 wrapper_save_notice = "Enregistre en %{chain} ; les octets stockés différeront"
 wrapper_verify_failed = "La valeur réencodée a échoué à la vérification aller-retour ; rien n'a été écrit"
 wrapper_history_mismatch = "La version historique ne correspond pas à l'enveloppe actuelle ; passez en vue Hex pour la restaurer ou la comparer"
+revert = "Rétablir"
+revert_tooltip = "Ignorer les modifications non enregistrées et restaurer la valeur chargée"
+unsaved_badge = "Non enregistré"
+unsaved_tooltip = "Cette clé contient des modifications non enregistrées"
+auto_refresh_paused_short = "en pause"
+auto_refresh_paused_tooltip = "L'actualisation automatique est en pause tant que cette clé contient des modifications non enregistrées"
 
 [key_tree]
 copy_key_tooltip = "Copier le nom de la clé"

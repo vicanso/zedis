@@ -24,13 +24,15 @@ use crate::helpers::{
 };
 use crate::states::{
     GlobalEvent, MAX_WORKSPACE_TABS, ReadySessionRestore, ServerEvent, ServerView, ZedisGlobalStore,
-    get_active_alerts_snapshot, get_metrics_cache, i18n_common, i18n_sidebar, update_session_and_save_quiet,
+    get_active_alerts_snapshot, get_metrics_cache, i18n_common, i18n_editor, i18n_sidebar,
+    update_session_and_save_quiet,
 };
-use crate::views::ZedisContent;
+use crate::views::{ContentEvent, ZedisContent, confirm_discard_unsaved_edits};
 use gpui::{
-    Action, App, Context, Entity, KeyDownEvent, MouseButton, Pixels, Role, SharedString, Subscription, Window, div,
-    prelude::*, px,
+    Action, App, Context, Entity, EntityId, KeyDownEvent, MouseButton, Pixels, Role, SharedString, Subscription,
+    Window, div, prelude::*, px,
 };
+use gpui_kit::TestSupportExt;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, InteractiveElementExt, Sizable, StyledExt, ThemeStyled, WindowExt,
@@ -74,6 +76,7 @@ pub(crate) struct ContentTab {
     /// The tab's server state, watched for its link health: the sidebar's
     /// dots follow every tab's heartbeat, not only the active one's.
     _health: Subscription,
+    _dirty: Subscription,
 }
 
 /// Queued tab creation request resolved during `Zedis::prepare_frame` once a
@@ -99,11 +102,17 @@ impl ContentTab {
                 this.sync_active_alerts(cx);
             }
         });
+        let _dirty = cx.subscribe(&content, |_, _, event: &ContentEvent, cx| {
+            if matches!(event, ContentEvent::DirtyChanged) {
+                cx.notify();
+            }
+        });
         Self {
             server_id,
             db,
             content,
             _health,
+            _dirty,
         }
     }
 }
@@ -279,6 +288,32 @@ impl Zedis {
         cx.notify();
     }
 
+    pub(super) fn request_close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() <= 1 || ix >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[ix].content.read(cx).has_unsaved_edits(cx) {
+            let target_id = self.tabs[ix].content.entity_id();
+            let root = cx.entity().downgrade();
+            confirm_discard_unsaved_edits(window, cx, move |_, cx| {
+                let Some(root) = root.upgrade() else {
+                    return;
+                };
+                root.update(cx, |this, cx| {
+                    this.close_tab_by_id(target_id, cx);
+                });
+            });
+        } else {
+            self.close_tab(ix, cx);
+        }
+    }
+
+    fn close_tab_by_id(&mut self, target_id: EntityId, cx: &mut Context<Self>) {
+        if let Some(ix) = self.tabs.iter().position(|tab| tab.content.entity_id() == target_id) {
+            self.close_tab(ix, cx);
+        }
+    }
+
     /// Close a tab, dropping its content entity (which tears down the tab's
     /// subscriptions, server state and connections). The last tab can't be
     /// closed; closing the active tab activates its left neighbor (or the
@@ -344,6 +379,33 @@ impl Zedis {
         cx.notify();
     }
 
+    pub(super) fn request_close_others(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.tabs.len() || self.tabs.len() <= 1 {
+            return;
+        }
+        let dirty = self
+            .tabs
+            .iter()
+            .enumerate()
+            .any(|(i, tab)| i != ix && tab.content.read(cx).has_unsaved_edits(cx));
+        if dirty {
+            let keep_id = self.tabs[ix].content.entity_id();
+            let root = cx.entity().downgrade();
+            confirm_discard_unsaved_edits(window, cx, move |_, cx| {
+                let Some(root) = root.upgrade() else {
+                    return;
+                };
+                root.update(cx, |this, cx| {
+                    if let Some(keep_ix) = this.tabs.iter().position(|tab| tab.content.entity_id() == keep_id) {
+                        this.close_others(keep_ix, cx);
+                    }
+                });
+            });
+        } else {
+            self.close_others(ix, cx);
+        }
+    }
+
     /// Close every tab except `ix` (context menu "close others").
     pub(super) fn close_others(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() || self.tabs.len() <= 1 {
@@ -363,6 +425,33 @@ impl Zedis {
         }
         self.persist_tabs(cx);
         cx.notify();
+    }
+
+    pub(super) fn request_close_right(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix + 1 >= self.tabs.len() {
+            return;
+        }
+        let dirty = self
+            .tabs
+            .iter()
+            .skip(ix + 1)
+            .any(|tab| tab.content.read(cx).has_unsaved_edits(cx));
+        if dirty {
+            let anchor_id = self.tabs[ix].content.entity_id();
+            let root = cx.entity().downgrade();
+            confirm_discard_unsaved_edits(window, cx, move |_, cx| {
+                let Some(root) = root.upgrade() else {
+                    return;
+                };
+                root.update(cx, |this, cx| {
+                    if let Some(anchor_ix) = this.tabs.iter().position(|tab| tab.content.entity_id() == anchor_id) {
+                        this.close_right(anchor_ix, cx);
+                    }
+                });
+            });
+        } else {
+            self.close_right(ix, cx);
+        }
     }
 
     /// Close every tab to the right of `ix` (context menu "close right").
@@ -581,6 +670,7 @@ impl Zedis {
         let active_bg = theme.background;
         let foreground = theme.foreground;
         let primary = theme.primary;
+        let warning = theme.warning;
         let hover_bg = theme.list_hover;
         let drag_border = theme.drag_border;
         let muted = theme.muted_foreground;
@@ -634,12 +724,16 @@ impl Zedis {
                 let icon_color = if is_active { primary } else { muted.alpha(0.7) };
                 let title_color = if is_active { foreground } else { muted.alpha(0.85) };
                 let db_color = if is_active { muted } else { muted.alpha(0.65) };
+                let tab_dirty = tab.content.read(cx).has_unsaved_edits(cx);
                 let mut tip_parts = vec![title.to_string()];
                 if let Some(db) = &db_badge {
                     tip_parts.push(db.to_string());
                 }
                 if let Some(env) = &env_label {
                     tip_parts.push(env.to_string());
+                }
+                if tab_dirty {
+                    tip_parts.push(i18n_editor(cx, "unsaved_badge").to_string());
                 }
                 let tooltip_text: SharedString = format!("{} ({shortcut})", tip_parts.join(" · ")).into();
                 let preview_title = title.clone();
@@ -682,8 +776,8 @@ impl Zedis {
                     }))
                     .on_mouse_down(
                         MouseButton::Middle,
-                        cx.listener(move |this, _, _window, cx| {
-                            this.close_tab(ix, cx);
+                        cx.listener(move |this, _, window, cx| {
+                            this.request_close_tab(ix, window, cx);
                         }),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -740,6 +834,17 @@ impl Zedis {
                                         .whitespace_nowrap(),
                                 )
                             })
+                            .when(tab_dirty, |this| {
+                                this.child(
+                                    div()
+                                        .id(("content-tab-dirty", tab_id))
+                                        .test_support()
+                                        .flex_none()
+                                        .size(TAB_ENV_DOT_SIZE)
+                                        .rounded_full()
+                                        .bg(warning),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_none()
@@ -750,11 +855,11 @@ impl Zedis {
                                             .xsmall()
                                             .icon(IconName::Close)
                                             .tooltip(i18n_common(cx, "tab_close"))
-                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 // Closing is not activating — keep the
                                                 // click off the pill underneath.
                                                 cx.stop_propagation();
-                                                this.close_tab(ix, cx);
+                                                this.request_close_tab(ix, window, cx);
                                             })),
                                     ),
                             ),

@@ -125,7 +125,7 @@ impl ZedisEditor {
         let size_el = self.size_chip(size, cx);
         let object_el = object_chip(encoding, heat, cx);
 
-        btns.extend(self.save_button(pending_first_load, actions_locked, cx));
+        btns.extend(self.save_buttons(pending_first_load, actions_locked, cx));
 
         // Add TTL button (or input field when in edit mode)
         if !ttl.is_empty() {
@@ -158,6 +158,7 @@ impl ZedisEditor {
         }
         btns.push(trailing_icons.into_any_element());
 
+        let unsaved = self.has_unsaved_edits(cx);
         let server_id = server_state.server_id().to_string();
         h_flex()
             .px_3()
@@ -169,7 +170,7 @@ impl ZedisEditor {
             .w_full()
             .child(self.copy_and_favorite(&key, server_id, should_show_loading, cx))
             .child(KeyTypeBadge::new(key_type).into_any_element())
-            .child(name_and_facts(key, size_el, object_el, cx))
+            .child(name_and_facts(key, unsaved, size_el, object_el, cx))
             .children(btns)
     }
 
@@ -260,8 +261,9 @@ impl ZedisEditor {
     }
 
     /// Save, for a string value: primary once the value has been edited.
-    fn save_button(&self, pending_first_load: bool, actions_locked: bool, cx: &Context<Self>) -> Option<AnyElement> {
-        // Add save button for string editor if value is modified
+    fn save_buttons(&self, pending_first_load: bool, actions_locked: bool, cx: &Context<Self>) -> Vec<AnyElement> {
+        let mut out = Vec::with_capacity(2);
+        // Add save (and revert when modified) for string editor
         if !pending_first_load && let Some(bytes_editor) = &self.bytes_editor {
             let state = bytes_editor.read(cx);
             let value_modified = state.is_value_modified();
@@ -274,7 +276,24 @@ impl ZedisEditor {
                 with_hot_key("save", &i18n_editor(cx, "save_data_tooltip")).into()
             };
 
-            return Some(
+            if value_modified && !self.readonly {
+                out.push(
+                    Button::new("zedis-editor-revert-key")
+                        .small()
+                        .compact()
+                        .outline()
+                        .disabled(actions_locked)
+                        .label(i18n_editor(cx, "revert"))
+                        .tooltip(i18n_editor(cx, "revert_tooltip"))
+                        .icon(IconName::Undo)
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.revert_bytes_editor(window, cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
+
+            out.push(
                 Button::new("zedis-editor-save-key")
                     .small()
                     .compact()
@@ -290,7 +309,7 @@ impl ZedisEditor {
                     .into_any_element(),
             );
         }
-        None
+        out
     }
 
     /// The TTL: a button showing what is left, whose caret offers the other
@@ -391,21 +410,34 @@ impl ZedisEditor {
 
     /// Reload, and its caret: how often the value reloads by itself.
     fn reload_button(&self, actions_locked: bool, cx: &Context<Self>) -> AnyElement {
-        let reload_tooltip: SharedString = with_hot_key("reload_value", &i18n_editor(cx, "reload_key_tooltip")).into();
+        let paused = self.auto_refresh_paused(cx);
+        let reload_tooltip: SharedString = if paused {
+            i18n_editor(cx, "auto_refresh_paused_tooltip")
+        } else {
+            with_hot_key("reload_value", &i18n_editor(cx, "reload_key_tooltip")).into()
+        };
         let auto_refresh_interval_sec = self.auto_refresh_interval_sec;
+        let reload_label = if auto_refresh_interval_sec == 0 {
+            None
+        } else if paused {
+            Some(format!(
+                "{auto_refresh_interval_sec}s ({})",
+                i18n_editor(cx, "auto_refresh_paused_short")
+            ))
+        } else {
+            Some(format!("{auto_refresh_interval_sec}s"))
+        };
         DropdownButton::new("zedis-editor-reload-key")
             .button(
                 Button::new("zedis-editor-reload-now")
                     .ghost()
                     .small()
                     .disabled(actions_locked)
-                    .when(auto_refresh_interval_sec > 0, |this| {
-                        this.label(format!("{}s", auto_refresh_interval_sec))
-                    })
+                    .when_some(reload_label, |this, label| this.label(label))
                     .tooltip(reload_tooltip)
                     .icon(IconName::RotateCw)
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.reload(cx);
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.request_reload(window, cx);
                     })),
             )
             .dropdown_menu(move |menu, _, cx| {
@@ -615,12 +647,37 @@ impl ZedisEditor {
 /// only then starts on the name — never half a chip.
 fn name_and_facts(
     key: SharedString,
+    unsaved: bool,
     size_el: Option<AnyElement>,
     object_el: Option<AnyElement>,
     cx: &App,
 ) -> impl IntoElement {
     let line = rems(KEY_FACTS_LINE_HEIGHT_REMS);
     let name_width = key_name_priority_width(key.as_ref(), cx.theme().font_size.as_f32());
+    let unsaved_el = unsaved.then(|| {
+        let tooltip = i18n_editor(cx, "unsaved_tooltip");
+        let warning = cx.theme().warning;
+        let badge_radius = cx.theme().radius;
+        div()
+            .id("zedis-editor-unsaved-indicator")
+            .test_support()
+            .flex_none()
+            .child(
+                Tag::warning()
+                    .outline()
+                    .small()
+                    .px_1p5()
+                    .py_0()
+                    .rounded(badge_radius)
+                    .child(
+                        Label::new(i18n_editor(cx, "unsaved_badge"))
+                            .text_xs()
+                            .text_color(warning),
+                    ),
+            )
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .into_any_element()
+    });
     h_flex()
         .flex_1()
         .min_w_0()
@@ -663,10 +720,11 @@ fn name_and_facts(
                 .tooltip(move |window, cx| Tooltip::new(key.clone()).build(window, cx)),
         )
         .children(
-            size_el
+            unsaved_el
                 .into_iter()
+                .chain(size_el)
                 .chain(object_el)
-                .map(|chip| h_flex().h(line).flex_none().child(chip)),
+                .map(|chip| h_flex().h(line).flex_none().items_center().child(chip)),
         )
 }
 
@@ -1174,5 +1232,59 @@ mod tests {
             assert!(window.find("zedis-editor-more").visible());
         })
         .expect("the window is open");
+    }
+
+    #[gpui::test]
+    fn dirty_toolbar_shows_unsaved_indicator_and_revert_clears_edits(cx: &mut gpui::TestAppContext) {
+        use crate::test_support::init_ui;
+
+        init_ui(cx);
+        let (handle, editor, _sent) = open_bar(cx, string_value(), false);
+
+        cx.update_window(handle, |_, window, cx| {
+            assert!(!editor.read(cx).has_unsaved_edits(cx));
+            assert!(window.try_find("zedis-editor-unsaved-indicator").is_none());
+            assert!(window.try_find("zedis-editor-revert-key").is_none());
+            assert_eq!(window.find("zedis-editor-save-key").disabled(), Some(true));
+
+            let editor_state = editor
+                .read(cx)
+                .bytes_editor_for_test()
+                .expect("bytes editor created")
+                .read(cx)
+                .editor_state_for_test();
+            editor_state.update(cx, |state, cx| state.focus(window, cx));
+            window.render_frame(cx);
+            window.input("-edited", cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(editor.read(cx).has_unsaved_edits(cx));
+            assert!(window.find("zedis-editor-unsaved-indicator").visible());
+            assert!(window.find("zedis-editor-revert-key").visible());
+            assert_eq!(window.find("zedis-editor-save-key").disabled(), None);
+
+            window.click("zedis-editor-revert-key", cx);
+        })
+        .expect("click revert");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(!editor.read(cx).has_unsaved_edits(cx));
+            let text = editor
+                .read(cx)
+                .bytes_editor_for_test()
+                .expect("bytes editor still present")
+                .update(cx, |state, cx| state.value(cx));
+            assert_eq!(text, "hello");
+            assert!(window.try_find("zedis-editor-unsaved-indicator").is_none());
+            assert!(window.try_find("zedis-editor-revert-key").is_none());
+            assert_eq!(window.find("zedis-editor-save-key").disabled(), Some(true));
+        })
+        .expect("verify reverted state");
     }
 }

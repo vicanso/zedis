@@ -191,13 +191,15 @@ impl ZedisBytesEditor {
         if value.map(|value| value.is_loading()).unwrap_or(false) {
             return;
         }
+        let readonly = server_state.readonly();
+        let bitmap_candidate = value.is_some_and(is_bitmap_candidate);
 
         // Reset modification flag since we're loading a new value
-        self.value_modified = false;
-        let readonly = server_state.readonly();
+        self.set_value_modified(false, cx);
 
+        let value = self.server_state.read(cx).value();
         let redis_bytes_value = value.and_then(|v| v.bytes_value());
-        self.bitmap_candidate = value.is_some_and(is_bitmap_candidate);
+        self.bitmap_candidate = bitmap_candidate;
 
         // Hex text mode is determined by the *requested* view mode, not the
         // resulting `ByteEditorData` (which is `Text` in both Plain and Hex
@@ -539,7 +541,7 @@ impl ZedisBytesEditor {
         // The text is the old version now; the next frame must not put the
         // current bytes back over it (leaving the dump asked for that).
         self.should_update_editor = false;
-        self.value_modified = true;
+        self.set_value_modified(true, cx);
         self.json_tree_stale = true;
         cx.notify();
     }

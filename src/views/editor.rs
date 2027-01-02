@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::views::ZedisPubsubEditor;
+use crate::views::kv_table::KvTableEvent;
 use crate::views::placeholders::Placeholders;
 // The link panel's Diagnose button opens the desktop's diagnostics window.
 use crate::{
@@ -68,6 +69,7 @@ use gpui_kit::component::{
     notification::Notification,
     scroll::ScrollableElement,
     spinner::Spinner,
+    tag::Tag,
     tooltip::Tooltip,
     v_flex,
 };
@@ -85,6 +87,16 @@ mod guide;
 mod more_menu;
 mod render;
 mod toolbar;
+mod unsaved;
+
+pub(crate) use unsaved::{
+    UnsavedChecker, confirm_discard_unsaved_edits, confirm_discard_unsaved_edits_with_cancel, guard_unsaved_edits,
+};
+
+/// Events emitted by [`ZedisEditor`] when editor-level dirty state flips.
+pub enum EditorEvent {
+    DirtyChanged,
+}
 
 // Constants
 
@@ -205,6 +217,11 @@ pub struct ZedisEditor {
     /// Set by the key tree's right-click "Rename" (the event subscription has
     /// no `Window`); the next render opens the rename dialog and clears it.
     pending_rename_dialog: bool,
+    /// Set by `EditorAction::Reload` when unsaved edits exist (`EditionActionTriggered`
+    /// has no `Window`); the next render opens the discard confirmation dialog.
+    pending_reload_confirm: bool,
+    last_dirty_emitted: bool,
+    collection_dirty_subscription: Option<Subscription>,
 
     /// Track when a key was selected to handle loading states smoothly
     selected_key_at: Option<Instant>,
@@ -432,6 +449,7 @@ impl ZedisEditor {
                     // A fresh value load (reload, type change, server
                     // switch) invalidates the diff snapshot.
                     this.close_diff_session(cx);
+                    this.emit_dirty_changed_if_toggled(cx);
                 }
                 ServerEvent::ValueModeViewUpdated => {
                     // A viewer picked on the status bar is a request to see
@@ -493,7 +511,12 @@ impl ZedisEditor {
                         cx.notify();
                     }
                     EditorAction::Reload => {
-                        this.reload(cx);
+                        if this.has_unsaved_edits(cx) {
+                            this.pending_reload_confirm = true;
+                            cx.notify();
+                        } else {
+                            this.reload(cx);
+                        }
                     }
                     // From the key tree's right-click (already gated by
                     // Capability::RenameKey in emit_editor_action). No Window
@@ -559,6 +582,9 @@ impl ZedisEditor {
             placeholders,
             pending_overwrite_confirm: None,
             pending_rename_dialog: false,
+            pending_reload_confirm: false,
+            last_dirty_emitted: false,
+            collection_dirty_subscription: None,
             should_enter_ttl_edit_mode: None,
             _subscriptions: subscriptions,
             selected_key_at: None,
@@ -656,14 +682,21 @@ impl ZedisEditor {
         self.auto_refresh_interval_sec = auto_refresh_interval_sec;
         if auto_refresh_interval_sec == 0 {
             self.auto_refresh_task = None;
+            cx.notify();
             return;
         }
         let server_state = self.server_state.clone();
-        self.auto_refresh_task = Some(cx.spawn(async move |_, cx| {
+        self.auto_refresh_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_secs(auto_refresh_interval_sec))
                     .await;
+                let Ok(paused) = this.read_with(cx, |editor, cx| editor.has_unsaved_edits(cx)) else {
+                    break;
+                };
+                if paused {
+                    continue;
+                }
                 server_state.update(cx, move |state, cx| {
                     // Nobody is looking: a background tab, or an app left
                     // unattended. The key tree's refresh, the heartbeat and
@@ -680,6 +713,7 @@ impl ZedisEditor {
                 });
             }
         }));
+        cx.notify();
     }
 
     /// Check if a key was selected recently (within threshold)
@@ -954,14 +988,22 @@ impl ZedisEditor {
             return table.clone();
         }
         let table = init(self, window, cx);
+        self.collection_dirty_subscription =
+            Some(cx.subscribe(&table, |this, _, event: &KvTableEvent, cx| match event {
+                KvTableEvent::FormDirtyChanged => {
+                    this.emit_dirty_changed_if_toggled(cx);
+                    cx.notify();
+                }
+            }));
         self.collection_table = Some((key_type, table.clone()));
         table
     }
 
     /// Clean up unused editors when switching between key types
-    fn reset_editors(&mut self, key_type: KeyType) {
+    fn reset_editors(&mut self, key_type: KeyType, cx: &mut Context<Self>) {
+        let mut removed_dirty_source = false;
         if key_type != KeyType::String {
-            let _ = self.bytes_editor.take();
+            removed_dirty_source |= self.bytes_editor.take().is_some();
             let _ = self.hll_editor.take();
             let _ = self.bitmap_editor.take();
             self.bitmap_override = None;
@@ -971,7 +1013,16 @@ impl ZedisEditor {
             .as_ref()
             .is_some_and(|(active, _)| *active != key_type)
         {
-            let _ = self.collection_table.take();
+            removed_dirty_source |= self.collection_table.take().is_some();
+            self.collection_dirty_subscription = None;
+        }
+        if removed_dirty_source && self.last_dirty_emitted {
+            let editor = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                if let Some(editor) = editor.upgrade() {
+                    editor.update(cx, |this, cx| this.emit_dirty_changed_if_toggled(cx));
+                }
+            });
         }
         if key_type != KeyType::Zset {
             let _ = self.geo_map.take();
@@ -1649,5 +1700,217 @@ mod tests {
         editor.read_with(cx, |editor, _| {
             assert!(editor.diff_session.is_none(), "incompatible history must not open diff");
         });
+    }
+
+    #[gpui::test]
+    fn auto_refresh_pauses_while_dirty_and_resumes_after_revert(cx: &mut TestAppContext) {
+        use crate::states::{KeyType, RedisBytesValue, RedisValue, RedisValueData, ServerEvent, i18n_editor};
+        use std::sync::Arc;
+
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| {
+            state.select("scratch".into(), 0, cx);
+            state.select_key("watched".into(), cx);
+        });
+        cx.run_until_parked();
+        server_state.update(cx, |state, _| {
+            state.show_value_for_test(RedisValue {
+                key_type: KeyType::String,
+                data: Some(RedisValueData::Bytes(Arc::new(RedisBytesValue {
+                    format: DataFormat::Text,
+                    bytes: "initial".into(),
+                    text: Some("initial".into()),
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            });
+        });
+
+        let mut editor = None;
+        let handle = cx.open_window(size(px(960.), px(640.)), |window, cx| {
+            let view = cx.new(|cx| ZedisEditor::new(server_state.clone(), window, cx));
+            editor = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let editor = editor.expect("the window built the editor");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+
+        let log = record_events(cx, &server_state);
+        editor.update(cx, |editor, cx| editor.start_auto_refresh(Some(2), cx));
+
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(reloads(&log), 1, "clean auto refresh runs on schedule");
+
+        // Re-seed clean bytes value and enter dirty edit state.
+        server_state.update(cx, |state, cx| {
+            state.show_value_for_test(RedisValue {
+                key_type: KeyType::String,
+                data: Some(RedisValueData::Bytes(Arc::new(RedisBytesValue {
+                    format: DataFormat::Text,
+                    bytes: "initial".into(),
+                    text: Some("initial".into()),
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            });
+            cx.emit(ServerEvent::ValueLoaded);
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let editor_state = editor
+                .read(cx)
+                .bytes_editor_for_test()
+                .expect("bytes editor")
+                .read(cx)
+                .editor_state_for_test();
+            editor_state.update(cx, |state, cx| state.focus(window, cx));
+            window.render_frame(cx);
+            window.input("-dirty", cx);
+        })
+        .expect("edit bytes editor");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let expected_label = format!("2s ({})", i18n_editor(cx, "auto_refresh_paused_short"));
+            assert_eq!(
+                window.find("zedis-editor-reload-now").label(),
+                Some(expected_label.as_str()),
+                "reload button must show paused hint while dirty"
+            );
+        })
+        .expect("verify paused label");
+
+        take_events(&log);
+        cx.executor().advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
+        assert_eq!(
+            reloads(&log),
+            0,
+            "auto refresh must stay paused while edits are unsaved"
+        );
+
+        // Revert edits -> paused hint clears and auto refresh resumes.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("zedis-editor-revert-key", cx);
+        })
+        .expect("click revert");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("zedis-editor-reload-now").label(), Some("2s"));
+        })
+        .expect("verify unpaused label");
+
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(reloads(&log), 1, "auto refresh resumes after reverting unsaved edits");
+    }
+
+    #[gpui::test]
+    fn manual_reload_guards_dirty_edits_and_clean_reload_is_instant(cx: &mut TestAppContext) {
+        use crate::helpers::EditorAction;
+        use crate::states::{KeyType, RedisBytesValue, RedisValue, RedisValueData};
+        use gpui::Entity;
+        use gpui_kit::component::WindowExt;
+        use std::sync::Arc;
+
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| {
+            state.select("scratch".into(), 0, cx);
+            state.select_key("k:reload".into(), cx);
+        });
+        cx.run_until_parked();
+        let seed_value = |server_state: &Entity<ZedisServerState>, cx: &mut TestAppContext| {
+            server_state.update(cx, |state, _| {
+                state.show_value_for_test(RedisValue {
+                    key_type: KeyType::String,
+                    data: Some(RedisValueData::Bytes(Arc::new(RedisBytesValue {
+                        format: DataFormat::Text,
+                        bytes: "origin".into(),
+                        text: Some("origin".into()),
+                        ..Default::default()
+                    }))),
+                    ..Default::default()
+                });
+            });
+        };
+        seed_value(&server_state, cx);
+
+        let mut editor = None;
+        let handle = cx.open_window(size(px(960.), px(640.)), |window, cx| {
+            let view = cx.new(|cx| ZedisEditor::new(server_state.clone(), window, cx));
+            editor = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let editor = editor.expect("editor initialized");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+
+        let log = record_events(cx, &server_state);
+        // Clean reload is instant with no dialog.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("zedis-editor-reload-now", cx);
+            window.render_frame(cx);
+            assert!(!window.has_active_dialog(cx));
+        })
+        .expect("clean reload");
+        cx.run_until_parked();
+        assert_eq!(reloads(&log), 1);
+
+        // Re-seed clean value and modify bytes editor.
+        seed_value(&server_state, cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let editor_state = editor
+                .read(cx)
+                .bytes_editor_for_test()
+                .expect("bytes editor")
+                .read(cx)
+                .editor_state_for_test();
+            editor_state.update(cx, |state, cx| state.focus(window, cx));
+            window.render_frame(cx);
+            window.input("-dirty", cx);
+        })
+        .expect("make dirty");
+        cx.run_until_parked();
+        take_events(&log);
+
+        // Clicking Reload opens discard confirm; Cancel preserves draft.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("zedis-editor-reload-now", cx);
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx));
+            window.click("zedis-dialog-cancel", cx);
+        })
+        .expect("cancel dirty reload");
+        cx.run_until_parked();
+        assert_eq!(reloads(&log), 0);
+        assert!(editor.read_with(cx, |e, cx| e.has_unsaved_edits(cx)));
+
+        // Reload action shortcut opens discard confirm; OK executes reload.
+        server_state.update(cx, |state, cx| state.emit_editor_action(EditorAction::Reload, cx));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx));
+            window.click("zedis-dialog-ok", cx);
+        })
+        .expect("confirm dirty reload");
+        cx.run_until_parked();
+        assert_eq!(reloads(&log), 1);
     }
 }

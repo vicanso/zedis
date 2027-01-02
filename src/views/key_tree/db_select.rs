@@ -22,6 +22,7 @@ use crate::states::{
     RedisKeySpaceStats, ServerEvent, ZedisGlobalStore, ZedisServerState, dialog_button_props, i18n_common,
     i18n_key_tree,
 };
+use crate::views::{UnsavedChecker, guard_unsaved_edits};
 use gpui::{
     Anchor, App, AppContext, Context, Entity, FocusHandle, KeyDownEvent, Pixels, ScrollHandle, SharedString,
     Subscription, Task, Window, div, prelude::*, px, rems,
@@ -189,6 +190,7 @@ fn parse_db_index(raw: &str) -> Option<usize> {
 /// Body entity for `"Other database…"` / `"Switch database…"`.
 struct SwitchDbForm {
     server_state: Entity<ZedisServerState>,
+    unsaved_checker: Option<UnsavedChecker>,
     db_input: Entity<InputState>,
     submitting: bool,
     error: Option<SharedString>,
@@ -200,6 +202,7 @@ struct SwitchDbForm {
 impl SwitchDbForm {
     fn new(
         server_state: Entity<ZedisServerState>,
+        unsaved_checker: Option<UnsavedChecker>,
         closed: Rc<Cell<bool>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -222,6 +225,7 @@ impl SwitchDbForm {
         );
         Self {
             server_state,
+            unsaved_checker,
             db_input,
             submitting: false,
             error: None,
@@ -273,8 +277,11 @@ impl SwitchDbForm {
                     Ok(_) => {
                         this.closed.set(true);
                         window.close_dialog(cx);
-                        let store = cx.global::<ZedisGlobalStore>().state();
-                        store.update(cx, |state, cx| state.set_selected_server((server_id, target_db), cx));
+                        let dirty = this.unsaved_checker.as_ref().is_some_and(|check| check(cx));
+                        guard_unsaved_edits(dirty, window, cx, move |_, cx| {
+                            let store = cx.global::<ZedisGlobalStore>().state();
+                            store.update(cx, |state, cx| state.set_selected_server((server_id, target_db), cx));
+                        });
                     }
                     Err(err) => {
                         let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
@@ -322,9 +329,18 @@ pub(in crate::views) fn open_switch_db_dialog(
     window: &mut Window,
     cx: &mut App,
 ) {
+    open_switch_db_dialog_guarded(server_state, None, window, cx);
+}
+
+fn open_switch_db_dialog_guarded(
+    server_state: Entity<ZedisServerState>,
+    unsaved_checker: Option<UnsavedChecker>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let closed = Rc::new(Cell::new(false));
     let closed_on_cancel = closed.clone();
-    let form = cx.new(|cx| SwitchDbForm::new(server_state, closed, window, cx));
+    let form = cx.new(|cx| SwitchDbForm::new(server_state, unsaved_checker, closed, window, cx));
     let body = form.clone();
     let field = form.read(cx).db_input.clone();
     let confirm_label = i18n_key_tree(cx, "switch_db_confirm");
@@ -366,6 +382,7 @@ pub(super) struct TestDbOverride {
 /// Compact header database popover rendered at the leading edge of the key-tree toolbar.
 pub(super) struct KeyTreeDbSelect {
     server_state: Entity<ZedisServerState>,
+    unsaved_checker: Option<UnsavedChecker>,
     items: Vec<DbSelectItem>,
     synced: Option<SyncedDbSnapshot>,
     menu_open: bool,
@@ -394,6 +411,7 @@ impl KeyTreeDbSelect {
 
         let mut this = Self {
             server_state,
+            unsaved_checker: None,
             items: Vec::new(),
             synced: None,
             menu_open: false,
@@ -407,6 +425,10 @@ impl KeyTreeDbSelect {
         };
         this.sync_items(window, cx);
         this
+    }
+
+    pub(super) fn set_unsaved_checker(&mut self, checker: Option<UnsavedChecker>) {
+        self.unsaved_checker = checker;
     }
 
     pub(super) fn should_show(&self, cx: &App) -> bool {
@@ -450,14 +472,17 @@ impl KeyTreeDbSelect {
             DbOptionValue::Db(target_db) => {
                 let (server_id, current_db) = self.current_server_and_db(cx);
                 if !server_id.is_empty() && target_db != current_db {
-                    let store = cx.global::<ZedisGlobalStore>().state();
-                    store.update(cx, |store, cx| {
-                        store.set_selected_server((server_id.to_string(), target_db), cx);
+                    let dirty = self.unsaved_checker.as_ref().is_some_and(|check| check(cx));
+                    guard_unsaved_edits(dirty, window, cx, move |_, cx| {
+                        let store = cx.global::<ZedisGlobalStore>().state();
+                        store.update(cx, |store, cx| {
+                            store.set_selected_server((server_id.to_string(), target_db), cx);
+                        });
                     });
                 }
             }
             DbOptionValue::Other => {
-                open_switch_db_dialog(self.server_state.clone(), window, cx);
+                open_switch_db_dialog_guarded(self.server_state.clone(), self.unsaved_checker.clone(), window, cx);
             }
         }
         cx.notify();
@@ -1075,5 +1100,99 @@ mod tests {
             assert_eq!(window.find(KEY_TREE_DB_TRIGGER_ID).selected(), Some(false));
         })
         .expect("popover closes after option click");
+    }
+
+    #[gpui::test]
+    fn dirty_db_switch_prompts_before_switching_db(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt;
+        use std::cell::Cell;
+
+        let (handle, tree) = open_tree_with_db(cx);
+        let dirty = Rc::new(Cell::new(false));
+        let dirty_flag = dirty.clone();
+        tree.update(cx, |tree, cx| {
+            tree.set_unsaved_checker(Some(Rc::new(move |_| dirty_flag.get())), cx);
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            let db_select = tree.read(cx).db_select.clone();
+            db_select.update(cx, |db, cx| {
+                db.seed_for_test(
+                    TestDbOverride {
+                        server_id: "srv-dirty-db".into(),
+                        db: 0,
+                        databases: 4,
+                        databases_known: true,
+                        is_cluster: false,
+                        keyspace: HashMap::new(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+
+            // Clean DB switch executes immediately without prompt.
+            window.click(KEY_TREE_DB_TRIGGER_ID, cx);
+            window.render_frame(cx);
+            window.click(("zedis-db-option", 1usize), cx);
+            window.render_frame(cx);
+            assert!(!window.has_active_dialog(cx));
+        })
+        .expect("clean db switch");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| cx.global::<ZedisGlobalStore>().read(cx).selected_server().cloned()),
+            Some(("srv-dirty-db".to_string(), 1))
+        );
+
+        // Dirty DB switch opens confirmation; Cancel keeps DB 1.
+        dirty.set(true);
+        cx.update_window(handle, |_, window, cx| {
+            let db_select = tree.read(cx).db_select.clone();
+            db_select.update(cx, |db, cx| {
+                db.seed_for_test(
+                    TestDbOverride {
+                        server_id: "srv-dirty-db".into(),
+                        db: 1,
+                        databases: 4,
+                        databases_known: true,
+                        is_cluster: false,
+                        keyspace: HashMap::new(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            window.click(KEY_TREE_DB_TRIGGER_ID, cx);
+            window.render_frame(cx);
+            window.click(("zedis-db-option", 2usize), cx);
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx), "dirty DB switch must confirm");
+            window.click("zedis-dialog-cancel", cx);
+        })
+        .expect("cancel dirty db switch");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| cx.global::<ZedisGlobalStore>().read(cx).selected_server().cloned()),
+            Some(("srv-dirty-db".to_string(), 1))
+        );
+
+        // Confirm Discard switches to DB 2.
+        cx.update_window(handle, |_, window, cx| {
+            window.click(KEY_TREE_DB_TRIGGER_ID, cx);
+            window.render_frame(cx);
+            window.click(("zedis-db-option", 2usize), cx);
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx));
+            window.click("zedis-dialog-ok", cx);
+        })
+        .expect("confirm dirty db switch");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| cx.global::<ZedisGlobalStore>().read(cx).selected_server().cloned()),
+            Some(("srv-dirty-db".to_string(), 2))
+        );
     }
 }

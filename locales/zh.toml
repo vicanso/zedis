@@ -375,6 +375,9 @@ diag_hint_redis = "端口已接受连接但 Redis 握手失败——该端口确
 diag_capabilities_limited = "%{count} 个命令受限"
 no_matching_connections = "没有匹配的连接"
 clear_search = "清除搜索"
+discard_unsaved_title = "放弃未保存的修改？"
+discard_unsaved_body = "此操作将放弃并替换当前未保存的修改。"
+discard_unsaved_confirm = "放弃"
 
 [editor]
 title = "键编辑器"
@@ -583,6 +586,12 @@ preview_next_chunk = "下一块（256 KB）"
 wrapper_save_notice = "将按 %{chain} 保存；存储的字节将发生变化"
 wrapper_verify_failed = "重编码后的值未通过往返校验，未写入任何数据"
 wrapper_history_mismatch = "历史版本与当前包装格式不匹配；请切换到 Hex 视图恢复或对比"
+revert = "还原"
+revert_tooltip = "放弃未保存的修改并恢复为已加载的值"
+unsaved_badge = "未保存"
+unsaved_tooltip = "此键包含未保存的修改"
+auto_refresh_paused_short = "已暂停"
+auto_refresh_paused_tooltip = "存在未保存的修改时自动刷新已暂停"
 
 [key_tree]
 copy_key_tooltip = "复制键名"

@@ -99,8 +99,8 @@ impl ZedisKvTable {
             }
             return self.submit_row_update(row_ix, values, cx);
         }
-        self.editor_form = None;
-        self.edit_row = None;
+        self.close_row_editor();
+        self.sync_form_dirty(cx);
         true
     }
 
@@ -124,8 +124,8 @@ impl ZedisKvTable {
         if !self.dispatch_update_value(row_ix, values, cx) {
             return false;
         }
-        self.editor_form = None;
-        self.edit_row = None;
+        self.close_row_editor();
+        self.sync_form_dirty(cx);
         true
     }
 
@@ -157,8 +157,8 @@ impl ZedisKvTable {
                 if !self.dispatch_update_encoded_value(row_ix, values, saved.wire_bytes, cx) {
                     return false;
                 }
-                self.editor_form = None;
-                self.edit_row = None;
+                self.close_row_editor();
+                self.sync_form_dirty(cx);
                 true
             }
             Err(_) => {
@@ -199,8 +199,8 @@ impl ZedisKvTable {
                 match encoded {
                     Ok(bytes) => {
                         if this.dispatch_update_encoded_value(row_ix, &values, Bytes::from(bytes), cx) {
-                            this.editor_form = None;
-                            this.edit_row = None;
+                            this.close_row_editor();
+                            this.sync_form_dirty(cx);
                         } else if let Some(form) = &this.editor_form {
                             form.update(cx, |form, cx| form.set_processing(false, cx));
                         }
@@ -245,7 +245,7 @@ impl ZedisKvTable {
                 .is_some_and(DecodedView::is_decoded_editable)
     }
 
-    fn decoded_seed_values(&self) -> IndexMap<SharedString, SharedString> {
+    pub(super) fn decoded_seed_values(&self) -> IndexMap<SharedString, SharedString> {
         let mut seed = self.original_values.clone();
         if !self.edit_raw_mode
             && self.can_edit_decoded()
@@ -407,8 +407,12 @@ impl ZedisKvTable {
         let fields = self.build_edit_form_fields(is_adding, readonly_on_edit, window, cx);
         let form_opts = self.build_edit_form_options(fields, is_adding, readonly_on_edit, cx);
         let form = cx.new(|cx| ZedisForm::new("kv-table-edit-form", form_opts, window, cx));
+        self.editor_form_subscription = Some(cx.observe(&form, |this, _, cx| {
+            this.sync_form_dirty(cx);
+        }));
         self.editor_form = Some(form.clone());
         self.values_should_fill = false;
+        self.sync_form_dirty(cx);
         form
     }
 
@@ -544,8 +548,10 @@ impl ZedisKvTable {
         let cancel_entity = submit_entity.clone();
         let remove_entity = submit_entity.clone();
         let on_cancel = move |_window: &mut Window, cx: &mut Context<ZedisForm>| {
-            cancel_entity.update(cx, |this, _| {
-                this.edit_row = None;
+            cancel_entity.update(cx, |this, cx| {
+                this.close_row_editor();
+                this.sync_form_dirty(cx);
+                cx.notify();
             });
             true
         };

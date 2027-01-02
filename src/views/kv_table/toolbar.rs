@@ -59,8 +59,8 @@ impl ZedisKvTable {
             .tooltip(i18n_kv_table(cx, "search_tooltip"))
             .loading(self.loading)
             .disabled(self.loading || !can_filter)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.handle_filter(cx);
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.request_filter(window, cx);
             }));
 
         // Completion indicator icon

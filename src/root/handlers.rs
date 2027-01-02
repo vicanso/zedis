@@ -249,11 +249,11 @@ pub(super) fn on_server_tool(this: &mut Zedis, e: &ServerToolsAction, window: &m
 }
 
 /// A tab's own menu: close it, the others, those to its right.
-pub(super) fn on_tab(this: &mut Zedis, e: &TabAction, _window: &mut Window, cx: &mut Context<Zedis>) {
+pub(super) fn on_tab(this: &mut Zedis, e: &TabAction, window: &mut Window, cx: &mut Context<Zedis>) {
     match e {
-        TabAction::Close(ix) => this.close_tab(*ix, cx),
-        TabAction::CloseOthers(ix) => this.close_others(*ix, cx),
-        TabAction::CloseRight(ix) => this.close_right(*ix, cx),
+        TabAction::Close(ix) => this.request_close_tab(*ix, window, cx),
+        TabAction::CloseOthers(ix) => this.request_close_others(*ix, window, cx),
+        TabAction::CloseRight(ix) => this.request_close_right(*ix, window, cx),
     }
 }
 
@@ -314,7 +314,7 @@ pub(super) fn on_window(_this: &mut Zedis, e: &WindowAction, window: &mut Window
 /// is in reach; ⌘W stays bound to the one `MemuAction::Close`.
 pub(super) fn on_menu(this: &mut Zedis, e: &MemuAction, window: &mut Window, cx: &mut Context<Zedis>) {
     match e {
-        MemuAction::Close if this.tabs.len() > 1 => this.close_tab(this.active_tab, cx),
+        MemuAction::Close if this.tabs.len() > 1 => this.request_close_tab(this.active_tab, window, cx),
         // The bridge's account page, as a dialog over the page; on
         // the desktop nothing draws the item, and nothing opens.
         MemuAction::Account => {

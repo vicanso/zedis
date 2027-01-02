@@ -33,7 +33,8 @@ use crate::{
         session_element_view_as, set_session_element_view_as, soft_wrap_fits, update_session_and_save_quiet_debounced,
     },
     views::{
-        JsonTreeEvent, JsonTreeTarget, ZedisJsonTree, export_to_file, key_op_title_key, open_key_op_dialog,
+        JsonTreeEvent, JsonTreeTarget, ZedisJsonTree, confirm_discard_unsaved_edits,
+        confirm_discard_unsaved_edits_with_cancel, export_to_file, key_op_title_key, open_key_op_dialog,
         open_score_filter_dialog, open_ttl_dialog,
         placeholders::Placeholders,
         value_preview::{ReadonlyPreviewEditor, render_decoded_image_box},
@@ -41,8 +42,8 @@ use crate::{
 };
 use bytes::Bytes;
 use gpui::{
-    AnyElement, App, Bounds, Entity, FocusHandle, Focusable, Pixels, Role, SharedString, Subscription, Task,
-    WeakEntity, Window, canvas, div, prelude::*, px,
+    AnyElement, App, Bounds, Entity, EventEmitter, FocusHandle, Focusable, Pixels, Role, SharedString, Subscription,
+    Task, WeakEntity, Window, canvas, div, prelude::*, px,
 };
 use gpui_kit::TestSupportExt;
 use gpui_kit::assets::IconName;
@@ -92,6 +93,13 @@ pub type ZedisKvTableMoreMenuFactory = Rc<dyn Fn(&mut Window, &mut App) -> Vec<P
 
 /// Non-generic table view displaying paged Redis collections (Hash, List, Set,
 /// ZSet, Stream) atop [`CollectionProjection`] and [`ZedisKvDelegate`].
+/// Events emitted by [`ZedisKvTable`] to its parent [`ZedisEditor`].
+pub enum KvTableEvent {
+    FormDirtyChanged,
+}
+
+impl EventEmitter<KvTableEvent> for ZedisKvTable {}
+
 pub struct ZedisKvTable {
     table_state: Entity<TableState<ZedisKvDelegate>>,
     keyword_state: Entity<InputState>,
@@ -130,12 +138,14 @@ pub struct ZedisKvTable {
     json_tree: Entity<ZedisJsonTree>,
     json_tree_stale: bool,
     preview_editor: Option<ReadonlyPreviewEditor>,
-    values_modified: bool,
+    last_form_dirty: bool,
     values_should_fill: bool,
     columns: Vec<KvTableColumn>,
     value_states: Vec<(usize, Entity<InputState>)>,
     list_push_mode_state: Entity<usize>,
     editor_form: Option<Entity<ZedisForm>>,
+    editor_form_subscription: Option<Subscription>,
+    suppress_table_select_row: Option<usize>,
     panel_width: Option<Pixels>,
     pane_width: Rc<Cell<Option<Pixels>>>,
     table_width: Rc<Cell<Option<Pixels>>>,
@@ -224,6 +234,7 @@ impl ZedisKvTable {
                     if renumbered {
                         this.close_editor_if_row_moved();
                     }
+                    this.sync_form_dirty(cx);
                     cx.notify();
                 }
                 ServerEvent::ServerInfoUpdated => {
@@ -240,8 +251,8 @@ impl ZedisKvTable {
                             let fit_width = this.table_width.get().unwrap_or(this.last_fit_width);
                             this.rebuild_delegate_columns(fit_width, cx);
                         }
-                        this.edit_row = None;
-                        this.editor_form = None;
+                        this.close_row_editor();
+                        this.sync_form_dirty(cx);
                         cx.notify();
                     }
                 }
@@ -250,7 +261,8 @@ impl ZedisKvTable {
                         this.current_key = Some(key.clone());
                         this.multi_select_mode = false;
                     }
-                    this.edit_row = None;
+                    this.close_row_editor();
+                    this.sync_form_dirty(cx);
                     this.key_changed = Some(true);
                     this.applied_keyword = SharedString::default();
                     let has_payload = server_state
@@ -325,15 +337,17 @@ impl ZedisKvTable {
         let mut placeholders = Placeholders::new(cx);
         placeholders.add(&keyword_state, |cx| i18n_common(cx, "keyword_placeholder"), window, cx);
 
-        subscriptions.push(cx.subscribe(&keyword_state, |this, input, event, cx| match event {
-            InputEvent::PressEnter { .. } => this.handle_filter(cx),
-            InputEvent::Change
-                if clearing_an_applied_filter(input.read(cx).value().as_ref(), this.applied_keyword.as_ref()) =>
-            {
-                this.handle_filter(cx)
-            }
-            _ => {}
-        }));
+        subscriptions.push(
+            cx.subscribe_in(&keyword_state, window, |this, input, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.request_filter(window, cx),
+                InputEvent::Change
+                    if clearing_an_applied_filter(input.read(cx).value().as_ref(), this.applied_keyword.as_ref()) =>
+                {
+                    this.request_filter(window, cx)
+                }
+                _ => {}
+            }),
+        );
 
         let readonly = server_state.read(cx).readonly();
         let mode = Self::effective_mode(KvTableMode::ALL, readonly);
@@ -375,18 +389,23 @@ impl ZedisKvTable {
             }));
         });
 
-        subscriptions.push(cx.subscribe(&table_state, |this, _, event, cx| match event {
-            TableEvent::SelectRow(row_ix) => {
-                this.handle_select_row(*row_ix, cx);
-            }
-            TableEvent::ClearSelection => {
-                this.edit_row = None;
-            }
-            TableEvent::ColumnWidthsChanged(_) => {
-                this.columns_sized_by_hand = true;
-            }
-            _ => {}
-        }));
+        subscriptions.push(
+            cx.subscribe_in(&table_state, window, |this, _, event, window, cx| match event {
+                TableEvent::SelectRow(row_ix) => {
+                    if this.suppress_table_select_row.take() == Some(*row_ix) {
+                        return;
+                    }
+                    this.request_select_row(*row_ix, window, cx);
+                }
+                TableEvent::ClearSelection => {
+                    this.handle_table_clear_selection(window, cx);
+                }
+                TableEvent::ColumnWidthsChanged(_) => {
+                    this.columns_sized_by_hand = true;
+                }
+                _ => {}
+            }),
+        );
 
         let json_tree = cx.new(|cx| ZedisJsonTree::new(server_state.clone(), cx).without_query());
         subscriptions.push(cx.subscribe(&json_tree, |this, _, event, cx| match event {
@@ -451,7 +470,7 @@ impl ZedisKvTable {
             json_tree,
             json_tree_stale: true,
             preview_editor: None,
-            values_modified: false,
+            last_form_dirty: false,
             value_states,
             readonly,
             mode,
@@ -468,6 +487,8 @@ impl ZedisKvTable {
             supports_hash_field_ttl_override: None,
             columns,
             editor_form: None,
+            editor_form_subscription: None,
+            suppress_table_select_row: None,
             action_button_factory: None,
             more_menu_factory: None,
             list_push_mode_state: cx.new(|_cx| 0),
@@ -563,9 +584,25 @@ impl ZedisKvTable {
         }
         let table_focus = self.table_state.focus_handle(cx);
         if self.edit_row.is_some() {
-            self.edit_row = None;
-            table_focus.focus(window, cx);
-            cx.notify();
+            if self.is_form_dirty(cx) {
+                let table = cx.entity().downgrade();
+                confirm_discard_unsaved_edits(window, cx, move |window, cx| {
+                    let Some(table) = table.upgrade() else {
+                        return;
+                    };
+                    table.update(cx, |this, cx| {
+                        this.close_row_editor();
+                        this.sync_form_dirty(cx);
+                        table_focus.focus(window, cx);
+                        cx.notify();
+                    });
+                });
+            } else {
+                self.close_row_editor();
+                self.sync_form_dirty(cx);
+                table_focus.focus(window, cx);
+                cx.notify();
+            }
             cx.stop_propagation();
         } else if !table_focus.is_focused(window)
             && (self.focus_handle.is_focused(window) || self.keyword_state.focus_handle(cx).is_focused(window))
@@ -636,7 +673,6 @@ impl ZedisKvTable {
                 self.table_state.update(cx, |state, cx| {
                     state.set_selected_row(row_ix, cx);
                 });
-                self.handle_select_row(row_ix, cx);
                 cx.notify();
                 cx.stop_propagation();
             }

@@ -329,7 +329,7 @@ fn selecting_a_key_via_deep_link_clears_previous_row_highlight(cx: &mut TestAppC
             tree.key_tree_list_state.update(cx, |list, cx| {
                 list.set_selected_index(Some(IndexPath::new(0)), window, cx);
             });
-            tree.select_item_by_index(&IndexPath::new(0), false, cx);
+            tree.select_item_by_index(&IndexPath::new(0), false, window, cx);
         });
         window.render_frame(cx);
     })
@@ -430,7 +430,7 @@ fn selecting_a_visible_key_in_tree_keeps_scroll_position(cx: &mut TestAppContext
     // Select visible row 20 from inside the tree (near the top half of the viewport).
     cx.update_window(handle, |_, window, cx| {
         tree.update(cx, |tree, cx| {
-            tree.select_item_by_index(&IndexPath::new(20), true, cx);
+            tree.select_item_by_index(&IndexPath::new(20), true, window, cx);
         });
         window.render_frame(cx);
     })
@@ -1052,4 +1052,62 @@ fn key_tree_key_context_bindings_and_filter_input_isolation(cx: &mut TestAppCont
         assert!(!window.has_active_dialog(cx), "readonly tree must not delete");
     })
     .expect("readonly delete guard");
+}
+
+#[gpui::test]
+fn dirty_key_switch_prompts_before_replacing_key(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    init_ui(cx);
+    let (handle, tree, server_state) = open_tree(cx, Some("scratch"));
+    let dirty = Rc::new(Cell::new(false));
+    let dirty_flag = dirty.clone();
+    tree.update(cx, |tree, cx| {
+        tree.set_unsaved_checker(Some(Rc::new(move |_| dirty_flag.get())), cx);
+    });
+    server_state.update(cx, |state, cx| {
+        state.seed_keys_for_test(&[("key_a", "string"), ("key_b", "string")], cx);
+    });
+    cx.run_until_parked();
+
+    // Clean click switches immediately with no dialog.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        tree.update(cx, |tree, cx| {
+            tree.select_item_by_index(&IndexPath::new(0), true, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+    })
+    .expect("clean key select");
+    cx.run_until_parked();
+    assert_eq!(server_state.read_with(cx, |s, _| s.key()), Some("key_a".into()));
+
+    // Dirty switch opens confirmation; Cancel leaves current key intact.
+    dirty.set(true);
+    cx.update_window(handle, |_, window, cx| {
+        tree.update(cx, |tree, cx| {
+            tree.select_item_by_index(&IndexPath::new(1), true, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx), "dirty key switch must confirm");
+        window.click("zedis-dialog-cancel", cx);
+    })
+    .expect("cancel dirty key switch");
+    cx.run_until_parked();
+    assert_eq!(server_state.read_with(cx, |s, _| s.key()), Some("key_a".into()));
+
+    // Confirm Discard switches to key_b.
+    cx.update_window(handle, |_, window, cx| {
+        tree.update(cx, |tree, cx| {
+            tree.select_item_by_index(&IndexPath::new(1), true, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        window.click("zedis-dialog-ok", cx);
+    })
+    .expect("confirm dirty key switch");
+    cx.run_until_parked();
+    assert_eq!(server_state.read_with(cx, |s, _| s.key()), Some("key_b".into()));
 }

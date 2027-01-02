@@ -230,17 +230,19 @@ impl ZedisKeyTree {
             });
             cx.notify();
         }));
-        subscriptions.push(cx.subscribe(&key_tree_list_state, |view, _, event, cx| match event {
-            ListEvent::Select(ix) => {
-                view.select_item_by_index(ix, false, cx);
-            }
-            ListEvent::Confirm(ix) => {
-                view.select_item_by_index(ix, true, cx);
-            }
-            ListEvent::Cancel => {
-                view.exit_or_clear_multi_select(cx);
-            }
-        }));
+        subscriptions.push(
+            cx.subscribe_in(&key_tree_list_state, window, |view, _, event, window, cx| match event {
+                ListEvent::Select(ix) => {
+                    view.select_item_by_index(ix, false, window, cx);
+                }
+                ListEvent::Confirm(ix) => {
+                    view.select_item_by_index(ix, true, window, cx);
+                }
+                ListEvent::Cancel => {
+                    view.exit_or_clear_multi_select(cx);
+                }
+            }),
+        );
         // Programmatic scrolls (keyboard navigation, the sticky-breadcrumb /
         // scroll_to_item jumps) notify the list state without any wheel event
         // reaching the container, which would leave the sticky breadcrumb
@@ -321,6 +323,7 @@ impl ZedisKeyTree {
             placeholders,
             server_state,
             db_select,
+            unsaved_checker: None,
             should_enter_add_key_mode: None,
             auto_refresh_task: None,
             pending_tree_update: None,
