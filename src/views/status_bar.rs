@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::key_tree::db_select::should_show_db_switcher;
+use super::key_tree::db_select::KeyTreeDbSelect;
+#[cfg(test)]
+use super::key_tree::db_select::{KEY_TREE_DB_MENU_ID, STATUS_BAR_DB_SELECT_ID, TestDbOverride};
 use crate::states::command_status_label;
 use crate::{
     connection::{
@@ -29,7 +31,7 @@ use crate::{
         ToolCatalog, ToolGateSnapshot, ZedisGlobalStore, ZedisServerState, content_area_width, i18n_common,
         i18n_sidebar, i18n_status_bar,
     },
-    views::{confirm_unlock_writes, open_connection_diagnostics},
+    views::{UnsavedChecker, confirm_unlock_writes, open_connection_diagnostics},
 };
 use gpui::{Anchor, App, ClipboardItem, Entity, Hsla, SharedString, Subscription, Task, Window, div, prelude::*, rems};
 use gpui_kit::assets::IconName;
@@ -209,15 +211,13 @@ struct StatusBarState {
 pub struct ZedisStatusBar {
     state: StatusBarState,
     server_state: Entity<ZedisServerState>,
+    db_select: Entity<KeyTreeDbSelect>,
     heartbeat_task: Option<Task<()>>,
-    databases: usize,
-    databases_known: bool,
-    is_cluster: bool,
     readonly: bool,
     _subscriptions: Vec<Subscription>,
 }
 impl ZedisStatusBar {
-    pub fn new(server_state: Entity<ZedisServerState>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Initialize state from the current server state
         // Read only necessary fields to avoid cloning the entire state if it's large
 
@@ -242,9 +242,6 @@ impl ZedisStatusBar {
                 ServerEvent::ServerInfoUpdated => {
                     let s = server_state.read(cx);
                     this.readonly = s.readonly();
-                    this.databases = s.databases();
-                    this.databases_known = s.databases_known();
-                    this.is_cluster = s.is_cluster();
                     this.state.server_state.facts_loaded = !s.version().is_empty();
                     this.state.server_state.supports_search = s.supports_search();
                     this.state.server_state.supports_acl = s.supports_acl();
@@ -303,17 +300,13 @@ impl ZedisStatusBar {
             }));
         }
 
-        let (readonly, databases, databases_known, is_cluster) = {
-            let s = server_state.read(cx);
-            (s.readonly(), s.databases(), s.databases_known(), s.is_cluster())
-        };
+        let readonly = server_state.read(cx).readonly();
+        let db_select = cx.new(|cx| KeyTreeDbSelect::new_status_bar(server_state.clone(), window, cx));
 
         let mut this = Self {
-            databases,
-            databases_known,
-            is_cluster,
             heartbeat_task: None,
             server_state: server_state.clone(),
+            db_select,
             _subscriptions: subscriptions,
             state: StatusBarState { ..Default::default() },
             readonly,
@@ -323,6 +316,16 @@ impl ZedisStatusBar {
 
         info!("Creating new status bar view");
         this
+    }
+
+    pub(crate) fn set_unsaved_checker(&mut self, checker: Option<UnsavedChecker>, cx: &mut Context<Self>) {
+        self.db_select.update(cx, |db, _| db.set_unsaved_checker(checker));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_db_for_test(&mut self, data: TestDbOverride, window: &mut Window, cx: &mut Context<Self>) {
+        self.db_select.update(cx, |db, cx| db.seed_for_test(data, window, cx));
+        cx.notify();
     }
     fn reset(&mut self, server_id: SharedString) {
         if self.state.server_state.server_id != server_id {
@@ -659,11 +662,15 @@ impl Render for ZedisStatusBar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::states::RedisKeySpaceStats;
     use crate::test_support::init_ui;
     use gpui::{AnyWindowHandle, ElementId, Role, TestAppContext, px, size};
-    use gpui_kit::base::test_support::{snapshots, texts};
+    use gpui_kit::base::test_support::texts;
     use gpui_kit::component::{Root, Theme, ThemeMode};
     use gpui_kit::test::{TestQueryExt, TestWindowExt};
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
 
     fn open_bar(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ZedisStatusBar>, Entity<ZedisServerState>) {
         let server_state = cx.new(|_| ZedisServerState::default());
@@ -932,9 +939,24 @@ mod tests {
     fn status_bar_limits_monospace_to_numeric_readouts(cx: &mut TestAppContext) {
         init_ui(cx);
         let (handle, bar, server_state) = open_bar(cx);
+        cx.update_window(handle, |_, window, cx| {
+            bar.update(cx, |bar, cx| {
+                bar.seed_db_for_test(
+                    TestDbOverride {
+                        server_id: "scratch".into(),
+                        db: 0,
+                        databases: 16,
+                        databases_known: true,
+                        is_cluster: false,
+                        keyspace: HashMap::new(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .expect("seed status bar db");
         bar.update(cx, |bar, cx| {
-            bar.databases = 16;
-            bar.databases_known = true;
             bar.state.server_state.health = ConnectionHealth::Connected;
             bar.state.server_state.latency = ("12ms".into(), healthy_color(false));
             bar.state.server_state.used_memory = "12 MiB".into();
@@ -1018,14 +1040,13 @@ mod tests {
                     Some(telemetry::LATENCY_LABEL_CHARS),
                     "latency label keeps fixed-width mono padding"
                 );
-                assert!(
-                    snapshots(window)
-                        .into_iter()
-                        .all(|snap| snap.role() != Some(Role::ComboBox)),
-                    "status bar DB indicator must be read-only without a ComboBox dropdown"
+                assert_eq!(
+                    window.find(STATUS_BAR_DB_SELECT_ID).selected(),
+                    Some(false),
+                    "status bar DB switcher starts closed"
                 );
                 assert!(
-                    window.find("zedis-status-bar-db-select").visible(),
+                    window.find(STATUS_BAR_DB_SELECT_ID).visible(),
                     "status bar DB label should be visible"
                 );
                 let db_labels: Vec<String> = window
@@ -1126,18 +1147,82 @@ mod tests {
     }
 
     #[gpui::test]
-    fn status_bar_db_label_is_read_only_and_hides_on_single_db_cluster(cx: &mut TestAppContext) {
-        init_ui(cx);
-        let (handle, bar, server_state) = open_bar(cx);
+    fn status_bar_db_switcher_opens_popover_switches_db_and_hides_on_single_db_cluster(cx: &mut TestAppContext) {
+        struct BottomBarHost {
+            bar: Entity<ZedisStatusBar>,
+        }
+        impl Render for BottomBarHost {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                v_flex().size_full().justify_end().child(self.bar.clone())
+            }
+        }
 
-        // Multi-DB standalone: renders read-only DB: 0 with tooltip, no ComboBox/popup on click.
-        bar.update(cx, |bar, cx| {
-            bar.databases = 16;
-            bar.databases_known = true;
-            bar.is_cluster = false;
-            cx.notify();
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let mut bar_entity = None;
+        let window_handle = cx.open_window(size(px(1400.), px(420.)), |window, cx| {
+            let bar = cx.new(|cx| ZedisStatusBar::new(server_state.clone(), window, cx));
+            bar_entity = Some(bar.clone());
+            let host = cx.new(|_| BottomBarHost { bar });
+            Root::new(host, window, cx)
         });
         cx.run_until_parked();
+        server_state.update(cx, |state, cx| state.select("scratch".into(), 0, cx));
+        cx.run_until_parked();
+        let handle: AnyWindowHandle = window_handle.into();
+        let bar = bar_entity.expect("status bar created");
+        let dirty = Rc::new(Cell::new(false));
+        let dirty_flag = dirty.clone();
+        bar.update(cx, |bar, cx| {
+            bar.set_unsaved_checker(Some(Rc::new(move |_| dirty_flag.get())), cx);
+        });
+
+        let seed = |cx: &mut TestAppContext,
+                    db: usize,
+                    databases: usize,
+                    known: bool,
+                    is_cluster: bool,
+                    keyspace: HashMap<String, RedisKeySpaceStats>| {
+            cx.update_window(handle, |_, window, cx| {
+                bar.update(cx, |bar, cx| {
+                    bar.seed_db_for_test(
+                        TestDbOverride {
+                            server_id: "srv-status-db".into(),
+                            db,
+                            databases,
+                            databases_known: known,
+                            is_cluster,
+                            keyspace,
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .expect("the window is open");
+            cx.run_until_parked();
+        };
+
+        // Multi-DB standalone: renders interactive `DB: 0` trigger with tooltip,
+        // key counts inside BottomLeft popover, and switches active DB cleanly.
+        let ks = HashMap::from([
+            (
+                "db0".into(),
+                RedisKeySpaceStats {
+                    keys: 1200,
+                    ..Default::default()
+                },
+            ),
+            (
+                "db2".into(),
+                RedisKeySpaceStats {
+                    keys: 45,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        seed(cx, 0, 4, true, false, ks);
+
         let tooltip_quads = |window: &Window, cx: &App| -> usize {
             let border = cx.theme().border;
             window
@@ -1151,22 +1236,17 @@ mod tests {
 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.find("zedis-status-bar-db-select").visible());
+            assert!(window.find(STATUS_BAR_DB_SELECT_ID).visible());
+            assert_eq!(window.find(STATUS_BAR_DB_SELECT_ID).selected(), Some(false));
             let labels: Vec<String> = window
-                .within("zedis-status-bar-db-select")
+                .within(STATUS_BAR_DB_SELECT_ID)
                 .find_all_by_role(Role::Label)
                 .into_iter()
                 .filter_map(|label| label.value().map(str::to_string))
                 .collect();
             assert_eq!(labels, vec!["DB:", "0"]);
-            assert!(
-                snapshots(window)
-                    .into_iter()
-                    .all(|snap| snap.role() != Some(Role::ComboBox)),
-                "status bar must not render an interactive ComboBox DB switcher"
-            );
             assert_eq!(tooltip_quads(window, cx), 0);
-            window.hover("zedis-status-bar-db-select", cx);
+            window.hover(STATUS_BAR_DB_SELECT_ID, cx);
         })
         .expect("the window is open");
         cx.executor().advance_clock(Duration::from_millis(600));
@@ -1175,79 +1255,153 @@ mod tests {
             window.render_frame(cx);
             assert!(
                 tooltip_quads(window, cx) > 0,
-                "hovering status bar DB label must paint db_tooltip"
+                "hovering status bar DB trigger must paint db_tooltip"
             );
-            window.click("zedis-status-bar-db-select", cx);
+            window.click(STATUS_BAR_DB_SELECT_ID, cx);
         })
         .expect("the window is open");
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.try_find("popup-menu").is_none());
+            assert_eq!(window.find(STATUS_BAR_DB_SELECT_ID).selected(), Some(true));
+            let menu = window.find(KEY_TREE_DB_MENU_ID);
+            assert!(menu.visible());
+            let trigger_bounds = window.find(STATUS_BAR_DB_SELECT_ID).bounds();
             assert!(
-                snapshots(window)
-                    .into_iter()
-                    .all(|snap| !matches!(snap.role(), Some(Role::Menu | Role::ListBox))),
-                "clicking read-only status bar DB label must not open a dropdown popup"
+                menu.bounds().bottom() <= trigger_bounds.top() + px(4.),
+                "BottomLeft popover {:?} should anchor above trigger {:?}",
+                menu.bounds(),
+                trigger_bounds
             );
+            let menu_texts: Vec<String> = texts(window).into_iter().map(|t| t.text().to_string()).collect();
+            assert!(
+                menu_texts.iter().any(|t| t == "1,200"),
+                "missing db0 key count: {menu_texts:?}"
+            );
+            assert!(
+                menu_texts.iter().any(|t| t == "45"),
+                "missing db2 key count: {menu_texts:?}"
+            );
+            window.click(("zedis-db-option", 2usize), cx);
         })
         .expect("the window is open");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| cx.global::<ZedisGlobalStore>().read(cx).selected_server().cloned()),
+            Some(("srv-status-db".to_string(), 2))
+        );
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(STATUS_BAR_DB_SELECT_ID).selected(), Some(false));
+            assert!(window.try_find(KEY_TREE_DB_MENU_ID).is_none());
+        })
+        .expect("popover closes cleanly");
 
-        // Switching DB updates the read-only label to reflect the active DB.
-        server_state.update(cx, |state, cx| state.select("scratch".into(), 3, cx));
+        // Dirty guard: switching DB from status bar while dirty confirms before discarding edits.
+        seed(cx, 2, 4, true, false, HashMap::new());
+        dirty.set(true);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(STATUS_BAR_DB_SELECT_ID, cx);
+            window.render_frame(cx);
+            window.click(("zedis-db-option", 1usize), cx);
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx), "dirty DB switch must prompt");
+            window.click("zedis-dialog-cancel", cx);
+        })
+        .expect("cancel dirty switch");
         cx.run_until_parked();
-        bar.update(cx, |bar, cx| {
-            bar.databases = 16;
-            bar.databases_known = true;
-            bar.is_cluster = false;
-            cx.notify();
-        });
+        assert_eq!(
+            cx.read(|cx| cx.global::<ZedisGlobalStore>().read(cx).selected_server().cloned()),
+            Some(("srv-status-db".to_string(), 2))
+        );
+
+        cx.update_window(handle, |_, window, cx| {
+            window.click(STATUS_BAR_DB_SELECT_ID, cx);
+            window.render_frame(cx);
+            window.click(("zedis-db-option", 1usize), cx);
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx));
+            window.click("zedis-dialog-ok", cx);
+        })
+        .expect("confirm dirty switch");
         cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| cx.global::<ZedisGlobalStore>().read(cx).selected_server().cloned()),
+            Some(("srv-status-db".to_string(), 1))
+        );
+        dirty.set(false);
+
+        // Fallback (`!databases_known && !is_cluster`): shows "Other database…" and opens dialog.
+        seed(cx, 1, 1, false, false, HashMap::new());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(STATUS_BAR_DB_SELECT_ID, cx);
+            window.render_frame(cx);
+            let menu_texts: Vec<String> = texts(window).into_iter().map(|t| t.text().to_string()).collect();
+            let other = crate::states::i18n_key_tree(cx, "other_database");
+            assert!(menu_texts.iter().any(|t| t == other.as_ref()), "{menu_texts:?}");
+            // Items are [db0, db1, "Other database…"].
+            window.click(("zedis-db-option", 2usize), cx);
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx), "Other database… opens switch dialog");
+            window.press("escape", cx);
+        })
+        .expect("fallback Other database… opens dialog");
+        cx.run_until_parked();
+
+        // Keyboard access: focus trigger, Enter opens popover, Escape closes & restores focus.
+        seed(cx, 3, 4, true, false, HashMap::new());
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             let labels: Vec<String> = window
-                .within("zedis-status-bar-db-select")
+                .within(STATUS_BAR_DB_SELECT_ID)
                 .find_all_by_role(Role::Label)
                 .into_iter()
                 .filter_map(|label| label.value().map(str::to_string))
                 .collect();
             assert_eq!(labels, vec!["DB:", "3"]);
+            let trigger_focus = bar.read(cx).db_select.read(cx).trigger_focus();
+            trigger_focus.focus(window, cx);
+            window.press("enter", cx);
         })
-        .expect("the window is open");
+        .expect("focus and enter trigger");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(KEY_TREE_DB_MENU_ID).is_some());
+            window.press("escape", cx);
+        })
+        .expect("escape closes popover");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(KEY_TREE_DB_MENU_ID).is_none());
+            assert_eq!(window.find(STATUS_BAR_DB_SELECT_ID).focused(), Some(true));
+        })
+        .expect("escape restores focus to status bar trigger");
 
         // Single-DB Redis Cluster (whether CONFIG databases is known or blocked): stays hidden.
         for known in [true, false] {
-            bar.update(cx, |bar, cx| {
-                bar.databases = 1;
-                bar.databases_known = known;
-                bar.is_cluster = true;
-                cx.notify();
-            });
-            cx.run_until_parked();
+            seed(cx, 0, 1, known, true, HashMap::new());
             cx.update_window(handle, |_, window, cx| {
                 window.render_frame(cx);
                 assert!(
-                    window.try_find("zedis-status-bar-db-select").is_none(),
-                    "single-DB cluster (known={known}) must hide status bar DB label"
+                    window.try_find(STATUS_BAR_DB_SELECT_ID).is_none(),
+                    "single-DB cluster (known={known}) must hide status bar DB switcher"
                 );
             })
             .expect("the window is open");
         }
 
-        // Valkey 9 multi-DB cluster and non-cluster fallback keep the DB label visible.
+        // Valkey 9 multi-DB cluster and non-cluster fallback keep the DB switcher visible.
         for (databases, known, is_cluster) in [(16, true, true), (1, false, false)] {
-            bar.update(cx, |bar, cx| {
-                bar.databases = databases;
-                bar.databases_known = known;
-                bar.is_cluster = is_cluster;
-                cx.notify();
-            });
-            cx.run_until_parked();
+            seed(cx, 0, databases, known, is_cluster, HashMap::new());
             cx.update_window(handle, |_, window, cx| {
                 window.render_frame(cx);
                 assert!(
-                    window.find("zedis-status-bar-db-select").visible(),
-                    "DB label should show for databases={databases} known={known} cluster={is_cluster}"
+                    window.find(STATUS_BAR_DB_SELECT_ID).visible(),
+                    "DB switcher should show for databases={databases} known={known} cluster={is_cluster}"
                 );
             })
             .expect("the window is open");
@@ -1291,9 +1445,24 @@ mod tests {
         server_state.update(cx, |state, cx| state.select("scratch".into(), 0, cx));
         cx.run_until_parked();
         let bar = bar_entity.expect("bar built");
+        cx.update_window(handle, |_, window, cx| {
+            bar.update(cx, |bar, cx| {
+                bar.seed_db_for_test(
+                    TestDbOverride {
+                        server_id: "scratch".into(),
+                        db: 0,
+                        databases: 16,
+                        databases_known: true,
+                        is_cluster: false,
+                        keyspace: HashMap::new(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .expect("seed status bar db");
         bar.update(cx, |bar, cx| {
-            bar.databases = 16;
-            bar.databases_known = true;
             bar.state.server_state.health = ConnectionHealth::Connected;
             bar.state.server_state.latency = ("1ms".into(), healthy_color(false));
             bar.state.server_state.used_memory = "1.2 MiB".into();
@@ -1385,6 +1554,7 @@ mod tests {
         let handle: AnyWindowHandle = window_handle.into();
         cx.run_until_parked();
 
+        let db_server_id: SharedString = server_id.clone().into();
         server_state.update(cx, |state, cx| {
             state.select(server_id.into(), 0, cx);
             state.set_access_mode_for_test(AccessMode::SafeMode);
@@ -1393,9 +1563,24 @@ mod tests {
         cx.run_until_parked();
 
         let bar = bar_entity.expect("bar built");
+        cx.update_window(handle, |_, window, cx| {
+            bar.update(cx, |bar, cx| {
+                bar.seed_db_for_test(
+                    TestDbOverride {
+                        server_id: db_server_id,
+                        db: 0,
+                        databases: 16,
+                        databases_known: true,
+                        is_cluster: false,
+                        keyspace: HashMap::new(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .expect("seed status bar db");
         bar.update(cx, |bar, cx| {
-            bar.databases = 16;
-            bar.databases_known = true;
             bar.state.server_state.health = ConnectionHealth::Connected;
             bar.state.server_state.latency = ("1ms".into(), healthy_color(false));
             bar.state.server_state.used_memory = "1.2 MiB".into();

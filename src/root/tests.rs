@@ -1353,3 +1353,176 @@ fn dirty_workspace_tab_shows_indicator_and_guards_tab_close(cx: &mut TestAppCont
 
     set_servers_cache(before);
 }
+
+#[gpui::test]
+fn status_bar_db_switcher_works_across_server_views_and_guards_unsaved_edits(cx: &mut TestAppContext) {
+    use crate::states::{DataFormat, KeyType, RedisBytesValue, RedisValue, RedisValueData, ServerEvent};
+    use crate::views::{KEY_TREE_DB_MENU_ID, STATUS_BAR_DB_SELECT_ID, TestDbOverride};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    init_ui(cx);
+    let _list = hold_the_server_list();
+    let before = get_servers().unwrap_or_default();
+    set_servers_cache(Vec::new());
+
+    let (handle, root) = open_root(cx);
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |state, cx| state.connect_server("srv-bar-db".into(), 0, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        root.update(cx, |root, cx| {
+            root.active_content()
+                .read(cx)
+                .server_state()
+                .update(cx, |state, _| state.bind_failed_server_for_test("srv-bar-db", 0));
+        });
+    });
+
+    let seed_status_db = |cx: &mut TestAppContext, db: usize| {
+        cx.update_window(handle, |_, window, cx| {
+            let status_bar = root.read(cx).active_content().read(cx).status_bar();
+            status_bar.update(cx, |bar, cx| {
+                bar.seed_db_for_test(
+                    TestDbOverride {
+                        server_id: "srv-bar-db".into(),
+                        db,
+                        databases: 4,
+                        databases_known: true,
+                        is_cluster: false,
+                        keyspace: HashMap::new(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+    };
+
+    // 1) Switch DB from Metrics view (non-Editor) via the status bar DB popover.
+    send(cx, handle, &root, ServerToolsAction::Metrics);
+    assert_eq!(stored(cx, |s| s.route().server_view()), Some(ServerView::Metrics));
+    seed_status_db(cx, 0);
+    cx.update_window(handle, |_, window, cx| {
+        window.click(STATUS_BAR_DB_SELECT_ID, cx);
+        window.render_frame(cx);
+        assert!(window.find(KEY_TREE_DB_MENU_ID).visible());
+        window.click(("zedis-db-option", 2usize), cx);
+    })
+    .expect("switch db from metrics");
+    cx.run_until_parked();
+    assert_eq!(
+        stored(cx, |s| s.route()),
+        Route::Server {
+            id: "srv-bar-db".into(),
+            db: 2,
+            view: ServerView::Metrics,
+        }
+    );
+
+    // 2) Dirty the value editor, switch to Pub/Sub (keeping editor_suite), then switch DB
+    //    via the status bar -> dirty guard prompts before leaving DB 2.
+    send(cx, handle, &root, NavAction::Back);
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("render editor");
+    cx.update(|cx| {
+        root.read(cx)
+            .active_content()
+            .read(cx)
+            .server_state()
+            .update(cx, |s, cx| {
+                s.select_key("k:bar-db".into(), cx);
+            });
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        root.read(cx)
+            .active_content()
+            .read(cx)
+            .server_state()
+            .update(cx, |s, cx| {
+                s.show_value_for_test(RedisValue {
+                    key_type: KeyType::String,
+                    data: Some(RedisValueData::Bytes(Arc::new(RedisBytesValue {
+                        format: DataFormat::Text,
+                        bytes: "origin".into(),
+                        text: Some("origin".into()),
+                        ..Default::default()
+                    }))),
+                    ..Default::default()
+                });
+                cx.emit(ServerEvent::ValueLoaded);
+            });
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let bytes_editor = root
+            .read(cx)
+            .active_content()
+            .read(cx)
+            .value_editor_for_test()
+            .expect("editor initialized")
+            .read(cx)
+            .bytes_editor_for_test()
+            .expect("bytes editor initialized");
+        let editor_state = bytes_editor.read(cx).editor_state_for_test();
+        editor_state.update(cx, |state, cx| state.focus(window, cx));
+        window.render_frame(cx);
+        window.input("-edited", cx);
+    })
+    .expect("edit bytes editor");
+    cx.run_until_parked();
+    assert!(root.read_with(cx, |r, cx| r.active_content().read(cx).has_unsaved_edits(cx)));
+
+    send(cx, handle, &root, ServerToolsAction::Pubsub);
+    assert_eq!(stored(cx, |s| s.route().server_view()), Some(ServerView::Pubsub));
+    assert!(root.read_with(cx, |r, cx| r.active_content().read(cx).has_unsaved_edits(cx)));
+    seed_status_db(cx, 2);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(STATUS_BAR_DB_SELECT_ID, cx);
+        window.render_frame(cx);
+        assert!(window.find(KEY_TREE_DB_MENU_ID).visible());
+        window.click(("zedis-db-option", 3usize), cx);
+        window.render_frame(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "dirty edit must guard status bar DB switch"
+        );
+        window.click("zedis-dialog-cancel", cx);
+    })
+    .expect("cancel dirty switch from pubsub");
+    cx.run_until_parked();
+    assert_eq!(
+        stored(cx, |s| s.selected_server().cloned()),
+        Some(("srv-bar-db".into(), 2))
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(STATUS_BAR_DB_SELECT_ID, cx);
+        window.render_frame(cx);
+        window.click(("zedis-db-option", 3usize), cx);
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        window.click("zedis-dialog-ok", cx);
+    })
+    .expect("confirm dirty switch from pubsub");
+    cx.run_until_parked();
+    assert_eq!(
+        stored(cx, |s| s.route()),
+        Route::Server {
+            id: "srv-bar-db".into(),
+            db: 3,
+            view: ServerView::Pubsub,
+        }
+    );
+
+    set_servers_cache(before);
+}

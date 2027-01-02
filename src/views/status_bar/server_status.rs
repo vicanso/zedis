@@ -17,7 +17,6 @@
 //! count.
 
 use super::*;
-use gpui_kit::TestSupportExt;
 
 /// The server-status tooltip's first line: which product this is, in its own
 /// version.
@@ -141,11 +140,11 @@ pub(super) fn format_nodes_description(
 }
 
 impl ZedisStatusBar {
-    pub(super) fn db_prefix_label(prefix: SharedString, color: Hsla) -> Label {
+    pub(in crate::views) fn db_prefix_label(prefix: SharedString, color: Hsla) -> Label {
         Label::new(prefix).text_xs().text_color(color).whitespace_nowrap()
     }
 
-    pub(super) fn db_index_label(index: SharedString, color: Hsla) -> Label {
+    pub(in crate::views) fn db_index_label(index: SharedString, color: Hsla) -> Label {
         Label::new(index)
             .font_family(get_mono_font_family())
             .text_color(color)
@@ -168,7 +167,6 @@ impl ZedisStatusBar {
     pub(super) fn render_server_status(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let show_nodes_unit = self.bar_fit(window, cx) < BarFit::CompactUnits;
         let nodes_unit = (i18n_status_bar(cx, "unit_nodes"), cx.theme().muted_foreground);
-        let current_db = self.server_state.read(cx).db();
         let server_state = &self.state.server_state;
         let is_completed = server_state.scan_finished;
         // Read live, not from the snapshot: a scan round starts on this
@@ -256,26 +254,9 @@ impl ZedisStatusBar {
                                 });
                             })),
                     )
-                    .when(
-                        should_show_db_switcher(self.databases, self.databases_known, self.is_cluster),
-                        |this| {
-                            let db_tooltip = i18n_status_bar(cx, "db_tooltip");
-                            let db_prefix = i18n_status_bar(cx, "db_label");
-                            let db_index: SharedString = current_db.to_string().into();
-                            let needs_gap = !db_prefix.ends_with('：');
-                            this.child(
-                                h_flex()
-                                    .id("zedis-status-bar-db-select")
-                                    .test_support()
-                                    .items_center()
-                                    .px_1()
-                                    .when(needs_gap, |this| this.gap_1())
-                                    .tooltip(move |window, cx| Tooltip::new(db_tooltip.clone()).build(window, cx))
-                                    .child(Self::db_prefix_label(db_prefix, status_text))
-                                    .child(Self::db_index_label(db_index, status_text)),
-                            )
-                        },
-                    )
+                    .when(self.db_select.read(cx).should_show(cx), |this| {
+                        this.child(self.db_select.clone())
+                    })
                     // Clients paused — by this app (remembered), or by anyone
                     // where the server says so (Valkey 8.1+): the state in
                     // which every write hangs and nothing else on screen

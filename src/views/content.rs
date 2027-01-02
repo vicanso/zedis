@@ -425,6 +425,11 @@ impl ZedisContent {
         })
     }
 
+    fn build_unsaved_checker(cx: &Context<Self>) -> UnsavedChecker {
+        let content_weak = cx.entity().downgrade();
+        Rc::new(move |cx| content_weak.upgrade().is_some_and(|c| c.read(cx).has_unsaved_edits(cx)))
+    }
+
     /// Sets up subscriptions to automatically clean up cached views when
     /// switching routes to optimize memory usage.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -432,7 +437,12 @@ impl ZedisContent {
         focus_handle.focus(window, cx);
         let global_state = cx.global::<ZedisGlobalStore>().state();
         let server_state = cx.new(|_cx| ZedisServerState::new());
-        let status_bar = cx.new(|cx| ZedisStatusBar::new(server_state.clone(), window, cx));
+        let unsaved_checker = Self::build_unsaved_checker(cx);
+        let status_bar = cx.new(|cx| {
+            let mut bar = ZedisStatusBar::new(server_state.clone(), window, cx);
+            bar.set_unsaved_checker(Some(unsaved_checker), cx);
+            bar
+        });
         let subscriptions = vec![
             Self::subscribe_global_events(&global_state, cx),
             Self::subscribe_server_events(&server_state, cx),
@@ -750,9 +760,7 @@ impl ZedisContent {
             .key_tree
             .get_or_insert_with(|| {
                 debug!("Creating new key tree view");
-                let content_weak = cx.entity().downgrade();
-                let unsaved_checker: UnsavedChecker =
-                    Rc::new(move |cx| content_weak.upgrade().is_some_and(|c| c.read(cx).has_unsaved_edits(cx)));
+                let unsaved_checker = Self::build_unsaved_checker(cx);
                 cx.new(|cx| {
                     let mut tree = ZedisKeyTree::new(server_state.clone(), window, cx);
                     tree.set_unsaved_checker(Some(unsaved_checker), cx);

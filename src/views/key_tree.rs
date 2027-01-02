@@ -92,6 +92,8 @@ mod row_menu;
 mod setup;
 mod tree_update;
 
+#[cfg(test)]
+pub(crate) use db_select::{KEY_TREE_DB_MENU_ID, STATUS_BAR_DB_SELECT_ID, TestDbOverride};
 pub(crate) use pattern_ops::{open_pattern_ops_dialog_for_ttl, open_pattern_ops_dialog_with_pattern};
 
 use actions::KeyTreeAction;

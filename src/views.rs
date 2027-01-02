@@ -149,6 +149,8 @@ pub use key_op_dialog::{
 pub use key_tag_dialog::{OnTagDialogDone, open_batch_key_tag_dialog, open_key_tag_dialog};
 pub use key_timeline_dialog::{open_key_timeline_dialog, open_key_timeline_dialog_for_key};
 pub use key_tree::ZedisKeyTree;
+#[cfg(test)]
+pub(crate) use key_tree::{KEY_TREE_DB_MENU_ID, STATUS_BAR_DB_SELECT_ID, TestDbOverride};
 pub(crate) use key_tree::{open_pattern_ops_dialog_for_ttl, open_pattern_ops_dialog_with_pattern};
 pub use keyspace_notifications::ZedisKeyspaceNotifications;
 pub use kv_table::{KvTableEvent, ZedisKvTable};
