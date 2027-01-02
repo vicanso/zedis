@@ -19,7 +19,7 @@
 use super::more_menu::MoreActions;
 use super::*;
 use crate::connection::{Capability, ServerCommand};
-use crate::helpers::{opens_files, saves_files};
+use crate::helpers::{display_width, effective_key_tree_width, opens_files, saves_files};
 use crate::states::RedisValue;
 use gpui::{AnyElement, App, rems};
 
@@ -62,9 +62,23 @@ struct KeyFacts {
 /// The width a key's name is owed before the chips beside it get any: its
 /// own, up to [`KEY_NAME_PRIORITY_CHARS`], measured in monospace display
 /// columns (`1` for ASCII/Latin/Cyrillic, `2` for East Asian Wide / CJK).
+/// Width of the key name's priority basis.
 fn key_name_priority_width(name: &str, font_size: f32) -> f32 {
-    let columns = crate::helpers::display_width(name) as f32;
+    let columns = display_width(name) as f32;
     columns.min(KEY_NAME_PRIORITY_CHARS) * font_size * MONO_ADVANCE_EM
+}
+
+/// Available width of the right-hand editor pane: uses the stored workspace
+/// content area minus the key tree when mounted in the full app shell, or
+/// the standalone window width in isolated views/tests.
+fn editor_pane_width(window: &Window, cx: &App) -> Pixels {
+    let store = cx.global::<ZedisGlobalStore>().read(cx);
+    if let Some(content_width) = store.content_width() {
+        let (key_tree_width, _, _) = effective_key_tree_width(store.key_tree_width(), window.rem_size(), content_width);
+        (content_width - key_tree_width).max(Pixels::ZERO)
+    } else {
+        window.viewport_size().width
+    }
 }
 
 impl ZedisEditor {
@@ -126,11 +140,16 @@ impl ZedisEditor {
         let size_el = self.size_chip(size, cx);
         let object_el = object_chip(encoding, heat, cx);
 
+        let is_narrow = editor_pane_width(window, cx) <= px(520.);
+        let btns_gap = if is_narrow { rems(0.25) } else { rems(0.375) };
+
         if is_write_locked {
             btns.push(self.unlock_writes_button(actions_locked, cx));
         }
 
-        btns.extend(self.save_buttons(pending_first_load, actions_locked, cx));
+        if !(is_narrow && self.readonly && is_write_locked) {
+            btns.extend(self.save_buttons(pending_first_load, actions_locked, is_narrow, cx));
+        }
 
         // Add TTL button (or input field when in edit mode)
         if !ttl.is_empty() {
@@ -147,9 +166,15 @@ impl ZedisEditor {
             .gap_0p5()
             .child(self.reload_button(actions_locked, cx));
 
+        if !self.readonly || is_write_locked {
+            trailing_icons = trailing_icons
+                .child(self.rename_key_button(actions_locked, is_write_locked, cx))
+                .child(self.delete_key_button(actions_locked, is_write_locked, cx));
+        }
+
         // Lower-frequency actions live behind one "…" menu so the bar
         // stays compact: bitmap view, value file export / import, diff,
-        // delete.
+        // cross-server copy, and secondary key tools.
         if more.offers_anything() {
             trailing_icons = trailing_icons.child(
                 Button::new("zedis-editor-more")
@@ -171,7 +196,7 @@ impl ZedisEditor {
             .border_b_1()
             .border_color(cx.theme().border)
             .items_center()
-            .gap_1p5()
+            .gap(btns_gap)
             .w_full()
             .child(self.copy_and_favorite(&key, server_id, should_show_loading, cx))
             .child(KeyTypeBadge::new(key_type).into_any_element())
@@ -242,10 +267,7 @@ impl ZedisEditor {
                 // heuristic alone would wrongly grab them.
                 preview = value.preview_of().is_some();
                 bitmap_candidate = is_bitmap_candidate(value);
-                bitmap_view = bitmap_candidate
-                    && self
-                        .bitmap_override
-                        .unwrap_or_else(|| value.bytes_value().is_some_and(|b| looks_like_bitmap(b.bytes.as_ref())));
+                bitmap_view = bitmap_candidate && self.bitmap_override.unwrap_or(false);
                 has_bytes_value = value.bytes_value().is_some();
             }
         }
@@ -286,7 +308,13 @@ impl ZedisEditor {
     }
 
     /// Save, for a string value: primary once the value has been edited.
-    fn save_buttons(&self, pending_first_load: bool, actions_locked: bool, cx: &Context<Self>) -> Vec<AnyElement> {
+    fn save_buttons(
+        &self,
+        pending_first_load: bool,
+        actions_locked: bool,
+        is_narrow: bool,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
         let mut out = Vec::with_capacity(2);
         // Add save (and revert when modified) for string editor
         if !pending_first_load && let Some(bytes_editor) = &self.bytes_editor {
@@ -322,9 +350,9 @@ impl ZedisEditor {
                 );
             }
 
-            // While `Unlock…` is already in the bar, collapse the disabled Save
-            // control to its icon so the key name stays readable on narrow panes.
-            let show_save_label = !(self.readonly && is_write_locked);
+            // Collapse Save to its icon when `Unlock…` shares the bar or on
+            // narrow panes while clean, leaving room for the key name.
+            let show_save_label = !(self.readonly && is_write_locked) && (!is_narrow || value_modified);
             out.push(
                 Button::new("zedis-editor-save-key")
                     .small()
@@ -504,6 +532,51 @@ impl ZedisEditor {
                 }
                 menu
             })
+            .into_any_element()
+    }
+
+    /// Promoted icon button for renaming the open key (prompts to unlock first
+    /// under `SafeMode` write-lock).
+    fn rename_key_button(&self, actions_locked: bool, is_write_locked: bool, cx: &Context<Self>) -> AnyElement {
+        let label = i18n_editor(cx, "rename");
+        let tooltip: SharedString = if is_write_locked {
+            i18n_common(cx, "unlock_to_continue")
+        } else {
+            with_hot_key("rename_key", &label).into()
+        };
+        Button::new("zedis-editor-rename-key")
+            .ghost()
+            .small()
+            .disabled(actions_locked)
+            .tooltip(tooltip)
+            .accessibility_label(label)
+            .icon(IconName::FilePenLine)
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                this.open_rename_dialog(window, cx);
+            }))
+            .into_any_element()
+    }
+
+    /// Promoted icon button for deleting the open key (prompts to unlock first
+    /// under `SafeMode` write-lock; destructive action always confirms unless bypassed).
+    fn delete_key_button(&self, actions_locked: bool, is_write_locked: bool, cx: &Context<Self>) -> AnyElement {
+        let label = i18n_editor(cx, "delete_key_tooltip");
+        let tooltip: SharedString = if is_write_locked {
+            i18n_common(cx, "unlock_to_continue")
+        } else {
+            with_hot_key("delete_key", &label).into()
+        };
+        Button::new("zedis-editor-delete-key")
+            .ghost()
+            .small()
+            .text_color(cx.theme().danger)
+            .disabled(actions_locked)
+            .tooltip(tooltip)
+            .accessibility_label(label)
+            .icon(IconName::CircleX)
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                this.delete_key(false, window, cx);
+            }))
             .into_any_element()
     }
 
@@ -1108,6 +1181,8 @@ mod tests {
                 "zedis-editor-favorite-key",
                 "zedis-editor-ttl-btn",
                 "zedis-editor-reload-now",
+                "zedis-editor-rename-key",
+                "zedis-editor-delete-key",
                 "zedis-editor-more",
             ] {
                 assert!(window.try_find(id).is_some(), "{id}");
@@ -1177,6 +1252,8 @@ mod tests {
             assert_eq!(window.find("zedis-editor-save-key").disabled(), Some(true));
             assert_eq!(window.find("zedis-editor-ttl-btn").disabled(), Some(true));
             assert!(window.try_find("zedis-editor-ttl").is_none(), "no TTL menu");
+            assert!(window.try_find("zedis-editor-rename-key").is_none());
+            assert!(window.try_find("zedis-editor-delete-key").is_none());
         })
         .expect("the window is open");
         assert_eq!(
@@ -1231,6 +1308,8 @@ mod tests {
             assert!(window.try_find("zedis-editor-ttl-btn").is_none(), "no TTL yet");
             assert!(window.try_find("zedis-editor-save-key").is_none());
             assert_eq!(window.find("zedis-editor-reload-now").disabled(), Some(true));
+            assert_eq!(window.find("zedis-editor-rename-key").disabled(), Some(true));
+            assert_eq!(window.find("zedis-editor-delete-key").disabled(), Some(true));
             assert_eq!(window.find("zedis-editor-more").disabled(), Some(true));
         })
         .expect("the window is open");
@@ -1495,5 +1574,93 @@ mod tests {
         assert!(!strict_menu.contains(&"Rename".to_string()), "{strict_menu:?}");
         assert!(!strict_menu.contains(&"Delete".to_string()), "{strict_menu:?}");
         assert!(strict_menu.contains(&"ExportValue".to_string()), "{strict_menu:?}");
+        cx.update_window(harness_handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("zedis-editor-rename-key").is_none());
+            assert!(window.try_find("zedis-editor-delete-key").is_none());
+        })
+        .expect("strict read-only hides promoted rename/delete");
+    }
+
+    #[gpui::test]
+    fn top_bar_rename_and_delete_buttons_open_dialogs_and_respect_write_lock(cx: &mut gpui::TestAppContext) {
+        use crate::connection::{AccessMode, RedisServer, ScriptedRespCarrier, register_test_server};
+        use crate::states::{ServerEvent, ZedisServerState};
+        use crate::test_support::init_ui;
+        use gpui::{AppContext, size};
+        use gpui_kit::component::{Root, WindowExt};
+
+        init_ui(cx);
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("bind ephemeral port")
+            .port();
+        let guard = register_test_server(
+            RedisServer {
+                name: "toolbar-actions-srv".into(),
+                host: "127.0.0.1".into(),
+                port,
+                write_lock: Some(true),
+                ..Default::default()
+            },
+            ScriptedRespCarrier::standalone("7.2.4"),
+        );
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| {
+            state.select(guard.server_id().to_string().into(), 0, cx);
+            state.set_access_mode_for_test(AccessMode::ReadWrite);
+            state.select_key("str:item".into(), cx);
+        });
+        cx.run_until_parked();
+        server_state.update(cx, |state, cx| {
+            state.show_value_for_test(string_value());
+            cx.emit(ServerEvent::ServerInfoUpdated);
+        });
+
+        let handle = cx.open_window(size(px(760.), px(520.)), |window, cx| {
+            let view = cx.new(|cx| ZedisEditor::new(server_state.clone(), window, cx));
+            Root::new(view, window, cx)
+        });
+        let handle: gpui::AnyWindowHandle = handle.into();
+
+        // Writable: top-bar Rename and Delete open their respective dialogs.
+        for btn_id in ["zedis-editor-rename-key", "zedis-editor-delete-key"] {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(btn_id, cx);
+            })
+            .expect("click toolbar button");
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.has_active_dialog(cx), "{btn_id} must open dialog");
+                window.within("dialog").click("cancel", cx);
+            })
+            .expect("dismiss dialog");
+            cx.run_until_parked();
+        }
+
+        // Write-locked (SafeMode): clicking Rename or Delete prompts unlock confirmation.
+        server_state.update(cx, |state, cx| {
+            state.set_access_mode_for_test(AccessMode::SafeMode);
+            cx.emit(ServerEvent::ServerInfoUpdated);
+        });
+        cx.run_until_parked();
+        for btn_id in ["zedis-editor-rename-key", "zedis-editor-delete-key"] {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(window.find(btn_id).disabled(), None, "{btn_id} clickable when locked");
+                window.click(btn_id, cx);
+            })
+            .expect("click locked toolbar button");
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.has_active_dialog(cx), "{btn_id} prompts unlock confirm");
+                window.within("dialog").click("cancel", cx);
+            })
+            .expect("dismiss unlock dialog");
+            cx.run_until_parked();
+        }
     }
 }

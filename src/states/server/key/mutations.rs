@@ -23,7 +23,7 @@ use crate::connection::{
 };
 use crate::db::move_local_records;
 use crate::error::{Error, ServerReplyErrorKind};
-use crate::helpers::{escape_glob, parse_duration, parse_human_duration};
+use crate::helpers::{escape_glob, is_persist_ttl_input, parse_duration, parse_human_duration};
 use crate::states::{i18n_key_tree, i18n_status_bar};
 use rust_i18n::t;
 use std::time::Duration;
@@ -392,9 +392,13 @@ impl ZedisServerState {
         }
     }
 
-    /// Updates the TTL (expiration) for a key.
+    /// Updates the TTL (expiration) for a key (`-1` or `persist` drops expiry via `PERSIST`).
     pub fn update_key_ttl(&mut self, key: SharedString, ttl: SharedString, cx: &mut Context<Self>) {
         if ttl.is_empty() {
+            return;
+        }
+        if is_persist_ttl_input(&ttl) {
+            self.persist_key_ttl(key, cx);
             return;
         }
         let at = self.at();

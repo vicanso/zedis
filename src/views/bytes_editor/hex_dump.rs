@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::{ByteEditorData, ZedisBytesEditor};
-use crate::helpers::{effective_key_tree_width, get_mono_font_family, hex_address_color};
+use crate::helpers::{bytes_to_hex_text, effective_key_tree_width, get_mono_font_family, hex_address_color};
 use crate::states::{ZedisGlobalStore, content_area_width};
 use bytes::Bytes;
 use gpui::{AnyElement, App, Context, SharedString, Window, div, prelude::*, px, relative};
@@ -139,6 +139,10 @@ impl HexViewerListDelegate {
         } else {
             self.bytes.len().div_ceil(self.bytes_per_row)
         }
+    }
+
+    pub(super) fn hex_text(&self) -> SharedString {
+        bytes_to_hex_text(&self.bytes, self.bytes_per_row).into()
     }
 
     /// Formats one virtualized row on demand instead of materializing three

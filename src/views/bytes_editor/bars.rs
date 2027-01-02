@@ -248,6 +248,22 @@ impl ZedisBytesEditor {
                 )
                 .child(self.render_json_view_switch(cx));
         }
+        if self.copy_value_text(cx).is_some() {
+            let copy_tip = i18n_editor(cx, "copy_value_tooltip");
+            right = right.child(
+                Button::new("bytes-copy-value")
+                    .ghost()
+                    .small()
+                    .compact()
+                    .icon(IconName::Copy)
+                    .accessibility_label(copy_tip.clone())
+                    .tooltip(copy_tip)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.copy_value_to_clipboard(window, cx);
+                    })),
+            );
+        }
+
         if self.bitmap_candidate {
             right = right.child(bitmap_view_switch(
                 "bytes-bitmap-switch",

@@ -26,8 +26,8 @@ use crate::{
     db::get_favorites_manager,
     helpers::{
         DeepLink, EditorAction, KeyOpAction, PickFailure, card_background, format_duration, format_duration_units,
-        format_human_duration, format_unix_secs, get_mono_font_family, hot_key_label, humanize_keystroke, pacing,
-        ttl_secs, unix_ts, validate_ttl, with_hot_key,
+        format_human_duration, format_unix_secs, get_mono_font_family, hot_key_label, humanize_keystroke,
+        is_persist_ttl_input, is_ttl_edit_keystroke_valid, pacing, ttl_secs, unix_ts, with_hot_key,
     },
     states::{
         ConnectionErrorKind, DataFormat, HINT_EDITOR_GUIDE, KeyType, LinkProblem, MAX_INLINE_VALUE_SIZE, ServerEvent,
@@ -40,9 +40,9 @@ use crate::{
         ZedisBitmapEditor, ZedisBytesEditor, ZedisCopyKeyDialog, ZedisExpireAtDialog, ZedisGeoMap, ZedisHllEditor,
         ZedisKvTable, ZedisProbabilisticEditor, ZedisStreamEditor, ZedisTimeSeriesEditor, ZedisValueDiff,
         ZedisVectorSetEditor, confirm_delete_key, confirm_unlock_writes, export_to_file, geo_view_switch,
-        is_bitmap_candidate, key_op_title_key, looks_like_bitmap, looks_like_hll, new_hash_kv_table, new_list_kv_table,
-        new_set_kv_table, new_zset_kv_table, open_change_log_dialog, open_file, open_key_op_dialog,
-        open_key_timeline_dialog, open_lcs_dialog,
+        is_bitmap_candidate, key_op_title_key, looks_like_hll, new_hash_kv_table, new_list_kv_table, new_set_kv_table,
+        new_zset_kv_table, open_change_log_dialog, open_file, open_key_op_dialog, open_key_timeline_dialog,
+        open_lcs_dialog,
     },
 };
 use crate::{
@@ -233,6 +233,13 @@ pub struct ZedisEditor {
     auto_refresh_task: Option<Task<()>>,
     auto_refresh_interval_sec: u64,
 
+    /// Zero-network 1s repaint task running while the open key has a short TTL
+    /// (`0 <= ttl <= 3600s`). Dropped when the key switches or leaves that range.
+    ttl_countdown_key: Option<(SharedString, Option<i64>)>,
+    ttl_countdown_task: Option<Task<()>>,
+    #[cfg(test)]
+    ttl_countdown_ticks: usize,
+
     /// Active side-by-side diff session, when the user opened the
     /// "Diff vs version" view. `Some` swaps the body region from the
     /// bytes editor to the diff view until the user dismisses it.
@@ -253,7 +260,7 @@ pub struct ZedisEditor {
 
 fn format_ttl_string(ttl: &str) -> String {
     let trimmed = ttl.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || is_persist_ttl_input(trimmed) {
         return trimmed.to_string();
     }
 
@@ -383,12 +390,7 @@ impl ZedisEditor {
         // Initialize TTL input field with placeholder
         let ttl_input_state = cx.new(|cx| {
             InputState::new(window, cx)
-                .validate(|s, _cx| {
-                    if s.is_empty() {
-                        return true;
-                    }
-                    validate_ttl(&format_ttl_string(s))
-                })
+                .validate(|s, _cx| is_ttl_edit_keystroke_valid(s, &format_ttl_string(s)))
                 .clean_on_escape()
                 .placeholder(i18n_common(cx, "ttl_placeholder"))
         });
@@ -402,11 +404,18 @@ impl ZedisEditor {
             cx,
         );
 
+        // Sync local 1s countdown when state values mutate directly (e.g. TTL updates).
+        subscriptions.push(cx.observe(&server_state, |this, _state, cx| {
+            this.sync_ttl_countdown(cx);
+        }));
+
         // Subscribe to server events to track when keys are selected
         subscriptions.push(
             cx.subscribe(&server_state, |this, server_state, event, cx| match event {
                 ServerEvent::KeySelected(_) => {
                     this.selected_key_at = Some(Instant::now());
+                    this.ttl_countdown_key = None;
+                    this.ttl_countdown_task = None;
                     this.schedule_loading_reveal(cx);
                     this.start_auto_refresh(None, cx);
                     // A new key re-decides Raw vs Bitmap via the heuristic,
@@ -447,6 +456,7 @@ impl ZedisEditor {
                     // A fresh value load (reload, type change, server
                     // switch) invalidates the diff snapshot.
                     this.close_diff_session(cx);
+                    this.sync_ttl_countdown(cx);
                     this.emit_dirty_changed_if_toggled(cx);
                 }
                 ServerEvent::ValueModeViewUpdated => {
@@ -470,6 +480,7 @@ impl ZedisEditor {
                     // ex-version). Dismiss the diff so the user lands
                     // back on the live editor.
                     this.close_diff_session(cx);
+                    this.sync_ttl_countdown(cx);
                 }
                 ServerEvent::RenameTargetExists(old, new) => {
                     // RENAMENX hit an existing destination — stash it so the
@@ -501,6 +512,7 @@ impl ZedisEditor {
                     // render (the kv-table editors re-read it themselves).
                     this.readonly = server_state.read(cx).readonly();
                     this.bitmap_editor.take();
+                    this.sync_ttl_countdown(cx);
                     cx.notify();
                 }
                 ServerEvent::EditionActionTriggered(action) => match action {
@@ -551,9 +563,13 @@ impl ZedisEditor {
         let readonly = server_state.read(cx).readonly();
         info!("Creating new editor view");
 
-        Self {
+        let mut editor = Self {
             auto_refresh_task: None,
             auto_refresh_interval_sec: 0,
+            ttl_countdown_key: None,
+            ttl_countdown_task: None,
+            #[cfg(test)]
+            ttl_countdown_ticks: 0,
             server_state,
             collection_table: None,
             bytes_editor: None,
@@ -589,7 +605,9 @@ impl ZedisEditor {
             diff_session: None,
             diff_view: None,
             guide_pane_width: Rc::new(Cell::new(None)),
-        }
+        };
+        editor.sync_ttl_countdown(cx);
+        editor
     }
 
     /// Open a diff session against the history version at `idx`. No-op
@@ -742,8 +760,9 @@ impl ZedisEditor {
 
         let ttl = format_ttl_string(&self.ttl_input_state.read(cx).value());
         // `0` or `500ms` would reach `EXPIRE key 0`, which deletes the key.
-        // Keep the field open with the reason instead of sending that.
-        if !ttl.is_empty() && ttl_secs(&ttl).is_none() {
+        // Keep the field open with the reason instead of sending that; `-1` /
+        // `persist` remove the expiry via `PERSIST`.
+        if !ttl.is_empty() && !is_persist_ttl_input(&ttl) && ttl_secs(&ttl).is_none() {
             self.server_state.update(cx, |state, cx| {
                 state.emit_error_notification(i18n_common(cx, "ttl_invalid"), cx);
             });
@@ -755,6 +774,75 @@ impl ZedisEditor {
             state.update_key_ttl(key, ttl.into(), cx);
         });
         cx.notify();
+    }
+
+    /// Starts or cancels the zero-network 1s repaint timer for open keys whose
+    /// remaining TTL is at most [`pacing::SHORT_TTL_COUNTDOWN_MAX_SECS`].
+    pub(super) fn sync_ttl_countdown(&mut self, cx: &mut Context<Self>) {
+        let target = {
+            let state = self.server_state.read(cx);
+            state
+                .key()
+                .zip(state.value())
+                .filter(|(_, value)| {
+                    !value.is_pending_first_load()
+                        && value.expire_at.is_some_and(|at| at > 0)
+                        && value
+                            .ttl()
+                            .is_some_and(|ttl| (0..=pacing::SHORT_TTL_COUNTDOWN_MAX_SECS).contains(&ttl.as_secs()))
+                })
+                .map(|(key, value)| (key, value.expire_at))
+        };
+        if target == self.ttl_countdown_key && (target.is_none() || self.ttl_countdown_task.is_some()) {
+            return;
+        }
+        self.ttl_countdown_key = target.clone();
+        if target.is_none() {
+            self.ttl_countdown_task = None;
+            return;
+        }
+        self.ttl_countdown_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(pacing::SHORT_TTL_COUNTDOWN_INTERVAL)
+                    .await;
+                let keep_running = this
+                    .update(cx, |this, cx| {
+                        #[cfg(test)]
+                        {
+                            this.ttl_countdown_ticks += 1;
+                        }
+                        let remaining = this
+                            .server_state
+                            .read(cx)
+                            .value()
+                            .filter(|v| !v.is_pending_first_load())
+                            .and_then(|v| v.ttl())
+                            .map(|d| d.as_secs());
+                        match remaining {
+                            Some(secs) if (0..=pacing::SHORT_TTL_COUNTDOWN_MAX_SECS).contains(&secs) => {
+                                cx.notify();
+                                true
+                            }
+                            Some(-2) => {
+                                cx.notify();
+                                this.ttl_countdown_key = None;
+                                this.ttl_countdown_task = None;
+                                false
+                            }
+                            _ => {
+                                this.ttl_countdown_key = None;
+                                this.ttl_countdown_task = None;
+                                false
+                            }
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Leave TTL edit mode after a TTL was set. The field leaves the tree,
@@ -1080,9 +1168,8 @@ mod tests {
     use super::{
         bitmap_override_for, format_ttl_string, suggested_value_filename, ttl_field_text, value_export_extension,
     };
-    use crate::helpers::hot_key_table;
-    use crate::states::ZedisServerState;
-    use crate::states::{DataFormat, ViewMode};
+    use crate::helpers::{hot_key_table, pacing, unix_ts};
+    use crate::states::{DataFormat, ServerEvent, ViewMode, ZedisServerState, i18n_bitmap};
     use crate::test_support::{EventLog, init_ui, record_events, take_events};
     use gpui::{AppContext, TestAppContext, px, size};
     use gpui_kit::component::Root;
@@ -1576,16 +1663,8 @@ mod tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
-            assert_eq!(window.find("bitmap-view-raw").checked(), Some(false));
-            assert_eq!(window.find("bitmap-view-bitmap").checked(), Some(true));
-            window.click("bitmap-view-raw", cx);
-        })
-        .expect("window is open");
-        cx.run_until_parked();
-
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            window.render_frame(cx);
+            // Opaque binary strings default to the hex viewer so raw blobs stay
+            // readable first; the Raw | Bitmap switch enters Bitmap on click.
             assert!(window.try_find("bitmap-view-raw").is_none());
             assert_eq!(window.find("bytes-view-raw").checked(), Some(true));
             assert_eq!(window.find("bytes-view-bitmap").checked(), Some(false));
@@ -1596,9 +1675,26 @@ mod tests {
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
+            window.render_frame(cx);
             assert!(window.try_find("bytes-view-raw").is_none());
             assert_eq!(window.find("bitmap-view-raw").checked(), Some(false));
             assert_eq!(window.find("bitmap-view-bitmap").checked(), Some(true));
+            assert_eq!(
+                window.find("bitmap-edit").label(),
+                Some(i18n_bitmap(cx, "edit_bits").as_ref()),
+                "Edit bits toggle must carry a readable label"
+            );
+            assert_eq!(window.find("bitmap-edit").checked(), None);
+            window.click("bitmap-view-raw", cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("bitmap-view-raw").is_none());
+            assert_eq!(window.find("bytes-view-raw").checked(), Some(true));
+            assert_eq!(window.find("bytes-view-bitmap").checked(), Some(false));
         })
         .expect("window is open");
     }
@@ -1934,5 +2030,156 @@ mod tests {
         .expect("confirm dirty reload");
         cx.run_until_parked();
         assert_eq!(reloads(&log), 1);
+    }
+
+    #[gpui::test]
+    fn short_ttl_countdown_ticks_without_network_and_minus_one_or_persist_removes_expiry(cx: &mut TestAppContext) {
+        use crate::connection::{AccessMode, RedisServer, ScriptedRespCarrier, register_test_server};
+        use crate::states::{KeyType, RedisBytesValue, RedisValue, RedisValueData, ZedisServerState};
+        use gpui::{AppContext, size};
+        use gpui_kit::component::Root;
+        use gpui_kit::test::TestWindowExt;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::time::{Duration as WallDuration, Instant as WallInstant};
+
+        init_ui(cx);
+        cx.executor().allow_parking();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("bind ephemeral port")
+            .port();
+        let carrier = ScriptedRespCarrier::standalone("7.2.4");
+        carrier.on_command(&["PERSIST", "ttl:key"], b":1\r\n".to_vec());
+        carrier.on_command(&["EXPIRE", "ttl:key", "30"], b":1\r\n".to_vec());
+        let guard = register_test_server(
+            RedisServer {
+                name: "ttl-countdown-srv".into(),
+                host: "127.0.0.1".into(),
+                port,
+                ..Default::default()
+            },
+            carrier.clone(),
+        );
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| {
+            state.select(guard.server_id().to_string().into(), 0, cx);
+        });
+        let wait_for = |cx: &mut TestAppContext, label: &str, cond: &dyn Fn(&TestAppContext) -> bool| {
+            let deadline = WallInstant::now() + WallDuration::from_secs(10);
+            while !cond(cx) && WallInstant::now() < deadline {
+                cx.run_until_parked();
+                std::thread::sleep(WallDuration::from_millis(5));
+            }
+            assert!(cond(cx), "timed out waiting for: {label}");
+        };
+        wait_for(cx, "server idle", &|cx| {
+            server_state.read_with(cx, |s, _| !s.version().is_empty() && !s.is_busy() && !s.scanning())
+        });
+        server_state.update(cx, |state, cx| {
+            state.set_access_mode_for_test(AccessMode::ReadWrite);
+            state.select_key("ttl:key".into(), cx);
+        });
+        cx.run_until_parked();
+
+        let make_val = |expire_at: Option<i64>| RedisValue {
+            key_type: KeyType::String,
+            expire_at,
+            data: Some(RedisValueData::Bytes(Arc::new(RedisBytesValue {
+                format: DataFormat::Text,
+                bytes: "val".into(),
+                text: Some("val".into()),
+                ..Default::default()
+            }))),
+            ..Default::default()
+        };
+
+        // Long TTL (> 3600s) does not start the 1s countdown timer.
+        server_state.update(cx, |state, cx| {
+            state.show_value_for_test(make_val(Some(unix_ts() + 7_200)));
+            cx.emit(ServerEvent::ValueLoaded);
+        });
+
+        let mut editor = None;
+        let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+            let view = cx.new(|cx| ZedisEditor::new(server_state.clone(), window, cx));
+            editor = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let editor = editor.expect("editor built");
+        cx.run_until_parked();
+        assert!(editor.read_with(cx, |e, _| e.ttl_countdown_task.is_none()));
+
+        // Short TTL (<= 3600s) starts the timer and ticks without issuing Redis commands.
+        server_state.update(cx, |state, cx| {
+            state.show_value_for_test(make_val(Some(unix_ts() + 30)));
+            cx.emit(ServerEvent::ValueLoaded);
+        });
+        cx.run_until_parked();
+        assert!(editor.read_with(cx, |e, _| e.ttl_countdown_task.is_some()));
+
+        let commands_before_tick = carrier.recorded_commands().len();
+        cx.executor().advance_clock(pacing::SHORT_TTL_COUNTDOWN_INTERVAL);
+        cx.run_until_parked();
+        assert!(editor.read_with(cx, |e, _| e.ttl_countdown_ticks >= 1));
+        assert!(editor.read_with(cx, |e, _| e.ttl_countdown_task.is_some()));
+        assert_eq!(
+            carrier.recorded_commands().len(),
+            commands_before_tick,
+            "1s TTL countdown must not send any Redis commands"
+        );
+
+        let persist_count = || {
+            carrier
+                .recorded_commands()
+                .into_iter()
+                .filter(|cmd| cmd.first().map(String::as_str) == Some("PERSIST"))
+                .count()
+        };
+
+        // Entering `-1` in the TTL field sends PERSIST, marks permanent, and stops countdown.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            editor.update(cx, |e, cx| e.enter_ttl_edit_mode(window, cx));
+        })
+        .expect("enter TTL edit");
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("secondary-a", cx);
+            window.press("backspace", cx);
+            window.input("-1", cx);
+            window.press("enter", cx);
+        })
+        .expect("submit -1 TTL");
+        wait_for(cx, "PERSIST after -1", &|_cx| persist_count() == 1);
+        assert!(editor.read_with(cx, |e, _| e.ttl_countdown_task.is_none()));
+        assert_eq!(
+            server_state.read_with(cx, |s, _| s.value().and_then(|v| v.expire_at)),
+            Some(-1)
+        );
+
+        // Re-set short TTL then test `persist` case-insensitively.
+        server_state.update(cx, |state, cx| {
+            state.show_value_for_test(make_val(Some(unix_ts() + 30)));
+            cx.emit(ServerEvent::ValueLoaded);
+        });
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            editor.update(cx, |e, cx| e.enter_ttl_edit_mode(window, cx));
+        })
+        .expect("enter TTL edit again");
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("secondary-a", cx);
+            window.press("backspace", cx);
+            window.input("PERSIST", cx);
+            window.press("enter", cx);
+        })
+        .expect("submit PERSIST TTL");
+        wait_for(cx, "PERSIST after keyword", &|_cx| persist_count() == 2);
+        assert!(editor.read_with(cx, |e, _| e.ttl_countdown_task.is_none()));
     }
 }

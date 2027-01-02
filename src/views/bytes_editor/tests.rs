@@ -1248,3 +1248,113 @@ fn history_restore_on_wrapped_key_decodes_to_inner_text_and_rejects_incompatible
     let after_incompatible = editor.update(cx, |ed, cx| ed.value(cx));
     assert_eq!(after_incompatible.as_ref(), "{\n  \"step\": 1\n}");
 }
+
+#[gpui::test]
+fn copy_value_button_copies_displayed_or_decoded_value_across_modes(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.update(|cx| cx.bind_keys(new_hot_keys(cx)));
+    let server_state = cx.new(|_| ZedisServerState::default());
+    server_state.update(cx, |state, cx| state.select_key("copy:doc".into(), cx));
+    cx.run_until_parked();
+    server_state.update(cx, |state, cx| {
+        state.show_value_for_test(json_value(r#"{"alpha":1,"beta":true}"#));
+        cx.emit(ServerEvent::ValueLoaded);
+    });
+
+    let mut view = None;
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        let editor = cx.new(|cx| ZedisBytesEditor::new(server_state.clone(), window, cx));
+        view = Some(editor.clone());
+        Root::new(editor, window, cx)
+    });
+    let editor = view.expect("the window built the editor");
+    let frame = |cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .expect("the window is open");
+    };
+
+    // 1. Formatted JSON text view.
+    frame(cx);
+    let expected_json = editor.update(cx, |ed, cx| ed.value(cx).to_string());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("bytes-copy-value", cx);
+    })
+    .expect("click copy in text view");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()),
+        Some(expected_json.clone())
+    );
+
+    // 2. JSON tree view (with deferred text editor).
+    editor.update(cx, |ed, cx| ed.set_json_tree_mode(true, cx));
+    frame(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("bytes-copy-value", cx);
+    })
+    .expect("click copy in tree view");
+    cx.run_until_parked();
+    assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()), Some(expected_json));
+
+    // 3. Edited plain text copies live editor contents.
+    editor.update(cx, |ed, cx| ed.set_json_tree_mode(false, cx));
+    frame(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        editor.update(cx, |ed, cx| {
+            ed.editor
+                .update(cx, |state, cx| state.set_value("{\"edited\":42}", window, cx));
+        });
+        window.render_frame(cx);
+        window.click("bytes-copy-value", cx);
+    })
+    .expect("click copy after edit");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()),
+        Some("{\"edited\":42}".to_string())
+    );
+
+    // 4. Hex dump view copies formatted hex bytes.
+    server_state.update(cx, |state, cx| state.select_key("copy:bin".into(), cx));
+    cx.run_until_parked();
+    server_state.update(cx, |state, cx| {
+        state.show_value_for_test(hex_value(b"\x00\x01zedis"));
+        cx.emit(ServerEvent::ValueLoaded);
+    });
+    cx.run_until_parked();
+    frame(cx);
+    let expected_hex = editor.read_with(cx, |ed, cx| {
+        ed.copy_value_text(cx).expect("hex dump produces copy text").to_string()
+    });
+    assert_eq!(
+        crate::helpers::parse_hex_text(&expected_hex),
+        Ok(b"\x00\x01zedis".to_vec())
+    );
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("bytes-copy-value", cx);
+    })
+    .expect("click copy in hex dump");
+    cx.run_until_parked();
+    assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()), Some(expected_hex));
+
+    // 5. Hex edit view copies edited hex buffer.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("hex-view-edit", cx);
+    })
+    .expect("switch to hex edit");
+    frame(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        editor.update(cx, |ed, cx| {
+            ed.editor
+                .update(cx, |state, cx| state.set_value("ff 00 aa", window, cx));
+        });
+        window.render_frame(cx);
+        window.click("bytes-copy-value", cx);
+    })
+    .expect("click copy in hex edit");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()),
+        Some("ff 00 aa".to_string())
+    );
+}

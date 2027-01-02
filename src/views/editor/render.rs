@@ -442,15 +442,10 @@ impl ZedisEditor {
         let is_hll = value.key_type() == KeyType::String
             && preview_of.is_none()
             && value.bytes_value().is_some_and(|b| looks_like_hll(b.bytes.as_ref()));
-        // Bitmap view: only for genuinely opaque (`DataFormat::Bytes`) non-HLL
-        // string keys — anything the format pipeline decoded (Protobuf,
-        // MessagePack, JSON, timestamps, compressed, …) keeps its own viewer.
-        // Then the user's explicit override, else the small-binary heuristic.
-        let bitmap_view = is_bitmap_candidate(value)
-            && value.bytes_value().is_some_and(|b| {
-                self.bitmap_override
-                    .unwrap_or_else(|| looks_like_bitmap(b.bytes.as_ref()))
-            });
+        // Opaque binary string values default to the hex viewer so raw bytes
+        // stay readable at a glance; the user switches into the Bitmap grid on
+        // click via `bitmap_override` (mirrored from `zset_map_mode`).
+        let bitmap_view = is_bitmap_candidate(value) && self.bitmap_override.unwrap_or(false);
 
         match value.key_type() {
             KeyType::List => {

@@ -19,7 +19,8 @@ use crate::states::{
 };
 use crate::views::placeholders::Placeholders;
 use gpui::{
-    Entity, EventEmitter, FocusHandle, Focusable, SharedString, Subscription, Window, div, prelude::*, px, rems,
+    App, ClipboardItem, Entity, EventEmitter, FocusHandle, Focusable, SharedString, Subscription, Window, div,
+    prelude::*, px, rems,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
@@ -28,6 +29,7 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::label::Label;
 use gpui_kit::component::list::ListState;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Disableable, Selectable, Sizable, WindowExt, h_flex};
@@ -729,6 +731,30 @@ impl ZedisBytesEditor {
         } else {
             self.editor.read(cx).value()
         }
+    }
+
+    /// Displayed/decoded text value across Plain, Formatted, JSON tree, and Hex
+    /// (both read-only dump and editable hex text), or `None` for images.
+    pub(super) fn copy_value_text(&self, cx: &App) -> Option<SharedString> {
+        match &self.data {
+            ByteEditorData::Image(_) => None,
+            ByteEditorData::Hex(delegate) => Some(delegate.hex_text()),
+            ByteEditorData::Text(text) => {
+                if self.should_update_editor && !self.value_modified {
+                    Some(text.clone())
+                } else {
+                    Some(self.editor.read(cx).value())
+                }
+            }
+        }
+    }
+
+    pub(super) fn copy_value_to_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.copy_value_text(cx) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        window.push_notification(Notification::info(i18n_editor(cx, "copied_value_to_clipboard")), cx);
     }
 
     #[cfg(test)]

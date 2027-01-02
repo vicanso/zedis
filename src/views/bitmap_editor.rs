@@ -62,6 +62,7 @@ const CAP_BITS: usize = 4096;
 /// Strings at least this large are never auto-classified as bitmaps: a big
 /// opaque blob is far more likely to be serialized data or media than a
 /// hand-built bitset. The manual toggle still covers those.
+#[cfg(test)]
 const BITMAP_AUTO_MAX_BYTES: usize = 4 * 1024;
 
 /// Returned to the parent editor when the user leaves the bitmap view.
@@ -85,11 +86,8 @@ pub(crate) fn bitmap_eligible(bytes: &[u8]) -> bool {
     !bytes.is_empty() && infer::get(bytes).is_none() && !is_probably_text(bytes)
 }
 
-/// Heuristic for *auto-opening* the bitmap view: an eligible blob that is
-/// also small (< [`BITMAP_AUTO_MAX_BYTES`]) — i.e. the typical `SETBIT`
-/// bitmap. Bigger eligible blobs keep the manual toggle only; the only
-/// false positives are small encrypted / custom-serialized blobs, which
-/// one click returns to the raw view.
+/// Heuristic for whether a blob looks like a compact bitmap (`SETBIT`).
+#[cfg(test)]
 pub(crate) fn looks_like_bitmap(bytes: &[u8]) -> bool {
     bytes.len() < BITMAP_AUTO_MAX_BYTES && bitmap_eligible(bytes)
 }
@@ -646,8 +644,8 @@ impl Render for ZedisBitmapEditor {
                         .small()
                         .ghost()
                         .icon(IconName::FilePenLine)
+                        .label(i18n_bitmap(cx, "edit_bits"))
                         .selected(editing)
-                        .tooltip(i18n_bitmap(cx, "edit_bits"))
                         .on_click(cx.listener(|this, _, _window, cx| {
                             this.editing = !this.editing;
                             cx.notify();
@@ -656,6 +654,9 @@ impl Render for ZedisBitmapEditor {
             })
             .when(editing, |this| {
                 this.child(Label::new(i18n_bitmap(cx, "edit_hint")).text_xs().text_color(muted))
+            })
+            .when(can_write && !editing, |this| {
+                this.child(Label::new(i18n_bitmap(cx, "view_hint")).text_xs().text_color(muted))
             });
         if let Some(data) = self.data.as_ref() {
             header = header

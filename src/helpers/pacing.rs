@@ -265,6 +265,16 @@ pub const BATCH_PROGRESS_PACE: Duration = Duration::from_millis(16);
 #[cfg(target_family = "wasm")]
 pub const BATCH_PROGRESS_PACE: Duration = Duration::from_millis(50);
 
+/// Live UI countdown tick for open keys whose remaining TTL is within
+/// [`SHORT_TTL_COUNTDOWN_MAX_SECS`]. Purely local (`cx.notify()`); issues no commands.
+#[cfg(not(target_family = "wasm"))]
+pub const SHORT_TTL_COUNTDOWN_INTERVAL: Duration = Duration::from_secs(1);
+#[cfg(target_family = "wasm")]
+pub const SHORT_TTL_COUNTDOWN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Open keys with remaining TTL up to one hour tick live every second in the toolbar.
+pub const SHORT_TTL_COUNTDOWN_MAX_SECS: i64 = 3_600;
+
 /// The longest a cluster's heartbeat is stretched to, however many masters.
 const HEARTBEAT_STRETCH_CAP: Duration = Duration::from_secs(30);
 
@@ -324,6 +334,8 @@ mod tests {
         assert_eq!(EDITOR_LOADING_REVEAL_DELAY, Duration::from_millis(300));
         assert_eq!(TRANSFER_PAUSE_POLL, Duration::from_millis(100));
         assert_eq!(BATCH_PROGRESS_PACE, Duration::from_millis(16));
+        assert_eq!(SHORT_TTL_COUNTDOWN_INTERVAL, Duration::from_secs(1));
+        assert_eq!(SHORT_TTL_COUNTDOWN_MAX_SECS, 3_600);
     }
 
     #[test]

@@ -1203,3 +1203,45 @@ fn guarded_delex_protects_open_string_key_and_leaves_tree_and_other_types_plain_
     wait_until(cx, |cx| state.read_with(cx, |s, _| s.keys().get("hash:1").is_none()));
     assert_eq!(count_commands(&carrier, "DELEX"), delex_before);
 }
+
+#[gpui::test]
+fn update_key_ttl_accepts_minus_one_and_persist_case_insensitively(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.executor().allow_parking();
+
+    let carrier = ScriptedRespCarrier::standalone("7.2.4");
+    carrier.on_command(&["PERSIST", "session:1"], b":1\r\n".to_vec());
+    let guard = register_test_server(test_server_config(None), carrier.clone());
+
+    let state = cx.new(|_| ZedisServerState::default());
+    let server_id: SharedString = guard.server_id().to_string().into();
+    state.update(cx, |state, cx| state.select(server_id, 0, cx));
+    wait_until(cx, |cx| {
+        state.read_with(cx, |s, _| {
+            s.link.server_status == RedisServerStatus::Idle && !s.scanning()
+        })
+    });
+    state.update(cx, |s, cx| s.select_key("session:1".into(), cx));
+    cx.run_until_parked();
+    state.update(cx, |s, _| {
+        s.show_value_for_test(RedisValue {
+            key_type: KeyType::String,
+            expire_at: Some(unix_ts() + 600),
+            ..Default::default()
+        });
+    });
+
+    for input in ["-1", " PERSIST "] {
+        let before = count_commands(&carrier, "PERSIST");
+        state.update(cx, |s, cx| s.update_key_ttl("session:1".into(), input.into(), cx));
+        wait_until(cx, |cx| {
+            count_commands(&carrier, "PERSIST") == before + 1
+                && state.read_with(cx, |s, _| s.value().is_some_and(|v| v.status == RedisValueStatus::Idle))
+        });
+        assert_eq!(count_commands(&carrier, "EXPIRE"), 0);
+        assert_eq!(
+            state.read_with(cx, |s, _| s.value().and_then(|v| v.expire_at)),
+            Some(-1)
+        );
+    }
+}

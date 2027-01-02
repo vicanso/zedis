@@ -22,6 +22,26 @@ pub fn validate_ttl(s: &str) -> bool {
     parse_human_duration(s).is_ok()
 }
 
+/// Whether `s` asks the TTL field to remove a key's expiration (`-1` or `persist`).
+pub fn is_persist_ttl_input(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed == "-1" || trimmed.eq_ignore_ascii_case("persist")
+}
+
+/// Whether a single keystroke in the inline TTL edit box should be accepted
+/// (empty, `-` on the way to `-1`, `-1`, prefixes of `persist`, or any valid duration).
+pub fn is_ttl_edit_keystroke_valid(s: &str, formatted_duration: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed == "-" || is_persist_ttl_input(trimmed) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if "persist".starts_with(&lower) {
+        return true;
+    }
+    validate_ttl(formatted_duration)
+}
+
 /// The whole seconds a TTL field asks for: a bare number is seconds, anything
 /// else a human-readable duration (`90s`, `1h30m`, `7d`). `None` when it asks for
 /// nothing `EXPIRE` should be sent — blank, unparsable, or under one second.
@@ -128,6 +148,28 @@ mod ttl_secs_tests {
         assert_eq!(ttl_secs_range("2h..1h", TtlJitter::Off), None);
         assert_eq!(ttl_secs_range("0..100", TtlJitter::Off), None);
         assert_eq!(ttl_secs_range("1h..2h..3h", TtlJitter::Off), None);
+    }
+
+    #[test]
+    fn persist_ttl_inputs_and_keystrokes_are_accepted() {
+        use super::{is_persist_ttl_input, is_ttl_edit_keystroke_valid};
+
+        assert!(is_persist_ttl_input("-1"));
+        assert!(is_persist_ttl_input(" -1 "));
+        assert!(is_persist_ttl_input("persist"));
+        assert!(is_persist_ttl_input(" PERSIST "));
+        assert!(!is_persist_ttl_input("-2"));
+        assert!(!is_persist_ttl_input("0"));
+        assert!(!is_persist_ttl_input("per"));
+
+        assert!(is_ttl_edit_keystroke_valid("", ""));
+        assert!(is_ttl_edit_keystroke_valid("-", "-"));
+        assert!(is_ttl_edit_keystroke_valid("-1", "-1"));
+        assert!(is_ttl_edit_keystroke_valid("p", "p"));
+        assert!(is_ttl_edit_keystroke_valid("PerS", "PerS"));
+        assert!(is_ttl_edit_keystroke_valid("persist", "persist"));
+        assert!(!is_ttl_edit_keystroke_valid("-2", "-2s"));
+        assert!(!is_ttl_edit_keystroke_valid("abc", "abc"));
     }
 }
 

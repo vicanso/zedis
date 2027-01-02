@@ -109,7 +109,6 @@ pub use account::open_account;
 pub use acl_manager::ZedisAclManager;
 pub use array_editor::ZedisArrayEditor;
 pub(in crate::views) use bitmap_editor::is_bitmap_candidate;
-pub(crate) use bitmap_editor::looks_like_bitmap;
 pub use bitmap_editor::{BitmapEvent, ZedisBitmapEditor};
 pub(crate) use bytes_editor::past_write_limit;
 pub use bytes_editor::{BytesEditorEvent, ZedisBytesEditor, json_invalid_message};
