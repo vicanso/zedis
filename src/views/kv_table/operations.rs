@@ -288,6 +288,46 @@ impl ZedisKvTable {
         }
     }
 
+    /// Clears active keyword and ZSet score filters from empty-state actions.
+    pub(super) fn clear_filter_and_score(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.keyword_state.read(cx).value().is_empty() || !self.applied_keyword.is_empty() {
+            self.clear_filter(window, cx);
+        }
+        if self.projection.key_type() == KeyType::Zset && self.server_state.read(cx).zset_score_range().is_some() {
+            self.server_state
+                .update(cx, |state, cx| state.clear_zset_score_filter(cx));
+        }
+    }
+
+    /// Triggers the next collection page load and updates `loading` state.
+    pub(super) fn request_load_more(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.loading || !self.dispatch_load_more(cx) {
+            return false;
+        }
+        self.loading = true;
+        cx.notify();
+        true
+    }
+
+    pub(super) fn empty_state_snapshot(&self, cx: &App) -> KvEmptyState {
+        let server_state = self.server_state.read(cx);
+        let has_score_range = self.projection.key_type() == KeyType::Zset && server_state.zset_score_range().is_some();
+        let keyword = self
+            .projection
+            .filter_keyword()
+            .filter(|kw| !kw.is_empty())
+            .cloned()
+            .unwrap_or_else(|| self.applied_keyword.clone());
+        let is_write_locked = server_state.is_write_locked() && self.base_mode.contains(KvTableMode::ADD);
+        KvEmptyState {
+            has_filter: !keyword.is_empty() || has_score_range,
+            keyword,
+            can_add: self.mode.contains(KvTableMode::ADD),
+            is_write_locked,
+            loading: self.loading,
+        }
+    }
+
     /// Triggers a filter operation using the current keyword from the input field.
     pub(super) fn handle_filter(&mut self, cx: &mut Context<Self>) {
         if !self.mode.contains(KvTableMode::FILTER) {
@@ -295,6 +335,9 @@ impl ZedisKvTable {
         }
 
         let keyword = self.keyword_state.read(cx).value();
+        self.table_state.update(cx, |state, _| {
+            state.delegate_mut().reset_client_filter_auto_loads();
+        });
         if !self.dispatch_filter(keyword.clone(), cx) {
             self.loading = false;
             self.table_state
@@ -302,7 +345,7 @@ impl ZedisKvTable {
             return;
         }
         self.applied_keyword = keyword;
-        self.loading = true;
+        self.loading = !self.projection.spec().filters_client_side;
         if !self.is_adding_row() {
             self.close_row_editor();
             self.sync_form_dirty(cx);

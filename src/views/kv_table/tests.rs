@@ -3112,3 +3112,492 @@ fn write_locked_kv_table_keeps_add_trigger_and_prompts_unlock_unlike_strict_read
     })
     .expect("strict readonly hides Add");
 }
+
+#[gpui::test]
+fn client_filtered_list_and_stream_bound_auto_loads_and_support_manual_load_more(cx: &mut TestAppContext) {
+    use crate::components::CLIENT_FILTER_AUTO_LOAD_CAP;
+
+    init_ui(cx);
+    cx.executor().allow_parking();
+
+    // Part 1: Client-filtered List with 1..49 matching rows stops auto-loading after cap.
+    let list_key = "list:bounded:auto";
+    let list_carrier = ScriptedRespCarrier::standalone("8.6.1");
+    list_carrier.on_command(&["TYPE", list_key], b"+list\r\n".to_vec());
+    list_carrier.on_command(&["LLEN", list_key], b":1000\r\n".to_vec());
+    let mut initial_items: Vec<Vec<u8>> = vec![b"needle:0".to_vec(), b"needle:1".to_vec()];
+    for i in 2..100 {
+        initial_items.push(format!("other:{i}").into_bytes());
+    }
+    let encode_lrange = |items: &[Vec<u8>]| -> Vec<u8> {
+        let bulks: Vec<Vec<u8>> = items.iter().map(|b| resp_bulk(b)).collect();
+        let refs: Vec<&[u8]> = bulks.iter().map(Vec::as_slice).collect();
+        resp_array(&refs)
+    };
+    list_carrier.enqueue_reply(&["LRANGE", list_key], encode_lrange(&initial_items));
+    for page in 1..=2 {
+        let batch: Vec<Vec<u8>> = (0..100).map(|i| format!("filler:{page}:{i}").into_bytes()).collect();
+        list_carrier.enqueue_reply(&["LRANGE", list_key], encode_lrange(&batch));
+    }
+    let mut page_3: Vec<Vec<u8>> = (0..99).map(|i| format!("filler:3:{i}").into_bytes()).collect();
+    page_3.push(b"needle:late".to_vec());
+    list_carrier.enqueue_reply(&["LRANGE", list_key], encode_lrange(&page_3));
+    let extra_batch: Vec<Vec<u8>> = (0..100).map(|i| format!("filler:4:{i}").into_bytes()).collect();
+    list_carrier.enqueue_reply(&["LRANGE", list_key], encode_lrange(&extra_batch));
+
+    let (_list_guard, list_handle, _list_state, list_table) = {
+        list_carrier.on_command(&["DBSIZE"], b":2\r\n".to_vec());
+        list_carrier.on_command(
+            &["SCAN"],
+            resp_array(&[
+                &resp_bulk(b"0"),
+                &resp_array(&[&resp_bulk(list_key.as_bytes()), &resp_bulk(b"other:key")]),
+            ]),
+        );
+        list_carrier.on_command(&["TYPE", "other:key"], b"+string\r\n".to_vec());
+        list_carrier.on_command(&["TTL", list_key], b":-1\r\n".to_vec());
+        let guard = register_test_server(
+            RedisServer {
+                port: stream_unused_port(),
+                ..Default::default()
+            },
+            list_carrier.clone(),
+        );
+        let sid: SharedString = guard.server_id().to_string().into();
+        let state = cx.new(|_| ZedisServerState::default());
+        state.update(cx, |s, cx| s.select(sid, 0, cx));
+        wait_until_stream(cx, |cx| {
+            state.read_with(cx, |s, _| {
+                !s.version().is_empty() && !s.is_busy() && !s.scanning() && s.features().probed
+            })
+        });
+        state.update(cx, |s, cx| s.select_key(list_key.into(), cx));
+        wait_until_stream(cx, |cx| {
+            state.read_with(cx, |s, _| {
+                s.value()
+                    .and_then(|v| v.list_value())
+                    .is_some_and(|l| l.values().len() == 100)
+            })
+        });
+        let cols = cx.read(single_value_columns);
+        let mut table_slot = None;
+        let handle: AnyWindowHandle = cx
+            .open_window(size(px(1100.), px(700.)), |window, cx| {
+                let table = cx.new(|cx| ZedisKvTable::new(cols, state.clone(), window, cx));
+                table_slot = Some(table.clone());
+                Root::new(table, window, cx)
+            })
+            .into();
+        cx.run_until_parked();
+        (guard, handle, state, table_slot.expect("list table opened"))
+    };
+
+    cx.update_window(list_handle, |_, window, cx| {
+        list_table.update(cx, |table, cx| {
+            table
+                .keyword_state
+                .update(cx, |input, cx| input.set_value("needle", window, cx));
+            table.request_filter(window, cx);
+        });
+    })
+    .expect("apply list client filter");
+
+    let expected_auto_total = 1 + CLIENT_FILTER_AUTO_LOAD_CAP;
+    let list_deadline = WallInstant::now() + Duration::from_secs(5);
+    loop {
+        cx.update_window(list_handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .expect("render list frame for bounded auto-load");
+        cx.run_until_parked();
+        if count_stream_commands(&list_carrier, "LRANGE") >= expected_auto_total || WallInstant::now() >= list_deadline
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        count_stream_commands(&list_carrier, "LRANGE"),
+        expected_auto_total,
+        "client-filtered List with 2 matches must stop auto-loading at cap {CLIENT_FILTER_AUTO_LOAD_CAP}"
+    );
+    for _ in 0..4 {
+        cx.update_window(list_handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .expect("render extra frames after auto-load cap");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        count_stream_commands(&list_carrier, "LRANGE"),
+        expected_auto_total,
+        "client-filtered List with 2 matches must stop auto-loading at cap {CLIENT_FILTER_AUTO_LOAD_CAP}"
+    );
+
+    cx.update_window(list_handle, |_, window, cx| {
+        window.render_frame(cx);
+        let btn = window.find("kv-table-load-more-btn");
+        assert_eq!(btn.disabled(), None);
+        let add_h = window.find("add-value-btn").bounds().size.height.as_f32();
+        let h = btn.bounds().size.height.as_f32();
+        assert!(
+            (h - add_h).abs() < 1.0,
+            "Load more button height {h} should match add-value-btn {add_h}"
+        );
+        window.click("kv-table-load-more-btn", cx);
+    })
+    .expect("click manual Load more button on List");
+    wait_until_stream(cx, |_| {
+        count_stream_commands(&list_carrier, "LRANGE") == expected_auto_total + 1
+    });
+    cx.run_until_parked();
+    cx.update_window(list_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(list_table.read(cx).items_count, 3);
+        assert_eq!(count_stream_commands(&list_carrier, "LRANGE"), expected_auto_total + 1);
+    })
+    .expect("manual List load_more fetches one page cleanly");
+
+    // Part 2: Client-filtered Stream with 1..49 matching rows bounds auto-loads similarly.
+    let stream_key = "stream:bounded:auto";
+    let stream_carrier = ScriptedRespCarrier::standalone("8.6.1");
+    let encode_stream_owned = |entries: &[(String, String)]| -> Vec<u8> {
+        let refs: Vec<(&str, &str)> = entries.iter().map(|(id, m)| (id.as_str(), m.as_str())).collect();
+        encode_stream_entries(&refs)
+    };
+    let page_entries = |start_id: usize, needle_at: &[usize], tag: &str| -> Vec<(String, String)> {
+        (0..100)
+            .map(|offset| {
+                let id = format!("{}-0", start_id - offset);
+                let msg = if needle_at.contains(&offset) {
+                    format!("needle:{tag}:{offset}")
+                } else {
+                    format!("other:{tag}:{offset}")
+                };
+                (id, msg)
+            })
+            .collect()
+    };
+    let stream_page_0 = page_entries(1000, &[0, 1], "p0");
+    let stream_page_1 = page_entries(900, &[], "p1");
+    let stream_page_2 = page_entries(800, &[], "p2");
+    let mut stream_page_3 = page_entries(700, &[99], "p3");
+    stream_page_3[99].1 = "needle:late".to_string();
+    let stream_page_4 = page_entries(600, &[], "p4");
+
+    stream_carrier.enqueue_reply(&["XREVRANGE", stream_key], encode_stream_owned(&stream_page_0));
+    stream_carrier.enqueue_reply(&["XREVRANGE", stream_key], encode_stream_owned(&stream_page_1));
+    stream_carrier.enqueue_reply(&["XREVRANGE", stream_key], encode_stream_owned(&stream_page_2));
+    stream_carrier.enqueue_reply(&["XREVRANGE", stream_key], encode_stream_owned(&stream_page_3));
+    stream_carrier.enqueue_reply(&["XREVRANGE", stream_key], encode_stream_owned(&stream_page_4));
+
+    stream_carrier.on_command(&["DBSIZE"], b":2\r\n".to_vec());
+    stream_carrier.on_command(
+        &["SCAN"],
+        resp_array(&[
+            &resp_bulk(b"0"),
+            &resp_array(&[&resp_bulk(stream_key.as_bytes()), &resp_bulk(b"other:key")]),
+        ]),
+    );
+    stream_carrier.on_command(&["TYPE", stream_key], b"+stream\r\n".to_vec());
+    stream_carrier.on_command(&["TYPE", "other:key"], b"+string\r\n".to_vec());
+    stream_carrier.on_command(&["TTL", stream_key], b":-1\r\n".to_vec());
+    stream_carrier.on_command(&["XLEN", stream_key], b":1000\r\n".to_vec());
+
+    let stream_guard = register_test_server(
+        RedisServer {
+            port: stream_unused_port(),
+            ..Default::default()
+        },
+        stream_carrier.clone(),
+    );
+    let stream_server_id: SharedString = stream_guard.server_id().to_string().into();
+    let stream_state = cx.new(|_| ZedisServerState::default());
+    stream_state.update(cx, |state, cx| state.select(stream_server_id, 0, cx));
+    wait_until_stream(cx, |cx| {
+        stream_state.read_with(cx, |s, _| {
+            !s.version().is_empty() && !s.is_busy() && !s.scanning() && s.features().probed
+        })
+    });
+    stream_state.update(cx, |state, cx| state.select_key(stream_key.into(), cx));
+    wait_until_stream(cx, |cx| {
+        stream_state.read_with(cx, |s, _| {
+            s.value()
+                .and_then(|v| v.stream_value())
+                .is_some_and(|st| st.values().len() == 100)
+        })
+    });
+
+    let mut stream_table_slot = None;
+    let stream_handle: AnyWindowHandle = cx
+        .open_window(size(px(960.), px(640.)), |window, cx| {
+            let cols = vec![KvTableColumn::new("ID", Some(180.)), KvTableColumn::new_flex("msg")];
+            let table = cx.new(|cx| {
+                ZedisKvTable::new(cols, stream_state.clone(), window, cx)
+                    .mode(KvTableMode::ADD | KvTableMode::REMOVE | KvTableMode::FILTER)
+            });
+            stream_table_slot = Some(table.clone());
+            Root::new(table, window, cx)
+        })
+        .into();
+    let stream_table = stream_table_slot.expect("stream table opened");
+    cx.run_until_parked();
+
+    cx.update_window(stream_handle, |_, window, cx| {
+        stream_table.update(cx, |table, cx| {
+            table
+                .keyword_state
+                .update(cx, |input, cx| input.set_value("needle", window, cx));
+            table.request_filter(window, cx);
+        });
+    })
+    .expect("apply stream client filter");
+
+    let stream_deadline = WallInstant::now() + Duration::from_secs(10);
+    loop {
+        cx.update_window(stream_handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .expect("render stream frame for bounded auto-load");
+        cx.run_until_parked();
+        if count_stream_commands(&stream_carrier, "XREVRANGE") >= expected_auto_total
+            || WallInstant::now() >= stream_deadline
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(count_stream_commands(&stream_carrier, "XREVRANGE"), expected_auto_total);
+    for _ in 0..4 {
+        cx.update_window(stream_handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .expect("render extra frames after stream auto-load cap");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        count_stream_commands(&stream_carrier, "XREVRANGE"),
+        expected_auto_total,
+        "client-filtered Stream with 2 matches must stop auto-loading at cap {CLIENT_FILTER_AUTO_LOAD_CAP}"
+    );
+
+    cx.update_window(stream_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("kv-table-load-more-btn", cx);
+    })
+    .expect("click manual Load more on Stream");
+    wait_until_stream(cx, |_| {
+        count_stream_commands(&stream_carrier, "XREVRANGE") == expected_auto_total + 1
+    });
+    cx.run_until_parked();
+    cx.update_window(stream_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(stream_table.read(cx).items_count, 3);
+        assert_eq!(
+            count_stream_commands(&stream_carrier, "XREVRANGE"),
+            expected_auto_total + 1
+        );
+    })
+    .expect("manual Stream load_more fetches one page cleanly");
+}
+
+#[gpui::test]
+fn kv_table_empty_state_offers_load_more_clear_filter_and_add_respecting_write_lock(cx: &mut TestAppContext) {
+    use crate::connection::AccessMode;
+
+    init_ui(cx);
+    cx.executor().allow_parking();
+
+    // Case 1: Incomplete client-filtered List with 0 matches shows Load more & Clear filters.
+    let key = "list:empty:filter";
+    let carrier = ScriptedRespCarrier::standalone("8.6.1");
+    carrier.on_command(&["TYPE", key], b"+list\r\n".to_vec());
+    carrier.on_command(&["LLEN", key], b":150\r\n".to_vec());
+    let encode_range = |prefix: &str, count: usize| -> Vec<u8> {
+        let bulks: Vec<Vec<u8>> = (0..count)
+            .map(|i| resp_bulk(format!("{prefix}:{i}").as_bytes()))
+            .collect();
+        let refs: Vec<&[u8]> = bulks.iter().map(Vec::as_slice).collect();
+        resp_array(&refs)
+    };
+    carrier.enqueue_reply(&["LRANGE", key], encode_range("alpha", 100));
+    carrier.enqueue_reply(&["LRANGE", key], encode_range("beta", 50));
+
+    let (_guard, handle, _server_state, table) = {
+        carrier.on_command(&["DBSIZE"], b":2\r\n".to_vec());
+        carrier.on_command(
+            &["SCAN"],
+            resp_array(&[
+                &resp_bulk(b"0"),
+                &resp_array(&[&resp_bulk(key.as_bytes()), &resp_bulk(b"other:key")]),
+            ]),
+        );
+        carrier.on_command(&["TYPE", "other:key"], b"+string\r\n".to_vec());
+        carrier.on_command(&["TTL", key], b":-1\r\n".to_vec());
+        let guard = register_test_server(
+            RedisServer {
+                port: stream_unused_port(),
+                ..Default::default()
+            },
+            carrier.clone(),
+        );
+        let sid: SharedString = guard.server_id().to_string().into();
+        let state = cx.new(|_| ZedisServerState::default());
+        state.update(cx, |s, cx| s.select(sid, 0, cx));
+        wait_until_stream(cx, |cx| {
+            state.read_with(cx, |s, _| {
+                !s.version().is_empty() && !s.is_busy() && !s.scanning() && s.features().probed
+            })
+        });
+        state.update(cx, |s, cx| s.select_key(key.into(), cx));
+        wait_until_stream(cx, |cx| {
+            state.read_with(cx, |s, _| {
+                s.value()
+                    .and_then(|v| v.list_value())
+                    .is_some_and(|l| l.values().len() == 100)
+            })
+        });
+        let cols = cx.read(single_value_columns);
+        let mut table_slot = None;
+        let handle: AnyWindowHandle = cx
+            .open_window(size(px(1100.), px(700.)), |window, cx| {
+                let table = cx.new(|cx| ZedisKvTable::new(cols, state.clone(), window, cx));
+                table_slot = Some(table.clone());
+                Root::new(table, window, cx)
+            })
+            .into();
+        cx.run_until_parked();
+        (guard, handle, state, table_slot.expect("empty filter table opened"))
+    };
+
+    cx.update_window(handle, |_, window, cx| {
+        table.update(cx, |table, cx| {
+            table
+                .keyword_state
+                .update(cx, |input, cx| input.set_value("nomatch", window, cx));
+            table.request_filter(window, cx);
+        });
+    })
+    .expect("filter to zero matches");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(table.read(cx).items_count, 0);
+        assert!(window.try_find("kv-table-empty-load-more").is_some());
+        assert!(window.try_find("kv-table-empty-clear-filter").is_some());
+        assert!(window.try_find("kv-table-empty-add-btn").is_none());
+        window.click("kv-table-empty-load-more", cx);
+    })
+    .expect("click empty-state Load more");
+
+    wait_until_stream(cx, |cx| {
+        count_stream_commands(&carrier, "LRANGE") == 2 && table.read_with(cx, |t, _| t.done)
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(table.read(cx).done);
+        assert!(window.try_find("kv-table-empty-load-more").is_none());
+        assert!(window.try_find("kv-table-empty-clear-filter").is_some());
+        window.click("kv-table-empty-clear-filter", cx);
+    })
+    .expect("click empty-state Clear filter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(table.read(cx).items_count, 150);
+        assert!(window.try_find("kv-table-empty-clear-filter").is_none());
+    })
+    .expect("clearing empty filter restores all loaded rows");
+
+    // Case 2: Empty completed Hash renders Add CTA respecting write_lock vs StrictReadOnly.
+    let server = RedisServer {
+        name: "prod-empty-hash".into(),
+        host: "127.0.0.1".into(),
+        port: stream_unused_port(),
+        write_lock: Some(true),
+        ..Default::default()
+    };
+    let hash_carrier = ScriptedRespCarrier::standalone("7.2.4");
+    hash_carrier.on_command(&["DBSIZE"], b":0\r\n".to_vec());
+    hash_carrier.on_command(&["SCAN"], resp_array(&[&resp_bulk(b"0"), &resp_array(&[])]));
+    let hash_guard = register_test_server(server, hash_carrier);
+    let hash_server_id: SharedString = hash_guard.server_id().to_string().into();
+    let hash_server_state = cx.new(|_| ZedisServerState::default());
+    hash_server_state.update(cx, |state, cx| {
+        state.select(hash_server_id, 0, cx);
+    });
+    wait_until_stream(cx, |cx| {
+        hash_server_state.read_with(cx, |s, _| {
+            !s.version().is_empty() && !s.is_busy() && !s.scanning() && s.features().probed
+        })
+    });
+    hash_server_state.update(cx, |state, cx| {
+        state.set_access_mode_for_test(AccessMode::ReadWrite);
+        state.select_key("hash:empty".into(), cx);
+        state.show_value_for_test(hash_value(Vec::new()));
+        cx.emit(ServerEvent::ServerInfoUpdated);
+    });
+    cx.run_until_parked();
+
+    let cols = cx.read(|cx| hash_columns(false, cx));
+    let mut hash_table_slot = None;
+    let hash_handle: AnyWindowHandle = cx
+        .open_window(size(px(800.), px(520.)), |window, cx| {
+            let table = cx.new(|cx| ZedisKvTable::new(cols, hash_server_state.clone(), window, cx));
+            hash_table_slot = Some(table.clone());
+            Root::new(table, window, cx)
+        })
+        .into();
+    let hash_table = hash_table_slot.expect("empty hash table opened");
+    cx.run_until_parked();
+
+    cx.update_window(hash_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("kv-table-empty-add-btn").is_some());
+        window.click("kv-table-empty-add-btn", cx);
+    })
+    .expect("click empty Add button while writable");
+    cx.run_until_parked();
+    assert_eq!(hash_table.read_with(cx, |t, _| t.edit_row), Some(usize::MAX));
+
+    // Close drawer and switch to SafeMode (write-locked): empty Add button triggers unlock prompt.
+    hash_table.update(cx, |t, cx| {
+        t.close_row_editor();
+        cx.notify();
+    });
+    hash_server_state.update(cx, |state, cx| {
+        state.set_access_mode_for_test(AccessMode::SafeMode);
+        cx.emit(ServerEvent::ServerInfoUpdated);
+    });
+    cx.run_until_parked();
+    cx.update_window(hash_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("kv-table-empty-add-btn").is_some());
+        window.click("kv-table-empty-add-btn", cx);
+    })
+    .expect("click empty Add button while write-locked");
+    cx.run_until_parked();
+    cx.update_window(hash_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        window.within("dialog").click("cancel", cx);
+    })
+    .expect("cancel unlock dialog from empty Add");
+    cx.run_until_parked();
+
+    // StrictReadOnly hides empty Add CTA.
+    hash_server_state.update(cx, |state, cx| {
+        state.set_access_mode_for_test(AccessMode::StrictReadOnly);
+        cx.emit(ServerEvent::ServerInfoUpdated);
+    });
+    cx.run_until_parked();
+    cx.update_window(hash_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("kv-table-empty-add-btn").is_none());
+    })
+    .expect("StrictReadOnly hides empty Add button");
+}

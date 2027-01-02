@@ -163,7 +163,11 @@ fn on_query_mode(this: &mut ZedisKeyTree, e: &QueryMode, _window: &mut Window, c
 
     // Step 2: Re-run if a query is already entered.
     if !this.keyword_state.read(cx).value().trim().is_empty() {
-        this.handle_filter(true, cx);
+        if this.is_live_filter_active(cx) {
+            this.update_key_tree(true, cx);
+        } else {
+            this.handle_filter(true, cx);
+        }
     }
     cx.notify();
 }

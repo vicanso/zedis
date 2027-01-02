@@ -286,8 +286,8 @@ impl ZedisKvTable {
                                 ),
                         )
                     })
-                    // Status icon and count, at the right end of
-                    // whichever line they land on: part of the
+                    // Status icon, optional Load more trigger, and count, at the
+                    // right end of whichever line they land on: part of the
                     // wrapping group, or a narrow footer drew them
                     // over the end of the filter box.
                     .child(
@@ -296,6 +296,20 @@ impl ZedisKvTable {
                             .ml_auto()
                             .items_center()
                             .gap_2()
+                            .when(!self.done, |this| {
+                                this.child(
+                                    Button::new("kv-table-load-more-btn")
+                                        .outline()
+                                        .icon(IconName::ChevronsDown)
+                                        .label(i18n_key_tree(cx, "load_more"))
+                                        .tooltip(i18n_kv_table(cx, "load_more_tooltip"))
+                                        .loading(self.loading)
+                                        .disabled(self.loading)
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.request_load_more(cx);
+                                        })),
+                                )
+                            })
                             .child(status_icon.text_color(text_color))
                             .child(
                                 Label::new(format!("{} / {}", self.items_count, self.total_count))

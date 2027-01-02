@@ -85,6 +85,7 @@ fn filtered_root_prefix_scan_caps_empty_pages_and_resumes_from_cursor() {
     let mut final_outcome = None;
     for page_index in 0..SCAN_FILTERED_MAX_PAGES {
         req.page_index = page_index;
+        let prev_scanned = scan.scanned_estimate();
         let outcome = scan
             .apply_root_page(
                 &req,
@@ -96,6 +97,10 @@ fn filtered_root_prefix_scan_caps_empty_pages_and_resumes_from_cursor() {
                 }),
             )
             .expect("matching epoch");
+        assert!(
+            scan.scanned_estimate() > prev_scanned,
+            "empty filtered SCAN page {page_index} must still advance scanned_estimate"
+        );
         if let Some(next_page) = outcome.next_page_index {
             req = scan.plan_root_page(100, 1, Some(10_000), next_page);
         } else {
@@ -103,6 +108,9 @@ fn filtered_root_prefix_scan_caps_empty_pages_and_resumes_from_cursor() {
             break;
         }
     }
+
+    assert!(scan.scanned_estimate() > 0);
+    assert_eq!(scan.keys().len(), 0);
 
     let stopped = final_outcome.expect("must stop at page cap");
     assert_eq!(

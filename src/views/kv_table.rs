@@ -22,8 +22,8 @@ use crate::helpers::saves_files;
 use crate::helpers::{bytes_to_hex_dump, bytes_to_readable_preview, clearing_an_applied_filter, get_mono_font_family};
 use crate::{
     components::{
-        CollectionProjection, KvRowAction, KvRowMenu, KvTableColumn, KvTableColumnType, KvTableMode, PRIMARY_COL_IX,
-        ZedisKvDelegate, with_leading_columns,
+        CollectionProjection, KvEmptyState, KvRowAction, KvRowMenu, KvTableColumn, KvTableColumnType, KvTableMode,
+        PRIMARY_COL_IX, ZedisKvDelegate, with_leading_columns,
     },
     helpers::{EditorAction, KeyOpAction, KvTableAction, build_csv, hot_key_label, humanize_keystroke},
     states::{
@@ -272,8 +272,11 @@ impl ZedisKvTable {
                     if has_payload {
                         this.apply_new_projection(&server_state, cx);
                     }
-                    this.table_state
-                        .update(cx, |state, _| state.delegate_mut().clear_selection());
+                    this.table_state.update(cx, |state, _| {
+                        let delegate = state.delegate_mut();
+                        delegate.clear_selection();
+                        delegate.reset_client_filter_auto_loads();
+                    });
                     if this.sync_columns_dirty(cx) || this.columns_dirty {
                         let fit_width = this.table_width.get().unwrap_or(this.last_fit_width);
                         this.rebuild_delegate_columns(fit_width, cx);
@@ -380,8 +383,20 @@ impl ZedisKvTable {
                 let table = table.clone();
                 delegate.on_load_more(Rc::new(move |_window, cx| {
                     table
-                        .update(cx, |table, cx| table.dispatch_load_more(cx))
+                        .update(cx, |table, cx| table.request_load_more(cx))
                         .unwrap_or(false)
+                }));
+            }
+            {
+                let table = table.clone();
+                delegate.on_clear_filter(Rc::new(move |window, cx| {
+                    let _ = table.update(cx, |table, cx| table.clear_filter_and_score(window, cx));
+                }));
+            }
+            {
+                let table = table.clone();
+                delegate.on_add_row(Rc::new(move |window, cx| {
+                    let _ = table.update(cx, |table, cx| table.handle_add_row(window, cx));
                 }));
             }
             delegate.on_toggle_reverse(Rc::new(move |reverse, cx| {
@@ -754,11 +769,13 @@ impl Render for ZedisKvTable {
             .or_else(|| self.table_state.read(cx).selected_row());
         let inspector_open = self.edit_row.is_some();
         let row_menu = self.row_menu(cx);
+        let empty_state = self.empty_state_snapshot(cx);
         self.table_state.update(cx, |state, _| {
             let delegate = state.delegate_mut();
             delegate.set_open_row(open_row);
             delegate.set_inspector_open(inspector_open);
             delegate.set_row_menu(row_menu);
+            delegate.set_empty_state(empty_state);
         });
 
         let table_width = self.table_width.get();

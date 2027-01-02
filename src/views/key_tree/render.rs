@@ -37,6 +37,92 @@ fn scan_progress_percent(loaded: u64, total: Option<u64>) -> Option<u64> {
     Some(pct.clamp(1, 99))
 }
 
+fn scan_progress_labels(
+    matched: u64,
+    scanned_raw: u64,
+    filtered: bool,
+    total: Option<u64>,
+    locale: &str,
+) -> (SharedString, SharedString, Option<u64>) {
+    let scanned = if filtered { scanned_raw.max(matched) } else { matched };
+    let display_scanned = total
+        .filter(|&n| n > 0)
+        .map_or(scanned, |total_keys| scanned.min(total_keys));
+    let matches_text = group_thousands(matched);
+    let scanned_text = group_thousands(display_scanned);
+    let pct = scan_progress_percent(scanned, total);
+    let (label, tooltip): (SharedString, SharedString) = if filtered {
+        match (pct, total) {
+            (Some(percent), Some(total_keys)) if total_keys > 0 => (
+                t!(
+                    "key_tree.filtered_scan_percent",
+                    matches = &matches_text,
+                    percent = percent,
+                    locale = locale
+                )
+                .to_string()
+                .into(),
+                t!(
+                    "key_tree.filtered_scan_tooltip",
+                    matches = &matches_text,
+                    scanned = &scanned_text,
+                    total = group_thousands(total_keys),
+                    locale = locale
+                )
+                .to_string()
+                .into(),
+            ),
+            _ => (
+                t!(
+                    "key_tree.filtered_scan_partial",
+                    matches = &matches_text,
+                    scanned = &scanned_text,
+                    locale = locale
+                )
+                .to_string()
+                .into(),
+                t!(
+                    "key_tree.filtered_scan_tooltip_unknown_total",
+                    matches = &matches_text,
+                    scanned = &scanned_text,
+                    locale = locale
+                )
+                .to_string()
+                .into(),
+            ),
+        }
+    } else {
+        match (pct, total) {
+            (Some(percent), Some(total_keys)) if total_keys > 0 => (
+                t!("key_tree.scanned_percent", percent = percent, locale = locale)
+                    .to_string()
+                    .into(),
+                t!(
+                    "key_tree.load_more_keys",
+                    loaded = &scanned_text,
+                    total = group_thousands(total_keys),
+                    locale = locale
+                )
+                .to_string()
+                .into(),
+            ),
+            _ => (
+                t!("key_tree.scanned_partial", count = &scanned_text, locale = locale)
+                    .to_string()
+                    .into(),
+                t!(
+                    "key_tree.load_more_keys_unknown_total",
+                    loaded = &scanned_text,
+                    locale = locale
+                )
+                .to_string()
+                .into(),
+            ),
+        }
+    };
+    (label, tooltip, pct)
+}
+
 impl ZedisKeyTree {
     pub(super) fn get_tree_status_view(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let server_state = self.server_state.read(cx);
@@ -102,23 +188,17 @@ impl ZedisKeyTree {
         // regex keyword is scanned whatever the box was left on.
         let query = server_state.query_spec();
         let is_exact = query.effective_mode() == QueryMode::Exact;
-        let scan_incomplete = !is_exact && self.state.last_scan.is_some() && !server_state.scan_completed();
-        let text = if is_exact {
-            match server_state.value() {
-                Some(value) if value.is_expired() => i18n_key_tree(cx, "key_not_exists"),
-                _ => SharedString::default(),
-            }
-        } else if self.state.last_scan.is_some() {
-            i18n_key_tree(cx, "no_keys_found")
-        } else {
-            SharedString::default()
-        };
+        let has_live_keyword = self.is_live_filter_active(cx) && !self.keyword_state.read(cx).value().is_empty();
+        let has_scan_context = self.state.last_scan.is_some() || !server_state.keys().is_empty();
+        let scan_incomplete = !is_exact && has_scan_context && !server_state.scan_completed();
+        let (text, description) = self.empty_status_copy(server_state, is_exact, scan_incomplete, has_live_keyword, cx);
         if text.is_empty() {
             return Some(h_flex().into_any_element());
         }
 
         let muted = cx.theme().muted_foreground;
         let has_active_filter = !query.keyword_str().is_empty()
+            || has_live_keyword
             || query.type_filter().is_some()
             || (server_state.show_key_tree_ttl() && !matches!(self.state.selected_ttl_filter, TtlFilter::All))
             || self.state.selected_tag_filter.is_some()
@@ -129,23 +209,33 @@ impl ZedisKeyTree {
             (Capability::CreateKey.allowed(s.readonly()), s.is_write_locked())
         };
 
-        let mut empty = Empty::new().w_full().pt_5().px_2().header(
-            EmptyHeader::new()
-                .media(
-                    EmptyMedia::new()
-                        .with_variant(EmptyMediaVariant::Icon)
-                        .child(Icon::new(IconName::Info)),
-                )
-                .title(
-                    EmptyTitle::new().child(
-                        Label::new(text)
-                            .text_sm()
-                            .text_color(muted)
-                            .text_center()
-                            .whitespace_normal(),
-                    ),
+        let mut header = EmptyHeader::new()
+            .media(
+                EmptyMedia::new()
+                    .with_variant(EmptyMediaVariant::Icon)
+                    .child(Icon::new(IconName::Info)),
+            )
+            .title(
+                EmptyTitle::new().child(
+                    Label::new(text)
+                        .text_sm()
+                        .text_color(muted)
+                        .text_center()
+                        .whitespace_normal(),
                 ),
-        );
+            );
+        if let Some(desc) = description {
+            header = header.description(
+                EmptyDescription::new().child(
+                    Label::new(desc)
+                        .text_xs()
+                        .text_color(muted)
+                        .text_center()
+                        .whitespace_normal(),
+                ),
+            );
+        }
+        let mut empty = Empty::new().w_full().pt_5().px_2().header(header);
         let actions = self.empty_status_actions(
             is_exact,
             scan_incomplete,
@@ -162,6 +252,52 @@ impl ZedisKeyTree {
         Some(empty.into_any_element())
     }
 
+    fn empty_status_copy(
+        &self,
+        server_state: &ZedisServerState,
+        is_exact: bool,
+        scan_incomplete: bool,
+        has_live_keyword: bool,
+        cx: &App,
+    ) -> (SharedString, Option<SharedString>) {
+        if is_exact {
+            return match server_state.value() {
+                Some(value) if value.is_expired() => (i18n_key_tree(cx, "key_not_exists"), None),
+                _ => (SharedString::default(), None),
+            };
+        }
+        if scan_incomplete {
+            let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+            let scanned = server_state.scanned_estimate();
+            let desc = if scanned > 0 {
+                match server_state.dbsize().filter(|&n| n > 0) {
+                    Some(total_keys) => t!(
+                        "key_tree.no_matches_yet_desc",
+                        scanned = group_thousands(scanned.min(total_keys)),
+                        total = group_thousands(total_keys),
+                        locale = &locale
+                    )
+                    .to_string()
+                    .into(),
+                    None => t!(
+                        "key_tree.no_matches_yet_desc_unknown",
+                        scanned = group_thousands(scanned),
+                        locale = &locale
+                    )
+                    .to_string()
+                    .into(),
+                }
+            } else {
+                i18n_key_tree(cx, "no_matches_yet_desc_start")
+            };
+            return (i18n_key_tree(cx, "no_matches_yet"), Some(desc));
+        }
+        if self.state.last_scan.is_some() || has_live_keyword {
+            return (i18n_key_tree(cx, "no_keys_found"), None);
+        }
+        (SharedString::default(), None)
+    }
+
     fn empty_status_actions(
         &self,
         is_exact: bool,
@@ -175,9 +311,9 @@ impl ZedisKeyTree {
         if scan_incomplete {
             actions.push(
                 Button::new("key-tree-empty-load-more")
-                    .outline()
+                    .primary()
                     .small()
-                    .label(i18n_key_tree(cx, "load_more"))
+                    .label(i18n_key_tree(cx, "scan_more"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.server_state.update(cx, |state, cx| state.scan_next(cx));
                     }))
@@ -191,12 +327,13 @@ impl ZedisKeyTree {
                     .small()
                     .label(i18n_key_tree(cx, "clear_all_filters"))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        if !this.server_state.read(cx).keyword().is_empty() {
+                        let server_has_keyword = !this.server_state.read(cx).keyword().is_empty();
+                        if !this.keyword_state.read(cx).value().is_empty() {
                             this.keyword_state.update(cx, |s, cx| s.set_value("", window, cx));
-                            this.clear_all_filters(cx);
+                        }
+                        this.clear_all_filters(cx);
+                        if server_has_keyword {
                             this.handle_filter(false, cx);
-                        } else {
-                            this.clear_all_filters(cx);
                         }
                     }))
                     .into_any_element(),
@@ -484,6 +621,27 @@ impl ZedisKeyTree {
             })
     }
 
+    fn sync_keyword_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder: SharedString = {
+            let server_state = self.server_state.read(cx);
+            let query = server_state.query_spec();
+            let is_exact = query.effective_mode() == QueryMode::Exact;
+            if server_state.scan_completed() && query.keyword_str().is_empty() && !is_exact {
+                i18n_key_tree(cx, "filter_keys_placeholder")
+            } else if !server_state.scan_completed() && !server_state.keys().is_empty() && !is_exact {
+                i18n_key_tree(cx, "search_scan_placeholder")
+            } else {
+                i18n_common(cx, "keyword_placeholder")
+            }
+        };
+        if self.state.last_keyword_placeholder != placeholder {
+            self.state.last_keyword_placeholder = placeholder.clone();
+            self.keyword_state.update(cx, |state, cx| {
+                state.set_placeholder(placeholder, window, cx);
+            });
+        }
+    }
+
     /// Render the search/filter input bar with query mode selector
     pub(super) fn render_keyword_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (
@@ -518,6 +676,7 @@ impl ZedisKeyTree {
                 state.set_value(SharedString::default(), window, cx);
             });
         }
+        self.sync_keyword_placeholder(window, cx);
         let regex_mode = query.regex_mode();
         let type_filter = query.type_filter();
         let query_mode_dropdown =
@@ -568,7 +727,9 @@ impl ZedisKeyTree {
         let active_filters = self.active_filters(type_filter, regex_mode, show_key_tree_ttl, cx);
         let regex_error = query.regex_error().cloned();
         let danger = cx.theme().danger;
+        let muted = cx.theme().muted_foreground;
         let show_db_select = self.db_select.read(cx).should_show(cx);
+        let (client_scope_hint, enter_hint) = self.keyword_input_hints(same_keyword_in_flight, cx);
         let bar = h_flex()
             .flex_shrink_0()
             .px_1p5()
@@ -599,6 +760,24 @@ impl ZedisKeyTree {
                     .flex_wrap()
                     .children(active_filters)
             }))
+            .children(client_scope_hint.map(|hint| {
+                div()
+                    .id("key-tree-client-filter-scope")
+                    .test_support()
+                    .w_full()
+                    .px_2()
+                    .pb_1()
+                    .child(Label::new(hint).text_xs().text_color(muted).whitespace_normal())
+            }))
+            .children(enter_hint.map(|hint| {
+                div()
+                    .id("key-tree-unsubmitted-scan-hint")
+                    .test_support()
+                    .w_full()
+                    .px_2()
+                    .pb_1()
+                    .child(Label::new(hint).text_xs().text_color(muted).whitespace_normal())
+            }))
             .children(self.render_scan_progress_bar(cx))
             .children(regex_error.map(|message| {
                 div()
@@ -609,10 +788,66 @@ impl ZedisKeyTree {
             }))
     }
 
+    fn keyword_input_hints(
+        &self,
+        same_keyword_in_flight: bool,
+        cx: &App,
+    ) -> (Option<SharedString>, Option<SharedString>) {
+        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+        let (query, type_filter, show_key_tree_ttl, scan_completed, scan_blocked, loaded_keys_count) = {
+            let server_state = self.server_state.read(cx);
+            (
+                server_state.query_spec().clone(),
+                server_state.type_filter(),
+                server_state.show_key_tree_ttl(),
+                server_state.scan_completed(),
+                server_state.command_block(ServerCommand::Scan).is_some(),
+                server_state.keys().len(),
+            )
+        };
+        let client_only_filter = (show_key_tree_ttl && !matches!(self.state.selected_ttl_filter, TtlFilter::All))
+            || (type_filter.is_some() && query.scan_type_arg().is_none())
+            || self.state.selected_tag_filter.is_some();
+        let client_scope_hint = (client_only_filter
+            && !scan_completed
+            && !scan_blocked
+            && (loaded_keys_count > 0 || self.state.last_scan.is_some()))
+        .then(|| {
+            t!(
+                "key_tree.filtered_within_loaded",
+                count = group_thousands(loaded_keys_count as u64),
+                locale = &locale
+            )
+            .to_string()
+            .into()
+        });
+
+        let draft_keyword = self.keyword_state.read(cx).value();
+        let enter_hint = if !draft_keyword.is_empty()
+            && draft_keyword.as_ref() != query.keyword_str()
+            && !self.is_live_filter_active(cx)
+            && !same_keyword_in_flight
+        {
+            let key = if query.with_keyword(draft_keyword.clone()).effective_mode() == QueryMode::Exact {
+                "key_tree.press_enter_to_lookup"
+            } else {
+                "key_tree.press_enter_to_scan"
+            };
+            Some(
+                t!(key, keyword = draft_keyword.as_ref(), locale = &locale)
+                    .to_string()
+                    .into(),
+            )
+        } else {
+            None
+        };
+        (client_scope_hint, enter_hint)
+    }
+
     /// Compact partial-scan progress strip anchored at the top of the key tree,
     /// replacing per-folder trailing `+` suffixes with a single scan indicator.
     fn render_scan_progress_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (loaded, total, scanning) = {
+        let (matched, scanned_raw, filtered, total, scanning) = {
             let server_state = self.server_state.read(cx);
             if server_state.scan_completed()
                 || (server_state.keys().is_empty() && self.state.last_scan.is_none())
@@ -623,40 +858,14 @@ impl ZedisKeyTree {
             }
             (
                 server_state.keys().len() as u64,
+                server_state.scanned_estimate(),
+                server_state.query_spec().is_filtered(),
                 server_state.dbsize(),
                 server_state.scanning(),
             )
         };
         let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
-        let loaded_text = group_thousands(loaded);
-        let pct = scan_progress_percent(loaded, total);
-        let (label, tooltip): (SharedString, SharedString) = match (pct, total) {
-            (Some(percent), Some(total_keys)) if total_keys > 0 => (
-                t!("key_tree.scanned_percent", percent = percent, locale = &locale)
-                    .to_string()
-                    .into(),
-                t!(
-                    "key_tree.load_more_keys",
-                    loaded = &loaded_text,
-                    total = group_thousands(total_keys),
-                    locale = &locale
-                )
-                .to_string()
-                .into(),
-            ),
-            _ => (
-                t!("key_tree.scanned_partial", count = &loaded_text, locale = &locale)
-                    .to_string()
-                    .into(),
-                t!(
-                    "key_tree.load_more_keys_unknown_total",
-                    loaded = &loaded_text,
-                    locale = &locale
-                )
-                .to_string()
-                .into(),
-            ),
-        };
+        let (label, tooltip, pct) = scan_progress_labels(matched, scanned_raw, filtered, total, &locale);
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let bg = cx.theme().sidebar;
@@ -676,8 +885,10 @@ impl ZedisKeyTree {
                 .child(
                     div()
                         .id("key-tree-scan-progress-label")
-                        .flex_none()
-                        .child(Label::new(label).text_xs().text_color(muted).whitespace_nowrap())
+                        .test_support()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(Label::new(label).text_xs().text_color(muted).truncate())
                         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx)),
                 )
                 .when_some(pct, |this, percent| {

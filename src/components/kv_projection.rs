@@ -164,15 +164,26 @@ impl CollectionProjection {
         true
     }
 
-    pub fn has_active_keyword(&self) -> bool {
+    /// Currently active keyword filter text inside the loaded collection, if any.
+    pub fn filter_keyword(&self) -> Option<&SharedString> {
         match self.key_type() {
-            KeyType::Hash => self.value.hash_value().is_some_and(|h| h.keyword().is_some()),
-            KeyType::List => self.value.list_value().is_some_and(|l| l.keyword().is_some()),
-            KeyType::Set => self.value.set_value().is_some_and(|s| s.keyword().is_some()),
-            KeyType::Zset => self.value.zset_value().is_some_and(|z| z.keyword().is_some()),
-            KeyType::Stream => self.value.stream_value().is_some_and(|s| s.keyword().is_some()),
-            _ => false,
+            KeyType::Hash => self.value.hash_value().and_then(|h| h.keyword()),
+            KeyType::List => self.value.list_value().and_then(|l| l.keyword()),
+            KeyType::Set => self.value.set_value().and_then(|s| s.keyword()),
+            KeyType::Zset => self.value.zset_value().and_then(|z| z.keyword()),
+            KeyType::Stream => self.value.stream_value().and_then(|s| s.keyword()),
+            _ => None,
         }
+    }
+
+    pub fn has_active_keyword(&self) -> bool {
+        self.filter_keyword().is_some()
+    }
+
+    /// True when the visible rows are filtered locally on already-loaded items
+    /// (List and Stream keyword searches without server-side SCAN/XSCAN).
+    pub fn is_client_filtered(&self) -> bool {
+        self.spec().filters_client_side && self.has_active_keyword()
     }
 
     pub fn count(&self) -> usize {

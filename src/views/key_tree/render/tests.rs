@@ -971,3 +971,481 @@ fn write_locked_key_tree_keeps_add_and_batch_triggers_clickable_unlike_strict_re
     })
     .expect("strict readonly tree");
 }
+
+#[gpui::test]
+fn sparse_filtered_scan_advances_scanned_progress_and_shows_no_matches_yet(cx: &mut TestAppContext) {
+    use crate::connection::{RedisServer, ScriptedRespCarrier, register_test_server, resp_array, resp_bulk};
+    use gpui_kit::base::test_support::texts;
+    use gpui_kit::component::{Theme, ThemeMode};
+    use std::net::TcpListener;
+
+    init_ui(cx);
+    cx.executor().allow_parking();
+
+    let port = TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("bind ephemeral port")
+        .port();
+    let carrier = ScriptedRespCarrier::standalone("7.2.4");
+    carrier.on_command(&["DBSIZE"], b":10000\r\n".to_vec());
+    carrier.on_command(&["SCAN"], resp_array(&[&resp_bulk(b"0"), &resp_array(&[])]));
+
+    let guard = register_test_server(
+        RedisServer {
+            port,
+            ..Default::default()
+        },
+        carrier.clone(),
+    );
+    let server_id: SharedString = guard.server_id().to_string().into();
+    let server_state = cx.new(|_| ZedisServerState::default());
+    server_state.update(cx, |state, cx| state.select(server_id, 0, cx));
+
+    let wait_until = |cx: &mut TestAppContext, mut predicate: Box<dyn FnMut(&mut TestAppContext) -> bool>| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            if predicate(cx) || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(predicate(cx), "timed out waiting for server state condition");
+    };
+
+    let server_for_wait = server_state.clone();
+    wait_until(
+        cx,
+        Box::new(move |cx| {
+            server_for_wait.read_with(cx, |state, _| {
+                state.link_problem().is_none() && !state.scanning() && state.scan_completed() && state.features().probed
+            })
+        }),
+    );
+
+    let mut tree_slot = None;
+    let window_handle = cx.open_window(size(px(330.), px(600.)), |window, cx| {
+        let view = cx.new(|cx| ZedisKeyTree::new(server_state.clone(), window, cx));
+        tree_slot = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let handle: AnyWindowHandle = window_handle.into();
+    let tree = tree_slot.expect("tree built");
+    cx.run_until_parked();
+
+    let scan_count = |c: &ScriptedRespCarrier| {
+        c.recorded_commands()
+            .into_iter()
+            .filter(|args| args.first().map(String::as_str) == Some("SCAN"))
+            .count()
+    };
+    let scans_before = scan_count(&carrier);
+    for cursor in 1..=15 {
+        let next = cursor.to_string();
+        carrier.enqueue_reply(&["SCAN"], resp_array(&[&resp_bulk(next.as_bytes()), &resp_array(&[])]));
+    }
+
+    cx.update_window(handle, |_, window, cx| {
+        server_state.update(cx, |state, cx| state.set_query_mode(QueryMode::Prefix, cx));
+        tree.update(cx, |tree, cx| {
+            tree.keyword_state
+                .update(cx, |input, cx| input.set_value("sparse:", window, cx));
+            tree.handle_filter(true, cx);
+        });
+    })
+    .expect("start sparse prefix scan");
+
+    let carrier_wait = carrier.clone();
+    let state_wait = server_state.clone();
+    wait_until(
+        cx,
+        Box::new(move |cx| {
+            scan_count(&carrier_wait) == scans_before + 15 && state_wait.read_with(cx, |s, _| !s.scanning())
+        }),
+    );
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let state = server_state.read(cx);
+        assert!(state.keys().is_empty());
+        assert!(!state.scan_completed());
+        let scanned = state.scanned_estimate();
+        assert!(scanned > 0, "sparse empty scan pages must advance scanned_estimate");
+        let pct = scan_progress_percent(scanned, Some(10_000)).expect("bounded percent");
+        assert!(pct > 0, "sparse filtered scan must advance past 0%, got {pct}");
+
+        let expected_progress = t!(
+            "key_tree.filtered_scan_percent",
+            matches = "0",
+            percent = pct,
+            locale = "en"
+        )
+        .to_string();
+        let all_texts: Vec<String> = texts(window).into_iter().map(|t| t.text().to_string()).collect();
+        assert!(
+            all_texts.iter().any(|text| text == &expected_progress),
+            "expected filtered progress {expected_progress:?}, saw {all_texts:?}"
+        );
+        assert!(
+            all_texts
+                .iter()
+                .any(|text| text == i18n_key_tree(cx, "no_matches_yet").as_ref()),
+            "expected 'No matches yet' instead of 'No keys found': {all_texts:?}"
+        );
+        assert!(
+            !all_texts
+                .iter()
+                .any(|text| text == i18n_key_tree(cx, "no_keys_found").as_ref()),
+            "incomplete empty scan must not say 'No keys found': {all_texts:?}"
+        );
+        assert_eq!(
+            window.find("key-tree-empty-load-more").label(),
+            Some(i18n_key_tree(cx, "scan_more").as_ref())
+        );
+        assert!(window.find("key-tree-scan-progress-label").bounds().right() <= px(330.));
+        assert!(window.find("key-tree-scan-load-more").bounds().right() <= px(330.));
+    })
+    .expect("sparse filtered scan shows progress and No matches yet");
+
+    // Verify Dark + 20px enlarged font still fits inside 330px.
+    cx.update(|cx| {
+        Theme::change(ThemeMode::Dark, None, cx);
+        Theme::update(cx, |theme| theme.font_size = px(20.));
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("key-tree-scan-load-more").bounds().right() <= px(330.));
+        assert!(window.find("key-tree-empty-load-more").bounds().right() <= px(330.));
+    })
+    .expect("dark 20px sparse progress fits");
+
+    // Complete scan with cursor 0 and still 0 hits: switches to "No keys found".
+    carrier.enqueue_reply(&["SCAN"], resp_array(&[&resp_bulk(b"0"), &resp_array(&[])]));
+    cx.update_window(handle, |_, window, cx| {
+        window.click("key-tree-empty-load-more", cx);
+    })
+    .expect("click Scan more to complete");
+
+    let carrier_wait2 = carrier.clone();
+    let state_wait2 = server_state.clone();
+    wait_until(
+        cx,
+        Box::new(move |cx| {
+            scan_count(&carrier_wait2) == scans_before + 16
+                && state_wait2.read_with(cx, |s, _| !s.scanning() && s.scan_completed())
+        }),
+    );
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let all_texts: Vec<String> = texts(window).into_iter().map(|t| t.text().to_string()).collect();
+        assert!(
+            all_texts
+                .iter()
+                .any(|text| text == i18n_key_tree(cx, "no_keys_found").as_ref()),
+            "completed empty scan should show 'No keys found': {all_texts:?}"
+        );
+        assert!(window.try_find("key-tree-empty-load-more").is_none());
+        assert!(window.try_find("key-tree-scan-progress").is_none());
+    })
+    .expect("completed empty scan says No keys found");
+}
+
+#[gpui::test]
+fn client_only_filter_shows_loaded_keys_scope_hint_only_while_incomplete(cx: &mut TestAppContext) {
+    use crate::connection::{RedisServer, ScriptedRespCarrier, register_test_server, resp_array, resp_bulk};
+    use gpui_kit::base::test_support::texts;
+    use std::net::TcpListener;
+
+    init_ui(cx);
+    cx.executor().allow_parking();
+
+    let port = TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("bind ephemeral port")
+        .port();
+    let carrier = ScriptedRespCarrier::standalone("7.2.4");
+    carrier.on_command(&["DBSIZE"], b":100\r\n".to_vec());
+    carrier.on_command(
+        &["SCAN"],
+        resp_array(&[&resp_bulk(b"0"), &resp_array(&[&resp_bulk(b"k:1"), &resp_bulk(b"k:2")])]),
+    );
+    carrier.on_command(&["TYPE", "k:1"], b"+string\r\n".to_vec());
+    carrier.on_command(&["TYPE", "k:2"], b"+ReJSON-RL\r\n".to_vec());
+
+    let guard = register_test_server(
+        RedisServer {
+            port,
+            ..Default::default()
+        },
+        carrier,
+    );
+    let server_id: SharedString = guard.server_id().to_string().into();
+    let server_state = cx.new(|_| ZedisServerState::default());
+    server_state.update(cx, |state, cx| state.select(server_id, 0, cx));
+
+    let wait_ready = |cx: &mut TestAppContext| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let ready = server_state.read_with(cx, |s, _| {
+                s.link_problem().is_none() && !s.scanning() && s.features().probed && s.keys().len() == 2
+            });
+            if ready || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(server_state.read_with(cx, |s, _| !s.scanning() && s.keys().len() == 2));
+    };
+    wait_ready(cx);
+
+    let mut tree_slot = None;
+    let handle: AnyWindowHandle = cx
+        .open_window(size(px(420.), px(600.)), |window, cx| {
+            let view = cx.new(|cx| ZedisKeyTree::new(server_state.clone(), window, cx));
+            tree_slot = Some(view.clone());
+            Root::new(view, window, cx)
+        })
+        .into();
+    let tree = tree_slot.expect("tree built");
+    cx.run_until_parked();
+
+    server_state.update(cx, |state, cx| {
+        state.set_scan_progress_for_test(Some(100), false, cx);
+        state.set_scanned_estimate_for_test(2, cx);
+    });
+    cx.run_until_parked();
+
+    let expected = t!("key_tree.filtered_within_loaded", count = "2", locale = "en").to_string();
+
+    // Non-SCAN-TYPE filter (`Json`) triggers the loaded-keys scope hint while incomplete.
+    server_state.update(cx, |state, cx| state.set_type_filter(Some(KeyType::Json), cx));
+    wait_ready(cx);
+    server_state.update(cx, |state, cx| {
+        state.set_scan_progress_for_test(Some(100), false, cx);
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("key-tree-client-filter-scope").is_some());
+        let scope_texts: Vec<String> = texts(window).into_iter().map(|t| t.text().to_string()).collect();
+        assert!(
+            scope_texts.iter().any(|text| text == &expected),
+            "expected scope hint {expected:?}, got {scope_texts:?}"
+        );
+    })
+    .expect("json type filter shows scope hint");
+
+    // Server-capable SCAN TYPE (`String`) does not need the client-only scope hint.
+    server_state.update(cx, |state, cx| state.set_type_filter(Some(KeyType::String), cx));
+    wait_ready(cx);
+    server_state.update(cx, |state, cx| {
+        state.set_scan_progress_for_test(Some(100), false, cx);
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("key-tree-client-filter-scope").is_none());
+    })
+    .expect("SCAN TYPE filter hides client-only scope hint");
+
+    // Client-side TTL filter shows the scope hint while incomplete and hides once completed.
+    server_state.update(cx, |state, cx| state.set_type_filter(None, cx));
+    wait_ready(cx);
+    server_state.update(cx, |state, cx| {
+        state.set_scan_progress_for_test(Some(100), false, cx);
+    });
+    cx.run_until_parked();
+    tree.update(cx, |tree, cx| tree.set_ttl_filter(TtlFilter::Expiring, cx));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("key-tree-client-filter-scope").is_some());
+    })
+    .expect("TTL filter shows scope hint while incomplete");
+
+    server_state.update(cx, |state, cx| state.set_scan_progress_for_test(Some(100), true, cx));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("key-tree-client-filter-scope").is_none());
+    })
+    .expect("completed scan hides client-only scope hint");
+}
+
+#[gpui::test]
+fn completed_scan_live_filters_and_incomplete_scan_shows_enter_hint(cx: &mut TestAppContext) {
+    use crate::connection::{RedisServer, ScriptedRespCarrier, register_test_server, resp_array, resp_bulk};
+    use gpui_kit::base::test_support::texts;
+    use std::net::TcpListener;
+
+    init_ui(cx);
+    cx.executor().allow_parking();
+
+    let port = TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("bind ephemeral port")
+        .port();
+    let carrier = ScriptedRespCarrier::standalone("7.2.4");
+    carrier.on_command(&["DBSIZE"], b":2\r\n".to_vec());
+    carrier.on_command(
+        &["SCAN"],
+        resp_array(&[
+            &resp_bulk(b"0"),
+            &resp_array(&[&resp_bulk(b"user:1"), &resp_bulk(b"order:1")]),
+        ]),
+    );
+
+    let guard = register_test_server(
+        RedisServer {
+            port,
+            ..Default::default()
+        },
+        carrier.clone(),
+    );
+    let server_id: SharedString = guard.server_id().to_string().into();
+    let server_state = cx.new(|_| ZedisServerState::default());
+    server_state.update(cx, |state, cx| state.select(server_id, 0, cx));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        let ready = server_state.read_with(cx, |s, _| {
+            s.link_problem().is_none() && !s.scanning() && s.scan_completed() && s.keys().len() == 2
+        });
+        if ready || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(server_state.read_with(cx, |s, _| s.scan_completed() && s.keys().len() == 2));
+
+    let mut tree_slot = None;
+    let handle: AnyWindowHandle = cx
+        .open_window(size(px(420.), px(600.)), |window, cx| {
+            let view = cx.new(|cx| ZedisKeyTree::new(server_state.clone(), window, cx));
+            tree_slot = Some(view.clone());
+            Root::new(view, window, cx)
+        })
+        .into();
+    let tree = tree_slot.expect("tree built");
+    cx.run_until_parked();
+
+    let scan_count = || {
+        carrier
+            .recorded_commands()
+            .into_iter()
+            .filter(|args| args.first().map(String::as_str) == Some("SCAN"))
+            .count()
+    };
+    let scans_before = scan_count();
+
+    type TreePred = Box<dyn FnMut(&ZedisKeyTree, &gpui::App) -> bool>;
+    let wait_tree = |cx: &mut TestAppContext, mut pred: TreePred| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if tree.read_with(cx, |t, app| pred(t, app)) || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            tree.read_with(cx, |t, app| pred(t, app)),
+            "timed out waiting for tree rebuild; items={:?}",
+            tree.read_with(cx, |t, app| t
+                .key_tree_list_state
+                .read(app)
+                .delegate()
+                .items
+                .iter()
+                .map(|i| i.id.to_string())
+                .collect::<Vec<_>>())
+        );
+    };
+
+    let keyword_state = tree.read_with(cx, |t, _| t.keyword_state.clone());
+    let type_text = |text: &str, window: &mut Window, cx: &mut gpui::App| {
+        use gpui::Focusable;
+        keyword_state.read(cx).focus_handle(cx).focus(window, cx);
+        window.input(text, cx);
+    };
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            keyword_state.read(cx).presentation().placeholder().as_ref(),
+            i18n_key_tree(cx, "filter_keys_placeholder").as_ref()
+        );
+        type_text("user", window, cx);
+    })
+    .expect("type live filter on completed scan");
+    wait_tree(
+        cx,
+        Box::new(|t, app| {
+            let items = &t.key_tree_list_state.read(app).delegate().items;
+            items.iter().any(|item| item.id.as_ref() == "user:1")
+                && !items.iter().any(|item| item.id.as_ref() == "order:1")
+        }),
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(scan_count(), scans_before, "live filter must not send SCAN commands");
+        assert!(window.try_find("key-tree-unsubmitted-scan-hint").is_none());
+
+        // Typing a non-matching filter offers Clear filters, which clears the live filter too.
+        type_text("missing", window, cx);
+    })
+    .expect("live filter empty branch");
+    wait_tree(
+        cx,
+        Box::new(|t, app| t.key_tree_list_state.read(app).delegate().items.is_empty()),
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("key-tree-empty-clear-filters").is_some());
+        window.click("key-tree-empty-clear-filters", cx);
+    })
+    .expect("clear live filter from empty state");
+    wait_tree(
+        cx,
+        Box::new(|t, app| {
+            let items = &t.key_tree_list_state.read(app).delegate().items;
+            items.iter().any(|item| item.id.as_ref() == "order") && items.iter().any(|item| item.id.as_ref() == "user")
+        }),
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        // Incomplete scan: placeholder switches to Search/SCAN and typing shows the Enter hint.
+        server_state.update(cx, |state, cx| {
+            state.set_scan_progress_for_test(Some(1000), false, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            keyword_state.read(cx).presentation().placeholder().as_ref(),
+            i18n_key_tree(cx, "search_scan_placeholder").as_ref()
+        );
+        type_text("ord", window, cx);
+    })
+    .expect("type draft on incomplete scan");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("key-tree-unsubmitted-scan-hint").is_some());
+        let expected_scan_hint = t!("key_tree.press_enter_to_scan", keyword = "ord", locale = "en").to_string();
+        assert!(texts(window).iter().any(|text| text.text() == expected_scan_hint));
+
+        server_state.update(cx, |state, cx| state.set_query_mode(QueryMode::Exact, cx));
+        window.render_frame(cx);
+        let expected_lookup_hint = t!("key_tree.press_enter_to_lookup", keyword = "ord", locale = "en").to_string();
+        assert!(texts(window).iter().any(|text| text.text() == expected_lookup_hint));
+    })
+    .expect("verify unsubmitted Enter hints for SCAN and Exact");
+}

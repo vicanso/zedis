@@ -18,7 +18,9 @@ mod kv_projection;
 mod kv_types;
 
 pub use key_type_badge::KeyTypeBadge;
-pub use kv_delegate::{KvRowAction, KvRowMenu, ZedisKvDelegate};
+#[cfg(test)]
+pub(crate) use kv_delegate::CLIENT_FILTER_AUTO_LOAD_CAP;
+pub use kv_delegate::{KvEmptyState, KvRowAction, KvRowMenu, ZedisKvDelegate};
 pub use kv_projection::{
     CollectionProjection, HASH_TTL_COL_IX, PRIMARY_COL_IX, hash_columns, single_value_columns, stream_columns,
     zset_columns,

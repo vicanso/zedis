@@ -60,6 +60,7 @@ pub(super) struct RootPageRequest {
     pub type_arg: Option<&'static str>,
     pub name_filter: Option<Arc<Regex>>,
     pub batch_count: u64,
+    pub masters: usize,
     pub max_keys: usize,
     pub page_index: usize,
     pub filtered: bool,
@@ -176,6 +177,7 @@ pub(super) struct KeyScan {
     incomplete_folders: AHashMap<SharedString, Vec<u64>>,
     keys: LoadedKeys,
     listed_keys: Option<usize>,
+    scanned_estimate: u64,
     key_ttls: LoadedKeyTtls,
     keys_superseded_by_next_batch: bool,
     adaptive_count: AdaptiveScanCount,
@@ -199,6 +201,10 @@ impl KeyScan {
 
     pub(super) fn scan_completed(&self) -> bool {
         self.scan_completed
+    }
+
+    pub(super) fn scanned_estimate(&self) -> u64 {
+        self.scanned_estimate
     }
 
     pub(super) fn keys(&self) -> &LoadedKeys {
@@ -317,6 +323,7 @@ impl KeyScan {
     pub(super) fn forget_server(&mut self) {
         self.keys.clear();
         self.listed_keys = None;
+        self.scanned_estimate = 0;
         self.key_ttls = LoadedKeyTtls::default();
         self.key_tree_id = SharedString::default();
         self.query.clear_filters();
@@ -364,6 +371,7 @@ impl KeyScan {
         } else {
             self.refresh_folders = std::mem::take(&mut self.loaded_folders);
         }
+        self.scanned_estimate = 0;
         self.scanning = false;
         self.scan_completed = false;
         self.scan_times = 0;
@@ -423,6 +431,7 @@ impl KeyScan {
             type_arg: self.query.scan_type_arg(),
             name_filter: self.query.compiled_regex().cloned(),
             batch_count,
+            masters,
             max_keys,
             page_index,
             filtered: self.query.is_filtered(),
@@ -498,6 +507,14 @@ impl KeyScan {
         if !keep_waiting && self.keys_superseded_by_next_batch {
             self.merge_keys(Vec::new(), false, true);
         }
+
+        let new_matched_len = if self.keys_superseded_by_next_batch {
+            0
+        } else {
+            self.keys.len() as u64
+        };
+        let page_scanned = request.batch_count.saturating_mul(request.masters.max(1) as u64);
+        self.scanned_estimate = self.scanned_estimate.saturating_add(page_scanned).max(new_matched_len);
 
         let more = self.cursors.is_some() && within_filter_budget && self.scanned_len() < request.max_keys;
         if !more {
@@ -934,6 +951,11 @@ impl KeyScan {
     #[cfg(test)]
     pub(super) fn set_scan_completed_for_test(&mut self, completed: bool) {
         self.scan_completed = completed;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_scanned_estimate_for_test(&mut self, scanned: u64) {
+        self.scanned_estimate = scanned;
     }
 
     #[cfg(test)]

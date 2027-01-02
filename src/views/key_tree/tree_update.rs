@@ -232,6 +232,17 @@ impl ZedisKeyTree {
             TtlFilter::All
         };
 
+        let live_keyword = if self.is_live_filter_active(cx) {
+            let draft = self.keyword_state.read(cx).value();
+            if draft.is_empty() {
+                query.keyword_match()
+            } else {
+                query.with_keyword(draft).keyword_match()
+            }
+        } else {
+            query.keyword_match()
+        };
+
         Some(TreeBuildSnapshot {
             keys_snapshot,
             key_ttls_snapshot,
@@ -250,7 +261,7 @@ impl ZedisKeyTree {
             preserve_expand,
             expanded_items: self.state.expanded_items.clone(),
             suppressed: self.state.suppressed_auto_expand.clone(),
-            keyword: query.keyword_match(),
+            keyword: live_keyword,
             sort: self.state.sort,
             flat: self.state.flat_view,
             metadata_snapshot,

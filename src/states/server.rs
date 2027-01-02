@@ -427,6 +427,12 @@ impl ZedisServerState {
         self.scan.scan_completed()
     }
 
+    /// Estimated number of keyspace entries visited across `SCAN` pages in the
+    /// active query (equal to or above matched keys when filtering).
+    pub fn scanned_estimate(&self) -> u64 {
+        self.scan.scanned_estimate()
+    }
+
     /// Check if a scan is currently in progress
     pub fn scanning(&self) -> bool {
         self.scan.scanning()
@@ -765,6 +771,12 @@ impl ZedisServerState {
             self.readings.set_dbsize(size);
         }
         self.scan.set_scan_completed_for_test(scan_completed);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_scanned_estimate_for_test(&mut self, scanned: u64, cx: &mut Context<Self>) {
+        self.scan.set_scanned_estimate_for_test(scanned);
         cx.notify();
     }
 

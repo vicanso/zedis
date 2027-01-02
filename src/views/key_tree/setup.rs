@@ -173,8 +173,9 @@ impl ZedisKeyTree {
 
         // Enter always searches. × / Escape / delete-to-empty after a MATCH
         // scan starts an unfiltered SCAN — the loaded set is those hits, so
-        // a local rebuild cannot restore the tree. Typing then backspacing a
-        // draft never submitted leaves `server_state.keyword()` empty and does not.
+        // a local rebuild cannot restore the tree. On a completed unfiltered
+        // scan, typing filters loaded keys live without extra SCAN round-trips;
+        // otherwise `cx.notify()` updates the unsubmitted Enter hint.
         subscriptions.push(
             cx.subscribe_in(&keyword_state, window, |view, input, event, _, cx| match event {
                 InputEvent::PressEnter { .. } => {
@@ -187,6 +188,13 @@ impl ZedisKeyTree {
                     ) =>
                 {
                     view.handle_filter(true, cx);
+                }
+                InputEvent::Change => {
+                    if view.is_live_filter_active(cx) {
+                        view.update_key_tree(true, cx);
+                    } else {
+                        cx.notify();
+                    }
                 }
                 _ => {}
             }),

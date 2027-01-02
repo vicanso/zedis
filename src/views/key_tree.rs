@@ -165,6 +165,8 @@ struct KeyTreeState {
     sort: KeySort,
     /// Flat mode: one row per key, no folders.
     flat_view: bool,
+    /// Last placeholder string applied to `keyword_state`.
+    last_keyword_placeholder: SharedString,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -581,6 +583,18 @@ impl ZedisKeyTree {
     /// ancestor folder aggregates stay consistent (local-only, no re-SCAN).
     fn refresh_metadata_for_key(&mut self, _key: &SharedString, cx: &mut Context<Self>) {
         self.update_key_tree(true, cx);
+    }
+
+    /// Whether typing in the keyword box filters loaded keys client-side
+    /// without starting a new `SCAN`: true once a full scan finished without a
+    /// server-side `MATCH` keyword filter and outside `Exact`/regex modes.
+    pub(super) fn is_live_filter_active(&self, cx: &App) -> bool {
+        let server_state = self.server_state.read(cx);
+        let query = server_state.query_spec();
+        server_state.scan_completed()
+            && query.keyword_str().is_empty()
+            && query.effective_mode() != QueryMode::Exact
+            && !query.regex_mode()
     }
 
     /// Pick a file and write the prepared keys CSV to it, reporting via a
