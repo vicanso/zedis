@@ -7,11 +7,47 @@
 <!-- Relative, like every address on this page: see `root` below. -->
 <link rel="icon" type="image/png" href="./assets/icon.png" />
 <style>
-  :root { color-scheme: light dark; --line: #8883; --bad: #cf222e; }
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #1e1e1e; }
-  body { font: 14px/1.5 ui-sans-serif, system-ui, sans-serif; color: #ddd; }
+  :root {
+    color-scheme: light dark;
+    --bg: #ffffff;
+    --fg: #1f2328;
+    --line: rgba(31, 35, 40, .16);
+    --bad: #cf222e;
+    --good: #1a7f37;
+    --accent: #0969da;
+    --link: #0969da;
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #1e1e1e;
+    --fg: #ddd;
+    --line: #8883;
+    --bad: #f85149;
+    --good: #3fb950;
+    --accent: #1f6feb;
+    --link: #58a6ff;
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --bg: #1e1e1e;
+      --fg: #ddd;
+      --line: #8883;
+      --bad: #f85149;
+      --good: #3fb950;
+      --accent: #1f6feb;
+      --link: #58a6ff;
+    }
+  }
+  html, body { margin: 0; min-height: 100%; overflow-x: hidden; overflow-y: auto; background: var(--bg); color: var(--fg); }
+  html.app-running, html.app-running body { height: 100%; overflow: hidden; }
+  body { font: 14px/1.5 ui-sans-serif, system-ui, sans-serif; }
   canvas { display: block; }
-  main { max-width: 22rem; margin: 18vh auto 0; padding: 1.5rem; border: 1px solid var(--line); border-radius: .5rem; }
+  main { max-width: 22rem; width: min(22rem, calc(100% - 2rem)); box-sizing: border-box;
+         margin: min(12vh, 4rem) auto 2rem; padding: 1.5rem; border: 1px solid var(--line); border-radius: .5rem; }
   h1 { font-size: 1.1rem; margin: 0 0 1rem; }
   label { display: block; }
   label + label, #login-credentials > label + label, #login-mfa > label { margin-top: .75rem; }
@@ -23,21 +59,21 @@
   input, textarea { width: 100%; box-sizing: border-box; padding: .5rem; border: 1px solid var(--line);
           border-radius: .375rem; background: transparent; color: inherit; font: inherit; }
   textarea { resize: vertical; }
-  button { margin-top: .75rem; padding: .5rem 1rem; border: 0; border-radius: .375rem; background: #1f6feb; color: #fff;
+  button { margin-top: .75rem; padding: .5rem 1rem; border: 0; border-radius: .375rem; background: var(--accent); color: #fff;
            font: inherit; cursor: pointer; }
   button.secondary { width: 100%; background: transparent; color: inherit; border: 1px solid var(--line); }
   button:disabled { opacity: .5; cursor: default; }
   .msg { margin-top: .75rem; white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: .85rem; }
   .bad { color: var(--bad); }
-  .good { color: #3fb950; font-family: inherit; }
+  .good { color: var(--good); font-family: inherit; }
   .note { margin: 0 0 1rem; font-size: .85rem; opacity: .8; }
-  .link { margin-top: 1rem; padding: 0; background: none; color: #58a6ff; font-size: .85rem; }
+  .link { margin-top: 1rem; padding: 0; background: none; color: var(--link); font-size: .85rem; }
   .loading-head { display: flex; align-items: center; gap: .625rem; margin-bottom: 1rem; }
   .loading-head .brand-icon { width: 24px; height: 24px; border-radius: .375rem; flex: 0 0 auto; }
   .loading-head h1 { margin: 0; font-size: 1.1rem; }
   .loading-pct { margin-left: auto; font-variant-numeric: tabular-nums; font-family: ui-monospace, monospace; font-size: .85rem; opacity: .85; }
   .progress-track { position: relative; width: 100%; height: 6px; border-radius: 999px; background: var(--line); overflow: hidden; }
-  .progress-bar { height: 100%; width: 0%; border-radius: 999px; background: #1f6feb; transition: width .12s ease-out; }
+  .progress-bar { height: 100%; width: 0%; border-radius: 999px; background: var(--accent); transition: width .12s ease-out; }
   .progress-track[data-indeterminate="true"] .progress-bar { width: 35%; animation: zedis-indeterminate 1.2s ease-in-out infinite; }
   .progress-track[data-error="true"] .progress-bar { background: var(--bad); transition: none; }
   @keyframes zedis-indeterminate { 0% { transform: translateX(-110%); } 100% { transform: translateX(300%); } }
@@ -50,6 +86,23 @@
   .loading-detail { flex: 0 0 auto; font-family: ui-monospace, monospace; font-variant-numeric: tabular-nums; font-size: .8rem; opacity: .7; }
   [hidden] { display: none !important; }
 </style>
+<script>
+  // Apply saved/system theme synchronously before body paints to avoid flash.
+  (function () {
+    try {
+      const toml = localStorage.getItem("zedis:zedis.toml") || "";
+      const m = toml.match(/^\s*theme\s*=\s*"(light|dark)"/m);
+      const dark = m
+        ? m[1] === "dark"
+        : Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      const theme = dark ? "dark" : "light";
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.style.colorScheme = theme;
+    } catch {
+      // ignore storage errors in restricted contexts
+    }
+  })();
+</script>
 </head>
 <body>
 <main id="login" hidden>
@@ -178,6 +231,7 @@
     <button id="register-go" type="submit"></button>
   </form>
   <div class="msg bad" id="register-msg"></div>
+  <button id="register-to-login" class="link" type="button" data-i18n="sign_in_instead">Sign in instead</button>
 </main>
 <main id="loading" hidden>
   <div class="loading-head">
@@ -259,6 +313,30 @@
     },
     true,
   );
+
+  function preferredTheme() {
+    try {
+      const toml = localStorage.getItem("zedis:zedis.toml") || "";
+      const m = toml.match(/^\s*theme\s*=\s*"(light|dark)"/m);
+      if (m) return m[1];
+    } catch {
+      // private mode / denied storage: fall through to system preference
+    }
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+
+  function applyTheme() {
+    const theme = preferredTheme();
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.style.colorScheme = theme;
+    const icon = document.querySelector(".brand-icon");
+    if (icon) {
+      icon.src = theme === "dark" ? "./assets/icon-light.png" : "./assets/icon.png";
+    }
+    return theme;
+  }
+  applyTheme();
+  window.matchMedia?.("(prefers-color-scheme: dark)")?.addEventListener?.("change", applyTheme);
 
   const SUPPORTED_LOCALES = ["en", "zh", "zh-TW", "de", "es", "fr", "ja", "ko", "pt", "ru"];
   // The UI language the first frame will `t!`. Saved preference lives in
@@ -374,6 +452,7 @@
       if (prefs) {
         try {
           localStorage.setItem("zedis:zedis.toml", prefs.value);
+          applyTheme();
         } catch {
           // denied storage: the application starts on its defaults
         }
@@ -550,6 +629,7 @@
       const appleKeyboard = /mac|iphone|ipad/i.test(navigator.userAgentData?.platform || navigator.platform || "");
       // `root`, not the origin: the module builds `/v1/…` and the icon URLs
       // on it, so they follow the page under a base path.
+      document.documentElement.classList.add("app-running");
       mod.run(root, new Uint8Array(font), appleKeyboard, pageData);
       // A page nobody is looking at polls the bridge far less often. Browsers
       // throttle a hidden tab's timers but never stop them, and a tab left
@@ -561,6 +641,7 @@
       }
       reportVisibility();
     } catch (e) {
+      document.documentElement.classList.remove("app-running");
       setProgress({ text: t("start_failed", { error: e }), error: true });
     } finally {
       starting = false;
@@ -580,11 +661,15 @@
   // form only comes back when /v1/servers answers 401 — the login lapsed, was
   // closed, or the account's password changed.
   let awaitingMfa = false;
+  let loginOffers = { open: false, signup: false, oidc: false };
   function setMfaStep(active) {
     awaitingMfa = active;
     $("login-credentials").hidden = active;
     $("login-mfa").hidden = !active;
     $("login-back").hidden = !active;
+    $("oidc-login").hidden = active || !loginOffers.oidc;
+    $("to-setup").hidden = active || !loginOffers.open;
+    $("to-signup").hidden = active || !loginOffers.signup;
     $("totp").required = active;
     $("go").textContent = t(active ? "mfa_verify" : "sign_in");
     if (!active) $("totp").value = "";
@@ -689,13 +774,9 @@
 
   async function showSignIn() {
     const { open, signup, oidcLabel } = await offers();
-    $("to-setup").hidden = !open;
-    $("to-signup").hidden = !signup;
+    loginOffers = { open, signup, oidc: Boolean(oidcLabel) };
     if (oidcLabel) {
       $("oidc-login").textContent = t("sign_in_with", { provider: oidcLabel });
-      $("oidc-login").hidden = false;
-    } else {
-      $("oidc-login").hidden = true;
     }
     setMfaStep(false);
     if (open) {
@@ -799,7 +880,24 @@
 
   // `#invite=<code>`: the fragment is never sent to the bridge, so the code
   // stays out of every access log on the way; it goes in a request body.
+  $("register-to-login").onclick = async () => {
+    const btn = $("register-to-login");
+    btn.disabled = true;
+    try {
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+      if (await signedIn()) {
+        await start();
+      } else {
+        await showSignIn();
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
   async function showInvitation(code) {
+    $("register-form").hidden = false;
+    $("register-msg").textContent = "";
     show("register");
     const res = await send("POST", "/v1/invitation", { code });
     if (!res.ok) {

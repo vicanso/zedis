@@ -488,6 +488,15 @@ mod tests {
                 .expect("html")
                 .contains("<title>Zedis</title>")
         );
+        let html = std::str::from_utf8(&index.data).expect("utf-8 html");
+        assert!(html.contains("id=\"register-to-login\""));
+        assert!(html.contains("html.app-running, html.app-running body"));
+        assert!(html.contains("overflow-y: auto"));
+        assert!(html.contains("zedis:zedis.toml"));
+        assert!(html.contains("./assets/icon-light.png"));
+        assert!(html.contains("./assets/icon.png"));
+        assert!(!html.contains("src=\"/"));
+        assert!(!html.contains("href=\"/"));
         assert!(embedded_has("fonts/OFL.txt"), "the font's licence ships with the font");
         assert_eq!(request_key("/../Cargo.toml"), None, "nothing outside www");
         assert!(!embedded_has("missing.html"));

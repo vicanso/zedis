@@ -32,6 +32,7 @@ use crate::states::{
 };
 use crate::views::unavailable_chip;
 use gpui::{Entity, SharedString, Subscription, Task, Window, div, prelude::*, rems};
+use gpui_kit::TestSupportExt;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
@@ -986,8 +987,10 @@ impl Render for ZedisPersistence {
 
         let nodes = self.persistence_nodes(cx);
 
-        let mut body = v_flex().size_full().overflow_y_scrollbar();
-        body = body.child(self.render_header(cx));
+        let mut body = v_flex()
+            .id("persistence-body-scroll")
+            .size_full()
+            .overflow_y_scrollbar();
         if m.loading {
             body = body.child(self.render_loading_banner(cx));
         }
@@ -1038,7 +1041,29 @@ impl Render for ZedisPersistence {
         );
         body = body.child(div().h(rems(1.0)));
 
-        body.into_any_element()
+        v_flex()
+            .id("persistence-panel")
+            .test_support()
+            .size_full()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("persistence-header")
+                    .test_support()
+                    .flex_none()
+                    .w_full()
+                    .child(self.render_header(cx)),
+            )
+            .child(
+                v_flex()
+                    .id("persistence-body-viewport")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(body),
+            )
+            .into_any_element()
     }
 }
 
@@ -1047,7 +1072,7 @@ mod tests {
     use super::*;
     use crate::helpers::DEFAULT_UI_FONT_SIZE;
     use crate::test_support::init_ui;
-    use gpui::{AppContext, TestAppContext, px, size};
+    use gpui::{AppContext, ScrollDelta, TestAppContext, point, px, size};
     use gpui_kit::base::test_support::texts;
     use gpui_kit::component::{Root, Theme};
     use gpui_kit::test::TestWindowExt;
@@ -1151,5 +1176,74 @@ mod tests {
             })
             .expect("window is open");
         }
+    }
+
+    #[gpui::test]
+    fn header_stays_pinned_while_cluster_persistence_body_scrolls(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let nodes: Vec<PersistenceNodeSnapshot> = (0..18)
+            .map(|i| PersistenceNodeSnapshot {
+                label: format!("10.0.1.{}:7000", i + 1).into(),
+                rdb_last_bgsave_success: true,
+                aof_enabled: true,
+                aof_current_size: 4096,
+                ..Default::default()
+            })
+            .collect();
+        let handle = cx.open_window(size(px(960.), px(600.)), |window, cx| {
+            let view = cx.new(|cx| ZedisPersistence::new(server_state.clone(), window, cx));
+            view.update(cx, |this, cx| {
+                this.test_metrics = Some((
+                    RedisMetrics {
+                        rdb_last_bgsave_success: true,
+                        aof_enabled: true,
+                        aof_last_bgrewrite_success: true,
+                        aof_last_write_success: true,
+                        ..Default::default()
+                    },
+                    nodes,
+                ));
+                cx.notify();
+            });
+            Root::new(view, window, cx)
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let header_bounds = window.find("persistence-header").bounds();
+            let refresh_bounds = window.find("persistence-refresh").bounds();
+            let scroll_bounds = window.find("persistence-body-viewport").bounds();
+            let bgsave_y_before = window.find("persistence-bgsave").bounds().origin.y;
+
+            assert!(header_bounds.bottom() <= scroll_bounds.origin.y + px(1.));
+            assert!(scroll_bounds.bottom() <= px(601.));
+            assert!(
+                bgsave_y_before > scroll_bounds.bottom(),
+                "18 cluster nodes should overflow 600px scroll viewport"
+            );
+
+            window.scroll(
+                "persistence-body-viewport",
+                ScrollDelta::Pixels(point(px(0.), px(-260.))),
+                cx,
+            );
+            window.render_frame(cx);
+
+            assert_eq!(
+                window.find("persistence-header").bounds().origin.y,
+                header_bounds.origin.y
+            );
+            assert_eq!(
+                window.find("persistence-refresh").bounds().origin.y,
+                refresh_bounds.origin.y
+            );
+            let bgsave_y_after = window.find("persistence-bgsave").bounds().origin.y;
+            assert!(
+                bgsave_y_after < bgsave_y_before,
+                "persistence body should scroll upward ({bgsave_y_before:?} -> {bgsave_y_after:?})"
+            );
+        })
+        .expect("window is open");
     }
 }

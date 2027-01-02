@@ -353,13 +353,13 @@ pub fn install_crypto_provider() {}
 pub use manager::ShardedPubSub;
 pub use manager::get_connection_manager;
 pub use manager::{
-    AccessMode, AtomicSlotMigration, CLUSTER_HASH_SLOTS, ClusterSlotMap, CommandLogKind, CommandStat, ExpireCondition,
-    FAILOVER_TIMEOUT_MS, HeatMetric, HeatProbe, KeyMemoryUsage, MAX_PUBSUB_CHANNELS, MatchLocation, NodeHealth,
-    PubsubChannel, PubsubChannelsSnapshot, REBALANCE_THRESHOLD_PCT, RebalanceMove, RedisClientDescription,
-    SearchableType, SlotMigrationDialect, SlowLogEntry, TopologyEntry, TopologyMaster, ValueMatch, ValueSearchRound,
-    ValueSearchSpec, cluster_cancel_slot_migrations, cluster_get_slot_migrations, cluster_migrate_slots,
-    command_log_reset, command_logs, group_slot_ranges, plan_cluster_rebalance, plan_reshard_slots, slots_in_ranges,
-    unassigned_slot_ranges,
+    AccessMode, AtomicSlotMigration, CLUSTER_HASH_SLOTS, ClusterMasterSlotSummary, ClusterSlotMap, ClusterSlotRange,
+    CommandLogKind, CommandStat, ExpireCondition, FAILOVER_TIMEOUT_MS, HeatMetric, HeatProbe, KeyMemoryUsage,
+    MAX_PUBSUB_CHANNELS, MatchLocation, NodeHealth, PubsubChannel, PubsubChannelsSnapshot, REBALANCE_THRESHOLD_PCT,
+    RebalanceMove, RedisClientDescription, SearchableType, SlotMigrationDialect, SlowLogEntry, TopologyEntry,
+    TopologyMaster, ValueMatch, ValueSearchRound, ValueSearchSpec, cluster_cancel_slot_migrations,
+    cluster_get_slot_migrations, cluster_migrate_slots, command_log_reset, command_logs, group_slot_ranges,
+    plan_cluster_rebalance, plan_reshard_slots, slots_in_ranges, unassigned_slot_ranges,
 };
 pub use search::{
     AggregateCursorResult, AggregateOptions, AggregateResult, CreateFieldSpec, CreateIndexOptions, FieldKind,

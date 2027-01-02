@@ -61,7 +61,9 @@ use crate::states::{
 };
 use crate::views::{ZedisSentinelMonitorDialog, ZedisSentinelSetDialog, focus_button, unavailable_chip};
 use gpui::{Entity, Hsla, SharedString, Subscription, Task, Window, div, prelude::*, px, rems};
+use gpui_kit::TestSupportExt;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, WindowExt,
@@ -76,7 +78,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use tracing::info;
-use zedis_ui::{ZedisDialog, panel_header};
+use zedis_ui::{ZedisDialog, panel_header, panel_subbar};
 
 // One module per mode, and per tab of the cluster mode — the three modes
 // never render together (ADR 6), so they never needed to share a file.
@@ -425,7 +427,7 @@ impl ZedisTopology {
             ClusterTab::Load => self.render_load_tab(window, cx),
             ClusterTab::Reshard => self.render_reshard_tab(window, cx),
         };
-        let mut col = v_flex().gap_3().child(self.render_cluster_tabs(cx));
+        let mut col = v_flex().w_full().gap_3();
         if let Some(banner) = self.render_readonly_banner(cx) {
             col = col.child(banner);
         }
@@ -500,16 +502,45 @@ impl Render for ZedisTopology {
                 }))
         });
 
-        v_flex().size_full().child(header).child(
-            v_flex()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .p_4()
-                .gap_3()
-                .children(first_visit_hint)
-                .child(body),
-        )
+        let show_cluster_tabs = self.mode == TopologyMode::Cluster;
+        let scroll_body = v_flex()
+            .id("topology-body-scroll")
+            .size_full()
+            .overflow_y_scrollbar()
+            .p_4()
+            .gap_3()
+            .children(first_visit_hint)
+            .child(body);
+
+        v_flex()
+            .id("topology-panel")
+            .test_support()
+            .size_full()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("topology-header")
+                    .test_support()
+                    .flex_none()
+                    .w_full()
+                    .child(header),
+            )
+            .when(show_cluster_tabs, |this| {
+                this.child(
+                    panel_subbar()
+                        .id("topology-cluster-tabs")
+                        .child(self.render_cluster_tabs(cx)),
+                )
+            })
+            .child(
+                v_flex()
+                    .id("topology-body-viewport")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(scroll_body),
+            )
     }
 }
 
@@ -529,7 +560,7 @@ mod tests {
     };
     use crate::helpers::DEFAULT_UI_FONT_SIZE;
     use crate::test_support::{init_ui, record_events, take_events};
-    use gpui::{AnyWindowHandle, Role, TestAppContext, px, size};
+    use gpui::{AnyWindowHandle, Role, ScrollDelta, TestAppContext, point, px, size};
     use gpui_kit::component::Root;
     use gpui_kit::test::TestWindowExt;
     use std::collections::HashSet;
@@ -813,6 +844,176 @@ mod tests {
             assert!(window.find("topo-snt-remove-mymaster").visible());
             assert!(window.find("topo-snt-add-master").visible());
             assert!(window.find("topo-snt-flushconfig").visible());
+        })
+        .expect("window open");
+    }
+
+    fn build_cluster_topology(
+        cx: &mut TestAppContext,
+        master_count: usize,
+    ) -> (AnyWindowHandle, Entity<ZedisTopology>) {
+        use crate::connection::{ClusterMasterSlotSummary, ClusterSlotRange};
+        let masters: Vec<TopologyMaster> = (0..master_count)
+            .map(|i| TopologyMaster {
+                master: TopologyEntry {
+                    node_id: format!("node-master-{i:04}-abcdef0123456789"),
+                    addr: format!("10.0.1.{}:7000", i + 1),
+                    role_marker: "●".into(),
+                    annotation: format!("{}-{}", i * 100, i * 100 + 99),
+                    ..Default::default()
+                },
+                replicas: vec![TopologyEntry {
+                    node_id: format!("node-repl-{i:04}-abcdef0123456789"),
+                    addr: format!("10.0.2.{}:7001", i + 1),
+                    role_marker: "↳".into(),
+                    ..Default::default()
+                }],
+            })
+            .collect();
+        let owners = masters
+            .iter()
+            .enumerate()
+            .map(|(i, m)| ClusterSlotRange {
+                start: i as u16 * 100,
+                end: i as u16 * 100 + 99,
+                node_id: m.master.node_id.to_string(),
+                addr: m.master.addr.to_string(),
+                color_index: i,
+            })
+            .collect();
+        let slot_map = ClusterSlotMap {
+            owners,
+            masters: masters
+                .iter()
+                .enumerate()
+                .map(|(i, m)| ClusterMasterSlotSummary {
+                    node_id: m.master.node_id.to_string(),
+                    addr: m.master.addr.to_string(),
+                    color_index: i,
+                    slot_count: 100,
+                })
+                .collect(),
+            assigned_slots: (master_count * 100).min(16384) as u32,
+            ..Default::default()
+        };
+        let server_state = cx.new(|_| {
+            let mut state = ZedisServerState::new_for_test("cluster-topo-scroll-test");
+            state.set_topology_for_test(
+                (master_count, master_count * 2),
+                RedisClientDescription {
+                    server_type: "Cluster".into(),
+                    topology: masters,
+                    slot_map,
+                    ..Default::default()
+                },
+            );
+            state
+        });
+        let mut topology = None;
+        let handle = cx.open_window(size(px(960.), px(600.)), |window, cx| {
+            let view = cx.new(|cx| ZedisTopology::new(server_state.clone(), window, cx));
+            topology = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        (handle.into(), topology.expect("topology built"))
+    }
+
+    #[gpui::test]
+    fn cluster_topology_pins_header_and_tabs_while_body_scrolls_at_600px(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let (handle, topology) = build_cluster_topology(cx, 60);
+
+        // Nodes tab overflows 600px viewport: header + cluster sub-tabs stay pinned while body scrolls.
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let header_bounds = window.find("topology-header").bounds();
+            let refresh_bounds = window.find("topo-refresh").bounds();
+            let scroll_bounds = window.find("topology-body-viewport").bounds();
+            let last_forget_y_before = window
+                .find("topo-forget-node-repl-0059-abcdef0123456789")
+                .bounds()
+                .origin
+                .y;
+
+            assert!(header_bounds.bottom() <= refresh_bounds.origin.y + px(12.));
+            assert!(refresh_bounds.bottom() <= scroll_bounds.origin.y + px(12.));
+            assert!(scroll_bounds.bottom() <= px(601.));
+            assert!(
+                last_forget_y_before > scroll_bounds.bottom(),
+                "60 masters + replicas should overflow 600px scroll viewport"
+            );
+
+            window.scroll(
+                "topology-body-viewport",
+                ScrollDelta::Pixels(point(px(0.), px(-280.))),
+                cx,
+            );
+            window.render_frame(cx);
+
+            assert_eq!(window.find("topology-header").bounds().origin.y, header_bounds.origin.y);
+            assert_eq!(window.find("topo-refresh").bounds().origin.y, refresh_bounds.origin.y);
+            let last_forget_y_after = window
+                .find("topo-forget-node-repl-0059-abcdef0123456789")
+                .bounds()
+                .origin
+                .y;
+            assert!(
+                last_forget_y_after < last_forget_y_before,
+                "nodes body should scroll upward ({last_forget_y_before:?} -> {last_forget_y_after:?})"
+            );
+        })
+        .expect("window open");
+
+        // Slots tab with assigned ranges + unassigned gaps also keeps header/tabs pinned and scrolls cleanly.
+        cx.update(|cx| {
+            topology.update(cx, |this, cx| this.set_cluster_tab(ClusterTab::Slots, cx));
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let header_y = window.find("topology-header").bounds().origin.y;
+            let tabs_y = window.find("topo-refresh").bounds().origin.y;
+            let scroll_bounds = window.find("topology-body-viewport").bounds();
+            let addslots_y_before = window.find("topo-addslots").bounds().origin.y;
+            assert!(scroll_bounds.bottom() <= px(601.));
+
+            window.scroll(
+                "topology-body-viewport",
+                ScrollDelta::Pixels(point(px(0.), px(-220.))),
+                cx,
+            );
+            window.render_frame(cx);
+
+            assert_eq!(window.find("topology-header").bounds().origin.y, header_y);
+            assert_eq!(window.find("topo-refresh").bounds().origin.y, tabs_y);
+            assert!(window.find("topo-addslots").bounds().origin.y < addslots_y_before);
+        })
+        .expect("window open");
+
+        // Reshard tab with many masters also keeps header/tabs pinned and scrolls cleanly at 600px.
+        cx.update(|cx| {
+            topology.update(cx, |this, cx| this.set_cluster_tab(ClusterTab::Reshard, cx));
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let header_y = window.find("topology-header").bounds().origin.y;
+            let tabs_y = window.find("topo-refresh").bounds().origin.y;
+            let scroll_bounds = window.find("topology-body-viewport").bounds();
+            let rebalance_y_before = window.find("topo-rebalance-plan").bounds().origin.y;
+            assert!(scroll_bounds.bottom() <= px(601.));
+
+            window.scroll(
+                "topology-body-viewport",
+                ScrollDelta::Pixels(point(px(0.), px(-220.))),
+                cx,
+            );
+            window.render_frame(cx);
+
+            assert_eq!(window.find("topology-header").bounds().origin.y, header_y);
+            assert_eq!(window.find("topo-refresh").bounds().origin.y, tabs_y);
+            assert!(window.find("topo-rebalance-plan").bounds().origin.y < rebalance_y_before);
         })
         .expect("window open");
     }
