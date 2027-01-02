@@ -216,7 +216,7 @@ impl Zedis {
 
     fn reset_sidebar_width(&mut self, cx: &mut Context<Self>) {
         let store = cx.global::<ZedisGlobalStore>().clone();
-        if store.read(cx).sidebar_width().is_none() {
+        if store.read(cx).sidebar_collapsed() || store.read(cx).sidebar_width().is_none() {
             return;
         }
         store.update(cx, |state, _| {
@@ -476,11 +476,12 @@ mod tests {
         assert_eq!(sidebar_width_px(cx, handle), px(220.));
 
         // Pull left again past threshold and release pointer: collapses & restores pre-drag 260px.
+        // The resize handle remains mounted on the collapsed rail edge so dragging right re-expands.
         cx.update_window(handle, |_, window, cx| {
             window.pointer_move(point(px(80.), handle_center.y), Some(MouseButton::Left), cx);
             window.pointer_up(point(px(80.), handle_center.y), MouseButton::Left, cx);
             window.render_frame(cx);
-            assert!(window.try_find(SIDEBAR_RESIZE_HANDLE_ID).is_none());
+            assert!(window.find(SIDEBAR_RESIZE_HANDLE_ID).visible());
         })
         .expect("the window is open");
         cx.run_until_parked();
@@ -489,7 +490,21 @@ mod tests {
         assert_eq!(sidebar_width_px(cx, handle), px(52.));
         assert_eq!(stored(cx, |s| s.sidebar_width()), Some(px(260.)));
 
-        // Clicking the rail expand button restores the pre-drag 260px width.
+        // Dragging the collapsed rail's border right past the threshold smoothly re-expands it.
+        drag_sidebar_to(cx, handle, px(220.));
+        assert!(!stored(cx, |s| s.sidebar_collapsed()));
+        assert_eq!(sidebar_width_px(cx, handle), px(220.));
+
+        // Collapse again via button, then restore saved pre-drag width on re-expand.
+        cx.update_window(handle, |_, window, cx| {
+            window.click("sidebar-rail-toggle", cx);
+            window.render_frame(cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        assert!(stored(cx, |s| s.sidebar_collapsed()));
+
+        // Clicking the rail expand button restores the saved 220px width.
         cx.update_window(handle, |_, window, cx| {
             window.click("sidebar-rail-toggle", cx);
             window.render_frame(cx);
@@ -498,7 +513,7 @@ mod tests {
         cx.run_until_parked();
 
         assert!(!stored(cx, |s| s.sidebar_collapsed()));
-        assert_eq!(sidebar_width_px(cx, handle), px(260.));
+        assert_eq!(sidebar_width_px(cx, handle), px(220.));
     }
 
     #[gpui::test]

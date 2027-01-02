@@ -48,6 +48,12 @@ use gpui_kit::component::{
 };
 use std::collections::HashSet;
 
+struct VisibleSection<'a> {
+    section: &'a SidebarSection,
+    entries: Vec<&'a SidebarServerEntry>,
+    is_collapsed: bool,
+}
+
 struct SectionRowsRenderCtx<'a> {
     is_match_route: bool,
     named_groups: &'a [String],
@@ -61,12 +67,13 @@ impl ZedisSidebar {
     fn render_section_server_rows(
         &self,
         section: &SidebarSection,
+        entries: &[&SidebarServerEntry],
         ctx: &mut SectionRowsRenderCtx<'_>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let sidebar = cx.entity().downgrade();
-        for server in &section.servers {
+        for &server in entries {
             let entry = server.clone();
             let is_current = ctx.is_match_route && entry.id == self.state.server_id;
             let health = self.state.health.get(entry.id.as_ref()).copied().unwrap_or_default();
@@ -166,38 +173,67 @@ impl ZedisSidebar {
             .into_any_element()
     }
 
+    fn visible_sections<'a>(&'a self, filter_query: &str, cx: &App) -> (Vec<VisibleSection<'a>>, bool) {
+        let hide_single_ungrouped = self.state.sections.len() == 1 && self.state.sections[0].group.is_none();
+        let allow_collapse = !hide_single_ungrouped && filter_query.is_empty();
+        let global_store_ref = cx.global::<ZedisGlobalStore>().read(cx);
+        let collapsed_keys: HashSet<&str> = self
+            .state
+            .sections
+            .iter()
+            .filter(|s| global_store_ref.is_server_group_collapsed(&s.key))
+            .map(|s| s.key.as_str())
+            .collect();
+
+        let visible = self
+            .state
+            .sections
+            .iter()
+            .filter_map(|section| {
+                let entries: Vec<&SidebarServerEntry> = section
+                    .servers
+                    .iter()
+                    .filter(|entry| entry.matches_filter(section.group.as_deref(), filter_query))
+                    .collect();
+                if entries.is_empty() && !filter_query.is_empty() {
+                    return None;
+                }
+                let is_collapsed = allow_collapse && collapsed_keys.contains(section.key.as_str());
+                Some(VisibleSection {
+                    section,
+                    entries,
+                    is_collapsed,
+                })
+            })
+            .collect();
+        (visible, hide_single_ungrouped)
+    }
+
+    fn render_no_filter_matches(look: &ListLook, cx: &App) -> AnyElement {
+        h_flex()
+            .mx_2()
+            .mt_3()
+            .px_2()
+            .justify_center()
+            .child(
+                Label::new(i18n_servers(cx, "no_matching_connections"))
+                    .text_xs()
+                    .text_color(look.muted_fg),
+            )
+            .into_any_element()
+    }
+
     /// Render the scrollable server list including grouped connection rows.
     pub(super) fn render_server_list(
         &self,
         is_match_route: bool,
+        filter_query: &str,
         look: &ListLook,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let ungrouped_label = i18n_servers(cx, "ungrouped_label");
         let sidebar_collapsed = look.sidebar_collapsed;
-
-        let global_store_ref = cx.global::<ZedisGlobalStore>().read(cx);
-        let collapsed_keys: HashSet<String> = self
-            .state
-            .sections
-            .iter()
-            .filter(|s| global_store_ref.is_server_group_collapsed(&s.key))
-            .map(|s| s.key.clone())
-            .collect();
-
-        let mut rows: Vec<AnyElement> = Vec::new();
-        let mut monograms = if sidebar_collapsed {
-            unique_monograms(
-                self.state
-                    .sections
-                    .iter()
-                    .flat_map(|section| section.servers.iter().map(|entry| entry.name.as_ref())),
-            )
-            .into_iter()
-        } else {
-            Vec::new().into_iter()
-        };
 
         let mut named_groups: Vec<String> = Vec::new();
         for group in self.state.sections.iter().filter_map(|section| section.group.clone()) {
@@ -206,7 +242,20 @@ impl ZedisSidebar {
             }
         }
 
-        let hide_single_ungrouped = self.state.sections.len() == 1 && self.state.sections[0].group.is_none();
+        let (visible_sections, hide_single_ungrouped) = self.visible_sections(filter_query, cx);
+        let mut monograms = if sidebar_collapsed {
+            unique_monograms(
+                visible_sections
+                    .iter()
+                    .filter(|vs| !vs.is_collapsed)
+                    .flat_map(|vs| vs.entries.iter().map(|entry| entry.name.as_ref())),
+            )
+            .into_iter()
+        } else {
+            Vec::new().into_iter()
+        };
+
+        let mut rows: Vec<AnyElement> = Vec::new();
         let mut render_ctx = SectionRowsRenderCtx {
             is_match_route,
             named_groups: &named_groups,
@@ -215,13 +264,18 @@ impl ZedisSidebar {
             rows: &mut rows,
             look,
         };
-        for (section_idx, section) in self.state.sections.iter().enumerate() {
+        for (section_idx, vs) in visible_sections.iter().enumerate() {
             let show_header = !sidebar_collapsed && !hide_single_ungrouped;
-            let is_collapsed = show_header && collapsed_keys.contains(&section.key);
             if show_header {
-                render_ctx
-                    .rows
-                    .push(group_header(section, is_collapsed, &ungrouped_label, look, window, cx));
+                render_ctx.rows.push(group_header(
+                    vs.section,
+                    vs.entries.len(),
+                    vs.is_collapsed,
+                    &ungrouped_label,
+                    look,
+                    window,
+                    cx,
+                ));
             } else if sidebar_collapsed && section_idx > 0 {
                 render_ctx.rows.push(
                     Separator::horizontal()
@@ -232,13 +286,28 @@ impl ZedisSidebar {
                 );
             }
 
-            if !is_collapsed {
-                self.render_section_server_rows(section, &mut render_ctx, window, cx);
+            if vs.is_collapsed {
+                if sidebar_collapsed {
+                    let has_active = is_match_route && vs.entries.iter().any(|entry| entry.id == self.state.server_id);
+                    render_ctx.rows.push(rail_collapsed_group_button(
+                        vs.section,
+                        vs.entries.len(),
+                        &ungrouped_label,
+                        has_active,
+                        look,
+                        window,
+                        cx,
+                    ));
+                }
+            } else {
+                self.render_section_server_rows(vs.section, &vs.entries, &mut render_ctx, window, cx);
             }
         }
 
         if self.state.sections.is_empty() && !sidebar_collapsed {
             rows.push(Self::render_empty_server_list(look, cx));
+        } else if visible_sections.is_empty() && !filter_query.is_empty() && !sidebar_collapsed {
+            rows.push(Self::render_no_filter_matches(look, cx));
         }
 
         v_flex()
@@ -651,6 +720,7 @@ pub(super) fn expanded_server_button(row: &ResolvedServerRow<'_>, window: &mut W
 /// Group section header aligned with the Home brand spine, keyboard-accessible.
 fn group_header(
     section: &SidebarSection,
+    count: usize,
     is_collapsed: bool,
     ungrouped_label: &SharedString,
     look: &ListLook,
@@ -661,7 +731,7 @@ fn group_header(
         Some(g) => SharedString::from(g.clone()),
         None => ungrouped_label.clone(),
     };
-    let count_label = SharedString::from(section.servers.len().to_string());
+    let count_label = SharedString::from(count.to_string());
     let chevron = if is_collapsed {
         IconName::ChevronRight
     } else {
@@ -703,5 +773,60 @@ fn group_header(
                 state.toggle_server_group_collapsed(&key);
             });
         })
+        .into_any_element()
+}
+
+/// Compact group toggle rendered in the 52px rail for a collapsed server group.
+fn rail_collapsed_group_button(
+    section: &SidebarSection,
+    count: usize,
+    ungrouped_label: &SharedString,
+    has_active_server: bool,
+    look: &ListLook,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let group_label = section.group.as_deref().unwrap_or(ungrouped_label.as_ref());
+    let tooltip_text: SharedString = format!("{group_label} ({count})").into();
+    let count_label = SharedString::from(count.to_string());
+    let toggle_key = section.key.clone();
+    let header_id = SharedString::from(format!("sidebar-grp-h-{}", section.key));
+    let wrap_id = SharedString::from(format!("sidebar-grp-w-{}", section.key));
+    let mono: SharedString = get_mono_font_family().into();
+    let fg_color = if has_active_server {
+        look.accent_color
+    } else {
+        look.muted_fg
+    };
+    let tip = tooltip_text.clone();
+
+    let button = sidebar_focus_button(header_id, tooltip_text, false, false, look, window, cx)
+        .aria_expanded(false)
+        .min_w_7()
+        .h_7()
+        .px_1()
+        .justify_center()
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .child(
+            h_flex()
+                .items_center()
+                .justify_center()
+                .gap_0p5()
+                .child(Icon::new(IconName::ChevronRight).xsmall().text_color(fg_color))
+                .child(Label::new(count_label).text_xs().font_family(mono).text_color(fg_color)),
+        )
+        .on_click(move |_, _window, cx| {
+            let key = toggle_key.clone();
+            update_session_and_save(cx, "toggle_server_group_collapsed", move |state, _| {
+                state.toggle_server_group_collapsed(&key);
+            });
+        });
+
+    h_flex()
+        .id(wrap_id)
+        .w_full()
+        .my_0p5()
+        .justify_center()
+        .child(button)
         .into_any_element()
 }

@@ -196,6 +196,7 @@ shortcut_move_down = "Переместить вниз"
 shortcut_unpin = "Открепить от боковой панели"
 shortcuts_submenu = "Ярлыки боковой панели"
 shortcuts_reset = "Сбросить по умолчанию"
+filter_placeholder = "Фильтровать подключения…"
 
 [servers]
 export_passphrase_placeholder = "Пароль (необязательно) — зашифровать экспорт как токен обмена"

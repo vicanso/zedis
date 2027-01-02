@@ -196,6 +196,7 @@ shortcut_move_down = "Nach unten"
 shortcut_unpin = "Aus Seitenleiste lösen"
 shortcuts_submenu = "Seitenleisten-Kurzbefehle"
 shortcuts_reset = "Auf Standard zurücksetzen"
+filter_placeholder = "Verbindungen filtern…"
 
 [servers]
 export_passphrase_placeholder = "Passphrase (optional) — Export als Freigabe-Token verschlüsseln"

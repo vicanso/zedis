@@ -275,9 +275,7 @@ impl Render for Zedis {
                             // than overflowing) instead of pushing the bar off-screen.
                             .child(div().flex_1().min_h_0().w_full().child(self.active_content()))
                             .when(show_status_bar, |this| this.child(status_bar))
-                            .when(!sidebar_collapsed, |this| {
-                                this.child(self.sidebar_resize_handle(saved_sidebar_width, cx))
-                            }),
+                            .child(self.sidebar_resize_handle(saved_sidebar_width, cx)),
                     ),
             )
             // Command palette overlays everything (absolute, full-size

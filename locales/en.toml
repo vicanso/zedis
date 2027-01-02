@@ -196,6 +196,7 @@ shortcut_move_down = "Move down"
 shortcut_unpin = "Unpin from sidebar"
 shortcuts_submenu = "Sidebar shortcuts"
 shortcuts_reset = "Reset to defaults"
+filter_placeholder = "Filter connections…"
 
 [servers]
 export_passphrase_placeholder = "Passphrase (optional) — encrypt the export as a share token"

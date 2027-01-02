@@ -195,6 +195,7 @@ shortcut_move_down = "下移"
 shortcut_unpin = "从侧边栏取消固定"
 shortcuts_submenu = "侧边栏快捷方式"
 shortcuts_reset = "恢复默认"
+filter_placeholder = "筛选连接…"
 
 
 [servers]

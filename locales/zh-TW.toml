@@ -196,6 +196,7 @@ shortcut_move_down = "下移"
 shortcut_unpin = "從側邊欄取消釘選"
 shortcuts_submenu = "側邊欄捷徑"
 shortcuts_reset = "恢復預設"
+filter_placeholder = "篩選連線…"
 
 [servers]
 export_passphrase_placeholder = "通行碼（選填）——將匯出內容加密為分享碼"

@@ -221,7 +221,7 @@ const TOOL_CATALOG: &[ToolSpec] = &[
     view_entry(
         ServerToolsAction::Clients,
         ToolMenuPlacement::Group(ToolGroup::Observability),
-        IconName::AudioWaveform,
+        IconName::Users,
         "sidebar-tool-clients",
         |cx| i18n_clients_manager(cx, "title"),
         "cmd_clients",
@@ -257,7 +257,7 @@ const TOOL_CATALOG: &[ToolSpec] = &[
     view_entry(
         ServerToolsAction::KeyspaceNotifications,
         ToolMenuPlacement::Group(ToolGroup::Observability),
-        IconName::AudioWaveform,
+        IconName::BellRing,
         "sidebar-tool-keyspace-notifications",
         |cx| i18n_keyspace_notifications(cx, "title"),
         "cmd_keyspace_notifications",
@@ -266,7 +266,7 @@ const TOOL_CATALOG: &[ToolSpec] = &[
     view_entry(
         ServerToolsAction::TimeSeriesExplorer,
         ToolMenuPlacement::Group(ToolGroup::Observability),
-        IconName::Activity,
+        IconName::ChartLine,
         "sidebar-tool-timeseries",
         |cx| i18n_timeseries(cx, "explorer_title"),
         "cmd_timeseries_explorer",
@@ -285,7 +285,7 @@ const TOOL_CATALOG: &[ToolSpec] = &[
     view_entry(
         ServerToolsAction::ValueSearch,
         ToolMenuPlacement::Group(ToolGroup::Scripting),
-        IconName::Search,
+        IconName::FileSearch,
         "sidebar-tool-value-search",
         |cx| i18n_value_search(cx, "title"),
         "cmd_value_search",
@@ -312,7 +312,7 @@ const TOOL_CATALOG: &[ToolSpec] = &[
     view_entry(
         ServerToolsAction::LuaScripts,
         ToolMenuPlacement::Group(ToolGroup::Scripting),
-        IconName::SquareTerminal,
+        IconName::FileCode,
         "sidebar-tool-lua-scripts",
         |cx| i18n_lua_scripts(cx, "title"),
         "cmd_lua_scripts",
@@ -947,5 +947,20 @@ mod tests {
             assert!(flush_ix > 0);
             assert!(admin_entries[flush_ix].separator_before);
         });
+    }
+
+    #[test]
+    fn sidebar_tool_icons_are_all_distinct() {
+        use std::collections::HashSet;
+
+        let mut seen = HashSet::from([IconName::KeyRound, IconName::SquareTerminal]);
+        for spec in TOOL_CATALOG.iter().filter(|spec| spec.sidebar_id.is_some()) {
+            assert!(
+                seen.insert(spec.icon),
+                "duplicate sidebar icon {:?} on {:?}",
+                spec.icon,
+                spec.action
+            );
+        }
     }
 }

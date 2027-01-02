@@ -25,11 +25,17 @@ pub(crate) use menu::{
 use crate::{
     assets::Assets,
     connection::get_servers,
-    states::{ConnectionHealth, GlobalEvent, Route, ServerEvent, ZedisGlobalStore, ZedisServerState},
+    states::{ConnectionHealth, GlobalEvent, Route, ServerEvent, ZedisGlobalStore, ZedisServerState, i18n_sidebar},
+    views::placeholders::Placeholders,
 };
 use gpui::{Context, Entity, Image, ImageFormat, SharedString, Subscription, Window, div, prelude::*};
 use gpui_kit::TestSupportExt;
-use gpui_kit::component::{ActiveTheme, v_flex};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    ActiveTheme, Icon, Sizable,
+    input::{Input, InputEvent, InputState},
+    v_flex,
+};
 use look::{ListLook, list_look, sidebar_focus_button};
 use navigation::home_lives_in_the_sidebar;
 use std::collections::HashMap;
@@ -38,6 +44,8 @@ use tracing::info;
 
 pub(super) const SIDEBAR_CONTAINER_ID: &str = "sidebar-container";
 pub(super) const SIDEBAR_ACTIVE_GROUP_ID: &str = "sidebar-active-group";
+pub(super) const SIDEBAR_FILTER_ID: &str = "sidebar-server-filter";
+const SIDEBAR_FILTER_THRESHOLD: usize = 8;
 const SIDEBAR_LIST_ID: &str = "sidebar-redis-servers";
 const SIDEBAR_HOME_ROW_ID: &str = "sidebar-home-row";
 const SIDEBAR_HOME_ITEM_ID: &str = "sidebar-home-item";
@@ -96,10 +104,28 @@ pub(super) struct SidebarServerEntry {
     tag_color_key: Option<String>,
 }
 
+impl SidebarServerEntry {
+    pub(super) fn matches_filter(&self, group: Option<&str>, query: &str) -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        self.name.to_lowercase().contains(query)
+            || self.endpoint.to_lowercase().contains(query)
+            || self.tag.to_lowercase().contains(query)
+            || group.unwrap_or_default().to_lowercase().contains(query)
+    }
+}
+
 /// Sidebar navigation component providing quick access to Home and configured Redis servers.
 pub struct ZedisSidebar {
     /// Internal state with cached server list.
     state: SidebarState,
+
+    /// Compact server filter active when expanded with many connections.
+    filter_state: Entity<InputState>,
+
+    /// Localized placeholders updated on UI language change.
+    placeholders: Placeholders,
 
     /// Active tab's live server state used to track terminal state and tool gates.
     server_state: Option<Entity<ZedisServerState>>,
@@ -122,7 +148,7 @@ pub struct ZedisSidebar {
 
 impl ZedisSidebar {
     /// Create a new sidebar component with event subscriptions.
-    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = vec![];
 
         let global_state = cx.global::<ZedisGlobalStore>().state();
@@ -145,12 +171,23 @@ impl ZedisSidebar {
             cx.notify();
         }));
 
+        let filter_state = cx.new(|cx| InputState::new(window, cx).clean_on_escape());
+        let mut placeholders = Placeholders::new(cx);
+        placeholders.add(&filter_state, |cx| i18n_sidebar(cx, "filter_placeholder"), window, cx);
+        subscriptions.push(cx.subscribe(&filter_state, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        }));
+
         let load_logo = |name: &str| {
             let bytes = Assets::get(name).map(|item| item.data).unwrap_or_default();
             Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()))
         };
         let mut this = Self {
             state: SidebarState::default(),
+            filter_state,
+            placeholders,
             server_state: None,
             _server_subscription: None,
             logo: load_logo("icon.png"),
@@ -289,6 +326,7 @@ impl ZedisSidebar {
 
 impl Render for ZedisSidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.placeholders.follow(window, cx);
         let look = list_look(cx);
         let sidebar_collapsed = look.sidebar_collapsed;
         let is_match_route = !matches!(
@@ -297,9 +335,17 @@ impl Render for ZedisSidebar {
         );
         let is_home_current = is_match_route && self.state.server_id.is_empty();
         let show_pinned_home = home_lives_in_the_sidebar();
+        let total_servers: usize = self.state.sections.iter().map(|s| s.servers.len()).sum();
+        let show_filter = !sidebar_collapsed && total_servers >= SIDEBAR_FILTER_THRESHOLD;
+        let filter_query = if show_filter {
+            self.filter_state.read(cx).value().trim().to_lowercase()
+        } else {
+            String::new()
+        };
         let theme = cx.theme();
         let sidebar_bg = theme.sidebar;
         let sidebar_border = theme.sidebar_border;
+        let muted_fg = theme.muted_foreground;
 
         v_flex()
             .size_full()
@@ -315,8 +361,20 @@ impl Render for ZedisSidebar {
                         .child(self.home_band(is_home_current, &look, window, cx)),
                 )
             })
+            .when(show_filter, |this| {
+                this.child(
+                    div().flex_none().mx_2().mt_2().mb_1().child(
+                        Input::new(&self.filter_state)
+                            .id(SIDEBAR_FILTER_ID)
+                            .small()
+                            .cleanable(true)
+                            .prefix(Icon::new(IconName::Search).text_color(muted_fg)),
+                    ),
+                )
+            })
             .child(div().flex_1().size_full().min_h_0().child(self.render_server_list(
                 is_match_route,
+                &filter_query,
                 &look,
                 window,
                 cx,

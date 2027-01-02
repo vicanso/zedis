@@ -198,9 +198,17 @@ fn the_list_draws_home_its_rows_and_closes_a_group(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("sidebar-rail-toggle").is_none());
-        for id in [SIDEBAR_HOME_ITEM_ID, "sidebar-srv-a", "sidebar-srv-b", "sidebar-srv-c"] {
-            assert!(window.try_find(id).is_some(), "{id} in the rail");
-        }
+        assert!(window.try_find(SIDEBAR_HOME_ITEM_ID).is_some());
+        assert_eq!(window.find("sidebar-grp-h-prod").expanded(), Some(false));
+        assert!(
+            window.try_find("sidebar-srv-a").is_none(),
+            "collapsed group stays hidden in rail"
+        );
+        assert!(
+            window.try_find("sidebar-srv-b").is_none(),
+            "collapsed group stays hidden in rail"
+        );
+        assert!(window.try_find("sidebar-srv-c").is_some(), "sidebar-srv-c in the rail");
     })
     .expect("the window is open");
 }
@@ -861,4 +869,126 @@ fn sidebar_add_buttons_emit_new_server_and_hide_when_read_only(cx: &mut TestAppC
     })
     .expect("window open");
     pretend_account_read_only(false);
+}
+
+#[gpui::test]
+fn sidebar_filter_appears_at_eight_servers_and_filters_by_name_endpoint_group_or_tag(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let (handle, sidebar, _) = open_sidebar(cx);
+
+    // Fewer than 8 servers: filter bar stays hidden.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(SIDEBAR_FILTER_ID).is_none());
+    })
+    .expect("window open");
+
+    // 8+ servers: filter bar mounts cleanly inside container with focus-ring inset.
+    let many_sections = vec![
+        SidebarSection {
+            key: "payments".into(),
+            group: Some("payments".into()),
+            servers: (1..=5)
+                .map(|i| SidebarServerEntry {
+                    id: format!("pay-{i}").into(),
+                    name: format!("pay-node-{i}").into(),
+                    endpoint: format!("10.0.1.{i}:6379").into(),
+                    tag: if i == 1 { "Prod" } else { "" }.into(),
+                    tag_color_key: (i == 1).then(|| "red".to_string()),
+                })
+                .collect(),
+        },
+        SidebarSection {
+            key: "analytics".into(),
+            group: Some("analytics".into()),
+            servers: (1..=4)
+                .map(|i| SidebarServerEntry {
+                    id: format!("ana-{i}").into(),
+                    name: format!("metrics-{i}").into(),
+                    endpoint: format!("10.0.2.{i}:638{i}").into(),
+                    tag: if i == 2 { "UAT" } else { "" }.into(),
+                    tag_color_key: None,
+                })
+                .collect(),
+        },
+    ];
+    sidebar.update(cx, |sidebar, cx| sidebar.set_sections_for_test(many_sections, cx));
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find(SIDEBAR_FILTER_ID).visible());
+        let container = window.find(SIDEBAR_CONTAINER_ID).bounds();
+        assert_inset_for_focus_ring(window, SIDEBAR_FILTER_ID, container);
+    })
+    .expect("filter visible");
+
+    let filter = sidebar.read_with(cx, |s, _| s.filter_state.clone());
+    // Match by endpoint port (`6382` -> `ana-2`) and hide non-matching sections/rows.
+    cx.update_window(handle, |_, window, cx| {
+        filter.update(cx, |state, cx| state.set_value("10.0.2.2:6382", window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-srv-ana-2").is_some());
+        assert!(window.try_find("sidebar-srv-pay-1").is_none());
+        assert!(window.try_find("sidebar-grp-h-payments").is_none());
+    })
+    .expect("filter by endpoint");
+
+    // Match by tag (`Prod` -> `pay-1`) and group (`analytics` -> `ana-*`).
+    cx.update_window(handle, |_, window, cx| {
+        filter.update(cx, |state, cx| state.set_value("prod", window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-srv-pay-1").is_some());
+        assert!(window.try_find("sidebar-srv-pay-2").is_none());
+        assert!(window.try_find("sidebar-srv-ana-1").is_none());
+
+        filter.update(cx, |state, cx| state.set_value("analytics", window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-srv-ana-1").is_some());
+        assert!(window.try_find("sidebar-srv-pay-1").is_none());
+    })
+    .expect("filter by tag and group");
+}
+
+#[gpui::test]
+fn collapsed_rail_keeps_collapsed_groups_hidden_behind_clickable_toggle_indicator(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.update(|cx| {
+        update_session_and_save(cx, "collapse_rail_and_prod_group", |state, _| {
+            if !state.is_server_group_collapsed("prod") {
+                state.toggle_server_group_collapsed("prod");
+            }
+            if !state.sidebar_collapsed() {
+                state.toggle_sidebar_collapsed();
+            }
+        });
+    });
+    cx.run_until_parked();
+
+    let (handle, _, _) = open_sidebar_with_size(cx, px(52.), px(640.));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let container = window.find(SIDEBAR_CONTAINER_ID).bounds();
+        // Collapsed group "prod" stays collapsed behind `sidebar-grp-h-prod`, hiding a & b.
+        let toggle = window.find("sidebar-grp-h-prod");
+        assert_eq!(toggle.expanded(), Some(false));
+        assert_eq!(toggle.label(), Some("prod (2)"));
+        assert!(window.try_find("sidebar-srv-a").is_none());
+        assert!(window.try_find("sidebar-srv-b").is_none());
+        // Ungrouped visible section still shows its rail monogram.
+        assert!(window.try_find("sidebar-srv-c").is_some());
+        assert_inset_for_focus_ring(window, "sidebar-grp-h-prod", container);
+
+        // Clicking the collapsed group indicator expands it in the 52px rail.
+        window.click("sidebar-grp-h-prod", cx);
+    })
+    .expect("collapsed group rendered in rail");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-srv-a").is_some());
+        assert!(window.try_find("sidebar-srv-b").is_some());
+    })
+    .expect("group expanded in rail");
 }

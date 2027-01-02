@@ -283,22 +283,30 @@ pub struct ZedisServers {
     _subscriptions: Vec<Subscription>,
 }
 
-/// Toolbar search predicate: name / host / description, case-insensitive.
-/// `query` must already be trimmed and lowercased; an empty one matches
-/// everything. Shared by the grid and the Enter shortcut so the two can never
-/// disagree about what "matches" means.
+/// Toolbar search predicate: name / host / port / host:port / group / tag / description,
+/// case-insensitive. `query` must already be trimmed and lowercased; an empty one matches
+/// everything. Shared by the grid and the Enter shortcut so the two can never disagree about what
+/// "matches" means.
 fn matches_query(server: &RedisServer, query: &str) -> bool {
     if query.is_empty() {
         return true;
     }
+    let endpoint = format!("{}:{}", server.host, server.port).to_lowercase();
     server.name.to_lowercase().contains(query)
-        || server.host.to_lowercase().contains(query)
+        || endpoint.contains(query)
         || server
             .description
             .as_deref()
             .unwrap_or_default()
             .to_lowercase()
             .contains(query)
+        || server
+            .group
+            .as_deref()
+            .unwrap_or_default()
+            .to_lowercase()
+            .contains(query)
+        || server.tag_label().unwrap_or_default().to_lowercase().contains(query)
 }
 
 impl ZedisServers {
@@ -1187,5 +1195,27 @@ mod server_sort_tests {
         // Connected ones by recency, then the never-connected pair in the
         // manual order they arrived in (a stable sort over the same key).
         assert_eq!(ids(&list), vec!["fresh", "old", "never", "also_never"]);
+    }
+
+    #[test]
+    fn matches_query_covers_host_port_group_tag_and_description() {
+        let server = RedisServer {
+            name: "primary-cache".to_string(),
+            host: "10.0.1.15".to_string(),
+            port: 6380,
+            group: Some("payments".to_string()),
+            tag: Some("prod".to_string()),
+            description: Some("Session store".to_string()),
+            ..Default::default()
+        };
+        assert!(super::matches_query(&server, ""));
+        assert!(super::matches_query(&server, "primary"));
+        assert!(super::matches_query(&server, "10.0.1.15"));
+        assert!(super::matches_query(&server, "6380"));
+        assert!(super::matches_query(&server, "10.0.1.15:6380"));
+        assert!(super::matches_query(&server, "payments"));
+        assert!(super::matches_query(&server, "prod"));
+        assert!(super::matches_query(&server, "session"));
+        assert!(!super::matches_query(&server, "staging"));
     }
 }

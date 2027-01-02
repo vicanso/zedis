@@ -196,6 +196,7 @@ shortcut_move_down = "아래로 이동"
 shortcut_unpin = "사이드바에서 고정 해제"
 shortcuts_submenu = "사이드바 바로가기"
 shortcuts_reset = "기본값으로 재설정"
+filter_placeholder = "연결 필터링…"
 
 [servers]
 export_passphrase_placeholder = "패스프레이즈 (선택 사항) — 내보내기를 공유 토큰으로 암호화"

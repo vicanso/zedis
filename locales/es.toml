@@ -196,6 +196,7 @@ shortcut_move_down = "Bajar"
 shortcut_unpin = "Desanclar de la barra lateral"
 shortcuts_submenu = "Accesos de la barra lateral"
 shortcuts_reset = "Restablecer valores predeterminados"
+filter_placeholder = "Filtrar conexiones…"
 
 [servers]
 export_passphrase_placeholder = "Contraseña (opcional): cifra la exportación como token para compartir"

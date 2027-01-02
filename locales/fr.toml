@@ -196,6 +196,7 @@ shortcut_move_down = "Descendre"
 shortcut_unpin = "Détacher de la barre latérale"
 shortcuts_submenu = "Raccourcis de la barre latérale"
 shortcuts_reset = "Réinitialiser par défaut"
+filter_placeholder = "Filtrer les connexions…"
 
 [servers]
 export_passphrase_placeholder = "Phrase secrète (optionnelle) — chiffre l'export en jeton de partage"
