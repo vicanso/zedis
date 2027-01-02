@@ -1799,6 +1799,9 @@ follow_keyspace_disabled_warning = "Уведомления пространст�
 follow_enable_on_source = "Включить на источнике (CONFIG SET notify-keyspace-events KEA)"
 follow_disconnected_notice = "Поток слежения отключён (запустите «Проверить копию» для сверки)."
 format_redis_commands = "Команды Redis CLI (.redis)"
+close_running_title = "Остановить выполняемую задачу и закрыть?"
+close_running_body = "Миграция, предпросмотр, проверка или слежение в реальном времени всё ещё выполняются. Закрытие отменит задачу."
+close_running_confirm = "Остановить и закрыть"
 
 [compare]
 title = "Сравнение ключей"
@@ -1833,6 +1836,9 @@ cancelled = "отменено"
 failed = "Сравнение не удалось"
 no_target = "Сначала выберите целевой сервер."
 same_target = "Это сам источник — выберите другой сервер или db."
+close_running_title = "Остановить сравнение и закрыть?"
+close_running_body = "Сравнение ключей всё ещё выполняется. Закрытие отменит его."
+close_running_confirm = "Остановить и закрыть"
 
 [danger]
 generic_title = "Выполнить опасную команду?"

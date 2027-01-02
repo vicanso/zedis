@@ -1799,6 +1799,9 @@ follow_keyspace_disabled_warning = "Keyspace notifications (K) are disabled on t
 follow_enable_on_source = "Enable on source (CONFIG SET notify-keyspace-events KEA)"
 follow_disconnected_notice = "Live follow stream disconnected (best-effort sync ended; run Verify Copy to reconcile)."
 format_redis_commands = "Redis CLI commands (.redis)"
+close_running_title = "Stop the running task and close?"
+close_running_body = "A migration, preview, verification, or live follow is still running. Closing cancels it."
+close_running_confirm = "Stop and close"
 
 [compare]
 title = "Compare keys"
@@ -1833,6 +1836,9 @@ cancelled = "cancelled"
 failed = "Compare failed"
 no_target = "Pick a target server first."
 same_target = "That is the source itself — pick another server or db."
+close_running_title = "Stop comparison and close?"
+close_running_body = "A key comparison is still running. Closing cancels it."
+close_running_confirm = "Stop and close"
 
 [danger]
 generic_title = "Run dangerous command?"

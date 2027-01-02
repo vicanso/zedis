@@ -27,9 +27,9 @@ use crate::connection::{
 };
 use crate::error::Error;
 use crate::helpers::channel::{self, recv_coalesced};
-use crate::helpers::get_mono_font_family;
 #[cfg(not(target_family = "wasm"))]
 use crate::helpers::{apply_font_fallbacks, with_app_identity};
+use crate::helpers::{get_mono_font_family, humanize_keystroke};
 use crate::states::{PaceDecision, PacedNotifier, ZedisGlobalStore, i18n_common, i18n_compare, i18n_copy};
 use crate::views::{CopyPreset, open_key_copy};
 use gpui::{
@@ -54,23 +54,15 @@ use gpui_kit::component::{
 use rust_i18n::t;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(any(test, target_family = "wasm"))]
-use zedis_ui::ZedisDialog;
-use zedis_ui::{TextColumn, ZedisTextTable};
+use zedis_ui::{TextColumn, ZedisDialog, ZedisTextTable};
 
 const WINDOW_WIDTH: f32 = 920.0;
 const WINDOW_HEIGHT: f32 = 660.0;
-/// Whether the view draws its own title: a window's page does; a dialog has
-/// one already.
-#[cfg(not(target_family = "wasm"))]
-const OWN_TITLE: bool = true;
-#[cfg(target_family = "wasm")]
-const OWN_TITLE: bool = false;
 /// The dialog's title and margins around its body, in the browser.
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", test))]
 const COMPARE_DIALOG_CHROME: f32 = 160.0;
 /// The least the browser's dialog body is given.
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", test))]
 const COMPARE_DIALOG_MIN_HEIGHT: f32 = 360.0;
 /// Keys scanned per side before the report is marked partial.
 const DEFAULT_LIMIT: usize = 10_000;
@@ -117,6 +109,8 @@ enum RunState {
 
 pub struct ZedisCompareWindow {
     focus_handle: FocusHandle,
+    in_dialog: bool,
+    confirming_close: bool,
     source_id: SharedString,
     source_name: SharedString,
     source_db: usize,
@@ -141,10 +135,33 @@ pub struct ZedisCompareWindow {
 }
 
 impl ZedisCompareWindow {
+    #[cfg(any(not(target_family = "wasm"), test))]
     pub fn new(
         source_id: SharedString,
         source_name: SharedString,
         source_db: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_host(source_id, source_name, source_db, false, window, cx)
+    }
+
+    #[cfg(any(target_family = "wasm", test))]
+    fn new_dialog(
+        source_id: SharedString,
+        source_name: SharedString,
+        source_db: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_host(source_id, source_name, source_db, true, window, cx)
+    }
+
+    fn new_with_host(
+        source_id: SharedString,
+        source_name: SharedString,
+        source_db: usize,
+        in_dialog: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -193,19 +210,23 @@ impl ZedisCompareWindow {
         let mut subs = Vec::new();
         // A report answers for the target it was run against; another
         // database is another question.
-        subs.push(
-            cx.subscribe_in(&target_db_input, window, |view, _state, event, _window, cx| {
-                if let InputEvent::Change = event {
-                    view.forget_report(cx);
-                }
-            }),
-        );
+        subs.push(cx.subscribe_in(
+            &target_db_input,
+            window,
+            |view, _state, event, _window, cx| match event {
+                InputEvent::Change => view.forget_report(cx),
+                InputEvent::PressEnter { .. } => view.run(cx),
+                _ => {}
+            },
+        ));
         for input in [&prefix_input, &limit_input] {
-            subs.push(cx.subscribe_in(input, window, |_view, _state, event, _window, cx| {
-                if let InputEvent::Change = event {
-                    cx.notify();
-                }
-            }));
+            subs.push(
+                cx.subscribe_in(input, window, |view, _state, event, _window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } => view.run(cx),
+                    _ => {}
+                }),
+            );
         }
         subs.push(
             cx.subscribe_in(&keyword_input, window, |view, state, event, _window, cx| {
@@ -220,6 +241,8 @@ impl ZedisCompareWindow {
         );
         Self {
             focus_handle,
+            in_dialog,
+            confirming_close: false,
             source_id,
             source_name,
             source_db,
@@ -547,7 +570,65 @@ impl ZedisCompareWindow {
     }
 
     fn handle_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        close_compare(window, cx);
+        self.request_close(window, cx);
+    }
+
+    fn close_compare_view(&self, window: &mut Window, cx: &mut App) {
+        if self.in_dialog {
+            window.close_dialog(cx);
+        } else {
+            close_compare(window, cx);
+        }
+    }
+
+    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_running() {
+            self.close_compare_view(window, cx);
+            return;
+        }
+        self.confirm_close_running(window, cx);
+    }
+
+    fn confirm_close_running(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_running() {
+            self.close_compare_view(window, cx);
+            return;
+        }
+        if self.confirming_close {
+            return;
+        }
+        self.confirming_close = true;
+        let cancel = self.cancel.clone();
+        let in_dialog = self.in_dialog;
+        let view_ok = cx.entity().downgrade();
+        let view_close = cx.entity().downgrade();
+        ZedisDialog::new_alert(
+            i18n_compare(cx, "close_running_title"),
+            i18n_compare(cx, "close_running_body"),
+        )
+        .danger()
+        .ok_text(i18n_compare(cx, "close_running_confirm"))
+        .cancel_text(i18n_common(cx, "cancel"))
+        .ok_shortcut(humanize_keystroke("secondary-enter"))
+        .on_ok(move |_, window, cx| {
+            cancel.store(true, Ordering::Release);
+            if let Some(view) = view_ok.upgrade() {
+                view.update(cx, |this, _| this.confirming_close = false);
+            }
+            window.close_dialog(cx);
+            if in_dialog {
+                window.close_dialog(cx);
+            } else {
+                close_compare(window, cx);
+            }
+            false
+        })
+        .on_close(move |_, _, cx| {
+            if let Some(view) = view_close.upgrade() {
+                view.update(cx, |this, _| this.confirming_close = false);
+            }
+        })
+        .open(window, cx);
     }
 
     /// [`Self::target_keys`], owned — what the copy view is opened with.
@@ -625,39 +706,33 @@ impl Focusable for ZedisCompareWindow {
     }
 }
 
-impl Render for ZedisCompareWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(font_size) = cx.global::<ZedisGlobalStore>().read(cx).font_rem_px() {
-            window.set_rem_size(font_size);
-        }
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let is_running = self.is_running();
-        let target_is_source = self.target_is_source(cx);
-        let can_run = !is_running && self.target_server_id.is_some() && !target_is_source;
-        let counts = self.report.as_ref().map(|report| {
-            [
-                report.only_source.len(),
-                report.only_target.len(),
-                report.differing.len(),
-            ]
-        });
-        let copy_keys = self.target_keys().count();
-        let is_run_primary = self.report.is_none() || copy_keys == 0;
-
+impl ZedisCompareWindow {
+    fn render_header(&self, cx: &App) -> impl IntoElement + use<> {
+        let muted = cx.theme().muted_foreground;
         let source_line: SharedString = i18n_compare(cx, "source_summary")
             .replace("{server}", &self.source_name)
             .replace("{db}", &self.source_db.to_string())
             .into();
-        let header = div()
+        div()
             .px_6()
             .pt_6()
             // A dialog in the browser carries the title itself.
-            .when(OWN_TITLE, |this| {
+            .when(!self.in_dialog, |this| {
                 this.child(Label::new(i18n_compare(cx, "title")).text_lg().font_semibold())
             })
-            .child(div().pt_1().child(Label::new(source_line).text_sm().text_color(muted)));
+            .child(div().pt_1().child(Label::new(source_line).text_sm().text_color(muted)))
+    }
 
+    fn render_form(
+        &self,
+        is_running: bool,
+        target_is_source: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let can_run = !is_running && self.target_server_id.is_some() && !target_is_source;
+        let copy_keys = self.target_keys().count();
+        let is_run_primary = self.report.is_none() || copy_keys == 0;
         let selected = self.target_server_id.clone();
         let mut server_row = h_flex().gap_2().flex_wrap();
         for (id, name) in &self.servers {
@@ -677,7 +752,7 @@ impl Render for ZedisCompareWindow {
                 cx.notify();
             })));
         }
-        let form = v_flex()
+        v_flex()
             .px_6()
             .pt_4()
             .gap_2()
@@ -723,23 +798,11 @@ impl Render for ZedisCompareWindow {
                         .text_xs()
                         .text_color(theme.yellow),
                 )
-            });
+            })
+    }
 
-        let status = h_flex()
-            .px_6()
-            .pt_3()
-            .gap_2()
-            .items_center()
-            .when(is_running, |this| this.child(Spinner::new().small().color(muted)))
-            .child(Label::new(self.status_text(cx)).text_sm().text_color(muted));
-        let capped = self.capped_note(cx).map(|note| {
-            div()
-                .px_6()
-                .pt_1()
-                .child(Label::new(note).text_xs().text_color(theme.yellow))
-        });
-
-        let tabs = h_flex()
+    fn render_tabs(&self, counts: Option<[usize; 3]>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        h_flex()
             .px_6()
             .pt_3()
             .gap_3()
@@ -765,28 +828,11 @@ impl Render for ZedisCompareWindow {
                         }
                     })),
             )
-            .child(Input::new(&self.keyword_input).w(rems(13.75)));
+            .child(Input::new(&self.keyword_input).w(rems(13.75)))
+    }
 
-        let table = self.tables[self.tab.index()].clone();
-        let list = v_flex()
-            .px_6()
-            .pt_2()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .font_family(get_mono_font_family())
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .border_1()
-                    .border_color(theme.border)
-                    .rounded(theme.radius)
-                    .child(DataTable::new(&table).bordered(false)),
-            );
-
-        let footer = h_flex()
+    fn render_footer(&self, is_running: bool, copy_keys: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        h_flex()
             .gap_2()
             .justify_end()
             .px_6()
@@ -815,18 +861,78 @@ impl Render for ZedisCompareWindow {
                         .on_click(cx.listener(|this, _, window, cx| this.copy_key_names(window, cx))),
                 )
                 .children(self.copy_to_target_button(copy_keys, cx))
-            });
+            })
+    }
+}
+
+impl Render for ZedisCompareWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(font_size) = cx.global::<ZedisGlobalStore>().read(cx).font_rem_px() {
+            window.set_rem_size(font_size);
+        }
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let yellow = theme.yellow;
+        let border = theme.border;
+        let radius = theme.radius;
+        let is_running = self.is_running();
+        let target_is_source = self.target_is_source(cx);
+        let counts = self.report.as_ref().map(|report| {
+            [
+                report.only_source.len(),
+                report.only_target.len(),
+                report.differing.len(),
+            ]
+        });
+        let copy_keys = self.target_keys().count();
+        let header = self.render_header(cx);
+        let form = self.render_form(is_running, target_is_source, cx);
+        let status = h_flex()
+            .px_6()
+            .pt_3()
+            .gap_2()
+            .items_center()
+            .when(is_running, |this| this.child(Spinner::new().small().color(muted)))
+            .child(Label::new(self.status_text(cx)).text_sm().text_color(muted));
+        let capped = self
+            .capped_note(cx)
+            .map(|note| div().px_6().pt_1().child(Label::new(note).text_xs().text_color(yellow)));
+        let tabs = self.render_tabs(counts, cx);
+        let table = self.tables[self.tab.index()].clone();
+        let list = v_flex()
+            .px_6()
+            .pt_2()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .font_family(get_mono_font_family())
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .border_1()
+                    .border_color(border)
+                    .rounded(radius)
+                    .child(DataTable::new(&table).bordered(false)),
+            );
+        let footer = self.render_footer(is_running, copy_keys, cx);
 
         div()
             .id("compare-window")
             .role(Role::Region)
             .size_full()
             .track_focus(&self.focus_handle)
-            .capture_key_down(cx.listener(|_this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    close_compare(window, cx);
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if window.default_prevented() || event.keystroke.key != "escape" || event.keystroke.modifiers.modified()
+                {
+                    return;
                 }
+                if this.in_dialog || window.has_active_dialog(cx) {
+                    return;
+                }
+                cx.stop_propagation();
+                this.request_close(window, cx);
             }))
             .child(
                 v_flex()
@@ -864,20 +970,42 @@ pub fn open_compare(server_id: SharedString, server_name: SharedString, db: usiz
 
 /// …and in the browser a dialog over the page, which cannot open a second
 /// window: the same view, given a definite height to lay its lists out in.
-#[cfg(target_family = "wasm")]
-pub fn open_compare(server_id: SharedString, server_name: SharedString, db: usize, window: &mut Window, cx: &mut App) {
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) fn open_compare_dialog(
+    server_id: SharedString,
+    server_name: SharedString,
+    db: usize,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Entity<ZedisCompareWindow>> {
     // One at a time, like Settings.
     if window.has_active_dialog(cx) {
-        return;
+        return None;
     }
     let height = (window.viewport_size().height - px(COMPARE_DIALOG_CHROME))
         .min(px(WINDOW_HEIGHT))
         .max(px(COMPARE_DIALOG_MIN_HEIGHT));
-    let view = cx.new(|cx| ZedisCompareWindow::new(server_id, server_name, db, window, cx));
+    let view = cx.new(|cx| ZedisCompareWindow::new_dialog(server_id, server_name, db, window, cx));
+    let cancel_view = view.clone();
+    let body_view = view.clone();
     ZedisDialog::new(i18n_compare(cx, "title"))
         .w(px(WINDOW_WIDTH))
-        .child(move || div().w_full().h(height).child(view.clone()).into_any_element())
+        .on_cancel(move |_, window, cx| {
+            if cancel_view.read(cx).is_running() {
+                cancel_view.update(cx, |compare, cx| compare.confirm_close_running(window, cx));
+                false
+            } else {
+                true
+            }
+        })
+        .child(move || div().w_full().h(height).child(body_view.clone()).into_any_element())
         .open(window, cx);
+    Some(view)
+}
+
+#[cfg(target_family = "wasm")]
+pub fn open_compare(server_id: SharedString, server_name: SharedString, db: usize, window: &mut Window, cx: &mut App) {
+    let _ = open_compare_dialog(server_id, server_name, db, window, cx);
 }
 
 /// The compare window of the desktop app.
@@ -951,368 +1079,4 @@ fn keys_to_copy(report: &CompareReport) -> impl Iterator<Item = &str> + '_ {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::connection::{DifferingKey, RedisServer, set_servers_cache};
-    use crate::helpers::DEFAULT_UI_FONT_SIZE;
-    use crate::test_support::{hold_the_server_list, init_ui};
-    use crate::views::key_export::open_key_copy_dialog;
-    use gpui::{AnyWindowHandle, TestAppContext};
-    use gpui_kit::component::Theme;
-    use gpui_kit::test::TestWindowExt;
-
-    #[test]
-    fn a_copy_fixes_missing_and_differing_keys_but_not_unchecked_ones() {
-        let differing = |key: &str, difference| DifferingKey {
-            key: key.to_string(),
-            key_type: "string".to_string(),
-            difference,
-        };
-        let report = CompareReport {
-            only_source: vec![("a".to_string(), "string".to_string())],
-            only_target: vec![("z".to_string(), "string".to_string())],
-            differing: vec![
-                differing("b", KeyDifference::Value),
-                differing("c", KeyDifference::Unchecked),
-                differing(
-                    "d",
-                    KeyDifference::Type {
-                        source: "hash".to_string(),
-                        target: "set".to_string(),
-                    },
-                ),
-            ],
-            ..Default::default()
-        };
-        assert_eq!(keys_to_copy(&report).collect::<Vec<_>>(), ["a", "b", "d"]);
-    }
-
-    #[gpui::test]
-    fn a_finished_report_offers_copy_to_target_for_missing_and_differing_keys(cx: &mut TestAppContext) {
-        init_ui(cx);
-        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
-        let _list = hold_the_server_list();
-        let prev = get_servers().unwrap_or_default();
-        let server = |id: &str| RedisServer {
-            id: id.into(),
-            name: id.into(),
-            host: "127.0.0.1".into(),
-            port: 6379,
-            ..Default::default()
-        };
-        set_servers_cache(vec![server("cmp-a"), server("cmp-b")]);
-
-        let mut view = None;
-        let handle: AnyWindowHandle = cx
-            .open_window(size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), |window, cx| {
-                let compare = cx.new(|cx| ZedisCompareWindow::new("cmp-a".into(), "cmp-a".into(), 0, window, cx));
-                view = Some(compare.clone());
-                Root::new(compare, window, cx)
-            })
-            .into();
-        cx.run_until_parked();
-        let view = view.expect("compare view built");
-
-        view.update(cx, |compare, cx| {
-            compare.finish(
-                Ok(CompareReport {
-                    only_source: vec![("user:1".to_string(), "string".to_string())],
-                    differing: vec![DifferingKey {
-                        key: "user:2".to_string(),
-                        key_type: "string".to_string(),
-                        difference: KeyDifference::Value,
-                    }],
-                    ..Default::default()
-                }),
-                cx,
-            );
-        });
-        cx.run_until_parked();
-
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            let (db_id, prefix_id, limit_id, kw_id) = {
-                let state = view.read(cx);
-                (
-                    ("input", state.target_db_input.entity_id()),
-                    ("input", state.prefix_input.entity_id()),
-                    ("input", state.limit_input.entity_id()),
-                    ("input", state.keyword_input.entity_id()),
-                )
-            };
-            let run_bounds = window.find("compare-run").bounds();
-            assert_eq!(run_bounds.size.height, px(28.));
-            for id in [db_id, prefix_id, limit_id] {
-                let b = window.find(id).bounds();
-                assert_eq!(b.size.height, px(28.));
-                assert!((b.center().y - run_bounds.center().y).abs() < px(1.0));
-            }
-            let kw_bounds = window.find(kw_id).bounds();
-            assert_eq!(kw_bounds.size.height, px(28.));
-            for ix in 0..3usize {
-                let tab_bounds = window.find(("compare-tab", ix)).bounds();
-                assert_eq!(tab_bounds.size.height, px(28.));
-                assert!((tab_bounds.center().y - kw_bounds.center().y).abs() < px(1.0));
-            }
-            assert_eq!(window.find("compare-copy-to-target").disabled(), None);
-            assert_eq!(
-                window.find("compare-copy-to-target").label(),
-                Some(format!("{} (2)", i18n_compare(cx, "copy_to_target")).as_str())
-            );
-        })
-        .expect("window is open");
-
-        view.update(cx, |compare, cx| {
-            compare.finish(Ok(CompareReport::default()), cx);
-        });
-        cx.run_until_parked();
-
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            assert_eq!(window.find("compare-copy-to-target").disabled(), Some(true));
-        })
-        .expect("window is open");
-
-        set_servers_cache(prev);
-    }
-
-    #[gpui::test]
-    fn a_finished_report_switches_from_an_empty_tab_to_the_first_non_empty_tab(cx: &mut TestAppContext) {
-        init_ui(cx);
-        let _list = hold_the_server_list();
-        let prev = get_servers().unwrap_or_default();
-        let server = |id: &str| RedisServer {
-            id: id.into(),
-            name: id.into(),
-            host: "127.0.0.1".into(),
-            port: 6379,
-            ..Default::default()
-        };
-        set_servers_cache(vec![server("cmp-a"), server("cmp-b")]);
-
-        let mut view = None;
-        let handle: AnyWindowHandle = cx
-            .open_window(size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), |window, cx| {
-                let compare = cx.new(|cx| ZedisCompareWindow::new("cmp-a".into(), "cmp-a".into(), 0, window, cx));
-                view = Some(compare.clone());
-                Root::new(compare, window, cx)
-            })
-            .into();
-        cx.run_until_parked();
-        let view = view.expect("compare view built");
-
-        // Starts on OnlySource, which has 0 rows in this report while Differing has 1.
-        view.update(cx, |compare, cx| {
-            assert_eq!(compare.tab, ResultTab::OnlySource);
-            compare.finish(
-                Ok(CompareReport {
-                    differing: vec![DifferingKey {
-                        key: "user:42".to_string(),
-                        key_type: "string".to_string(),
-                        difference: KeyDifference::Value,
-                    }],
-                    ..Default::default()
-                }),
-                cx,
-            );
-        });
-        cx.run_until_parked();
-
-        view.read_with(cx, |compare, cx| {
-            assert_eq!(compare.tab, ResultTab::Differing);
-            let rows = compare.tables[compare.tab.index()].read(cx).delegate().visible_rows();
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0][0].as_ref(), "user:42");
-        });
-
-        // When only OnlyTarget has rows and current tab (Differing) is empty, switches to OnlyTarget.
-        view.update(cx, |compare, cx| {
-            compare.finish(
-                Ok(CompareReport {
-                    only_target: vec![("target:only".to_string(), "hash".to_string())],
-                    ..Default::default()
-                }),
-                cx,
-            );
-        });
-        cx.run_until_parked();
-
-        view.read_with(cx, |compare, cx| {
-            assert_eq!(compare.tab, ResultTab::OnlyTarget);
-            let rows = compare.tables[compare.tab.index()].read(cx).delegate().visible_rows();
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0][0].as_ref(), "target:only");
-        });
-
-        let _ = handle;
-        set_servers_cache(prev);
-    }
-
-    #[gpui::test]
-    fn browser_dialog_compare_closes_before_opening_copy_without_stacking(cx: &mut TestAppContext) {
-        init_ui(cx);
-        let _list = hold_the_server_list();
-        let prev = get_servers().unwrap_or_default();
-        let server = |id: &str| RedisServer {
-            id: id.into(),
-            name: id.into(),
-            host: "127.0.0.1".into(),
-            port: 6379,
-            ..Default::default()
-        };
-        set_servers_cache(vec![server("cmp-a"), server("cmp-b")]);
-
-        struct Host;
-        impl Render for Host {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-                div()
-            }
-        }
-
-        let handle: AnyWindowHandle = cx
-            .open_window(size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), |window, cx| {
-                let host = cx.new(|_| Host);
-                Root::new(host, window, cx)
-            })
-            .into();
-        cx.run_until_parked();
-
-        let mut compare_view: Option<Entity<ZedisCompareWindow>> = None;
-        cx.update_window(handle, |_, window, cx| {
-            let view = cx.new(|cx| ZedisCompareWindow::new("cmp-a".into(), "cmp-a".into(), 0, window, cx));
-            view.update(cx, |compare, cx| {
-                compare.finish(
-                    Ok(CompareReport {
-                        only_source: vec![("user:1".to_string(), "string".to_string())],
-                        ..Default::default()
-                    }),
-                    cx,
-                );
-            });
-            compare_view = Some(view.clone());
-            ZedisDialog::new(i18n_compare(cx, "title"))
-                .w(px(WINDOW_WIDTH))
-                .child(move || div().w_full().h(px(480.)).child(view.clone()).into_any_element())
-                .open(window, cx);
-        })
-        .expect("open compare dialog");
-        cx.run_until_parked();
-
-        let compare_view = compare_view.expect("compare view");
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.has_active_dialog(cx));
-            assert!(window.try_find("compare-copy-to-target").is_some());
-
-            // Simulate the wasm hand-off: close the active Compare dialog first, then open Copy.
-            window.close_dialog(cx);
-            let (source_id, source_name, source_db, target_id, target_db, keys) =
-                compare_view.read_with(cx, |v, cx| {
-                    (
-                        v.source_id.clone(),
-                        v.source_name.clone(),
-                        v.source_db,
-                        v.target_server_id.clone().expect("target"),
-                        v.target_db(cx),
-                        v.keys_for_target(),
-                    )
-                });
-            open_key_copy_dialog(
-                source_id,
-                source_name,
-                source_db,
-                keys,
-                CopyPreset {
-                    target_id,
-                    target_db,
-                    conflict: ConflictMode::Overwrite,
-                },
-                window,
-                cx,
-            );
-        })
-        .expect("handoff to copy dialog");
-        cx.run_until_parked();
-
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.has_active_dialog(cx));
-            assert!(window.try_find("compare-copy-to-target").is_none());
-            assert!(window.try_find("key-export-start-copy").is_some());
-        })
-        .expect("verify unstacked copy dialog");
-
-        set_servers_cache(prev);
-    }
-
-    #[gpui::test]
-    fn toolbar_inputs_scale_with_enlarged_rem_size(cx: &mut TestAppContext) {
-        init_ui(cx);
-        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
-        let _list = hold_the_server_list();
-        let prev = get_servers().unwrap_or_default();
-        let server = |id: &str| RedisServer {
-            id: id.into(),
-            name: id.into(),
-            host: "127.0.0.1".into(),
-            port: 6379,
-            ..Default::default()
-        };
-        set_servers_cache(vec![server("cmp-a"), server("cmp-b")]);
-
-        let mut view = None;
-        let handle: AnyWindowHandle = cx
-            .open_window(size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), |window, cx| {
-                let compare = cx.new(|cx| ZedisCompareWindow::new("cmp-a".into(), "cmp-a".into(), 0, window, cx));
-                view = Some(compare.clone());
-                Root::new(compare, window, cx)
-            })
-            .into();
-        cx.run_until_parked();
-        let view = view.expect("compare view built");
-
-        let widths_14 = cx
-            .update_window(handle, |_, window, cx| {
-                window.render_frame(cx);
-                let state = view.read(cx);
-                let ids = [
-                    ("input", state.target_db_input.entity_id()),
-                    ("input", state.prefix_input.entity_id()),
-                    ("input", state.limit_input.entity_id()),
-                    ("input", state.keyword_input.entity_id()),
-                ];
-                ids.map(|id| window.find(id).bounds().size.width)
-            })
-            .expect("window is open");
-
-        assert_eq!(widths_14[0], px(5. * DEFAULT_UI_FONT_SIZE));
-        assert_eq!(widths_14[1], px(16.25 * DEFAULT_UI_FONT_SIZE));
-        assert_eq!(widths_14[2], px(6.25 * DEFAULT_UI_FONT_SIZE));
-        assert_eq!(widths_14[3], px(13.75 * DEFAULT_UI_FONT_SIZE));
-
-        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(20.)));
-        cx.run_until_parked();
-
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            let state = view.read(cx);
-            let ids = [
-                ("input", state.target_db_input.entity_id()),
-                ("input", state.prefix_input.entity_id()),
-                ("input", state.limit_input.entity_id()),
-                ("input", state.keyword_input.entity_id()),
-            ];
-            let widths_20 = ids.map(|id| window.find(id).bounds().size.width);
-            assert_eq!(widths_20[0], px(5. * 20.));
-            assert_eq!(widths_20[1], px(16.25 * 20.));
-            assert_eq!(widths_20[2], px(6.25 * 20.));
-            assert_eq!(widths_20[3], px(13.75 * 20.));
-            for (w14, w20) in widths_14.into_iter().zip(widths_20) {
-                assert!(w20 > w14, "input width should grow ({w14:?} -> {w20:?})");
-            }
-        })
-        .expect("window is open");
-
-        set_servers_cache(prev);
-    }
-}
+mod tests;

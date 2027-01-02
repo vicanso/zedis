@@ -17,7 +17,8 @@
 //! update the saved one at the next sign-in instead (ADR 17, amended).
 
 use super::*;
-use gpui_kit::component::input::{Input, InputState};
+use gpui::Subscription;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 
 /// The bridge's floor, checked here first so a short one is not a round trip.
 const MIN_PASSWORD_CHARS: usize = 8;
@@ -35,17 +36,32 @@ pub(super) struct PasswordForm {
     pub(super) status: Option<Status>,
     /// Empty the fields at the next render, which has the window to do it.
     clear: bool,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl PasswordForm {
     pub(super) fn new(window: &mut Window, cx: &mut Context<ZedisAccount>) -> Self {
+        let current = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let new = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let repeat = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let subscriptions = [&current, &new, &repeat]
+            .into_iter()
+            .map(|input| {
+                cx.subscribe_in(input, window, |this, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) && !this.password.busy {
+                        this.change_password(cx);
+                    }
+                })
+            })
+            .collect();
         Self {
-            current: cx.new(|cx| InputState::new(window, cx).masked(true)),
-            new: cx.new(|cx| InputState::new(window, cx).masked(true)),
-            repeat: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            current,
+            new,
+            repeat,
             busy: false,
             status: None,
             clear: false,
+            _subscriptions: subscriptions,
         }
     }
 }
@@ -99,6 +115,9 @@ impl ZedisAccount {
     }
 
     pub(super) fn change_password(&mut self, cx: &mut Context<Self>) {
+        if self.password.busy {
+            return;
+        }
         let form = &self.password;
         let current = form.current.read(cx).value().to_string();
         let new = form.new.read(cx).value().to_string();

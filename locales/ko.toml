@@ -1799,6 +1799,9 @@ follow_keyspace_disabled_warning = "원본 서버에서 키스페이스 알림(K
 follow_enable_on_source = "원본에서 활성화 (CONFIG SET notify-keyspace-events KEA)"
 follow_disconnected_notice = "실시간 추적 스트림 연결이 끊어졌습니다 (최선형 동기화 종료 — 일관성 확인을 위해 복사 검증을 실행하세요)."
 format_redis_commands = "Redis CLI 명령 (.redis)"
+close_running_title = "실행 중인 작업을 중지하고 닫을까요?"
+close_running_body = "마이그레이션, 미리보기, 검증 또는 실시간 추적이 아직 실행 중입니다. 창을 닫으면 작업이 취소됩니다."
+close_running_confirm = "중지하고 닫기"
 
 [compare]
 title = "키 비교"
@@ -1833,6 +1836,9 @@ cancelled = "취소됨"
 failed = "비교 실패"
 no_target = "먼저 대상 서버를 선택하세요."
 same_target = "원본과 동일한 위치입니다 — 다른 서버 또는 db를 선택하세요."
+close_running_title = "비교를 중지하고 닫을까요?"
+close_running_body = "키 비교가 아직 실행 중입니다. 창을 닫으면 비교가 취소됩니다."
+close_running_confirm = "중지하고 닫기"
 
 [danger]
 generic_title = "위험한 명령을 실행할까요?"

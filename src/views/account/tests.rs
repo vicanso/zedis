@@ -1112,3 +1112,173 @@ fn admin_can_reset_account_mfa(cx: &mut TestAppContext) {
     .expect("window open");
     assert!(bridge.requests().contains(&"reset-mfa bob".to_string()));
 }
+
+#[gpui::test]
+fn press_enter_submits_account_forms_inside_dialog_without_closing_modal(cx: &mut TestAppContext) {
+    use gpui::div;
+
+    struct BlankHost;
+    impl Render for BlankHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    init_ui(cx);
+    let bridge = FakeBridge::signed_in_as("alice", BridgeRole::Admin);
+    *bridge.audit_page.lock().expect("lock") = BridgeAuditPage {
+        lines: vec![r#"{"ts":"2026-10-18T07:14:58.219Z","account":"bob","event":"login"}"#.to_string()],
+        next: None,
+        stopped_early: false,
+    };
+
+    let host_handle: AnyWindowHandle = cx
+        .open_window(size(px(1000.), px(800.)), |window, cx| {
+            let host = cx.new(|_| BlankHost);
+            Root::new(host, window, cx)
+        })
+        .into();
+    cx.run_until_parked();
+
+    let mut account_view: Option<Entity<ZedisAccount>> = None;
+    let bridge_open = bridge.clone();
+    cx.update_window(host_handle, |_, window, cx| {
+        let view = cx.new(|cx| ZedisAccount::new(bridge_open.clone(), window, cx));
+        account_view = Some(view.clone());
+        ZedisDialog::new(i18n_account(cx, "title"))
+            .w(px(880.))
+            .child(move || div().w_full().h(px(600.)).child(view.clone()))
+            .open(window, cx);
+    })
+    .expect("account dialog opens");
+    cx.run_until_parked();
+    let view = account_view.expect("account view");
+
+    // 1. PasswordForm: Enter submits password change and keeps Account dialog open.
+    cx.update_window(host_handle, |_, window, cx| {
+        window.render_frame(cx);
+        for (id, text) in [
+            (CURRENT_PASSWORD_ID, "old-password"),
+            (NEW_PASSWORD_ID, "a-new-password"),
+            (REPEAT_PASSWORD_ID, "a-new-password"),
+        ] {
+            window.click(id, cx);
+            window.input(text, cx);
+        }
+        window.press("enter", cx);
+    })
+    .expect("password enter");
+    cx.run_until_parked();
+    assert!(
+        cx.update_window(host_handle, |_, window, cx| window.has_active_dialog(cx))
+            .expect("window open"),
+        "PasswordForm PressEnter must not close Account dialog"
+    );
+    assert!(
+        bridge
+            .requests()
+            .contains(&"password old-password -> a-new-password".to_string())
+    );
+
+    // 2. MfaForm: Enter submits enable and disable MFA while keeping dialog open.
+    cx.update_window(host_handle, |_, window, cx| {
+        view.update(cx, |view, cx| view.select_section(AccountSection::Mfa, window, cx));
+        window.render_frame(cx);
+        window.click(MFA_SETUP_START_ID, cx);
+    })
+    .expect("mfa setup");
+    cx.run_until_parked();
+    cx.update_window(host_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(MFA_ENABLE_CODE_ID, cx);
+        window.input("123456", cx);
+        window.press("enter", cx);
+    })
+    .expect("mfa enable enter");
+    cx.run_until_parked();
+    assert!(
+        cx.update_window(host_handle, |_, window, cx| window.has_active_dialog(cx))
+            .expect("window open"),
+        "MfaForm enable PressEnter must not close Account dialog"
+    );
+    assert!(bridge.requests().contains(&"enable-mfa 123456".to_string()));
+
+    cx.update_window(host_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(MFA_DISABLE_PASSWORD_ID, cx);
+        window.input("pw", cx);
+        window.click(MFA_DISABLE_CODE_ID, cx);
+        window.input("654321", cx);
+        window.press("enter", cx);
+    })
+    .expect("mfa disable enter");
+    cx.run_until_parked();
+    assert!(
+        cx.update_window(host_handle, |_, window, cx| window.has_active_dialog(cx))
+            .expect("window open"),
+        "MfaForm disable PressEnter must not close Account dialog"
+    );
+    assert!(bridge.requests().contains(&"disable-mfa pw 654321".to_string()));
+
+    // 3. AuditForm: Enter submits audit search in either input while keeping dialog open.
+    cx.update_window(host_handle, |_, window, cx| {
+        view.update(cx, |view, cx| view.select_section(AccountSection::Audit, window, cx));
+    })
+    .expect("audit section");
+    cx.run_until_parked();
+    cx.update_window(host_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(AUDIT_ACCOUNT_ID, cx);
+        window.input("bob", cx);
+        window.press("enter", cx);
+    })
+    .expect("audit account enter");
+    cx.run_until_parked();
+    assert!(
+        cx.update_window(host_handle, |_, window, cx| window.has_active_dialog(cx))
+            .expect("window open"),
+        "AuditForm PressEnter must not close Account dialog"
+    );
+    assert_eq!(
+        bridge
+            .audits
+            .lock()
+            .expect("lock")
+            .last()
+            .and_then(|q| q.account.clone()),
+        Some("bob".to_string())
+    );
+
+    // 4. TokenForm: Enter inside token name issues token and keeps dialog open.
+    let ro_bridge = FakeBridge::signed_in_as("ai", BridgeRole::ReadOnly);
+    let ro_open = ro_bridge.clone();
+    let mut ro_view: Option<Entity<ZedisAccount>> = None;
+    cx.update_window(host_handle, |_, window, cx| {
+        window.close_dialog(cx);
+        let view = cx.new(|cx| ZedisAccount::new(ro_open.clone(), window, cx));
+        ro_view = Some(view.clone());
+        ZedisDialog::new(i18n_account(cx, "title"))
+            .w(px(880.))
+            .child(move || div().w_full().h(px(600.)).child(view.clone()))
+            .open(window, cx);
+    })
+    .expect("ro account dialog");
+    cx.run_until_parked();
+    let ro_view = ro_view.expect("ro view");
+
+    cx.update_window(host_handle, |_, window, cx| {
+        ro_view.update(cx, |view, cx| view.select_section(AccountSection::Tokens, window, cx));
+        window.render_frame(cx);
+        window.click(TOKEN_NAME_ID, cx);
+        window.input("laptop", cx);
+        window.press("enter", cx);
+    })
+    .expect("token enter");
+    cx.run_until_parked();
+    assert!(
+        cx.update_window(host_handle, |_, window, cx| window.has_active_dialog(cx))
+            .expect("window open"),
+        "TokenForm PressEnter must not close Account dialog"
+    );
+    assert_eq!(ro_bridge.requests(), vec!["issue None laptop None"]);
+}

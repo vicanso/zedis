@@ -39,7 +39,7 @@ use crate::{
 };
 #[cfg(not(target_family = "wasm"))]
 use gpui::PathPromptOptions;
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", test))]
 use gpui::div;
 use gpui::{AnyElement, App, Entity, FocusHandle, Role, SharedString, Subscription, Window, prelude::*, px, rems};
 #[cfg(not(target_family = "wasm"))]
@@ -58,7 +58,7 @@ use gpui_kit::component::{
 use rust_i18n::t;
 #[cfg(not(target_family = "wasm"))]
 use tracing::{error, warn};
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", test))]
 use zedis_ui::ZedisDialog;
 use zedis_ui::{ZedisSelect, ZedisSelectEvent};
 
@@ -72,7 +72,7 @@ use fields::{AppearanceFields, DateTimeFields, KeyBehaviorFields, ThemeChoice};
 /// The Settings dialog of the browser build: as wide as the desktop's
 /// window plus the dialog's own padding, as tall as that window when the
 /// page has the room and never shorter than a few rows.
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", test))]
 const SETTINGS_DIALOG_WIDTH: f32 = 760.;
 
 /// The recycle-bin row's wording: a local copy on the desktop…
@@ -82,13 +82,13 @@ const SOFT_DELETE_ROW: &str = "soft_delete";
 /// browser.
 #[cfg(target_family = "wasm")]
 const SOFT_DELETE_ROW: &str = "soft_delete_web";
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", test))]
 const SETTINGS_DIALOG_MAX_HEIGHT: f32 = 520.;
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", test))]
 const SETTINGS_DIALOG_MIN_HEIGHT: f32 = 280.;
 /// What the dialog needs around its body: its title, its paddings and a
 /// margin to the page's edges.
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", test))]
 const SETTINGS_DIALOG_CHROME: f32 = 160.;
 
 /// Locale codes in display order, matching the items passed to locale_select.
@@ -377,7 +377,7 @@ impl ZedisSettingEditor {
         })
     }
 
-    fn bind_blur_save<F>(
+    fn bind_commit_save<F>(
         cx: &mut Context<Self>,
         state: &Entity<InputState>,
         window: &Window,
@@ -387,7 +387,7 @@ impl ZedisSettingEditor {
         F: FnMut(String, &mut Context<Self>) + 'static,
     {
         cx.subscribe_in(state, window, move |_view, state, event, _window, cx| {
-            if let InputEvent::Blur = event {
+            if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                 let text = state.read(cx).value();
                 save_action(text.to_string(), cx);
             }
@@ -791,8 +791,8 @@ pub fn open_settings(_window: &mut Window, cx: &mut App) {
 /// browser backend refuses a second window, and the Settings item used to
 /// open nothing at all there. Same view, minus the sections that are about
 /// the installed application (see `render`).
-#[cfg(target_family = "wasm")]
-pub fn open_settings(window: &mut Window, cx: &mut App) {
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) fn open_settings_dialog(window: &mut Window, cx: &mut App) {
     // One at a time: the shortcut still reaches here with a dialog up, and a
     // second copy would stack on the first.
     if window.has_active_dialog(cx) {
@@ -809,6 +809,11 @@ pub fn open_settings(window: &mut Window, cx: &mut App) {
         .w(px(SETTINGS_DIALOG_WIDTH))
         .child(move || div().w_full().h(height).child(view.clone()))
         .open(window, cx);
+}
+
+#[cfg(target_family = "wasm")]
+pub fn open_settings(window: &mut Window, cx: &mut App) {
+    open_settings_dialog(window, cx);
 }
 
 /// The Settings window of the desktop app (the tray opens it too, with no

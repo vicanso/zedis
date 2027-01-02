@@ -16,9 +16,10 @@
 
 use super::*;
 use crate::connection::BridgeMfaSetup;
+use gpui::Subscription;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     tag::Tag,
 };
 
@@ -43,21 +44,40 @@ pub(super) struct MfaForm {
     pub(super) status: Option<Status>,
     clear_enable: bool,
     clear_disable: bool,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl MfaForm {
     pub(super) fn new(window: &mut Window, cx: &mut Context<ZedisAccount>) -> Self {
         let placeholder = i18n_account(cx, "mfa_code_placeholder");
+        let enable_code = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder.clone()));
+        let disable_password = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let disable_code = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let mut subscriptions = vec![
+            cx.subscribe_in(&enable_code, window, |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) && !this.mfa.busy {
+                    this.confirm_enable_mfa(cx);
+                }
+            }),
+        ];
+        for input in [&disable_password, &disable_code] {
+            subscriptions.push(cx.subscribe_in(input, window, |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) && !this.mfa.busy {
+                    this.confirm_disable_mfa(cx);
+                }
+            }));
+        }
         Self {
             pending: None,
             recovery_codes: None,
-            enable_code: cx.new(|cx| InputState::new(window, cx).placeholder(placeholder.clone())),
-            disable_password: cx.new(|cx| InputState::new(window, cx).masked(true)),
-            disable_code: cx.new(|cx| InputState::new(window, cx).placeholder(placeholder)),
+            enable_code,
+            disable_password,
+            disable_code,
             busy: false,
             status: None,
             clear_enable: false,
             clear_disable: false,
+            _subscriptions: subscriptions,
         }
     }
 }
@@ -295,6 +315,9 @@ impl ZedisAccount {
     }
 
     fn confirm_enable_mfa(&mut self, cx: &mut Context<Self>) {
+        if self.mfa.busy {
+            return;
+        }
         let code = self.mfa.enable_code.read(cx).value().trim().to_string();
         if code.is_empty() {
             return;
@@ -330,6 +353,9 @@ impl ZedisAccount {
     }
 
     fn confirm_disable_mfa(&mut self, cx: &mut Context<Self>) {
+        if self.mfa.busy {
+            return;
+        }
         let has_password = self.me.as_ref().is_some_and(|me| me.account.has_password);
         let password = if has_password {
             self.mfa.disable_password.read(cx).value().to_string()

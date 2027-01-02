@@ -556,3 +556,151 @@ fn switching_to_zh_tw_and_ko_rebuilds_and_renders_localized_settings(cx: &mut Te
         }
     }
 }
+
+#[gpui::test]
+fn press_enter_commits_and_validates_fields_inside_dialog_without_closing(cx: &mut TestAppContext) {
+    use gpui::div;
+
+    struct BlankHost;
+    impl Render for BlankHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    init_ui(cx);
+    let _proxy = hold_the_proxy();
+    let host_handle: gpui::AnyWindowHandle = cx
+        .open_window(size(px(900.), px(700.)), |window, cx| {
+            let host = cx.new(|_| BlankHost);
+            Root::new(host, window, cx)
+        })
+        .into();
+    cx.run_until_parked();
+
+    let mut dialog_view: Option<Entity<ZedisSettingEditor>> = None;
+    cx.update_window(host_handle, |_, window, cx| {
+        let view = cx.new(|cx| ZedisSettingEditor::new(window, cx));
+        dialog_view = Some(view.clone());
+        ZedisDialog::new(i18n_settings(cx, "title"))
+            .w(px(SETTINGS_DIALOG_WIDTH))
+            .child(move || div().w_full().h(px(480.)).child(view.clone()))
+            .open(window, cx);
+    })
+    .expect("settings dialog opens");
+    cx.run_until_parked();
+    let view = dialog_view.expect("settings view");
+
+    // Font size (NumberInput): out-of-range input + Enter clamps, saves, and keeps dialog open.
+    cx.update_window(host_handle, |_, window, cx| {
+        window.render_frame(cx);
+        let font_input = view.read(cx).font_size_state.clone();
+        font_input.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_value("25", window, cx);
+        });
+        window.press("enter", cx);
+    })
+    .expect("font size enter");
+    cx.run_until_parked();
+    assert!(
+        cx.update_window(host_handle, |_, window, cx| window.has_active_dialog(cx))
+            .expect("window open"),
+        "PressEnter inside settings dialog must not close the modal"
+    );
+    assert_eq!(shown(cx, &view, |v| v.font_size_state.clone()), "20");
+    assert_eq!(stored(cx, |s| s.font_rem_px()), Some(20.));
+
+    // KeyBehavior: scan count & search cap commit and clamp on Enter.
+    cx.update_window(host_handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.section = SettingsSection::KeyBehavior;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let scan_count = view.read(cx).key_scan_count_state.clone();
+        scan_count.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_value("1", window, cx);
+        });
+        window.press("enter", cx);
+    })
+    .expect("scan count enter");
+    cx.run_until_parked();
+    assert!(
+        cx.update_window(host_handle, |_, window, cx| window.has_active_dialog(cx))
+            .expect("window open")
+    );
+    assert_eq!(
+        shown(cx, &view, |v| v.key_scan_count_state.clone()),
+        MIN_KEY_SCAN_COUNT.to_string()
+    );
+    assert_eq!(stored(cx, |s| s.key_scan_count()), MIN_KEY_SCAN_COUNT);
+
+    cx.update_window(host_handle, |_, window, cx| {
+        window.render_frame(cx);
+        let scan_cap = view.read(cx).value_search_scan_cap_state.clone();
+        scan_cap.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_value("2222", window, cx);
+        });
+        window.press("enter", cx);
+    })
+    .expect("scan cap enter");
+    cx.run_until_parked();
+    assert_eq!(stored(cx, |s| s.value_search_scan_cap()), 2222);
+
+    // System: HTTP proxy validates on Enter (rejects invalid and restores, saves valid).
+    cx.update_window(host_handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.section = SettingsSection::System;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let proxy = view.read(cx).http_proxy_state.clone();
+        proxy.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_value("http:/", window, cx);
+        });
+        window.press("enter", cx);
+    })
+    .expect("invalid proxy enter");
+    cx.run_until_parked();
+    assert_eq!(stored(cx, |s| s.http_proxy()), "");
+    assert_eq!(shown(cx, &view, |v| v.http_proxy_state.clone()), "");
+
+    cx.update_window(host_handle, |_, window, cx| {
+        window.render_frame(cx);
+        let proxy = view.read(cx).http_proxy_state.clone();
+        proxy.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_value("http://127.0.0.1:8080", window, cx);
+        });
+        window.press("enter", cx);
+    })
+    .expect("valid proxy enter");
+    cx.run_until_parked();
+    assert!(
+        cx.update_window(host_handle, |_, window, cx| window.has_active_dialog(cx))
+            .expect("window open")
+    );
+    assert_eq!(stored(cx, |s| s.http_proxy()), "http://127.0.0.1:8080");
+
+    // Verify open_settings_dialog itself blocks Enter close too.
+    cx.update_window(host_handle, |_, window, cx| {
+        window.close_dialog(cx);
+        open_settings_dialog(window, cx);
+    })
+    .expect("open_settings_dialog");
+    cx.run_until_parked();
+    cx.update_window(host_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        window.press("enter", cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "open_settings_dialog must stay open on Enter"
+        );
+    })
+    .expect("settings dialog stays open on enter");
+}

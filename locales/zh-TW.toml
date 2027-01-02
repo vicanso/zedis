@@ -1799,6 +1799,9 @@ follow_keyspace_disabled_warning = "來源伺服器未啟用鍵空間通知 (K)�
 follow_enable_on_source = "在來源端啟用 (CONFIG SET notify-keyspace-events KEA)"
 follow_disconnected_notice = "即時跟隨串流已中斷（盡力同步結束，請執行「驗證複製結果」核對）。"
 format_redis_commands = "Redis CLI 命令指令碼 (.redis)"
+close_running_title = "停止目前任務並關閉？"
+close_running_body = "遷移、衝突預覽、驗證或即時跟隨仍在執行，關閉視窗會取消目前操作。"
+close_running_confirm = "停止並關閉"
 
 [compare]
 title = "比對鍵"
@@ -1833,6 +1836,9 @@ cancelled = "已取消"
 failed = "比對失敗"
 no_target = "請先選擇目標伺服器。"
 same_target = "這就是來源本身，請選擇其他伺服器或 db。"
+close_running_title = "停止比對並關閉？"
+close_running_body = "鍵比對仍在執行，關閉視窗會取消目前比對。"
+close_running_confirm = "停止並關閉"
 
 [danger]
 generic_title = "執行危險命令？"

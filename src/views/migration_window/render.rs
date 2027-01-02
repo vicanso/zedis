@@ -78,10 +78,16 @@ impl Render for ZedisMigrationWindow {
             .role(Role::Region)
             .size_full()
             .track_focus(&self.focus_handle)
-            .capture_key_down(cx.listener(|_this, event: &KeyDownEvent, window, _cx| {
-                if event.keystroke.key == "escape" {
-                    window.remove_window();
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if window.default_prevented() || event.keystroke.key != "escape" || event.keystroke.modifiers.modified()
+                {
+                    return;
                 }
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                cx.stop_propagation();
+                this.request_close(window, cx);
             }))
             .child(
                 v_flex()

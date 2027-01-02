@@ -1799,6 +1799,9 @@ follow_keyspace_disabled_warning = "Keyspace-Benachrichtigungen (K) sind auf dem
 follow_enable_on_source = "Auf Quelle aktivieren (CONFIG SET notify-keyspace-events KEA)"
 follow_disconnected_notice = "Live-Follow-Stream getrennt (Best-Effort-Sync beendet; Kopie prüfen zum Abgleich ausführen)."
 format_redis_commands = "Redis-CLI-Befehle (.redis)"
+close_running_title = "Laufende Aufgabe stoppen und schließen?"
+close_running_body = "Eine Migration, Vorschau, Prüfung oder Live-Synchronisierung läuft noch. Beim Schließen wird sie abgebrochen."
+close_running_confirm = "Stoppen und schließen"
 
 [compare]
 title = "Schlüssel vergleichen"
@@ -1833,6 +1836,9 @@ cancelled = "abgebrochen"
 failed = "Vergleich fehlgeschlagen"
 no_target = "Zuerst einen Zielserver wählen."
 same_target = "Das ist die Quelle selbst – einen anderen Server oder eine andere DB wählen."
+close_running_title = "Vergleich stoppen und schließen?"
+close_running_body = "Ein Schlüsselvergleich läuft noch. Beim Schließen wird er abgebrochen."
+close_running_confirm = "Stoppen und schließen"
 
 [danger]
 generic_title = "Gefährlichen Befehl ausführen?"

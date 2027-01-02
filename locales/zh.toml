@@ -1798,6 +1798,9 @@ follow_keyspace_disabled_warning = "源服务器未启用键空间通知 (K)，�
 follow_enable_on_source = "在源端启用 (CONFIG SET notify-keyspace-events KEA)"
 follow_disconnected_notice = "实时跟随流已断开（尽力同步结束，请执行「校验复制结果」核对）。"
 format_redis_commands = "Redis CLI 命令脚本 (.redis)"
+close_running_title = "停止当前任务并关闭？"
+close_running_body = "迁移、冲突预览、校验或实时跟随仍在运行，关闭窗口会取消当前操作。"
+close_running_confirm = "停止并关闭"
 
 [compare]
 title = "对比键"
@@ -1832,6 +1835,9 @@ cancelled = "已取消"
 failed = "对比失败"
 no_target = "请先选择目标服务器。"
 same_target = "这就是源本身，请选择其它服务器或 db。"
+close_running_title = "停止对比并关闭？"
+close_running_body = "键对比仍在运行，关闭窗口会取消当前对比。"
+close_running_confirm = "停止并关闭"
 
 [danger]
 generic_title = "执行危险命令？"

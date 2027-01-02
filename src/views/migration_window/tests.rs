@@ -563,3 +563,105 @@ fn pattern_mode_unfinished_jobs_and_verify_compare_jump_work(cx: &mut TestAppCon
         assert!(window.try_find("migration-open-compare-user:2").is_some());
     });
 }
+
+#[gpui::test]
+fn escape_clears_filter_inputs_and_guards_active_work(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let _list = hold_the_server_list();
+    let _restore = own_servers();
+    let (handle, view) = open(cx, export_mode(None));
+
+    // Focused clean_on_escape inputs clear text on first Escape without closing the window.
+    frame(cx, handle, |window, cx| {
+        let prefix = view.read(cx).prefix_input_state.clone();
+        prefix.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_value("order:", window, cx);
+        });
+        window.press("escape", cx);
+    });
+    frame(cx, handle, |window, cx| {
+        assert_eq!(view.read(cx).prefix_input_state.read(cx).value(), "");
+        window
+            .within("migration-source-mode")
+            .click(i18n_migration(cx, "source_mode_patterns"), cx);
+    });
+    frame(cx, handle, |window, cx| {
+        let patterns = view.read(cx).patterns_input_state.clone();
+        patterns.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_value("user:*", window, cx);
+        });
+        window.press("escape", cx);
+    });
+    frame(cx, handle, |_window, cx| {
+        assert_eq!(view.read(cx).patterns_input_state.read(cx).value(), "");
+    });
+
+    // Each active state (job running/paused, preview_running, verify_running, following)
+    // must ask for confirmation on Escape instead of silently closing.
+    let mig_state = view.read_with(cx, |v, _| v.state.clone());
+    mig_state.update(cx, |s, cx| s.set_phase_for_test(MigrationPhase::Running, cx));
+    frame(cx, handle, |window, cx| {
+        window.press("escape", cx);
+    });
+    frame(cx, handle, |window, cx| {
+        assert!(window.has_active_dialog(cx), "running job must prompt on Escape");
+        // Return answers Cancel on the danger dialog, leaving the job running.
+        window.press("enter", cx);
+    });
+    frame(cx, handle, |window, cx| {
+        assert!(!window.has_active_dialog(cx));
+        assert!(matches!(view.read(cx).state.read(cx).phase(), MigrationPhase::Running));
+    });
+    mig_state.update(cx, |s, cx| s.set_phase_for_test(MigrationPhase::Idle, cx));
+
+    let preview_cancel = Arc::new(AtomicBool::new(false));
+    view.update(cx, |v, cx| {
+        v.preview_cancel = preview_cancel.clone();
+        v.preview_running = true;
+        cx.notify();
+    });
+    frame(cx, handle, |window, cx| window.press("escape", cx));
+    frame(cx, handle, |window, cx| {
+        assert!(window.has_active_dialog(cx), "preview_running must prompt on Escape");
+        assert!(!preview_cancel.load(Ordering::Acquire));
+        window.press("escape", cx);
+    });
+    frame(cx, handle, |window, cx| {
+        assert!(!window.has_active_dialog(cx));
+        assert!(view.read(cx).preview_running);
+    });
+    view.update(cx, |v, cx| {
+        v.preview_running = false;
+        cx.notify();
+    });
+
+    let verify_cancel = Arc::new(AtomicBool::new(false));
+    view.update(cx, |v, cx| {
+        v.verify_cancel = verify_cancel.clone();
+        v.verify_running = true;
+        cx.notify();
+    });
+    frame(cx, handle, |window, cx| window.press("escape", cx));
+    frame(cx, handle, |window, cx| {
+        assert!(window.has_active_dialog(cx), "verify_running must prompt on Escape");
+        assert!(!verify_cancel.load(Ordering::Acquire));
+        window.press("enter", cx);
+    });
+    view.update(cx, |v, cx| {
+        v.verify_running = false;
+        v.following = true;
+        cx.notify();
+    });
+    frame(cx, handle, |window, cx| window.press("escape", cx));
+    frame(cx, handle, |window, cx| {
+        assert!(window.has_active_dialog(cx), "following must prompt on Escape");
+        assert!(view.read(cx).following);
+        window.click("zedis-dialog-ok", cx);
+    });
+    assert!(
+        cx.update_window(handle, |_, _, _| ()).is_err(),
+        "confirming Stop & close closes Migration window"
+    );
+}

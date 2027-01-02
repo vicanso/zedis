@@ -1799,6 +1799,9 @@ follow_keyspace_disabled_warning = "Las notificaciones de espacio de claves (K) 
 follow_enable_on_source = "Activar en origen (CONFIG SET notify-keyspace-events KEA)"
 follow_disconnected_notice = "Flujo en vivo desconectado (ejecute Verificar copia para conciliar)."
 format_redis_commands = "Comandos Redis CLI (.redis)"
+close_running_title = "¿Detener la tarea en curso y cerrar?"
+close_running_body = "Aún hay una migración, vista previa, verificación o seguimiento en vivo en ejecución. Al cerrar se cancelará."
+close_running_confirm = "Detener y cerrar"
 
 [compare]
 title = "Comparar claves"
@@ -1833,6 +1836,9 @@ cancelled = "cancelado"
 failed = "La comparación falló"
 no_target = "Elige primero un servidor de destino."
 same_target = "Ese es el propio origen: elige otro servidor o db."
+close_running_title = "¿Detener la comparación y cerrar?"
+close_running_body = "Aún hay una comparación de claves en ejecución. Al cerrar se cancelará."
+close_running_confirm = "Detener y cerrar"
 
 [danger]
 generic_title = "¿Ejecutar comando peligroso?"

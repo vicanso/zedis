@@ -13,14 +13,15 @@
 // limitations under the License.
 
 use gpui::{
-    AnyElement, App, ClickEvent, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Styled,
-    Window, div,
+    AnyElement, App, ClickEvent, FocusHandle, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
+    SharedString, Styled, Window, div,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::{Confirm, DialogButtonProps, DialogFooter};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{ActiveTheme, Icon, Theme, WindowExt, h_flex};
+use std::cell::Cell;
 use std::rc::Rc;
 
 /// High-contrast `(bg, text, border)` colors for a dialog confirm button's
@@ -40,6 +41,7 @@ fn ok_shortcut_colors(danger: bool, theme: &Theme) -> (Hsla, Hsla, Hsla) {
 }
 
 type ZedisDialogOnOk = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) -> bool + 'static>;
+type ZedisDialogOnCancel = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) -> bool + 'static>;
 type ZedisDialogOnClose = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
 fn run_danger_ok(
@@ -91,6 +93,93 @@ fn wrap_danger_shortcuts(
         .child(content)
 }
 
+struct OwnFooterSpec {
+    ok_label: Option<SharedString>,
+    cancel_label: Option<SharedString>,
+    ok_shortcut: Option<SharedString>,
+    danger: bool,
+    on_ok: Option<ZedisDialogOnOk>,
+    on_cancel: Option<ZedisDialogOnCancel>,
+    on_close: Option<ZedisDialogOnClose>,
+    danger_handles: Option<(FocusHandle, FocusHandle)>,
+    plain_ok_focus: Option<FocusHandle>,
+}
+
+fn build_own_footer(spec: OwnFooterSpec, theme: &Theme) -> AnyElement {
+    let OwnFooterSpec {
+        ok_label,
+        cancel_label,
+        ok_shortcut,
+        danger,
+        on_ok,
+        on_cancel,
+        on_close,
+        danger_handles,
+        plain_ok_focus,
+    } = spec;
+    // Wire the buttons' `on_click` directly instead of using the stock
+    // `DialogAction`/`DialogClose` wrappers: those fire by dispatching an
+    // action along the window's focus path, and a dialog whose body holds no
+    // focusable element (labels only) never receives it — the focus is still
+    // behind the overlay, leaving the buttons dead (upstream FIXME in Dialog's
+    // keyboard handling notes the same gap for Escape).
+    let mut buttons = Vec::with_capacity(2);
+    if let Some(cancel) = cancel_label {
+        let cancel_cb = on_cancel;
+        let close_cb = on_close.clone();
+        let mut cancel_btn = Button::new("zedis-dialog-cancel").label(cancel).outline();
+        if let Some((ref cancel_focus, _)) = danger_handles {
+            cancel_btn = cancel_btn.track_focus(cancel_focus);
+        }
+        buttons.push(cancel_btn.on_click(move |e, window, cx| {
+            let close = cancel_cb.as_ref().map(|f| f(e, window, cx)).unwrap_or(true);
+            if close {
+                window.close_dialog(cx);
+                if let Some(cb) = &close_cb {
+                    cb(e, window, cx);
+                }
+            }
+        }));
+    }
+    if let Some(ok) = ok_label {
+        let ok_cb = on_ok.clone();
+        let close_cb = on_close.clone();
+        let button = Button::new("zedis-dialog-ok").label(ok);
+        let mut button = if danger { button.danger() } else { button.primary() };
+        if let Some(ref hint) = ok_shortcut {
+            let (bg, fg, border) = ok_shortcut_colors(danger, theme);
+            button = button.child(
+                Kbd::label(hint.clone())
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .text_color(fg),
+            );
+        }
+        if let Some((_, ref ok_focus)) = danger_handles {
+            button = button.track_focus(ok_focus);
+        } else if let Some(ref ok_focus) = plain_ok_focus {
+            button = button.track_focus(ok_focus);
+        }
+        buttons.push(button.on_click(move |e, window, cx| {
+            // Mirror the ConfirmDialog contract: on_ok returning false keeps the dialog open.
+            let close = ok_cb.as_ref().map(|f| f(e, window, cx)).unwrap_or(true);
+            if close {
+                window.close_dialog(cx);
+                if let Some(cb) = &close_cb {
+                    cb(e, window, cx);
+                }
+            }
+        }));
+    }
+    let footer = DialogFooter::new().children(crate::form::platform_buttons(buttons));
+    if danger {
+        wrap_danger_shortcuts(footer, on_ok, on_close, true).into_any_element()
+    } else {
+        footer.into_any_element()
+    }
+}
+
 /// A builder for creating confirmation dialogs with less boilerplate.
 ///
 /// Supports both regular `Dialog` and `AlertDialog` via the `.alert()` method.
@@ -116,6 +205,7 @@ pub struct ZedisDialog {
     child: Option<Rc<dyn Fn() -> AnyElement>>,
     footer_child: Option<Rc<dyn Fn() -> AnyElement>>,
     on_ok: Option<ZedisDialogOnOk>,
+    on_cancel: Option<ZedisDialogOnCancel>,
     on_close: Option<ZedisDialogOnClose>,
     button_props: Option<DialogButtonProps>,
     overlay_closable: Option<bool>,
@@ -193,6 +283,14 @@ impl ZedisDialog {
         self
     }
 
+    /// Sets the cancel callback (Escape, close button, or backdrop press).
+    ///
+    /// Return `true` to close the dialog, `false` to keep it open.
+    pub fn on_cancel(mut self, on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) -> bool + 'static) -> Self {
+        self.on_cancel = Some(Rc::new(on_cancel));
+        self
+    }
+
     /// Sets the callback for when the dialog is closed (after `on_ok` or `on_cancel`).
     pub fn on_close(mut self, on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_close = Some(Rc::new(on_close));
@@ -265,13 +363,124 @@ impl ZedisDialog {
         self.ok_shortcut = Some(hint.into());
         self
     }
+}
 
+struct PreparedDialog {
+    title: SharedString,
+    icon: Option<Icon>,
+    message: Option<SharedString>,
+    child: Option<Rc<dyn Fn() -> AnyElement>>,
+    footer_child: Option<Rc<dyn Fn() -> AnyElement>>,
+    on_ok: Option<ZedisDialogOnOk>,
+    on_cancel: Option<ZedisDialogOnCancel>,
+    on_close: Option<ZedisDialogOnClose>,
+    button_props: Option<DialogButtonProps>,
+    width: Option<Pixels>,
+    danger: bool,
+    ignore_enter_confirm: bool,
+    own_footer: Option<(Option<SharedString>, Option<SharedString>)>,
+    ok_shortcut: Option<SharedString>,
+    danger_handles: Option<(FocusHandle, FocusHandle)>,
+    plain_ok_focus: Option<FocusHandle>,
+}
+
+impl PreparedDialog {
+    fn render_body(&self) -> Option<AnyElement> {
+        let body = if let Some(ref cf) = self.child {
+            Some(cf())
+        } else {
+            self.message.as_ref().map(|msg| msg.to_string().into_any_element())
+        }?;
+        if self.danger {
+            Some(wrap_danger_shortcuts(body, self.on_ok.clone(), self.on_close.clone(), false).into_any_element())
+        } else {
+            Some(body)
+        }
+    }
+
+    fn resolve_on_ok(&self) -> Option<ZedisDialogOnOk> {
+        if let Some((_, ref ok_focus)) = self.danger_handles {
+            let ok_focus = ok_focus.clone();
+            let ok_cb = self.on_ok.clone();
+            let cancel_cb = self.on_cancel.clone();
+            Some(Rc::new(move |e, window, cx| {
+                if ok_focus.is_focused(window) {
+                    ok_cb.as_ref().map(|f| f(e, window, cx)).unwrap_or(true)
+                } else {
+                    cancel_cb.as_ref().map(|f| f(e, window, cx)).unwrap_or(true)
+                }
+            }))
+        } else if let Some(ref ok) = self.on_ok {
+            Some(ok.clone())
+        } else if self.ignore_enter_confirm {
+            // Body-hosted panel modals (no ok button or ok callback) must ignore
+            // Enter-triggered Confirm so Enter in a nested input never closes them.
+            Some(Rc::new(|_, _, _| false))
+        } else {
+            None
+        }
+    }
+
+    fn render_footer(&self, theme: &Theme) -> Option<AnyElement> {
+        if let Some(ref ff) = self.footer_child {
+            return Some(ff());
+        }
+        let (ok_label, cancel_label) = self.own_footer.clone()?;
+        Some(build_own_footer(
+            OwnFooterSpec {
+                ok_label,
+                cancel_label,
+                ok_shortcut: self.ok_shortcut.clone(),
+                danger: self.danger,
+                on_ok: self.on_ok.clone(),
+                on_cancel: self.on_cancel.clone(),
+                on_close: self.on_close.clone(),
+                danger_handles: self.danger_handles.clone(),
+                plain_ok_focus: self.plain_ok_focus.clone(),
+            },
+            theme,
+        ))
+    }
+}
+
+macro_rules! apply_prepared_dialog {
+    ($d:expr, $cfg:expr, $cx:expr) => {{
+        let mut d = $d;
+        if let Some(i) = &$cfg.icon {
+            d = d.title(h_flex().gap_1().child(i.clone()).child($cfg.title.clone()));
+        } else {
+            d = d.title($cfg.title.clone());
+        }
+        if let Some(w) = $cfg.width {
+            d = d.w(w);
+        }
+        if let Some(ref bp) = $cfg.button_props {
+            d = d.button_props(bp.clone());
+        }
+        if let Some(body) = $cfg.render_body() {
+            d = d.child(body);
+        }
+        if let Some(ok) = $cfg.resolve_on_ok() {
+            d = d.on_ok(move |e, w, cx| ok(e, w, cx));
+        }
+        if let Some(ref cancel) = $cfg.on_cancel {
+            let cancel = cancel.clone();
+            d = d.on_cancel(move |e, w, cx| cancel(e, w, cx));
+        }
+        if let Some(ref cb) = $cfg.on_close {
+            let cb = cb.clone();
+            d = d.on_close(move |e, w, cx| cb(e, w, cx));
+        }
+        if let Some(footer) = $cfg.render_footer($cx.theme()) {
+            d = d.footer(footer);
+        }
+        d
+    }};
+}
+
+impl ZedisDialog {
     /// Opens the dialog on the given window.
     pub fn open(self, window: &mut Window, cx: &mut App) {
-        // gpui_component's `Dialog` renders a footer only when one is set —
-        // `button_props` alone produces no buttons. So a non-alert dialog with
-        // an `on_ok` but neither `ok_text` nor `footer_child` registers a
-        // callback that nothing can ever reach.
         debug_assert!(
             self.alert || self.on_ok.is_none() || self.ok_text.is_some() || self.footer_child.is_some(),
             "ZedisDialog \"{}\" has on_ok but no footer — set .ok_text(…) or .footer_child(…)",
@@ -283,16 +492,6 @@ impl ZedisDialog {
             self.title
         );
         let danger = self.danger && self.alert;
-        let title = self.title;
-        let icon = self.icon;
-        let message = self.message;
-        let has_custom_body = self.child.is_some();
-        let has_custom_footer = self.footer_child.is_some();
-        let child = self.child;
-        let footer_child = self.footer_child;
-        let on_ok = self.on_ok;
-        let on_close = self.on_close;
-        // An alert asks a question, and a question can be declined.
         let button_props = if self.alert {
             let mut bp = self.button_props.unwrap_or_default().show_cancel(true);
             if !danger {
@@ -307,168 +506,42 @@ impl ZedisDialog {
         } else {
             self.button_props
         };
-        let overlay_closable = self.overlay_closable;
-        let width = self.width;
-        let ok_text = self.ok_text;
-        let ok_shortcut = self.ok_shortcut;
-        let cancel_text = self.cancel_text;
-        // The footer this dialog draws itself: a plain dialog's, and a
-        // destructive alert's (see `danger`). Any other alert keeps the
-        // stock buttons its `button_props` describe.
-        let own_footer = if ok_text.is_some() && (!self.alert || danger) {
-            Some((ok_text.clone(), cancel_text.clone()))
-        } else {
-            None
-        };
+        let has_custom_body = self.child.is_some();
+        let has_custom_footer = self.footer_child.is_some();
+        let ignore_enter_confirm = !self.alert && self.on_ok.is_none() && self.ok_text.is_none();
+        let own_footer = (self.ok_text.is_some() && (!self.alert || danger))
+            .then(|| (self.ok_text.clone(), self.cancel_text.clone()));
         let danger_handles = danger.then(|| (cx.focus_handle(), cx.focus_handle()));
         let plain_ok_focus = (!self.alert && !has_custom_body && own_footer.is_some()).then(|| cx.focus_handle());
-
-        /// Applies common configuration to a dialog.
-        /// Works with both `Dialog` and `AlertDialog` since they share the same builder API.
-        macro_rules! apply_config {
-            ($d:expr, $cx:expr) => {{
-                let mut d = $d;
-
-                if let Some(i) = &icon {
-                    d = d.title(h_flex().gap_1().child(i.clone()).child(title.clone()));
-                } else {
-                    d = d.title(title.clone());
-                }
-
-                if let Some(w) = width {
-                    d = d.w(w);
-                }
-                if let Some(ref bp) = button_props {
-                    d = d.button_props(bp.clone());
-                }
-                let body = if let Some(ref cf) = child {
-                    Some(cf())
-                } else {
-                    message.as_ref().map(|msg| msg.to_string().into_any_element())
-                };
-                if let Some(body) = body {
-                    if danger {
-                        d = d.child(wrap_danger_shortcuts(
-                            body,
-                            on_ok.clone(),
-                            on_close.clone(),
-                            false,
-                        ));
-                    } else {
-                        d = d.child(body);
-                    }
-                }
-                if let Some((_, ref ok_focus)) = danger_handles {
-                    // Cancel holds initial focus so an immediate Return
-                    // cancels safely; once the user tabs to the destructive
-                    // button, Return confirms it.
-                    let ok_focus = ok_focus.clone();
-                    let ok_cb = on_ok.clone();
-                    d = d.on_ok(move |e, window, cx| {
-                        if ok_focus.is_focused(window) {
-                            ok_cb.as_ref().map(|f| f(e, window, cx)).unwrap_or(true)
-                        } else {
-                            true
-                        }
-                    });
-                } else if let Some(ref ok) = on_ok {
-                    let ok = ok.clone();
-                    d = d.on_ok(move |e, w, cx| ok(e, w, cx));
-                }
-                if let Some(ref cb) = on_close {
-                    let cb = cb.clone();
-                    d = d.on_close(move |e, w, cx| cb(e, w, cx));
-                }
-                // A caller-supplied footer wins over the ok/cancel one — it owns
-                // the whole action area (see `footer_child`).
-                if let Some(ref ff) = footer_child {
-                    d = d.footer(ff());
-                } else if let Some((ok_label, cancel_label)) = own_footer.clone() {
-                    // Wire the buttons' `on_click` directly instead of using the
-                    // stock `DialogAction`/`DialogClose` wrappers: those fire by
-                    // dispatching an action along the window's focus path, and a
-                    // dialog whose body holds no focusable element (labels only)
-                    // never receives it — the focus is still behind the overlay,
-                    // leaving the buttons dead (upstream FIXME in Dialog's
-                    // keyboard handling notes the same gap for Escape).
-                    let mut buttons = Vec::with_capacity(2);
-                    if let Some(cancel) = cancel_label {
-                        let close_cb = on_close.clone();
-                        let mut cancel_btn = Button::new("zedis-dialog-cancel").label(cancel).outline();
-                        if let Some((ref cancel_focus, _)) = danger_handles {
-                            cancel_btn = cancel_btn.track_focus(cancel_focus);
-                        }
-                        buttons.push(cancel_btn.on_click(move |e, window, cx| {
-                            window.close_dialog(cx);
-                            if let Some(cb) = &close_cb {
-                                cb(e, window, cx);
-                            }
-                        }));
-                    }
-                    if let Some(ok) = ok_label {
-                        let ok_cb = on_ok.clone();
-                        let close_cb = on_close.clone();
-                        let button = Button::new("zedis-dialog-ok").label(ok);
-                        let mut button = if danger { button.danger() } else { button.primary() };
-                        if let Some(ref hint) = ok_shortcut {
-                            let (bg, fg, border) = ok_shortcut_colors(danger, $cx.theme());
-                            button = button.child(
-                                Kbd::label(hint.clone())
-                                    .bg(bg)
-                                    .border_1()
-                                    .border_color(border)
-                                    .text_color(fg),
-                            );
-                        }
-                        if let Some((_, ref ok_focus)) = danger_handles {
-                            button = button.track_focus(ok_focus);
-                        } else if let Some(ref ok_focus) = plain_ok_focus {
-                            button = button.track_focus(ok_focus);
-                        }
-                        buttons.push(button.on_click(move |e, window, cx| {
-                            // Mirror the ConfirmDialog contract: on_ok
-                            // returning false keeps the dialog open.
-                            let close = ok_cb.as_ref().map(|f| f(e, window, cx)).unwrap_or(true);
-                            if close {
-                                window.close_dialog(cx);
-                                if let Some(cb) = &close_cb {
-                                    cb(e, window, cx);
-                                }
-                            }
-                        }));
-                    }
-                    let footer = DialogFooter::new().children(crate::form::platform_buttons(buttons));
-                    if danger {
-                        d = d.footer(wrap_danger_shortcuts(
-                            footer,
-                            on_ok.clone(),
-                            on_close.clone(),
-                            true,
-                        ));
-                    } else {
-                        d = d.footer(footer);
-                    }
-                }
-                d
-            }};
-        }
+        let focus_stock_ok = !danger && !has_custom_body && !has_custom_footer && own_footer.is_none();
+        let overlay_closable = self.overlay_closable;
+        let cfg = PreparedDialog {
+            title: self.title,
+            icon: self.icon,
+            message: self.message,
+            child: self.child,
+            footer_child: self.footer_child,
+            on_ok: self.on_ok,
+            on_cancel: self.on_cancel,
+            on_close: self.on_close,
+            button_props,
+            width: self.width,
+            danger,
+            ignore_enter_confirm,
+            own_footer,
+            ok_shortcut: self.ok_shortcut,
+            danger_handles: danger_handles.clone(),
+            plain_ok_focus: plain_ok_focus.clone(),
+        };
 
         if self.alert {
-            // No `overlay_closable` here: gpui-component disabled backdrop
-            // dismissal for alert dialogs, so the setter is deprecated and
-            // does nothing.
-            let initial_focus = std::cell::Cell::new(true);
-            let cancel_focus = danger_handles.as_ref().map(|(cancel_focus, _)| cancel_focus.clone());
-            let focus_stock_ok = !danger && !has_custom_body && !has_custom_footer && own_footer.is_none();
+            let initial_focus = Cell::new(true);
+            let cancel_focus = danger_handles.map(|(cancel_focus, _)| cancel_focus);
             window.open_alert_dialog(cx, move |dialog, window, cx| {
                 if initial_focus.replace(false) {
                     if let Some(ref cancel_focus) = cancel_focus {
                         cancel_focus.focus(window, cx);
                     } else if focus_stock_ok {
-                        // Stock AlertDialog renders `[Cancel, OK]`. Queue a deferred
-                        // step before gpui-component 1.1.0's `schedule_initial_focus`
-                        // so initial focus lands on the primary OK button instead of
-                        // Cancel, making immediate Return confirm non-danger alerts.
                         let shell_focus = window.focused(cx);
                         window.defer(cx, move |window, cx| {
                             if shell_focus.as_ref().is_some_and(|h| h.is_focused(window)) {
@@ -478,18 +551,17 @@ impl ZedisDialog {
                         });
                     }
                 }
-                apply_config!(dialog, cx)
+                apply_prepared_dialog!(dialog, cfg, cx)
             });
         } else {
-            let initial_focus = std::cell::Cell::new(plain_ok_focus.is_some());
-            let ok_focus_init = plain_ok_focus.clone();
+            let initial_focus = Cell::new(plain_ok_focus.is_some());
             window.open_dialog(cx, move |dialog, window, cx| {
                 if initial_focus.replace(false)
-                    && let Some(ref ok_focus) = ok_focus_init
+                    && let Some(ref ok_focus) = plain_ok_focus
                 {
                     ok_focus.focus(window, cx);
                 }
-                let mut d = apply_config!(dialog, cx);
+                let mut d = apply_prepared_dialog!(dialog, cfg, cx);
                 if let Some(oc) = overlay_closable {
                     d = d.overlay_closable(oc);
                 }
@@ -505,7 +577,7 @@ mod tests {
     use gpui::{AnyWindowHandle, AppContext, Context, Render, TestAppContext, div, px, size};
     use gpui_kit::component::Root;
     use gpui_kit::test::TestWindowExt;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     struct Page;
     impl Render for Page {
@@ -771,5 +843,107 @@ mod tests {
             .expect("the window is open");
             cx.run_until_parked();
         }
+    }
+
+    #[gpui::test]
+    fn body_only_dialog_keeps_open_on_enter_in_input_and_emits_press_enter(cx: &mut TestAppContext) {
+        use gpui::Subscription;
+        use gpui_kit::component::input::{Input, InputEvent, InputState};
+
+        let handle = window(cx);
+        let enter_count = Rc::new(Cell::new(0usize));
+        let input_entity: Rc<RefCell<Option<gpui::Entity<InputState>>>> = Rc::default();
+        let sub_holder: Rc<RefCell<Option<Subscription>>> = Rc::default();
+
+        let count_cb = enter_count.clone();
+        let input_holder = input_entity.clone();
+        let sub_slot = sub_holder.clone();
+        cx.update_window(handle, |_, window, cx| {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("name"));
+            let sub = cx.subscribe(&input, move |_, event: &InputEvent, _| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    count_cb.set(count_cb.get() + 1);
+                }
+            });
+            *sub_slot.borrow_mut() = Some(sub);
+            *input_holder.borrow_mut() = Some(input.clone());
+            ZedisDialog::new("Panel modal")
+                .child(move || Input::new(&input).id("panel-modal-input"))
+                .open(window, cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("panel-modal-input", cx);
+            window.input("alice", cx);
+            window.press("enter", cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        let still_open = cx
+            .update_window(handle, |_, window, cx| window.has_active_dialog(cx))
+            .expect("window is open");
+        assert!(still_open, "Enter in body-only dialog input must not close modal");
+        assert_eq!(enter_count.get(), 1, "InputEvent::PressEnter must still fire");
+
+        // A footer_child-only dialog without ok_text/on_ok (like Export) also stays open on Enter,
+        // and on_cancel can block Escape when returning false.
+        let allow_close = Rc::new(Cell::new(false));
+        let allow_flag = allow_close.clone();
+        cx.update_window(handle, |_, window, cx| {
+            window.close_dialog(cx);
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("filter"));
+            let sub = cx.subscribe(&input, move |_, event: &InputEvent, _| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    enter_count.set(count_cb_val(&enter_count) + 1);
+                }
+            });
+            *sub_slot.borrow_mut() = Some(sub);
+            *input_holder.borrow_mut() = Some(input.clone());
+            ZedisDialog::new("Footer-child modal")
+                .footer_child(|| {
+                    DialogFooter::new().child(
+                        Button::new("custom-close")
+                            .outline()
+                            .label("Close")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                })
+                .on_cancel(move |_, _, _| allow_flag.get())
+                .child(move || Input::new(&input).id("footer-modal-input"))
+                .open(window, cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("footer-modal-input", cx);
+            window.press("enter", cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "footer_child-only dialog stays open on Enter"
+            );
+            window.press("escape", cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "on_cancel returning false keeps dialog open"
+            );
+            allow_close.set(true);
+            window.press("escape", cx);
+        })
+        .expect("window is open");
+        cx.run_until_parked();
+        let still_open = cx
+            .update_window(handle, |_, window, cx| window.has_active_dialog(cx))
+            .expect("window is open");
+        assert!(!still_open, "on_cancel returning true lets Escape close the dialog");
+    }
+
+    fn count_cb_val(cell: &Rc<Cell<usize>>) -> usize {
+        cell.get()
     }
 }

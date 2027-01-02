@@ -1799,6 +1799,9 @@ follow_keyspace_disabled_warning = "コピー元サーバーでキースペー�
 follow_enable_on_source = "コピー元で有効化 (CONFIG SET notify-keyspace-events KEA)"
 follow_disconnected_notice = "ライブ追従ストリームが切断されました（完了後に「コピーを検証」で確認してください）。"
 format_redis_commands = "Redis CLI コマンド (.redis)"
+close_running_title = "実行中のタスクを停止して閉じますか？"
+close_running_body = "移行、プレビュー、検証、またはライブ追従がまだ実行中です。閉じるとキャンセルされます。"
+close_running_confirm = "停止して閉じる"
 
 [compare]
 title = "キーを比較"
@@ -1833,6 +1836,9 @@ cancelled = "キャンセル済み"
 failed = "比較に失敗しました"
 no_target = "先に比較先のサーバーを選んでください。"
 same_target = "それは比較元自身です。別のサーバーか db を選んでください。"
+close_running_title = "比較を停止して閉じますか？"
+close_running_body = "キーの比較がまだ実行中です。閉じるとキャンセルされます。"
+close_running_confirm = "停止して閉じる"
 
 [danger]
 generic_title = "危険なコマンドを実行しますか？"

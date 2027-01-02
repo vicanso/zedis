@@ -21,7 +21,7 @@ use super::*;
 use crate::connection::{BridgeAuditPage, BridgeAuditQuery, get_servers};
 use gpui::Subscription;
 use gpui_kit::component::{
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     table::{DataTable, TableEvent, TableState},
 };
 use jiff::Timestamp;
@@ -118,7 +118,9 @@ impl AuditForm {
             .chain(PERIODS.iter().map(|(_, key)| i18n_account(cx, key).to_string()))
             .collect();
         let period = cx.new(|cx| ZedisSelect::new(period_labels, Some(0), window, cx));
-        let subscriptions = vec![
+        let account = cx.new(|cx| InputState::new(window, cx).placeholder(i18n_account(cx, "audit_any_account")));
+        let event = cx.new(|cx| InputState::new(window, cx).placeholder(i18n_account(cx, "audit_any_event")));
+        let mut subscriptions = vec![
             table_subscription,
             cx.subscribe(&server, |this, _, ZedisSelectEvent::Change(index), _| {
                 this.audit.server_index = *index;
@@ -127,11 +129,18 @@ impl AuditForm {
                 this.audit.period_index = *index;
             }),
         ];
+        for input in [&account, &event] {
+            subscriptions.push(cx.subscribe_in(input, window, |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) && !this.audit.busy {
+                    this.load_audit(false, cx);
+                }
+            }));
+        }
         Self {
             lines: Vec::new(),
             table,
-            account: cx.new(|cx| InputState::new(window, cx).placeholder(i18n_account(cx, "audit_any_account"))),
-            event: cx.new(|cx| InputState::new(window, cx).placeholder(i18n_account(cx, "audit_any_event"))),
+            account,
+            event,
             servers,
             server,
             server_index: 0,
@@ -199,6 +208,9 @@ impl ZedisAccount {
     /// Ask for the newest page of what the fields narrow to — or, with
     /// `older`, the page after the last one, appended.
     pub(super) fn load_audit(&mut self, older: bool, cx: &mut Context<Self>) {
+        if self.audit.busy {
+            return;
+        }
         let query = if older {
             BridgeAuditQuery {
                 before: self.audit.next.clone(),

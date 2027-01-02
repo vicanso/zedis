@@ -28,17 +28,18 @@ use crate::connection::{
     ConflictMode, ConflictPreview, CopyVerificationReport, SERVER_TYPE_CLUSTER, get_server, get_servers,
     preview_import_conflicts,
 };
-use crate::helpers::{apply_font_fallbacks, with_app_identity};
+use crate::helpers::{apply_font_fallbacks, humanize_keystroke, with_app_identity};
 use crate::states::{
     ExportFormat, KeySource, LogStatus, MigrationCheckpoint, MigrationEvent, MigrationJob, MigrationPhase,
-    MigrationState, MigrationThrottle, ZedisGlobalStore, i18n_copy, i18n_migration, load_migration_checkpoints,
+    MigrationState, MigrationThrottle, ZedisGlobalStore, i18n_common, i18n_copy, i18n_migration,
+    load_migration_checkpoints,
 };
 use gpui::{
     App, Bounds, Entity, FocusHandle, Focusable, KeyDownEvent, SharedString, Subscription, Task, TitlebarOptions,
     Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Root, Selectable, Sizable, StyledExt,
+    ActiveTheme, Disableable, Root, Selectable, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -52,6 +53,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::error;
+use zedis_ui::ZedisDialog;
 
 mod ops;
 mod render;
@@ -687,8 +689,64 @@ impl ZedisMigrationWindow {
         self.state.update(cx, |s, cx| s.toggle_pause(cx));
     }
 
-    fn handle_close(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
-        window.remove_window();
+    fn has_active_work(&self, cx: &App) -> bool {
+        let is_running = matches!(
+            self.state.read(cx).phase(),
+            MigrationPhase::Running | MigrationPhase::Paused
+        );
+        is_running || self.preview_running || self.verify_running || self.following
+    }
+
+    fn cancel_active_work(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.state.read(cx).phase(),
+            MigrationPhase::Running | MigrationPhase::Paused
+        ) {
+            self.handle_cancel(cx);
+        }
+        if self.preview_running {
+            self.preview_cancel.store(true, Ordering::Release);
+            self.preview_running = false;
+        }
+        if self.verify_running {
+            self.verify_cancel.store(true, Ordering::Release);
+            self.verify_running = false;
+        }
+        if self.following {
+            self.stop_follow(cx);
+        }
+    }
+
+    pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_active_work(cx) {
+            window.remove_window();
+            return;
+        }
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let view = cx.entity().downgrade();
+        ZedisDialog::new_alert(
+            i18n_migration(cx, "close_running_title"),
+            i18n_migration(cx, "close_running_body"),
+        )
+        .danger()
+        .ok_text(i18n_migration(cx, "close_running_confirm"))
+        .cancel_text(i18n_common(cx, "cancel"))
+        .ok_shortcut(humanize_keystroke("secondary-enter"))
+        .on_ok(move |_, window, cx| {
+            if let Some(view) = view.upgrade() {
+                view.update(cx, |this, cx| this.cancel_active_work(cx));
+            }
+            window.close_dialog(cx);
+            window.remove_window();
+            false
+        })
+        .open(window, cx);
+    }
+
+    fn handle_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_close(window, cx);
     }
 
     fn handle_reveal(&self, cx: &mut App) {

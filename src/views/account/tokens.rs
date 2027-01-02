@@ -17,9 +17,10 @@
 
 use super::*;
 use crate::helpers::{picker_before_matcher, to_picker_date};
+use gpui::Subscription;
 use gpui_kit::component::{
     date_picker::{DatePicker, DatePickerState},
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
 };
 use jiff::{Span, Timestamp, civil::Date, tz::TimeZone};
 
@@ -32,16 +33,24 @@ pub(super) struct TokenForm {
     busy: bool,
     pub(super) status: Option<Status>,
     clear: bool,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl TokenForm {
     pub(super) fn new(window: &mut Window, cx: &mut Context<ZedisAccount>) -> Self {
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("claude-laptop"));
+        let subscription = cx.subscribe_in(&name, window, |this, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) && !this.tokens.busy {
+                this.issue_own_token(cx);
+            }
+        });
         Self {
-            name: cx.new(|cx| InputState::new(window, cx).placeholder("claude-laptop")),
+            name,
             expires: expiry_picker(None, window, cx),
             busy: false,
             status: None,
             clear: false,
+            _subscriptions: vec![subscription],
         }
     }
 }
@@ -128,6 +137,9 @@ impl ZedisAccount {
     }
 
     pub(super) fn issue_own_token(&mut self, cx: &mut Context<Self>) {
+        if self.tokens.busy {
+            return;
+        }
         let name = self.tokens.name.read(cx).value().trim().to_string();
         if name.is_empty() {
             return;
