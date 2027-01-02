@@ -152,6 +152,12 @@ pub fn canvas_surface_background(cx: &App) -> Hsla {
     }
 }
 
+/// High-contrast `(module_foreground, quiet_zone_background)` pair for QR codes
+/// so phone cameras scan reliably in both light and dark UI themes.
+pub fn qr_code_colors() -> (Hsla, Hsla) {
+    (rgb(0x111827).into(), rgb(0xffffff).into())
+}
+
 /// Geospatial plot marker `(base, highlight)` colors per theme polarity.
 pub fn geo_node_colors(dark: bool) -> (Hsla, Hsla) {
     if dark {
@@ -341,5 +347,12 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn qr_code_colors_preserve_high_contrast() {
+        let (fg, bg) = qr_code_colors();
+        assert!(fg.l < 0.2, "QR modules must stay dark: {fg:?}");
+        assert!(bg.l > 0.9, "QR quiet zone must stay light: {bg:?}");
     }
 }

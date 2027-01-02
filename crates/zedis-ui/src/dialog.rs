@@ -43,6 +43,7 @@ fn ok_shortcut_colors(danger: bool, theme: &Theme) -> (Hsla, Hsla, Hsla) {
 type ZedisDialogOnOk = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) -> bool + 'static>;
 type ZedisDialogOnCancel = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) -> bool + 'static>;
 type ZedisDialogOnClose = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+type ZedisDialogOverlayClosableWhen = Rc<dyn Fn(&App) -> bool + 'static>;
 
 fn run_danger_ok(
     on_ok: Option<&ZedisDialogOnOk>,
@@ -209,6 +210,7 @@ pub struct ZedisDialog {
     on_close: Option<ZedisDialogOnClose>,
     button_props: Option<DialogButtonProps>,
     overlay_closable: Option<bool>,
+    overlay_closable_when: Option<ZedisDialogOverlayClosableWhen>,
     width: Option<Pixels>,
     alert: bool,
     danger: bool,
@@ -325,6 +327,14 @@ impl ZedisDialog {
     /// buttons.
     pub fn overlay_closable(mut self, overlay_closable: bool) -> Self {
         self.overlay_closable = Some(overlay_closable);
+        self
+    }
+
+    /// Evaluates whether clicking the backdrop closes the dialog on each render.
+    /// Overrides [`Self::overlay_closable`] when set so modals showing one-time
+    /// secrets can block backdrop dismissal dynamically.
+    pub fn overlay_closable_when(mut self, predicate: impl Fn(&App) -> bool + 'static) -> Self {
+        self.overlay_closable_when = Some(Rc::new(predicate));
         self
     }
 
@@ -515,6 +525,7 @@ impl ZedisDialog {
         let plain_ok_focus = (!self.alert && !has_custom_body && own_footer.is_some()).then(|| cx.focus_handle());
         let focus_stock_ok = !danger && !has_custom_body && !has_custom_footer && own_footer.is_none();
         let overlay_closable = self.overlay_closable;
+        let overlay_closable_when = self.overlay_closable_when;
         let cfg = PreparedDialog {
             title: self.title,
             icon: self.icon,
@@ -562,7 +573,11 @@ impl ZedisDialog {
                     ok_focus.focus(window, cx);
                 }
                 let mut d = apply_prepared_dialog!(dialog, cfg, cx);
-                if let Some(oc) = overlay_closable {
+                let closable = overlay_closable_when
+                    .as_ref()
+                    .map(|predicate| predicate(cx))
+                    .or(overlay_closable);
+                if let Some(oc) = closable {
                     d = d.overlay_closable(oc);
                 }
                 d

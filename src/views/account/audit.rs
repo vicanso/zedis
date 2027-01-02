@@ -20,6 +20,7 @@
 use super::*;
 use crate::connection::{BridgeAuditPage, BridgeAuditQuery, get_servers};
 use gpui::Subscription;
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
     input::{Input, InputEvent, InputState},
     table::{DataTable, TableEvent, TableState},
@@ -67,7 +68,7 @@ pub(super) struct AuditForm {
     next: Option<String>,
     stopped_early: bool,
     /// The line picked in the table, by its place in `lines`.
-    selected: Option<usize>,
+    pub(super) selected: Option<usize>,
     busy: bool,
     /// Whether the first page was asked for.
     pub(super) loaded: bool,
@@ -280,17 +281,30 @@ impl ZedisAccount {
             .selected
             .and_then(|at| form.lines.get(at))
             .map(|line| {
-                let pretty = serde_json::from_str::<serde_json::Value>(line)
+                let pretty: SharedString = serde_json::from_str::<serde_json::Value>(line)
                     .and_then(|value| serde_json::to_string_pretty(&value))
-                    .unwrap_or_else(|_| line.clone());
-                div()
+                    .unwrap_or_else(|_| line.clone())
+                    .into();
+                h_flex()
+                    .gap_2()
+                    .items_start()
                     .px_3()
                     .py_2()
                     .rounded(cx.theme().radius)
                     .bg(cx.theme().muted)
-                    .font_family(get_mono_font_family())
-                    .text_xs()
-                    .child(Label::new(pretty).whitespace_normal())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(get_mono_font_family())
+                            .text_xs()
+                            .child(SelectableText::new("account-audit-detail", pretty.clone())),
+                    )
+                    .child(
+                        Clipboard::new("account-audit-copy")
+                            .value(pretty)
+                            .tooltip(i18n_account(cx, "copy")),
+                    )
                     .into_any_element()
             })
             .unwrap_or_else(|| note(cx, i18n_account(cx, "audit_select")).into_any_element());

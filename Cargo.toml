@@ -129,6 +129,7 @@ snafu = { workspace = true }
 simdutf8 = { workspace = true }
 shlex = { workspace = true }
 imbl = { workspace = true }
+qrcodegen = "1.8.0"
 
 # An OS allow-list, which is exactly the shape that misfires on wasm: a
 # browser is "not linux", so this used to follow the build into the page

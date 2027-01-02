@@ -18,7 +18,7 @@
 use super::*;
 
 use crate::helpers::apply_default_ui_font_size;
-use crate::states::i18n_sidebar;
+use crate::states::{ZedisAppState, i18n_sidebar};
 use crate::window_setup::{apply_named_theme, restore_default_themes, theme_mode_for_appearance};
 use gpui::SharedString;
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
@@ -565,15 +565,30 @@ impl ZedisSettingEditor {
         subscriptions: &mut Vec<Subscription>,
         inputs: &KeyBehaviorInputs<'_>,
     ) {
-        subscriptions.push(Self::bind_commit_save(
+        subscriptions.push(Self::bind_live_save(
             cx,
             inputs.max_key_tree_depth_state,
             window,
             |text, cx| {
-                let value = text.trim().parse::<usize>().unwrap_or(0);
-                update_app_state_and_save(cx, "save_max_key_tree_depth", move |state, _| {
-                    state.set_max_key_tree_depth(value);
-                });
+                if let Ok(value) = parse_optional_usize(text) {
+                    update_app_state_and_save_debounced(cx, "save_max_key_tree_depth", move |state, _| {
+                        state.set_max_key_tree_depth(value);
+                    });
+                }
+            },
+            |text, state, window, cx| {
+                if let Ok(value) = parse_optional_usize(text) {
+                    update_app_state_and_save(cx, "save_max_key_tree_depth", move |state, _| {
+                        state.set_max_key_tree_depth(value);
+                    });
+                } else {
+                    let saved = cx
+                        .global::<ZedisGlobalStore>()
+                        .read(cx)
+                        .max_key_tree_depth()
+                        .to_string();
+                    state.update(cx, |input, cx| input.set_value(saved, window, cx));
+                }
             },
         ));
         subscriptions.push(cx.subscribe_in(
@@ -597,109 +612,106 @@ impl ZedisSettingEditor {
             },
         ));
         subscriptions.push(Self::bind_key_scan_count_save(inputs.key_scan_count_state, window, cx));
-        subscriptions.push(Self::bind_commit_save(
-            cx,
+        subscriptions.push(bind_clamped_usize_input(
             inputs.value_search_scan_cap_state,
             window,
-            |text, cx| {
-                let value = text.trim().parse::<usize>().unwrap_or_default();
-                update_app_state_and_save(cx, "save_value_search_scan_cap", move |state, _| {
-                    state.set_value_search_scan_cap(value);
-                });
-            },
-        ));
-        subscriptions.push(Self::bind_commit_save(
             cx,
+            "save_value_search_scan_cap",
+            1_000,
+            |s| s.value_search_scan_cap(),
+            |s, v| s.set_value_search_scan_cap(v),
+        ));
+        subscriptions.push(bind_clamped_u64_input(
             inputs.value_search_time_budget_state,
             window,
-            |text, cx| {
-                let value = text.trim().parse::<u64>().unwrap_or_default();
-                update_app_state_and_save(cx, "save_value_search_time_budget", move |state, _| {
-                    state.set_value_search_time_budget_secs(value);
-                });
-            },
-        ));
-        subscriptions.push(Self::bind_commit_save(
             cx,
+            "save_value_search_time_budget",
+            3,
+            |s| s.value_search_time_budget_secs(),
+            |s, v| s.set_value_search_time_budget_secs(v),
+        ));
+        subscriptions.push(bind_clamped_usize_input(
             inputs.value_search_max_matches_state,
             window,
-            |text, cx| {
-                let value = text.trim().parse::<usize>().unwrap_or_default();
-                update_app_state_and_save(cx, "save_value_search_max_matches", move |state, _| {
-                    state.set_value_search_max_matches(value);
-                });
-            },
-        ));
-        subscriptions.push(Self::bind_commit_save(
             cx,
+            "save_value_search_max_matches",
+            50,
+            |s| s.value_search_max_matches(),
+            |s, v| s.set_value_search_max_matches(v),
+        ));
+        subscriptions.push(bind_floored_usize_input(
             inputs.auto_expand_threshold_state,
             window,
-            |text, cx| {
-                let text = text.trim();
-                if text.is_empty() {
-                    update_app_state_and_save(cx, "save_auto_expand_threshold", |state, _| {
-                        state.set_auto_expand_threshold(0);
-                    });
-                } else if let Ok(value) = text.parse::<usize>()
-                    && value >= 100
-                {
-                    update_app_state_and_save(cx, "save_auto_expand_threshold", move |state, _| {
-                        state.set_auto_expand_threshold(value);
-                    });
-                }
+            cx,
+            FlooredUsizeSpec {
+                action: "save_auto_expand_threshold",
+                min: 100,
+                invalid_key: "invalid_auto_expand_threshold",
+                read: |s| s.auto_expand_threshold(),
+                write: |s, v| s.set_auto_expand_threshold(v),
             },
         ));
-        subscriptions.push(Self::bind_commit_save(
-            cx,
+        subscriptions.push(bind_floored_usize_input(
             inputs.max_truncate_length_state,
             window,
-            |text, cx| {
-                let text = text.trim();
-                if text.is_empty() {
-                    update_app_state_and_save(cx, "save_max_truncate_length", |state, _| {
-                        state.set_max_truncate_length(0);
-                    });
-                } else if let Ok(value) = text.parse::<usize>()
-                    && value >= 10
-                {
-                    update_app_state_and_save(cx, "save_max_truncate_length", move |state, _| {
-                        state.set_max_truncate_length(value);
-                    });
-                }
+            cx,
+            FlooredUsizeSpec {
+                action: "save_max_truncate_length",
+                min: 10,
+                invalid_key: "invalid_max_truncate_length",
+                read: |s| s.max_truncate_length(),
+                write: |s, v| s.set_max_truncate_length(v),
             },
         ));
     }
 
     fn bind_key_scan_count_save(state: &Entity<InputState>, window: &Window, cx: &mut Context<Self>) -> Subscription {
-        cx.subscribe_in(state, window, |_view, state, event: &InputEvent, window, cx| {
-            if !matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                return;
-            }
-            let text = state.read(cx).value();
-            let text = text.trim();
-            // Range lives in the setter; write the clamped (or default)
-            // value back so the box matches what SCAN will use. Live
-            // validate stays parse-only: a min of 1000 would reject the
-            // prefixes of 1000 itself.
-            let shown = if text.is_empty() {
-                update_app_state_and_save(cx, "save_key_scan_count", |state, _| {
-                    state.set_key_scan_count(0);
-                });
-                DEFAULT_KEY_SCAN_COUNT
-            } else if let Ok(parsed) = text.parse::<usize>() {
-                let value = parsed.clamp(MIN_KEY_SCAN_COUNT, MAX_KEY_SCAN_COUNT);
-                update_app_state_and_save(cx, "save_key_scan_count", move |state, _| {
-                    state.set_key_scan_count(value);
-                });
-                value
-            } else {
-                return;
-            };
-            let shown = shown.to_string();
-            if state.read(cx).value().as_ref() != shown.as_str() {
-                state.update(cx, |input, cx| input.set_value(shown, window, cx));
-            }
-        })
+        Self::bind_live_save(
+            cx,
+            state,
+            window,
+            |text, cx| {
+                let text = text.trim();
+                if text.is_empty() {
+                    update_app_state_and_save_debounced(cx, "save_key_scan_count", |state, _| {
+                        state.set_key_scan_count(0);
+                    });
+                } else if let Ok(parsed) = text.parse::<usize>()
+                    && (MIN_KEY_SCAN_COUNT..=MAX_KEY_SCAN_COUNT).contains(&parsed)
+                {
+                    update_app_state_and_save_debounced(cx, "save_key_scan_count", move |state, _| {
+                        state.set_key_scan_count(parsed);
+                    });
+                }
+            },
+            |text, state, window, cx| {
+                let text = text.trim();
+                // Range lives in the setter; write the clamped (or default)
+                // value back so the box matches what SCAN will use. Live
+                // validate stays parse-only: a min of 1000 would reject the
+                // prefixes of 1000 itself.
+                let shown = if text.is_empty() {
+                    update_app_state_and_save(cx, "save_key_scan_count", |state, _| {
+                        state.set_key_scan_count(0);
+                    });
+                    DEFAULT_KEY_SCAN_COUNT
+                } else if let Ok(parsed) = text.parse::<usize>() {
+                    let value = parsed.clamp(MIN_KEY_SCAN_COUNT, MAX_KEY_SCAN_COUNT);
+                    update_app_state_and_save(cx, "save_key_scan_count", move |state, _| {
+                        state.set_key_scan_count(value);
+                    });
+                    value
+                } else {
+                    let saved = cx.global::<ZedisGlobalStore>().read(cx).key_scan_count().to_string();
+                    reject_invalid_input(state, saved, "invalid_key_scan_count", window, cx);
+                    return;
+                };
+                let shown = shown.to_string();
+                if state.read(cx).value().as_ref() != shown.as_str() {
+                    state.update(cx, |input, cx| input.set_value(shown, window, cx));
+                }
+            },
+        )
     }
 
     /// The Redis connection section: the connection and response timeouts.
@@ -727,28 +739,21 @@ impl ZedisSettingEditor {
             redis_response_timeout,
             None,
         );
-        subscriptions.push(Self::bind_commit_save(
-            cx,
+        subscriptions.push(bind_timeout_input(
             &redis_connection_timeout_state,
             window,
-            |text, cx| {
-                let duration = parse_duration(&text).ok();
-                update_app_state_and_save(cx, "save_redis_connection_timeout", move |state, _| {
-                    state.set_redis_connection_timeout(duration);
-                });
-            },
-        ));
-
-        subscriptions.push(Self::bind_commit_save(
             cx,
+            "save_redis_connection_timeout",
+            |s| s.redis_connection_timeout(),
+            |s, d| s.set_redis_connection_timeout(d),
+        ));
+        subscriptions.push(bind_timeout_input(
             &redis_response_timeout_state,
             window,
-            |text, cx| {
-                let duration = parse_duration(&text).ok();
-                update_app_state_and_save(cx, "save_redis_response_timeout", move |state, _| {
-                    state.set_redis_response_timeout(duration);
-                });
-            },
+            cx,
+            "save_redis_response_timeout",
+            |s| s.redis_response_timeout(),
+            |s, d| s.set_redis_response_timeout(d),
         ));
         RedisFields {
             redis_connection_timeout_state,
@@ -778,22 +783,29 @@ impl ZedisSettingEditor {
         });
         let ai_model_state = Self::create_input_state(window, cx, "ai_model_placeholder", ai_model, None);
         // AI credentials have no visual output — persist without the
-        // app-wide window refresh.
-        subscriptions.push(Self::bind_commit_save(cx, &ai_base_url_state, window, |text, cx| {
-            update_app_state_and_save_quiet(cx, "save_ai_base_url", move |state, _| {
-                state.set_ai_base_url(text);
-            });
-        }));
-        subscriptions.push(Self::bind_commit_save(cx, &ai_api_key_state, window, |text, cx| {
-            update_app_state_and_save_quiet(cx, "save_ai_api_key", move |state, _| {
-                state.set_ai_api_key(text);
-            });
-        }));
-        subscriptions.push(Self::bind_commit_save(cx, &ai_model_state, window, |text, cx| {
-            update_app_state_and_save_quiet(cx, "save_ai_model", move |state, _| {
-                state.set_ai_model(text);
-            });
-        }));
+        // app-wide window refresh, and save on debounced Change so closing
+        // Settings without blurring never drops typed changes.
+        subscriptions.push(bind_quiet_text_input(
+            &ai_base_url_state,
+            window,
+            cx,
+            "save_ai_base_url",
+            |s, v| s.set_ai_base_url(v),
+        ));
+        subscriptions.push(bind_quiet_text_input(
+            &ai_api_key_state,
+            window,
+            cx,
+            "save_ai_api_key",
+            |s, v| s.set_ai_api_key(v),
+        ));
+        subscriptions.push(bind_quiet_text_input(
+            &ai_model_state,
+            window,
+            cx,
+            "save_ai_model",
+            |s, v| s.set_ai_model(v),
+        ));
         AiFields {
             ai_base_url_state,
             ai_api_key_state,
@@ -829,27 +841,232 @@ impl ZedisSettingEditor {
                 }
             }),
         );
-        subscriptions.push(
-            cx.subscribe_in(&http_proxy_state, window, |_view, state, event, window, cx| {
-                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                    let text = state.read(cx).value().trim().to_string();
-                    if proxy_setting_accepted(&text) {
-                        update_app_state_and_save_quiet(cx, "save_http_proxy", move |state, _| {
-                            state.set_http_proxy(text);
-                        });
-                    } else {
-                        // Never persist a value `app_proxy` can't act on; put
-                        // the last saved value back so the box always shows
-                        // what is actually in effect.
-                        let saved = cx.global::<ZedisGlobalStore>().read(cx).http_proxy();
-                        state.update(cx, |input, cx| input.set_value(saved, window, cx));
-                    }
+        subscriptions.push(Self::bind_live_save(
+            cx,
+            &http_proxy_state,
+            window,
+            |text, cx| {
+                let text = text.trim().to_string();
+                if proxy_setting_accepted(&text) {
+                    update_app_state_and_save_quiet_debounced(cx, "save_http_proxy", move |state, _| {
+                        state.set_http_proxy(text);
+                    });
                 }
-            }),
-        );
+            },
+            |text, state, window, cx| {
+                let text = text.trim().to_string();
+                if proxy_setting_accepted(&text) {
+                    update_app_state_and_save_quiet(cx, "save_http_proxy", move |state, _| {
+                        state.set_http_proxy(text);
+                    });
+                } else {
+                    // Never persist a value `app_proxy` can't act on; put
+                    // the last saved value back and explain why.
+                    let saved = cx.global::<ZedisGlobalStore>().read(cx).http_proxy();
+                    reject_invalid_input(state, saved, "invalid_http_proxy", window, cx);
+                }
+            },
+        ));
         SystemFields {
             http_proxy_state,
             config_dir_state,
         }
     }
+}
+
+fn parse_optional_usize(text: &str) -> Result<usize, ()> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        Ok(0)
+    } else {
+        trimmed.parse::<usize>().map_err(|_| ())
+    }
+}
+
+fn reject_invalid_input(
+    state: &Entity<InputState>,
+    saved_value: String,
+    message_key: &'static str,
+    window: &mut Window,
+    cx: &mut Context<ZedisSettingEditor>,
+) {
+    state.update(cx, |input, cx| input.set_value(saved_value, window, cx));
+    window.push_notification(Notification::error(i18n_settings(cx, message_key)), cx);
+}
+
+fn bind_clamped_usize_input(
+    state: &Entity<InputState>,
+    window: &Window,
+    cx: &mut Context<ZedisSettingEditor>,
+    action: &'static str,
+    live_min: usize,
+    read: fn(&ZedisAppState) -> usize,
+    write: fn(&mut ZedisAppState, usize),
+) -> Subscription {
+    ZedisSettingEditor::bind_live_save(
+        cx,
+        state,
+        window,
+        move |text, cx| {
+            if let Ok(value) = parse_optional_usize(text)
+                && (value == 0 || value >= live_min)
+            {
+                update_app_state_and_save_quiet_debounced(cx, action, move |state, _| write(state, value));
+            }
+        },
+        move |text, state, window, cx| {
+            if let Ok(value) = parse_optional_usize(text) {
+                update_app_state_and_save(cx, action, move |state, _| write(state, value));
+            } else {
+                let saved = read(cx.global::<ZedisGlobalStore>().read(cx)).to_string();
+                state.update(cx, |input, cx| input.set_value(saved, window, cx));
+            }
+        },
+    )
+}
+
+fn bind_clamped_u64_input(
+    state: &Entity<InputState>,
+    window: &Window,
+    cx: &mut Context<ZedisSettingEditor>,
+    action: &'static str,
+    live_min: u64,
+    read: fn(&ZedisAppState) -> u64,
+    write: fn(&mut ZedisAppState, u64),
+) -> Subscription {
+    ZedisSettingEditor::bind_live_save(
+        cx,
+        state,
+        window,
+        move |text, cx| {
+            let trimmed = text.trim();
+            let parsed = if trimmed.is_empty() {
+                Ok(0)
+            } else {
+                trimmed.parse::<u64>()
+            };
+            if let Ok(value) = parsed
+                && (value == 0 || value >= live_min)
+            {
+                update_app_state_and_save_quiet_debounced(cx, action, move |state, _| write(state, value));
+            }
+        },
+        move |text, state, window, cx| {
+            let trimmed = text.trim();
+            let parsed = if trimmed.is_empty() {
+                Ok(0)
+            } else {
+                trimmed.parse::<u64>()
+            };
+            if let Ok(value) = parsed {
+                update_app_state_and_save(cx, action, move |state, _| write(state, value));
+            } else {
+                let saved = read(cx.global::<ZedisGlobalStore>().read(cx)).to_string();
+                state.update(cx, |input, cx| input.set_value(saved, window, cx));
+            }
+        },
+    )
+}
+
+struct FlooredUsizeSpec {
+    action: &'static str,
+    min: usize,
+    invalid_key: &'static str,
+    read: fn(&ZedisAppState) -> usize,
+    write: fn(&mut ZedisAppState, usize),
+}
+
+fn bind_floored_usize_input(
+    state: &Entity<InputState>,
+    window: &Window,
+    cx: &mut Context<ZedisSettingEditor>,
+    spec: FlooredUsizeSpec,
+) -> Subscription {
+    let FlooredUsizeSpec {
+        action,
+        min,
+        invalid_key,
+        read,
+        write,
+    } = spec;
+    ZedisSettingEditor::bind_live_save(
+        cx,
+        state,
+        window,
+        move |text, cx| {
+            if let Ok(value) = parse_optional_usize(text)
+                && (value == 0 || value >= min)
+            {
+                update_app_state_and_save_debounced(cx, action, move |state, _| write(state, value));
+            }
+        },
+        move |text, state, window, cx| {
+            if let Ok(value) = parse_optional_usize(text)
+                && (value == 0 || value >= min)
+            {
+                update_app_state_and_save(cx, action, move |state, _| write(state, value));
+            } else {
+                let saved = read(cx.global::<ZedisGlobalStore>().read(cx)).to_string();
+                reject_invalid_input(state, saved, invalid_key, window, cx);
+            }
+        },
+    )
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn bind_timeout_input(
+    state: &Entity<InputState>,
+    window: &Window,
+    cx: &mut Context<ZedisSettingEditor>,
+    action: &'static str,
+    read: fn(&ZedisAppState) -> String,
+    write: fn(&mut ZedisAppState, Option<std::time::Duration>),
+) -> Subscription {
+    ZedisSettingEditor::bind_live_save(
+        cx,
+        state,
+        window,
+        move |text, cx| {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                update_app_state_and_save_quiet_debounced(cx, action, move |state, _| write(state, None));
+            } else if let Ok(duration) = parse_duration(trimmed) {
+                update_app_state_and_save_quiet_debounced(cx, action, move |state, _| write(state, Some(duration)));
+            }
+        },
+        move |text, state, window, cx| {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                update_app_state_and_save(cx, action, move |state, _| write(state, None));
+            } else if let Ok(duration) = parse_duration(trimmed) {
+                update_app_state_and_save(cx, action, move |state, _| write(state, Some(duration)));
+            } else {
+                let saved = read(cx.global::<ZedisGlobalStore>().read(cx));
+                reject_invalid_input(state, saved, "invalid_timeout", window, cx);
+            }
+        },
+    )
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn bind_quiet_text_input(
+    state: &Entity<InputState>,
+    window: &Window,
+    cx: &mut Context<ZedisSettingEditor>,
+    action: &'static str,
+    write: fn(&mut ZedisAppState, String),
+) -> Subscription {
+    ZedisSettingEditor::bind_live_save(
+        cx,
+        state,
+        window,
+        move |text, cx| {
+            let text = text.to_string();
+            update_app_state_and_save_quiet_debounced(cx, action, move |state, _| write(state, text));
+        },
+        move |text, _state, _window, cx| {
+            let text = text.to_string();
+            update_app_state_and_save_quiet(cx, action, move |state, _| write(state, text));
+        },
+    )
 }

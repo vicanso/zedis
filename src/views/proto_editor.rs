@@ -250,7 +250,7 @@ pub struct ZedisProtoEditor {
     field_errors: Entity<HashMap<String, SharedString>>,
 
     target_messages: Option<Vec<String>>,
-    target_message_selected_index: Option<IndexPath>,
+    target_message_selected_index: Option<Option<IndexPath>>,
 
     protos: Arc<Vec<(String, ProtoConfig)>>,
     servers: Vec<KeyValueOption>,
@@ -545,57 +545,83 @@ impl ZedisProtoEditor {
                 state.insert(self.match_pattern_state.entity_id().to_string(), msg);
             });
         }
+        if content.trim().is_empty() {
+            let msg = i18n_proto_editor(cx, "content_required");
+            field_errors.update(cx, |state, _cx| {
+                state.insert(self.content_state.entity_id().to_string(), msg);
+            });
+        }
         if !field_errors.read(cx).is_empty() {
             return;
         }
-        let content = if content.is_empty() {
-            None
-        } else {
-            Some(content.to_string())
-        };
-        let includes = if includes.is_empty() {
-            None
-        } else {
-            Some(includes.to_string())
-        };
 
+        let includes_opt = (!includes.is_empty()).then(|| includes.to_string());
         let id = self.edit_proto_id.clone().unwrap_or_else(|| Uuid::now_v7().to_string());
         let config = ProtoConfig {
             server_id: server_id.to_string(),
             name: name.to_string(),
             match_pattern: match_pattern.to_string(),
             mode: match_mode.into(),
-            includes,
-            content,
-            target_message: Some(target_message.to_string()),
+            includes: includes_opt,
+            content: Some(content.to_string()),
+            target_message: Some(target_message.clone()),
         };
+
+        enum ProtoSaveOutcome {
+            Saved((String, ProtoConfig)),
+            InvalidSchema(String),
+            InvalidTarget(Vec<String>),
+            Failed(Error),
+        }
+
         cx.spawn_in(window, async move |handle, cx| {
-            let result: Result<(String, ProtoConfig), Error> = cx
+            let outcome = cx
                 .background_spawn(async move {
-                    ProtoManager::upsert_proto(&id, config.clone())?;
-                    Ok((id.to_string(), config))
+                    let (_, messages) = match ProtoManager::parse_protobuf(&content, &includes) {
+                        Ok(parsed) => parsed,
+                        Err(e) => return ProtoSaveOutcome::InvalidSchema(e.to_string()),
+                    };
+                    if target_message.is_empty() || !messages.iter().any(|m| m == &target_message) {
+                        return ProtoSaveOutcome::InvalidTarget(messages);
+                    }
+                    match ProtoManager::upsert_proto(&id, config.clone()) {
+                        Ok(()) => ProtoSaveOutcome::Saved((id, config)),
+                        Err(e) => ProtoSaveOutcome::Failed(e.into()),
+                    }
                 })
                 .await;
-            match result {
-                Ok((id, config)) => {
+            match outcome {
+                ProtoSaveOutcome::Saved((id, config)) => {
                     let _ = handle.update_in(cx, |this, window, cx| {
-                        // Update protos: replace if exists, otherwise add new
                         let mut new_protos = this.protos.as_ref().clone();
                         if let Some(pos) = new_protos.iter().position(|(existing_id, _)| existing_id == &id) {
-                            // Replace existing proto
                             new_protos[pos] = (id, config);
                         } else {
-                            // Add new proto
                             new_protos.push((id, config));
                         }
                         this.protos = Arc::new(new_protos);
-
-                        // Mark for recreation of table on next render
                         this.needs_table_recreate = Some(true);
                         this.go_back_to_table(window, cx);
                     });
                 }
-                Err(e) => {
+                ProtoSaveOutcome::InvalidSchema(err_text) => {
+                    let _ = handle.update_in(cx, |this, _window, cx| {
+                        this.set_schema_error(err_text, cx);
+                    });
+                }
+                ProtoSaveOutcome::InvalidTarget(messages) => {
+                    let _ = handle.update_in(cx, |this, _window, cx| {
+                        let msg = i18n_proto_editor(cx, "target_message_required");
+                        let target_id = this.target_message_state.entity_id().to_string();
+                        this.target_messages = Some(messages);
+                        this.target_message_selected_index = Some(None);
+                        this.field_errors.update(cx, |errors, _| {
+                            errors.insert(target_id, msg);
+                        });
+                        cx.notify();
+                    });
+                }
+                ProtoSaveOutcome::Failed(e) => {
                     error!(error = %e, "add proto fail",);
                 }
             }
@@ -604,6 +630,7 @@ impl ZedisProtoEditor {
     }
     fn reset_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.edit_proto_id = None;
+        self.field_errors.update(cx, |errors, _| errors.clear());
         self.name_state.update(cx, |state, cx| {
             state.set_value(String::new(), window, cx);
         });
@@ -614,6 +641,7 @@ impl ZedisProtoEditor {
             *state = 0;
         });
         self.target_message_state.update(cx, |state, cx| {
+            state.set_items(Vec::new(), window, cx);
             state.set_selected_index(None, window, cx);
         });
         self.content_state.update(cx, |state, cx| {
@@ -625,8 +653,20 @@ impl ZedisProtoEditor {
             state.set_value(String::new(), window, cx);
         });
     }
-    /// Load a picked `.proto` file into the schema box — in a page, where
-    /// there is no path to type instead — and list its messages.
+    fn set_schema_error(&mut self, err_text: String, cx: &mut Context<Self>) {
+        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+        let message: SharedString = t!("proto_editor.invalid_protobuf", error = err_text, locale = &locale)
+            .to_string()
+            .into();
+        let content_id = self.content_state.entity_id().to_string();
+        self.target_messages = Some(Vec::new());
+        self.target_message_selected_index = Some(None);
+        self.field_errors.update(cx, |errors, _| {
+            errors.insert(content_id, message);
+        });
+        cx.notify();
+    }
+    /// Load a picked `.proto` file into the schema box and list its messages.
     fn choose_schema_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = open_file(cx, ".proto", MAX_SCHEMA_FILE_BYTES);
         cx.spawn_in(window, async move |this, cx| {
@@ -667,6 +707,18 @@ impl ZedisProtoEditor {
     ) {
         let content = self.content_state.read(cx).value();
         let includes = self.includes_state.read(cx).value();
+        let content_id = self.content_state.entity_id().to_string();
+        let target_id = self.target_message_state.entity_id().to_string();
+        if content.trim().is_empty() {
+            self.target_messages = Some(Vec::new());
+            self.target_message_selected_index = Some(None);
+            self.field_errors.update(cx, |errors, _| {
+                errors.remove(&content_id);
+                errors.remove(&target_id);
+            });
+            cx.notify();
+            return;
+        }
         cx.spawn(async move |handle, cx| {
             let result = cx
                 .background_spawn(async move { ProtoManager::parse_protobuf(&content, &includes) })
@@ -678,13 +730,23 @@ impl ZedisProtoEditor {
                         .position(|item| *item == target_message)
                         .map(IndexPath::new);
                     let _ = handle.update(cx, move |this, cx| {
+                        this.field_errors.update(cx, |errors, _| {
+                            errors.remove(&content_id);
+                            if found.is_some() {
+                                errors.remove(&target_id);
+                            }
+                        });
                         this.target_messages = Some(messages);
-                        this.target_message_selected_index = found;
+                        this.target_message_selected_index = Some(found);
                         cx.notify();
                     });
                 }
                 Err(e) => {
                     error!(error = %e, "invalid protobuf",);
+                    let err_text = e.to_string();
+                    let _ = handle.update(cx, move |this, cx| {
+                        this.set_schema_error(err_text, cx);
+                    });
                 }
             };
         })
@@ -697,6 +759,7 @@ impl ZedisProtoEditor {
         let Ok(proto) = ProtoManager::get_proto(id) else {
             return;
         };
+        self.field_errors.update(cx, |errors, _| errors.clear());
         self.edit_proto_id = Some(id.clone());
         let selected_index = self
             .servers
@@ -904,7 +967,7 @@ impl ZedisProtoEditor {
                             .gap_2()
                             // A page cannot be given a path: the file
                             // itself instead, read into the box.
-                            .when(!has_file_dialogs() && opens_files(), |column| {
+                            .when(has_file_dialogs() || opens_files(), |column| {
                                 column.child(
                                     h_flex().child(
                                         Button::new(SCHEMA_FILE_BUTTON_ID)
@@ -1053,7 +1116,7 @@ impl Render for ZedisProtoEditor {
         }
         if let Some(target_message_selected_index) = self.target_message_selected_index.take() {
             self.target_message_state.update(cx, |state, cx| {
-                state.set_selected_index(Some(target_message_selected_index), window, cx);
+                state.set_selected_index(target_message_selected_index, window, cx);
             });
         }
         let body = match self.view_mode {

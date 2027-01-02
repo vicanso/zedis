@@ -16,15 +16,23 @@
 
 use super::*;
 use crate::connection::BridgeMfaSetup;
-use gpui::Subscription;
+use crate::helpers::qr_code_colors;
+use gpui::{Bounds, Pixels, Subscription, canvas, fill, point, size};
+use gpui_kit::TestSupportExt;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
     input::{Input, InputEvent, InputState},
     tag::Tag,
 };
+use qrcodegen::{QrCode, QrCodeEcc};
+use std::rc::Rc;
+
+const QR_BOX_SIZE: f32 = 176.;
+const QR_QUIET_MODULES: i32 = 4;
 
 pub(super) const MFA_SETUP_START_ID: &str = "account-mfa-setup-start";
 pub(super) const MFA_SETUP_CANCEL_ID: &str = "account-mfa-setup-cancel";
+pub(super) const MFA_QR_CODE_ID: &str = "account-mfa-qr-code";
 pub(super) const MFA_SECRET_COPY_ID: &str = "account-mfa-secret-copy";
 pub(super) const MFA_URI_COPY_ID: &str = "account-mfa-uri-copy";
 pub(super) const MFA_ENABLE_CODE_ID: &str = "account-mfa-enable-code";
@@ -35,8 +43,8 @@ pub(super) const MFA_DISABLE_CODE_ID: &str = "account-mfa-disable-code";
 pub(super) const MFA_DISABLE_BUTTON_ID: &str = "account-mfa-disable-submit";
 
 pub(super) struct MfaForm {
-    pending: Option<BridgeMfaSetup>,
-    recovery_codes: Option<Vec<String>>,
+    pub(super) pending: Option<BridgeMfaSetup>,
+    pub(super) recovery_codes: Option<Vec<String>>,
     enable_code: Entity<InputState>,
     disable_password: Entity<InputState>,
     disable_code: Entity<InputState>,
@@ -147,6 +155,65 @@ fn recovery_codes_card(cx: &App, codes: &[String]) -> AnyElement {
         .into_any_element()
 }
 
+fn qr_code_element(uri: &str, cx: &App) -> Option<AnyElement> {
+    let qr = QrCode::encode_text(uri, QrCodeEcc::Medium).ok()?;
+    let modules = qr.size();
+    let total = modules + QR_QUIET_MODULES * 2;
+    let (fg, bg) = qr_code_colors();
+    let label = i18n_account(cx, "mfa_qr_label");
+    let qr_rc = Rc::new(qr);
+    let view = canvas(
+        move |_, _, _| {},
+        move |bounds: Bounds<Pixels>, _, window, _cx| {
+            window.paint_quad(fill(bounds, bg));
+            let side = bounds.size.width.min(bounds.size.height);
+            let cell = px((side.as_f32() / total as f32).floor().max(2.));
+            let drawn = cell * total as f32;
+            let origin_x = bounds.origin.x + (bounds.size.width - drawn) * 0.5;
+            let origin_y = bounds.origin.y + (bounds.size.height - drawn) * 0.5;
+            for y in 0..modules {
+                for x in 0..modules {
+                    if qr_rc.get_module(x, y) {
+                        let module = Bounds::new(
+                            point(
+                                origin_x + cell * (x + QR_QUIET_MODULES) as f32,
+                                origin_y + cell * (y + QR_QUIET_MODULES) as f32,
+                            ),
+                            size(cell, cell),
+                        );
+                        window.paint_quad(fill(module, fg));
+                    }
+                }
+            }
+        },
+    )
+    .size_full();
+
+    Some(
+        v_flex()
+            .flex_none()
+            .gap_1()
+            .child(
+                Label::new(label.clone())
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                div()
+                    .id(MFA_QR_CODE_ID)
+                    .test_support()
+                    .size(px(QR_BOX_SIZE))
+                    .p_1()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(bg)
+                    .child(view),
+            )
+            .into_any_element(),
+    )
+}
+
 impl ZedisAccount {
     pub(super) fn render_mfa(
         &mut self,
@@ -213,13 +280,11 @@ impl ZedisAccount {
 
     fn render_mfa_pending(&self, setup: &BridgeMfaSetup, cx: &mut Context<Self>) -> AnyElement {
         let form = &self.mfa;
-        v_flex()
+        let qr = qr_code_element(&setup.otpauth_uri, cx);
+        let text_fields = v_flex()
+            .flex_1()
+            .min_w_0()
             .gap_3()
-            .p_3()
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(cx.theme().radius_lg)
-            .child(note(cx, i18n_account(cx, "mfa_setup_hint")))
             .child(field(
                 cx,
                 i18n_account(cx, "mfa_secret_label"),
@@ -229,7 +294,15 @@ impl ZedisAccount {
                 cx,
                 i18n_account(cx, "mfa_uri_label"),
                 copyable_mono_box(cx, "account-mfa-uri-text", MFA_URI_COPY_ID, setup.otpauth_uri.clone()),
-            ))
+            ));
+        v_flex()
+            .gap_3()
+            .p_3()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius_lg)
+            .child(note(cx, i18n_account(cx, "mfa_setup_hint")))
+            .child(h_flex().gap_4().items_start().children(qr).child(text_fields))
             .child(div().max_w(px(260.)).child(field(
                 cx,
                 i18n_account(cx, "mfa_code_label"),
@@ -263,7 +336,9 @@ impl ZedisAccount {
                 col.child(field(
                     cx,
                     i18n_account(cx, "current_password"),
-                    Input::new(&form.disable_password).id(MFA_DISABLE_PASSWORD_ID),
+                    Input::new(&form.disable_password)
+                        .id(MFA_DISABLE_PASSWORD_ID)
+                        .mask_toggle(),
                 ))
             })
             .child(field(

@@ -45,6 +45,7 @@ use admin::AdminForm;
 use audit::AuditForm;
 use gpui::{AnyElement, App, Entity, FocusHandle, Role, SharedString, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
@@ -257,6 +258,10 @@ impl ZedisAccount {
         });
     }
 
+    fn has_one_time_secrets(&self) -> bool {
+        self.shown.is_some() || self.mfa.recovery_codes.is_some() || self.mfa.pending.is_some()
+    }
+
     /// Revoke `token` — the signed-in account's own (`owner: None`), or an
     /// administrator revoking one of `owner`'s — and read again what lists it.
     fn revoke_token(&mut self, owner: Option<String>, token: String, cx: &mut Context<Self>) {
@@ -353,7 +358,7 @@ impl ZedisAccount {
                                 .bg(cx.theme().muted)
                                 .font_family(get_mono_font_family())
                                 .text_sm()
-                                .child(Label::new(shown.value.clone()).whitespace_normal()),
+                                .child(SelectableText::new("account-shown-value", shown.value.clone())),
                         )
                         .child(
                             Clipboard::new("account-shown-copy")
@@ -575,6 +580,25 @@ impl Render for ZedisAccount {
     }
 }
 
+pub(crate) fn open_account_with_bridge(
+    bridge: Arc<dyn BridgeAccounts>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ZedisAccount> {
+    let height = (window.viewport_size().height - px(ACCOUNT_DIALOG_CHROME))
+        .min(px(ACCOUNT_DIALOG_MAX_HEIGHT))
+        .max(px(ACCOUNT_DIALOG_MIN_HEIGHT));
+    let view = cx.new(|cx| ZedisAccount::new(bridge, window, cx));
+    let body = view.clone();
+    let guard = view.clone();
+    ZedisDialog::new(i18n_account(cx, "title"))
+        .w(px(ACCOUNT_DIALOG_WIDTH))
+        .overlay_closable_when(move |cx| !guard.read(cx).has_one_time_secrets())
+        .child(move || div().w_full().h(height).child(body.clone()))
+        .open(window, cx);
+    view
+}
+
 /// The account page, as a dialog over the page. Nothing on the desktop,
 /// which has no bridge to ask.
 pub fn open_account(window: &mut Window, cx: &mut App) {
@@ -585,14 +609,7 @@ pub fn open_account(window: &mut Window, cx: &mut App) {
     if window.has_active_dialog(cx) {
         return;
     }
-    let height = (window.viewport_size().height - px(ACCOUNT_DIALOG_CHROME))
-        .min(px(ACCOUNT_DIALOG_MAX_HEIGHT))
-        .max(px(ACCOUNT_DIALOG_MIN_HEIGHT));
-    let view = cx.new(|cx| ZedisAccount::new(bridge, window, cx));
-    ZedisDialog::new(i18n_account(cx, "title"))
-        .w(px(ACCOUNT_DIALOG_WIDTH))
-        .child(move || div().w_full().h(height).child(view.clone()))
-        .open(window, cx);
+    let _ = open_account_with_bridge(bridge, window, cx);
 }
 
 #[cfg(test)]

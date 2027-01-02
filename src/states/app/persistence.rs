@@ -292,6 +292,15 @@ where
     apply_and_save(cx, action_name, SaveScope::Preferences, true, true, mutation);
 }
 
+/// Update portable preferences quietly and debounce disk persistence.
+#[inline]
+pub fn update_app_state_and_save_quiet_debounced<F>(cx: &App, action_name: &'static str, mutation: F)
+where
+    F: FnOnce(&mut ZedisAppState, &App) + Send + 'static + Clone,
+{
+    apply_and_save(cx, action_name, SaveScope::Preferences, false, true, mutation);
+}
+
 /// Update workspace session state, persist session lifetime, and refresh windows.
 #[inline]
 pub fn update_session_and_save<F>(cx: &App, action_name: &'static str, mutation: F)

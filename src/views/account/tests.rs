@@ -23,7 +23,7 @@ use super::audit::{AUDIT_ACCOUNT_ID, AUDIT_MORE_ID, AUDIT_SEARCH_ID};
 use super::handover::SHARE_ID;
 use super::mfa::{
     MFA_DISABLE_BUTTON_ID, MFA_DISABLE_CODE_ID, MFA_DISABLE_PASSWORD_ID, MFA_ENABLE_CODE_ID, MFA_ENABLE_CONFIRM_ID,
-    MFA_RECOVERY_COPY_ID, MFA_SECRET_COPY_ID, MFA_SETUP_START_ID, MFA_URI_COPY_ID,
+    MFA_QR_CODE_ID, MFA_RECOVERY_COPY_ID, MFA_SECRET_COPY_ID, MFA_SETUP_START_ID, MFA_URI_COPY_ID,
 };
 use super::online::ONLINE_REFRESH_ID;
 use super::password::{CHANGE_PASSWORD_ID, CURRENT_PASSWORD_ID, NEW_PASSWORD_ID, REPEAT_PASSWORD_ID};
@@ -38,7 +38,7 @@ use crate::connection::{
 use crate::test_support::init_ui;
 use gpui::{AnyWindowHandle, TestAppContext, size};
 use gpui_kit::component::Root;
-use gpui_kit::test::TestWindowExt;
+use gpui_kit::test::{TestEventExt, TestWindowExt};
 use jiff::{Span, Timestamp, tz::TimeZone};
 use std::sync::Mutex;
 use zedis_ui::ZedisSelectEvent;
@@ -1281,4 +1281,143 @@ fn press_enter_submits_account_forms_inside_dialog_without_closing_modal(cx: &mu
         "TokenForm PressEnter must not close Account dialog"
     );
     assert_eq!(ro_bridge.requests(), vec!["issue None laptop None"]);
+}
+
+#[gpui::test]
+fn mfa_qr_mask_toggle_selectable_text_audit_copy_and_secret_overlay_lock(cx: &mut TestAppContext) {
+    use gpui::{MouseButton, Role, div, point};
+
+    struct BlankHost;
+    impl Render for BlankHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    init_ui(cx);
+    let bridge = FakeBridge::signed_in_as("alice", BridgeRole::Admin);
+    *bridge.audit_page.lock().expect("lock") = BridgeAuditPage {
+        lines: vec![r#"{"ts":"2026-10-18T07:14:58.219Z","account":"bob","event":"login"}"#.to_string()],
+        next: None,
+        stopped_early: false,
+    };
+
+    let host_handle: AnyWindowHandle = cx
+        .open_window(size(px(1200.), px(800.)), |window, cx| {
+            let host = cx.new(|_| BlankHost);
+            Root::new(host, window, cx)
+        })
+        .into();
+    cx.run_until_parked();
+
+    let click_backdrop = |cx: &mut TestAppContext| {
+        cx.update_window(host_handle, |_, window, cx| {
+            window.render_frame(cx);
+            let outside = point(px(20.), px(120.));
+            window.pointer_down(outside, MouseButton::Left, cx);
+            window.pointer_up(outside, MouseButton::Left, cx);
+        })
+        .expect("click backdrop");
+        cx.run_until_parked();
+    };
+
+    // 1. Without one-time secrets, backdrop press closes the dialog.
+    let account_view = cx
+        .update_window(host_handle, |_, window, cx| {
+            open_account_with_bridge(bridge.clone(), window, cx)
+        })
+        .expect("open account dialog");
+    cx.run_until_parked();
+
+    // Password inputs expose `.mask_toggle()` buttons.
+    cx.update_window(host_handle, |_, window, cx| {
+        window.render_frame(cx);
+        for id in [CURRENT_PASSWORD_ID, NEW_PASSWORD_ID, REPEAT_PASSWORD_ID] {
+            let buttons = window.within(id).find_all_by_role(Role::Button);
+            assert!(!buttons.is_empty(), "expected mask toggle button on {id}");
+        }
+    })
+    .expect("password mask toggles present");
+
+    assert!(!account_view.read_with(cx, |v, _| v.has_one_time_secrets()));
+    click_backdrop(cx);
+    assert!(
+        !cx.update_window(host_handle, |_, window, cx| window.has_active_dialog(cx))
+            .expect("window open"),
+        "backdrop click should close Account dialog when no one-time secrets are shown"
+    );
+
+    // 2. MFA pending renders QR code and locks backdrop dismissal.
+    let account_view = cx
+        .update_window(host_handle, |_, window, cx| {
+            open_account_with_bridge(bridge.clone(), window, cx)
+        })
+        .expect("reopen account dialog");
+    cx.run_until_parked();
+
+    cx.update_window(host_handle, |_, window, cx| {
+        account_view.update(cx, |v, cx| v.select_section(AccountSection::Mfa, window, cx));
+        window.render_frame(cx);
+        window.click(MFA_SETUP_START_ID, cx);
+    })
+    .expect("start mfa setup");
+    cx.run_until_parked();
+
+    cx.update_window(host_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(MFA_QR_CODE_ID).is_some(), "TOTP QR code must render");
+    })
+    .expect("qr rendered");
+    assert!(account_view.read_with(cx, |v, _| v.has_one_time_secrets()));
+    click_backdrop(cx);
+    assert!(
+        cx.update_window(host_handle, |_, window, cx| window.has_active_dialog(cx))
+            .expect("window open"),
+        "backdrop click must NOT close dialog while MFA setup URI is visible"
+    );
+
+    // 3. Recovery codes keep backdrop locked after confirming MFA.
+    cx.update_window(host_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(MFA_ENABLE_CODE_ID, cx);
+        window.input("123456", cx);
+        window.click(MFA_ENABLE_CONFIRM_ID, cx);
+    })
+    .expect("confirm enable mfa");
+    cx.run_until_parked();
+    assert!(account_view.read_with(cx, |v, _| v.has_one_time_secrets()));
+    click_backdrop(cx);
+    assert!(
+        cx.update_window(host_handle, |_, window, cx| window.has_active_dialog(cx))
+            .expect("window open"),
+        "backdrop click must NOT close dialog while recovery codes are visible"
+    );
+
+    // 4. Audit detail uses SelectableText and Clipboard copy button copies pretty JSON.
+    cx.update_window(host_handle, |_, window, cx| {
+        account_view.update(cx, |v, cx| v.select_section(AccountSection::Audit, window, cx));
+    })
+    .expect("open audit section");
+    cx.run_until_parked();
+
+    cx.update_window(host_handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("row", 0usize), cx);
+    })
+    .expect("select audit row 0");
+    cx.run_until_parked();
+
+    assert_eq!(account_view.read_with(cx, |v, _| v.audit.selected), Some(0));
+    cx.update_window(host_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("account-audit-copy").is_some());
+        window.click("account-audit-copy", cx);
+    })
+    .expect("click audit copy");
+    cx.run_until_parked();
+    let clip = cx.read_from_clipboard().and_then(|c| c.text().map(|s| s.to_string()));
+    assert!(
+        clip.as_deref().is_some_and(|s| s.contains("\"event\": \"login\"")),
+        "expected audit JSON copied to clipboard, got {clip:?}"
+    );
 }

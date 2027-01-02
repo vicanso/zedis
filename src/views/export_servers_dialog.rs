@@ -23,11 +23,11 @@
 use crate::connection::{RedisServer, get_servers};
 use crate::helpers::encrypt_share;
 use crate::helpers::saves_files;
-use crate::states::{ZedisGlobalStore, i18n_servers};
+use crate::states::{ZedisGlobalStore, i18n_common, i18n_servers};
 use gpui::{App, ClipboardItem, Entity, ScrollHandle, SharedString, Window, div, prelude::*, px};
 use gpui_kit::component::{
-    ActiveTheme, Selectable, Sizable, WindowExt,
-    button::Button,
+    ActiveTheme, Disableable, Selectable, Sizable, WindowExt,
+    button::{Button, ButtonVariants},
     checkbox::Checkbox,
     h_flex,
     input::{Input, InputState},
@@ -131,7 +131,19 @@ impl ZedisExportServersDialog {
         }
         cx.notify();
     }
+
+    fn toggle_all(&mut self, cx: &mut Context<Self>) {
+        if self.selected.len() == self.servers.len() && !self.servers.is_empty() {
+            self.selected.clear();
+        } else {
+            self.selected = self.servers.iter().map(|s| s.id.clone()).collect();
+        }
+        cx.notify();
+    }
 }
+
+const EXPORT_TOGGLE_ALL_ID: &str = "export-servers-toggle-all";
+const EXPORT_PASSPHRASE_ID: &str = "export-servers-passphrase";
 
 impl Render for ZedisExportServersDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -186,6 +198,19 @@ impl Render for ZedisExportServersDialog {
             .label(i18n_servers(cx, "export_copy_clipboard"))
             .on_click(cx.listener(|this, _, window, cx| this.copy_to_clipboard(window, cx)));
 
+        let all_selected = total > 0 && selected_count == total;
+        let toggle_all_label = if all_selected {
+            i18n_common(cx, "clear")
+        } else {
+            i18n_servers(cx, "export_select_all")
+        };
+        let toggle_all_btn = Button::new(EXPORT_TOGGLE_ALL_ID)
+            .small()
+            .ghost()
+            .disabled(total == 0)
+            .label(toggle_all_label)
+            .on_click(cx.listener(|this, _, _window, cx| this.toggle_all(cx)));
+
         v_flex()
             .w_full()
             .gap_3()
@@ -205,7 +230,13 @@ impl Render for ZedisExportServersDialog {
             )
             // Optional share passphrase: filled ⇒ the export (copy and save
             // alike) becomes an encrypted `ZEDIS1.…` token instead of JSON.
-            .child(Input::new(&self.passphrase_state).appearance(true).w_full())
+            .child(
+                Input::new(&self.passphrase_state)
+                    .id(EXPORT_PASSPHRASE_ID)
+                    .appearance(true)
+                    .w_full()
+                    .mask_toggle(),
+            )
             .when(include_on, |this| {
                 this.child(
                     Label::new(i18n_servers(cx, "export_secrets_warning"))
@@ -224,9 +255,81 @@ impl Render for ZedisExportServersDialog {
                 ),
             )
             .child(
-                Label::new(SharedString::from(format!("{selected_count} / {total}")))
-                    .text_xs()
-                    .text_color(muted),
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        Label::new(SharedString::from(format!("{selected_count} / {total}")))
+                            .text_xs()
+                            .text_color(muted),
+                    )
+                    .child(toggle_all_btn),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EXPORT_PASSPHRASE_ID, EXPORT_TOGGLE_ALL_ID, ZedisExportServersDialog};
+    use crate::connection::{RedisServer, get_servers, set_servers_cache};
+    use crate::test_support::{hold_the_server_list, init_ui};
+    use gpui::{AppContext, Role, TestAppContext, px, size};
+    use gpui_kit::component::Root;
+    use gpui_kit::test::TestWindowExt;
+
+    #[gpui::test]
+    fn toggle_all_selects_and_clears_and_passphrase_renders_mask_toggle(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let _guard = hold_the_server_list();
+        let before = get_servers().unwrap_or_default();
+        set_servers_cache(vec![
+            RedisServer {
+                id: "s1".into(),
+                name: "Cache 1".into(),
+                host: "127.0.0.1".into(),
+                port: 6379,
+                ..Default::default()
+            },
+            RedisServer {
+                id: "s2".into(),
+                name: "Cache 2".into(),
+                host: "127.0.0.1".into(),
+                port: 6380,
+                ..Default::default()
+            },
+        ]);
+
+        let mut dialog_view = None;
+        let handle = cx.open_window(size(px(700.), px(640.)), |window, cx| {
+            let view = cx.new(|cx| ZedisExportServersDialog::new(window, cx));
+            dialog_view = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = dialog_view.expect("dialog built");
+        let any: gpui::AnyWindowHandle = handle.into();
+        cx.run_until_parked();
+
+        // Starts all selected -> button clears all -> next click selects all again.
+        cx.update_window(any, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).selected_servers().len(), 2);
+            let buttons = window.within(EXPORT_PASSPHRASE_ID).find_all_by_role(Role::Button);
+            assert!(!buttons.is_empty(), "passphrase input must expose mask toggle button");
+            window.click(EXPORT_TOGGLE_ALL_ID, cx);
+        })
+        .expect("click Clear");
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.selected_servers().len()), 0);
+
+        cx.update_window(any, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(EXPORT_TOGGLE_ALL_ID, cx);
+        })
+        .expect("click Select all");
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.selected_servers().len()), 2);
+
+        set_servers_cache(before);
     }
 }

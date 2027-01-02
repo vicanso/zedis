@@ -264,3 +264,140 @@ fn dialog_hosted_mode_omits_duplicate_chrome_and_escapes_edit_before_closing(cx:
     })
     .expect("dialog window open");
 }
+
+#[gpui::test]
+fn proto_validation_surfaces_parse_errors_clears_stale_targets_and_shows_file_picker(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let _list = hold_the_server_list();
+    set_servers_cache(vec![RedisServer {
+        id: "proto-srv".into(),
+        name: "Proto Cache".into(),
+        host: "127.0.0.1".into(),
+        port: 46399,
+        ..Default::default()
+    }]);
+
+    let server_state = cx.new(|_| ZedisServerState::default());
+    let mut editor = None;
+    let handle = cx.open_window(size(px(960.), px(720.)), |window, cx| {
+        let view = cx.new(|cx| ZedisProtoEditor::new(server_state.clone(), window, cx));
+        editor = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let editor = editor.expect("proto editor built");
+    let any: gpui::AnyWindowHandle = handle.into();
+    cx.run_until_parked();
+
+    cx.update_window(any, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("add-proto-bottom-btn", cx);
+    })
+    .expect("enter edit mode");
+    cx.run_until_parked();
+
+    // Desktop also offers Choose .proto file button; saving empty form flags content error.
+    cx.update_window(any, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(SCHEMA_FILE_BUTTON_ID).is_some(),
+            "Choose .proto file button must render on desktop as well"
+        );
+        window.click("proto-editor-btn-save", cx);
+    })
+    .expect("click empty save");
+    cx.run_until_parked();
+    editor.read_with(cx, |view, cx| {
+        let content_id = view.content_state.entity_id().to_string();
+        let errors = view.field_errors.read(cx);
+        assert!(
+            errors.contains_key(&content_id),
+            "empty schema error expected: {errors:?}"
+        );
+        assert!(matches!(view.view_mode, ViewMode::Edit));
+    });
+
+    // Valid schema populates target_message_state first; then invalid schema must clear stale items and set parse error.
+    cx.update_window(any, |_, window, cx| {
+        editor.update(cx, |view, cx| {
+            view.server_id = "proto-srv".into();
+            view.name_state
+                .update(cx, |s, cx| s.set_value("order-schema", window, cx));
+            view.match_pattern_state
+                .update(cx, |s, cx| s.set_value("order:", window, cx));
+            view.content_state.update(cx, |s, cx| {
+                s.set_value("syntax = \"proto3\"; message Order { string id = 1; }", window, cx);
+                cx.emit(InputEvent::Blur);
+            });
+        });
+    })
+    .expect("blur valid schema");
+    cx.run_until_parked();
+    cx.update_window(any, |_, window, cx| {
+        window.render_frame(cx);
+        let select = editor.read(cx).target_message_state.clone();
+        select.update(cx, |s, cx| s.set_selected_index(Some(IndexPath::new(0)), window, cx));
+        assert_eq!(select.read(cx).selected_value(), Some(&"Order".to_string()));
+    })
+    .expect("apply items");
+
+    cx.update_window(any, |_, window, cx| {
+        editor.update(cx, |view, cx| {
+            view.content_state.update(cx, |s, cx| {
+                s.set_value("syntax = broken;", window, cx);
+                cx.emit(InputEvent::Blur);
+            });
+        });
+    })
+    .expect("blur invalid schema");
+    cx.run_until_parked();
+    cx.update_window(any, |_, window, cx| {
+        window.render_frame(cx);
+        let select = editor.read(cx).target_message_state.clone();
+        assert_eq!(select.read(cx).selected_value(), None);
+        select.update(cx, |s, cx| s.set_selected_index(Some(IndexPath::new(0)), window, cx));
+        assert_eq!(select.read(cx).selected_value(), None);
+    })
+    .expect("clear stale");
+    editor.read_with(cx, |view, cx| {
+        let content_id = view.content_state.entity_id().to_string();
+        let errors = view.field_errors.read(cx);
+        assert!(errors.contains_key(&content_id), "parse error expected: {errors:?}");
+    });
+
+    // Fix schema, skip picking target message -> Save fails with target_message error; pick Order -> Save succeeds.
+    cx.update_window(any, |_, window, cx| {
+        editor.update(cx, |view, cx| {
+            view.content_state.update(cx, |s, cx| {
+                s.set_value("syntax = \"proto3\"; message Order { string id = 1; }", window, cx);
+                cx.emit(InputEvent::Blur);
+            });
+        });
+    })
+    .expect("blur valid schema again");
+    cx.run_until_parked();
+    cx.update_window(any, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("proto-editor-btn-save", cx);
+    })
+    .expect("save without target_message");
+    cx.run_until_parked();
+    editor.read_with(cx, |view, cx| {
+        let target_id = view.target_message_state.entity_id().to_string();
+        assert!(view.field_errors.read(cx).contains_key(&target_id));
+        assert!(matches!(view.view_mode, ViewMode::Edit));
+    });
+
+    cx.update_window(any, |_, window, cx| {
+        editor.update(cx, |view, cx| {
+            view.target_message_state
+                .update(cx, |s, cx| s.set_selected_index(Some(IndexPath::new(0)), window, cx));
+        });
+        window.click("proto-editor-btn-save", cx);
+    })
+    .expect("save valid proto with selected target_message");
+    cx.run_until_parked();
+    editor.read_with(cx, |view, _| {
+        assert!(matches!(view.view_mode, ViewMode::Table));
+        assert!(view.protos.iter().any(|(_, p)| p.name == "order-schema"));
+    });
+}

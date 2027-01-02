@@ -704,3 +704,93 @@ fn press_enter_commits_and_validates_fields_inside_dialog_without_closing(cx: &m
     })
     .expect("settings dialog stays open on enter");
 }
+
+#[gpui::test]
+fn unblurred_edits_persist_on_change_and_invalid_values_snap_back(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let _proxy = hold_the_proxy();
+    let (handle, view) = open_settings(cx);
+
+    // Unblurred edits on AI + proxy fields persist in store via InputEvent::Change.
+    cx.update_window(handle, |_, window, cx| {
+        let (base_url, api_key, model, proxy) = {
+            let v = view.read(cx);
+            (
+                v.ai_base_url_state.clone(),
+                v.ai_api_key_state.clone(),
+                v.ai_model_state.clone(),
+                v.http_proxy_state.clone(),
+            )
+        };
+        base_url.update(cx, |s, cx| {
+            s.set_value("https://unblurred.example/v1", window, cx);
+            cx.emit(InputEvent::Change);
+        });
+        api_key.update(cx, |s, cx| {
+            s.set_value("sk-unblurred", window, cx);
+            cx.emit(InputEvent::Change);
+        });
+        model.update(cx, |s, cx| {
+            s.set_value("claude-sonnet", window, cx);
+            cx.emit(InputEvent::Change);
+        });
+        proxy.update(cx, |s, cx| {
+            s.set_value("http://127.0.0.1:8899", window, cx);
+            cx.emit(InputEvent::Change);
+        });
+    })
+    .expect("emit change without blur");
+    cx.run_until_parked();
+    assert_eq!(
+        stored(cx, |s| (s.ai_base_url(), s.ai_api_key(), s.ai_model(), s.http_proxy())),
+        (
+            "https://unblurred.example/v1".to_string(),
+            "sk-unblurred".to_string(),
+            "claude-sonnet".to_string(),
+            "http://127.0.0.1:8899".to_string(),
+        )
+    );
+
+    // Rejected invalid values snap input text back to the effective saved value.
+    let saved_expand = stored(cx, |s| s.auto_expand_threshold());
+    enter(cx, handle, &view, |v| v.auto_expand_threshold_state.clone(), "50");
+    assert_eq!(
+        shown(cx, &view, |v| v.auto_expand_threshold_state.clone()),
+        saved_expand.to_string()
+    );
+
+    let saved_truncate = stored(cx, |s| s.max_truncate_length());
+    enter(cx, handle, &view, |v| v.max_truncate_length_state.clone(), "abc");
+    assert_eq!(
+        shown(cx, &view, |v| v.max_truncate_length_state.clone()),
+        saved_truncate.to_string()
+    );
+
+    let saved_scan = stored(cx, |s| s.key_scan_count());
+    enter(cx, handle, &view, |v| v.key_scan_count_state.clone(), "not-a-number");
+    assert_eq!(
+        shown(cx, &view, |v| v.key_scan_count_state.clone()),
+        saved_scan.to_string()
+    );
+
+    let saved_timeout = stored(cx, |s| s.redis_connection_timeout());
+    enter(
+        cx,
+        handle,
+        &view,
+        |v| v.redis_connection_timeout_state.clone(),
+        "bad-dur",
+    );
+    assert_eq!(
+        shown(cx, &view, |v| v.redis_connection_timeout_state.clone()),
+        saved_timeout
+    );
+    assert_eq!(stored(cx, |s| s.redis_connection_timeout()), saved_timeout);
+
+    enter(cx, handle, &view, |v| v.http_proxy_state.clone(), "http:/");
+    assert_eq!(
+        shown(cx, &view, |v| v.http_proxy_state.clone()),
+        "http://127.0.0.1:8899"
+    );
+    assert_eq!(stored(cx, |s| s.http_proxy()), "http://127.0.0.1:8899");
+}

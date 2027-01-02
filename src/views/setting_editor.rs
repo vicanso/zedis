@@ -34,6 +34,7 @@ use crate::{
     },
     states::{
         JsonView, RowDensity, ZedisGlobalStore, i18n_editor, i18n_settings, save_ui_locale, update_app_state_and_save,
+        update_app_state_and_save_debounced, update_app_state_and_save_quiet_debounced,
     },
     views::focus_button,
 };
@@ -44,7 +45,6 @@ use gpui::div;
 use gpui::{AnyElement, App, Entity, FocusHandle, Role, SharedString, Subscription, Window, prelude::*, px, rems};
 #[cfg(not(target_family = "wasm"))]
 use gpui::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, size};
-#[cfg(not(target_family = "wasm"))]
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
     ActiveTheme, StyledExt, WindowExt, h_flex,
@@ -377,20 +377,27 @@ impl ZedisSettingEditor {
         })
     }
 
-    fn bind_commit_save<F>(
+    fn bind_live_save<C, K>(
         cx: &mut Context<Self>,
         state: &Entity<InputState>,
         window: &Window,
-        mut save_action: F,
+        mut on_change: C,
+        mut on_commit: K,
     ) -> Subscription
     where
-        F: FnMut(String, &mut Context<Self>) + 'static,
+        C: FnMut(&str, &mut Context<Self>) + 'static,
+        K: FnMut(&str, &Entity<InputState>, &mut Window, &mut Context<Self>) + 'static,
     {
-        cx.subscribe_in(state, window, move |_view, state, event, _window, cx| {
-            if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+        cx.subscribe_in(state, window, move |_view, state, event, window, cx| match event {
+            InputEvent::Change => {
                 let text = state.read(cx).value();
-                save_action(text.to_string(), cx);
+                on_change(text.as_ref(), cx);
             }
+            InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                let text = state.read(cx).value();
+                on_commit(text.as_ref(), state, window, cx);
+            }
+            _ => {}
         })
     }
 

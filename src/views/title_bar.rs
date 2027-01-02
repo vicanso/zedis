@@ -27,6 +27,10 @@ use crate::helpers::{
     resolve_tag_chip, with_hot_key,
 };
 use crate::states::i18n_shortcuts;
+#[cfg(target_family = "wasm")]
+use crate::states::page_account;
+#[cfg(any(target_family = "wasm", test))]
+use crate::states::{account_is_read_only, i18n_account};
 use crate::views::update_prompt;
 use crate::{
     connection::{get_server, signed_in_to_bridge},
@@ -35,7 +39,9 @@ use crate::{
         i18n_sidebar, i18n_status_bar, toggle_sidebar_collapsed_and_save,
     },
 };
-use gpui::{Anchor, App, Context, Decorations, Div, Rems, SharedString, Subscription, Window, prelude::*, rems};
+use gpui::{
+    Anchor, AnyElement, App, Context, Decorations, Div, Rems, SharedString, Subscription, Window, prelude::*, rems,
+};
 #[cfg(target_family = "wasm")]
 use gpui::{Image, ImageFormat, img};
 use gpui_kit::TestSupportExt;
@@ -338,26 +344,33 @@ impl ZedisTitleBar {
             )
             .separator();
         let this = Self::application_items(this, window, cx);
-        // The last item ends the session: the process, or — where this is a
-        // page signed in to a bridge — the login. A tab cannot quit, and
-        // until this was here it could not sign out either.
-        if signed_in_to_bridge() {
-            this.menu_with_icon(
-                format!("{}…", i18n_sidebar(cx, "account")),
-                Icon::new(IconName::CircleUser),
-                Box::new(MemuAction::Account),
-            )
-            .menu_with_icon(
-                i18n_sidebar(cx, "sign_out"),
-                Icon::new(IconName::Power),
-                Box::new(MemuAction::SignOut),
-            )
-        } else {
-            this.menu_with_icon(
-                i18n_sidebar(cx, "quit"),
-                Icon::new(IconName::Power),
-                Box::new(MemuAction::Quit),
-            )
+        #[cfg(not(target_family = "wasm"))]
+        {
+            // The last item ends the session: the process, or — where this is a
+            // page signed in to a bridge — the login. A tab cannot quit, and
+            // until this was here it could not sign out either.
+            if signed_in_to_bridge() {
+                this.menu_with_icon(
+                    format!("{}…", i18n_sidebar(cx, "account")),
+                    Icon::new(IconName::CircleUser),
+                    Box::new(MemuAction::Account),
+                )
+                .menu_with_icon(
+                    i18n_sidebar(cx, "sign_out"),
+                    Icon::new(IconName::Power),
+                    Box::new(MemuAction::SignOut),
+                )
+            } else {
+                this.menu_with_icon(
+                    i18n_sidebar(cx, "quit"),
+                    Icon::new(IconName::Power),
+                    Box::new(MemuAction::Quit),
+                )
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            this
         }
     }
 
@@ -439,6 +452,61 @@ impl ZedisTitleBar {
         )
         .separator()
     }
+}
+
+#[cfg(any(target_family = "wasm", test))]
+const TITLE_ACCOUNT_BTN_ID: &str = "zedis-titlebar-account";
+
+#[cfg(any(target_family = "wasm", test))]
+fn account_menu_tooltip(cx: &App, account_name: Option<&str>) -> SharedString {
+    let base = i18n_sidebar(cx, "account");
+    let role = if account_is_read_only() {
+        i18n_account(cx, "role_read_only")
+    } else {
+        i18n_account(cx, "role_full")
+    };
+    match account_name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => format!("{base}: {name} · {role}").into(),
+        None if account_is_read_only() => format!("{base} · {role}").into(),
+        None => base,
+    }
+}
+
+#[cfg(any(target_family = "wasm", test))]
+fn render_account_menu(this: PopupMenu, _window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
+    this.menu_with_icon(
+        format!("{}…", i18n_sidebar(cx, "account")),
+        Icon::new(IconName::CircleUser),
+        Box::new(MemuAction::Account),
+    )
+    .menu_with_icon(
+        i18n_sidebar(cx, "sign_out"),
+        Icon::new(IconName::Power),
+        Box::new(MemuAction::SignOut),
+    )
+}
+
+#[cfg(any(target_family = "wasm", test))]
+fn account_menu_button(cx: &App, account_name: Option<&str>) -> impl IntoElement {
+    let tooltip = account_menu_tooltip(cx, account_name);
+    Button::new(TITLE_ACCOUNT_BTN_ID)
+        .accessibility_label(tooltip.clone())
+        .tooltip(tooltip)
+        .icon(IconName::CircleUser)
+        .small()
+        .ghost()
+        .dropdown_menu(render_account_menu)
+        .anchor(Anchor::TopRight)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn render_account_trigger(_cx: &App) -> Option<AnyElement> {
+    None
+}
+
+#[cfg(target_family = "wasm")]
+fn render_account_trigger(cx: &App) -> Option<AnyElement> {
+    signed_in_to_bridge().then(|| account_menu_button(cx, page_account()).into_any_element())
 }
 
 fn sidebar_toggle_button(cx: &App) -> Button {
@@ -697,6 +765,7 @@ impl Render for ZedisTitleBar {
                         }),
                 )
             })
+            .children(render_account_trigger(cx))
             .child(
                 Button::new("settings")
                     .accessibility_label(i18n_sidebar(cx, "settings_tooltip"))
@@ -1104,5 +1173,64 @@ mod tests {
         }
 
         set_servers_cache(before);
+    }
+
+    #[gpui::test]
+    fn web_account_trigger_shows_user_role_and_opens_account_menu(cx: &mut TestAppContext) {
+        use super::{TITLE_ACCOUNT_BTN_ID, account_menu_button, account_menu_tooltip};
+        use crate::states::pretend_account_read_only;
+        use gpui::{Context, IntoElement, Render, Window, div, prelude::*};
+
+        init_ui(cx);
+        pretend_account_read_only(false);
+        let full_tip = cx.read(|cx| account_menu_tooltip(cx, Some("alice")));
+        assert!(full_tip.contains("alice"), "{full_tip}");
+        assert!(full_tip.contains("Full access"), "{full_tip}");
+
+        pretend_account_read_only(true);
+        let ro_tip = cx.read(|cx| account_menu_tooltip(cx, Some("guest")));
+        assert!(ro_tip.contains("guest"), "{ro_tip}");
+        assert!(ro_tip.contains("Read-only"), "{ro_tip}");
+        pretend_account_read_only(false);
+
+        struct TriggerHost;
+        impl Render for TriggerHost {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_end()
+                    .p_2()
+                    .child(account_menu_button(cx, Some("alice")))
+            }
+        }
+
+        let handle = cx.open_window(size(px(480.), px(320.)), |window, cx| {
+            let host = cx.new(|_| TriggerHost);
+            Root::new(host, window, cx)
+        });
+        let any: gpui::AnyWindowHandle = handle.into();
+        cx.update_window(any, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(TITLE_ACCOUNT_BTN_ID).is_some());
+            window.click(TITLE_ACCOUNT_BTN_ID, cx);
+        })
+        .expect("click CircleUser button");
+        cx.run_until_parked();
+
+        cx.update_window(any, |_, window, cx| {
+            window.render_frame(cx);
+            let menu_labels: Vec<String> = window
+                .within("popup-menu")
+                .find_all_by_role(Role::MenuItem)
+                .into_iter()
+                .filter_map(|node| node.label().map(str::to_string))
+                .collect();
+            let account_label = format!("{}…", i18n_sidebar(cx, "account"));
+            let sign_out_label = i18n_sidebar(cx, "sign_out").to_string();
+            assert!(menu_labels.contains(&account_label), "{menu_labels:?}");
+            assert!(menu_labels.contains(&sign_out_label), "{menu_labels:?}");
+        })
+        .expect("account popup menu open");
     }
 }

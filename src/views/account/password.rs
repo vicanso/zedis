@@ -91,17 +91,17 @@ impl ZedisAccount {
             .child(field(
                 cx,
                 i18n_account(cx, "current_password"),
-                Input::new(&form.current).id(CURRENT_PASSWORD_ID),
+                Input::new(&form.current).id(CURRENT_PASSWORD_ID).mask_toggle(),
             ))
             .child(field(
                 cx,
                 i18n_account(cx, "new_password"),
-                Input::new(&form.new).id(NEW_PASSWORD_ID),
+                Input::new(&form.new).id(NEW_PASSWORD_ID).mask_toggle(),
             ))
             .child(field(
                 cx,
                 i18n_account(cx, "repeat_password"),
-                Input::new(&form.repeat).id(REPEAT_PASSWORD_ID),
+                Input::new(&form.repeat).id(REPEAT_PASSWORD_ID).mask_toggle(),
             ))
             .child(
                 h_flex().child(

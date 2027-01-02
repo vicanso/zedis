@@ -72,8 +72,8 @@ use persistence::app_state_path;
 pub use persistence::{
     content_area_width, dialog_button_props, escalate_dangerous_body, flush_app_state_on_quit, save_app_state,
     save_session_state, update_app_state_and_save, update_app_state_and_save_debounced,
-    update_app_state_and_save_quiet, update_session_and_save, update_session_and_save_quiet,
-    update_session_and_save_quiet_debounced,
+    update_app_state_and_save_quiet, update_app_state_and_save_quiet_debounced, update_session_and_save,
+    update_session_and_save_quiet, update_session_and_save_quiet_debounced,
 };
 use persistence::{seal_secret, timeout_text, to_state_toml, unseal_secret};
 pub use prefs::{RowDensity, SidebarShortcut};

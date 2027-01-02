@@ -331,7 +331,7 @@ impl Render for ImportServersBody {
                         .text_color(hint_color)
                         .whitespace_normal(),
                 )
-                .child(Input::new(&self.pass_state).appearance(true))
+                .child(Input::new(&self.pass_state).appearance(true).mask_toggle())
             })
             .when(self.can_share, |this| {
                 this.child(
