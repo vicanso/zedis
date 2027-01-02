@@ -319,6 +319,7 @@ pub fn server_view_title(cx: &App, view: ServerView) -> SharedString {
         ServerView::LuaScripts => i18n_lua_scripts(cx, "title"),
         ServerView::Persistence => i18n_persistence(cx, "title"),
         ServerView::KeyspaceNotifications => i18n_keyspace_notifications(cx, "title"),
+        ServerView::Pubsub => i18n_pubsub_editor(cx, "title"),
         ServerView::Topology => i18n_topology(cx, "title"),
         ServerView::Hotkeys => i18n_hotkeys(cx, "title"),
         ServerView::TimeSeriesExplorer => i18n_timeseries(cx, "explorer_title"),

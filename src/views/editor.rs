@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::views::ZedisPubsubEditor;
 use crate::views::kv_table::KvTableEvent;
 use crate::views::placeholders::Placeholders;
 // The link panel's Diagnose button opens the desktop's diagnostics window.
@@ -184,7 +183,6 @@ pub struct ZedisEditor {
     /// In-flight GEOPOS probe task for the current sorted set.
     geo_probe_task: Option<Task<()>>,
     stream_editor: Option<Entity<ZedisStreamEditor>>,
-    pubsub_editor: Option<Entity<ZedisPubsubEditor>>,
     timeseries_editor: Option<Entity<ZedisTimeSeriesEditor>>,
     probabilistic_editor: Option<Entity<ZedisProbabilisticEditor>>,
     vector_set_editor: Option<Entity<ZedisVectorSetEditor>>,
@@ -567,7 +565,6 @@ impl ZedisEditor {
             zset_is_geo: None,
             geo_probe_task: None,
             stream_editor: None,
-            pubsub_editor: None,
             timeseries_editor: None,
             probabilistic_editor: None,
             vector_set_editor: None,
@@ -1032,9 +1029,6 @@ impl ZedisEditor {
         }
         if key_type != KeyType::Stream {
             let _ = self.stream_editor.take();
-        }
-        if key_type != KeyType::Channel {
-            let _ = self.pubsub_editor.take();
         }
         if key_type != KeyType::TimeSeries {
             let _ = self.timeseries_editor.take();

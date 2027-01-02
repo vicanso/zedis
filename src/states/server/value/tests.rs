@@ -163,7 +163,6 @@ fn a_type_color_reads_on_the_selected_row_of_its_theme() {
         KeyType::Stream,
         KeyType::Array,
         KeyType::Vectorset,
-        KeyType::Channel,
         KeyType::Json,
         KeyType::TimeSeries,
         KeyType::Probabilistic(ProbKind::Bloom),

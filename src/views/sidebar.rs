@@ -195,6 +195,26 @@ impl ZedisSidebar {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_servers_for_test(&mut self, entries: &[(&str, &str)], cx: &mut Context<Self>) {
+        let servers = entries
+            .iter()
+            .map(|(id, name)| SidebarServerEntry {
+                id: (*id).to_string().into(),
+                name: (*name).to_string().into(),
+                endpoint: "127.0.0.1:6379".into(),
+                tag: String::new().into(),
+                tag_color_key: None,
+            })
+            .collect();
+        self.state.sections = vec![SidebarSection {
+            key: "__none__".into(),
+            group: None,
+            servers,
+        }];
+        cx.notify();
+    }
+
+    #[cfg(test)]
     pub(super) fn set_features_for_test(
         &mut self,
         features: crate::connection::ServerFeatures,

@@ -182,7 +182,7 @@ impl ZedisServerState {
                             load_module_value(&at, server_id.as_str(), key.as_str(), key_type, size, bypass_size_gate)
                                 .await
                         }
-                        KeyType::Unknown | KeyType::Channel => Err(Error::Invalid {
+                        KeyType::Unknown => Err(Error::Invalid {
                             message: format!("unsupported key type: {}", key_type.as_str()),
                         }),
                     }
@@ -495,30 +495,6 @@ impl ZedisServerState {
             });
         }
         self.get_value(key, ServerTask::ReloadValue, cx);
-    }
-
-    pub fn is_channel_mode(&self) -> bool {
-        self.open.value.as_ref().is_some_and(|v| v.key_type == KeyType::Channel)
-    }
-
-    /// Sets the channel mode for current server.
-    ///
-    /// The Pub/Sub panel is the editor's, and the terminal is drawn in the
-    /// editor's place: opened from a menu while the terminal was up, the
-    /// mode changed underneath and the menu item appeared to do nothing
-    /// (#191). Like selecting a key, it takes the terminal off.
-    pub fn change_channel_mode(&mut self, cx: &mut Context<Self>) {
-        self.open.next_epoch();
-        self.open.value = Some(RedisValue {
-            key_type: KeyType::Channel,
-            ..Default::default()
-        });
-        self.open.key = None;
-        if self.terminal {
-            self.terminal = false;
-            cx.emit(ServerEvent::TerminalToggled(false));
-        }
-        cx.notify();
     }
 
     /// Publishes a message to a Redis channel. `sharded` switches to

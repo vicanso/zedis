@@ -20,14 +20,14 @@ use crate::{
     constants::EDITOR_MIN_WIDTH,
     helpers::{EditorAction, effective_key_tree_width},
     states::{
-        GlobalEvent, Route, ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, content_area_width,
-        i18n_common, update_session_and_save_quiet_debounced,
+        GlobalEvent, LinkProblem, Route, ServerEvent, ServerView, ZedisAppState, ZedisGlobalStore, ZedisServerState,
+        content_area_width, i18n_common, update_session_and_save_quiet_debounced,
     },
     views::{
         EditorEvent, UnsavedChecker, ZedisAclManager, ZedisClientsManager, ZedisConfigEditor, ZedisEditor,
         ZedisFunctionEditor, ZedisHotkeys, ZedisKeyTree, ZedisLuaScriptLibrary, ZedisMemoryAnalysis, ZedisMetrics,
-        ZedisPersistence, ZedisSearchManager, ZedisServers, ZedisSlowlogEditor, ZedisStatusBar, ZedisTerminal,
-        ZedisTimeSeriesExplorer, ZedisUnsupportedPanel, ZedisValueSearch,
+        ZedisPersistence, ZedisPubsubEditor, ZedisSearchManager, ZedisServers, ZedisSlowlogEditor, ZedisStatusBar,
+        ZedisTerminal, ZedisTimeSeriesExplorer, ZedisUnsupportedPanel, ZedisValueSearch,
     },
 };
 use gpui::{
@@ -221,8 +221,16 @@ impl ZedisContent {
         // result: it goes with the route like any other, or it would stay
         // "unavailable" after the command it waited for had come.
         let current_tool = route.server_view();
+        let connected = !matches!(
+            self.server_state.read(cx).link_problem(),
+            Some(LinkProblem::Disconnected)
+        );
         self.tool_views.retain(|view, slot| {
-            Some(*view) == current_tool || (keep_server_workspace && view.survives_navigation() && !slot.is_placeholder)
+            Some(*view) == current_tool
+                || (keep_server_workspace
+                    && view.survives_navigation()
+                    && !slot.is_placeholder
+                    && (*view != ServerView::Pubsub || connected))
         });
     }
 
@@ -294,129 +302,141 @@ impl ZedisContent {
         }
     }
 
-    /// Sets up subscriptions to automatically clean up cached views when
-    /// switching routes to optimize memory usage.
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut subscriptions = Vec::new();
-        let focus_handle = cx.focus_handle();
-        focus_handle.focus(window, cx);
-        let global_state = cx.global::<ZedisGlobalStore>().state();
-        let server_state = cx.new(|_cx| ZedisServerState::new());
-        let status_bar = cx.new(|cx| ZedisStatusBar::new(server_state.clone(), window, cx));
-
-        subscriptions.push(
-            cx.subscribe(&global_state, |this, _global_state, event, cx| match event {
-                GlobalEvent::RouteChanged(route) => {
-                    // Inactive tabs keep their route/views frozen; the root
-                    // re-broadcasts the projected route when a tab is
-                    // re-activated.
-                    if !this.active {
-                        return;
-                    }
-                    this.current_route = route.clone();
-                    this.clear_views(cx);
-                    this.revisit_kept_panel(cx);
-                    // clear_views drops the previously focused view, so the
-                    // window is left with no focus target — global
-                    // keybindings (e.g. Esc → back on tool pages) wouldn't
-                    // dispatch until the user clicked. Re-focus the content
-                    // container so they work immediately. A destination view
-                    // that wants its own input focused overrides this when
-                    // it renders.
-                    this.should_focus = true;
-                    cx.notify();
+    fn subscribe_global_events(global_state: &Entity<ZedisAppState>, cx: &mut Context<Self>) -> Subscription {
+        cx.subscribe(global_state, |this, _global_state, event, cx| match event {
+            GlobalEvent::RouteChanged(route) => {
+                // Inactive tabs keep their route/views frozen; the root
+                // re-broadcasts the projected route when a tab is
+                // re-activated.
+                if !this.active {
+                    return;
                 }
-                GlobalEvent::ServerSelected(server_id, db) => {
-                    // Only the active tab follows server selection — an
-                    // inactive tab must keep its own connection.
-                    if !this.active {
-                        return;
-                    }
-                    if server_id.is_empty() {
-                        // Disconnect / Home: drop the suite and any cached
-                        // tool views so a later reconnect starts clean.
-                        this.drop_editor_suite(cx);
-                        this.drop_tool_views();
-                        this.was_busy = this.server_state.read(cx).is_busy();
-                        cx.notify();
-                        return;
-                    }
-                    // Compare before `select` mutates server_state.
-                    let (prev_id, prev_db) = {
-                        let s = this.server_state.read(cx);
-                        (s.server_id().to_string(), s.db())
-                    };
-                    let connection_changed = prev_id.as_str() != server_id.as_str() || prev_db != *db;
-                    this.server_state.update(cx, |state, cx| {
-                        state.select(server_id.clone(), *db, cx);
-                    });
-                    // Fresh `(server, db)` ⇒ fresh editor suite and tool views
-                    // so kept panels never leak state across servers or DBs.
-                    if connection_changed {
-                        this.drop_editor_suite(cx);
-                        this.drop_tool_views();
-                    }
-                    // Multi-database search handoff: if the palette queued a
-                    // key for exactly this connection, select it now —
-                    // `select_key` loads the value through the connection
-                    // manager on its own, so it needn't wait for the scan.
-                    // Ordered *after* the suite drop so `KeySelected` (and
-                    // the ValueUpdated following the async load) land on the
-                    // rebuilt views, not on ones about to be dropped.
-                    let pending = cx.global::<ZedisGlobalStore>().clone().update(cx, |state, _| {
-                        state.take_multi_search_pending_key(server_id.as_ref(), *db)
-                    });
-                    if let Some(key) = pending {
-                        this.server_state
-                            .update(cx, |state, cx| state.select_key(key.into(), cx));
-                    }
-                    // `select` flips `server_status` to Loading — re-render so
-                    // the busy skeleton appears immediately (and clears later
-                    // when ServerInfoUpdated fires below).
+                this.current_route = route.clone();
+                this.clear_views(cx);
+                this.revisit_kept_panel(cx);
+                // clear_views drops the previously focused view, so the
+                // window is left with no focus target — global
+                // keybindings (e.g. Esc → back on tool pages) wouldn't
+                // dispatch until the user clicked. Re-focus the content
+                // container so they work immediately. A destination view
+                // that wants its own input focused overrides this when
+                // it renders.
+                this.should_focus = true;
+                cx.notify();
+            }
+            GlobalEvent::ServerSelected(server_id, db) => {
+                // Only the active tab follows server selection — an
+                // inactive tab must keep its own connection.
+                if !this.active {
+                    return;
+                }
+                if server_id.is_empty() {
+                    // Disconnect / Home: drop the suite and any cached
+                    // tool views so a later reconnect starts clean.
+                    this.drop_editor_suite(cx);
+                    this.drop_tool_views();
                     this.was_busy = this.server_state.read(cx).is_busy();
                     cx.notify();
+                    return;
                 }
-                GlobalEvent::ServerListUpdated => {
-                    // If the currently-tracked server was just deleted,
-                    // stop the heartbeat from logging "config not found"
-                    // every tick by clearing our reference to it.
-                    this.server_state.update(cx, |state, cx| {
-                        state.clear_if_removed(cx);
-                    });
+                // Compare before `select` mutates server_state.
+                let (prev_id, prev_db) = {
+                    let s = this.server_state.read(cx);
+                    (s.server_id().to_string(), s.db())
+                };
+                let connection_changed = prev_id.as_str() != server_id.as_str() || prev_db != *db;
+                this.server_state.update(cx, |state, cx| {
+                    state.select(server_id.clone(), *db, cx);
+                });
+                // Fresh `(server, db)` ⇒ fresh editor suite and tool views
+                // so kept panels never leak state across servers or DBs.
+                if connection_changed {
+                    this.drop_editor_suite(cx);
+                    this.drop_tool_views();
                 }
-                _ => {}
-            }),
-        );
+                // Multi-database search handoff: if the palette queued a
+                // key for exactly this connection, select it now —
+                // `select_key` loads the value through the connection
+                // manager on its own, so it needn't wait for the scan.
+                // Ordered *after* the suite drop so `KeySelected` (and
+                // the ValueUpdated following the async load) land on the
+                // rebuilt views, not on ones about to be dropped.
+                let pending = cx.global::<ZedisGlobalStore>().clone().update(cx, |state, _| {
+                    state.take_multi_search_pending_key(server_id.as_ref(), *db)
+                });
+                if let Some(key) = pending {
+                    this.server_state
+                        .update(cx, |state, cx| state.select_key(key.into(), cx));
+                }
+                // `select` flips `server_status` to Loading — re-render so
+                // the busy skeleton appears immediately (and clears later
+                // when ServerInfoUpdated fires below).
+                this.was_busy = this.server_state.read(cx).is_busy();
+                cx.notify();
+            }
+            GlobalEvent::ServerListUpdated => {
+                // If the currently-tracked server was just deleted,
+                // stop the heartbeat from logging "config not found"
+                // every tick by clearing our reference to it.
+                this.server_state.update(cx, |state, cx| {
+                    state.clear_if_removed(cx);
+                });
+            }
+            _ => {}
+        })
+    }
 
+    fn subscribe_server_events(server_state: &Entity<ZedisServerState>, cx: &mut Context<Self>) -> Subscription {
         // Content's full-page busy gate reads `server_state.is_busy()`.
         // GPUI does not re-render this entity when only `server_state`
         // notifies, so we must `cx.notify()` ourselves when load status
         // changes — otherwise a cold start can leave the skeleton up after
         // SelectServer finishes (Idle/Failed) until some other event happens.
-        subscriptions.push(
-            cx.subscribe(&server_state, |this, _server_state, event, cx| match event {
-                ServerEvent::TerminalToggled(_) => {
-                    this.should_focus = true;
+        cx.subscribe(server_state, |this, _server_state, event, cx| match event {
+            ServerEvent::TerminalToggled(_) => {
+                this.should_focus = true;
+                cx.notify();
+            }
+            ServerEvent::ServerSelected(server_id) => {
+                this.was_busy = !server_id.is_empty();
+                cx.notify();
+            }
+            ServerEvent::ServerInfoUpdated => {
+                let is_busy = this.server_state.read(cx).is_busy();
+                if is_busy != this.was_busy {
+                    this.was_busy = is_busy;
                     cx.notify();
                 }
-                ServerEvent::ServerSelected(server_id) => {
-                    this.was_busy = !server_id.is_empty();
-                    cx.notify();
+                if !is_busy {
+                    this.reconcile_tool_views(cx);
                 }
-                ServerEvent::ServerInfoUpdated => {
-                    let is_busy = this.server_state.read(cx).is_busy();
-                    if is_busy != this.was_busy {
-                        this.was_busy = is_busy;
-                        cx.notify();
-                    }
-                    if !is_busy {
-                        this.reconcile_tool_views(cx);
-                    }
-                }
-                ServerEvent::FeaturesProbed => this.reconcile_tool_views(cx),
-                _ => {}
-            }),
-        );
+            }
+            ServerEvent::FeaturesProbed => this.reconcile_tool_views(cx),
+            ServerEvent::ConnectionHealthChanged
+                if matches!(
+                    this.server_state.read(cx).link_problem(),
+                    Some(LinkProblem::Disconnected)
+                ) && this.current_route.server_view() != Some(ServerView::Pubsub)
+                    && this.tool_views.remove(&ServerView::Pubsub).is_some() =>
+            {
+                cx.notify();
+            }
+            _ => {}
+        })
+    }
+
+    /// Sets up subscriptions to automatically clean up cached views when
+    /// switching routes to optimize memory usage.
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+        let global_state = cx.global::<ZedisGlobalStore>().state();
+        let server_state = cx.new(|_cx| ZedisServerState::new());
+        let status_bar = cx.new(|cx| ZedisStatusBar::new(server_state.clone(), window, cx));
+        let subscriptions = vec![
+            Self::subscribe_global_events(&global_state, cx),
+            Self::subscribe_server_events(&server_state, cx),
+        ];
 
         // Restore persisted key tree width from global state
         let global_store = cx.global::<ZedisGlobalStore>().read(cx);
@@ -553,6 +573,13 @@ impl ZedisContent {
         self.tool_views.contains_key(&view)
     }
 
+    #[cfg(test)]
+    pub(crate) fn pubsub_editor_for_test(&self) -> Option<Entity<ZedisPubsubEditor>> {
+        self.tool_views
+            .get(&ServerView::Pubsub)
+            .and_then(|slot| slot.view.clone().downcast::<ZedisPubsubEditor>().ok())
+    }
+
     /// Render the server management view (home page)
     fn render_servers(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let servers = self.ensure_servers(window, cx);
@@ -671,6 +698,10 @@ impl ZedisContent {
             ServerView::KeyspaceNotifications => {
                 let entity = cx.new(|cx| ZedisKeyspaceNotifications::new(state, window, cx));
                 PanelSlot::panel(&entity).with_search(&entity, ZedisKeyspaceNotifications::focus_search)
+            }
+            ServerView::Pubsub => {
+                let entity = cx.new(|cx| ZedisPubsubEditor::new(state, window, cx));
+                PanelSlot::panel(&entity).with_search(&entity, ZedisPubsubEditor::focus_search)
             }
             ServerView::Topology => {
                 let entity = cx.new(|cx| ZedisTopology::new(state, window, cx));

@@ -81,7 +81,6 @@ pub enum KeyType {
     Stream,
     Array,
     Vectorset,
-    Channel,
     Json,
     TimeSeries,
     Probabilistic(ProbKind),
@@ -101,7 +100,6 @@ impl KeyType {
             KeyType::Stream => "STRM",
             KeyType::Array => "ARR",
             KeyType::Vectorset => "VEC",
-            KeyType::Channel => "CHANNEL",
             KeyType::Json => "JSON",
             KeyType::TimeSeries => "TS",
             KeyType::Probabilistic(kind) => kind.prefix(),
@@ -136,7 +134,7 @@ impl KeyType {
 
     /// The lowercase Redis `TYPE` name for native types, used with
     /// `SCAN ... TYPE`. `None` for module/derived types (JSON, TimeSeries,
-    /// Vector, Probabilistic, Channel) that have no native-type SCAN filter.
+    /// Vector, Probabilistic) that have no native-type SCAN filter.
     pub fn scan_type_name(self) -> Option<&'static str> {
         match self {
             KeyType::String => Some("string"),

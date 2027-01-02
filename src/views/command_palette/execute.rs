@@ -72,15 +72,6 @@ impl ZedisCommandPalette {
             self.close(cx);
             return;
         }
-        // Like `Key`: needs the per-connection ServerState entity.
-        if let PaletteCommand::PubsubMode = &command {
-            self.server_state.update(cx, |state, cx| state.change_channel_mode(cx));
-            cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-            });
-            self.close(cx);
-            return;
-        }
         if let PaletteCommand::OpenSwitchDatabaseDialog = &command {
             self.close(cx);
             open_switch_db_dialog(self.server_state.clone(), window, cx);
@@ -120,7 +111,6 @@ impl ZedisCommandPalette {
                 #[cfg(not(target_family = "wasm"))]
                 PaletteCommand::AppChore(_) => {}
                 PaletteCommand::Key(_) => {}
-                PaletteCommand::PubsubMode => {}
                 PaletteCommand::OpenSwitchDatabaseDialog => {}
             });
         });

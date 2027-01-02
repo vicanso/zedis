@@ -251,7 +251,6 @@ fn the_bar_offers_its_controls_and_both_menus(cx: &mut TestAppContext) {
             "ToggleMultiSelectMode",
             "PatternBulkOps",
             "[AutoRefresh(0), AutoRefresh(1), AutoRefresh(5), AutoRefresh(10), AutoRefresh(30), AutoRefresh(60), AutoRefresh(120)]",
-            "ChangeChannelMode",
             "-",
             "ToggleFlatView",
             "ToggleRegexMode",

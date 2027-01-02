@@ -51,7 +51,6 @@ pub(super) enum KeyTreeAction {
     /// Drop the multi-selection without touching the mode — the ✕ on the
     /// count chip in the key bar.
     ClearSelection,
-    ChangeChannelMode,
     AutoRefresh(u32),
     SelectFavoriteKey(SharedString),
     ClearFavorites,
@@ -196,11 +195,6 @@ fn on_type_filter(this: &mut ZedisKeyTree, e: &KeyTypeFilter, _window: &mut Wind
 /// tree is read is here; what does something to keys is `key_actions`'s.
 fn on_tree_action(this: &mut ZedisKeyTree, e: &KeyTreeAction, window: &mut Window, cx: &mut Context<ZedisKeyTree>) {
     match e {
-        KeyTreeAction::ChangeChannelMode => {
-            this.server_state.update(cx, |state, cx| {
-                state.change_channel_mode(cx);
-            });
-        }
         KeyTreeAction::AutoRefresh(interval) => {
             this.state.refresh_interval_sec = *interval;
             this.start_auto_refresh(cx);

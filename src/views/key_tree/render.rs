@@ -949,7 +949,7 @@ fn type_filter_label(key_type: KeyType, cx: &App) -> SharedString {
         KeyType::Vectorset => i18n_vector_set(cx, "title"),
         KeyType::Probabilistic(_) => i18n_key_tree(cx, "type_probabilistic"),
         KeyType::Module(id) => id.name().into(),
-        KeyType::Unknown | KeyType::Channel => key_type.as_str().into(),
+        KeyType::Unknown => key_type.as_str().into(),
     }
 }
 

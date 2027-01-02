@@ -51,7 +51,7 @@ impl SidebarShortcut {
     ];
 
     /// All pinnable destinations offered in the `Sidebar shortcuts` menu (`Keys` stays pinned).
-    pub const ALL_PINNABLE: [SidebarShortcut; 17] = [
+    pub const ALL_PINNABLE: [SidebarShortcut; 18] = [
         SidebarShortcut::Terminal,
         SidebarShortcut::Panel(ServerView::Metrics),
         SidebarShortcut::Panel(ServerView::Slowlog),
@@ -61,6 +61,7 @@ impl SidebarShortcut {
         SidebarShortcut::Panel(ServerView::Hotkeys),
         SidebarShortcut::Panel(ServerView::KeyspaceNotifications),
         SidebarShortcut::Panel(ServerView::TimeSeriesExplorer),
+        SidebarShortcut::Panel(ServerView::Pubsub),
         SidebarShortcut::Panel(ServerView::ValueSearch),
         SidebarShortcut::Panel(ServerView::Search),
         SidebarShortcut::Panel(ServerView::Functions),

@@ -21,8 +21,8 @@ use crate::connection::{CommandStatus, ServerCommand, ServerFeatures, floors};
 use crate::helpers::saves_files;
 use crate::states::{
     ZedisGlobalStore, ZedisServerState, command_status_label, i18n_acl, i18n_clients_manager, i18n_command_palette,
-    i18n_common, i18n_config_editor, i18n_features, i18n_functions, i18n_hotkeys, i18n_key_tree,
-    i18n_keyspace_notifications, i18n_lua_scripts, i18n_memory_analysis, i18n_metrics, i18n_monitor, i18n_persistence,
+    i18n_common, i18n_config_editor, i18n_features, i18n_functions, i18n_hotkeys, i18n_keyspace_notifications,
+    i18n_lua_scripts, i18n_memory_analysis, i18n_metrics, i18n_monitor, i18n_persistence, i18n_pubsub_editor,
     i18n_search, i18n_slowlog_editor, i18n_status_bar, i18n_timeseries, i18n_topology, i18n_trash, i18n_troubleshoot,
     i18n_value_search,
 };
@@ -52,11 +52,11 @@ impl ServerToolsAction {
             Self::Hotkeys => ServerView::Hotkeys,
             Self::ValueSearch => ServerView::ValueSearch,
             Self::TimeSeriesExplorer => ServerView::TimeSeriesExplorer,
+            Self::Pubsub => ServerView::Pubsub,
             Self::Trash
             | Self::ImportKeys
             | Self::ExportKeys
             | Self::CompareKeys
-            | Self::PubsubMode
             | Self::FlushDb
             | Self::FlushAll
             | Self::Capabilities
@@ -86,6 +86,7 @@ impl ServerView {
             Self::Hotkeys => ServerToolsAction::Hotkeys,
             Self::ValueSearch => ServerToolsAction::ValueSearch,
             Self::TimeSeriesExplorer => ServerToolsAction::TimeSeriesExplorer,
+            Self::Pubsub => ServerToolsAction::Pubsub,
         })
     }
 }
@@ -271,22 +272,15 @@ const TOOL_CATALOG: &[ToolSpec] = &[
         "cmd_timeseries_explorer",
         CapabilityGate::TimeSeries,
     ),
-    ToolSpec {
-        action: ServerToolsAction::PubsubMode,
-        placement: ToolMenuPlacement::Group(ToolGroup::Observability),
-        icon: IconName::Rss,
-        sidebar_id: None,
-        menu_label: |cx| i18n_key_tree(cx, "pubsub_mode"),
-        palette_cmd_key: Some("cmd_pubsub"),
-        palette_keywords: None,
-        in_command_palette: true,
-        capability_gate: CapabilityGate::None,
-        build_gate: BuildGate::None,
-        requires_write: false,
-        danger: false,
-        separator_before: false,
-        required_commands: &[],
-    },
+    view_entry(
+        ServerToolsAction::Pubsub,
+        ToolMenuPlacement::Group(ToolGroup::Observability),
+        IconName::Rss,
+        "sidebar-tool-pubsub",
+        |cx| i18n_pubsub_editor(cx, "title"),
+        "cmd_pubsub",
+        CapabilityGate::None,
+    ),
     // Query & scripting
     view_entry(
         ServerToolsAction::ValueSearch,
@@ -505,6 +499,7 @@ const PALETTE_VIEWS: &[ServerView] = &[
     ServerView::TimeSeriesExplorer,
     ServerView::Persistence,
     ServerView::KeyspaceNotifications,
+    ServerView::Pubsub,
     ServerView::Topology,
     ServerView::Config,
     ServerView::Acl,
@@ -786,7 +781,6 @@ impl ToolCatalog {
         TOOL_CATALOG
             .iter()
             .filter(|spec| spec.in_command_palette && spec.action.server_view().is_none())
-            .filter(|spec| spec.action != ServerToolsAction::PubsubMode)
             .filter(|spec| Self::evaluate_spec(spec, gates, cx) == ToolVerdict::Enabled)
             .map(|spec| {
                 let label = (spec.menu_label)(cx);

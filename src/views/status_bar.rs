@@ -797,7 +797,7 @@ mod tests {
                     "Hot keys",
                     "Keyspace notifications",
                     "Time series explorer",
-                    "Pub/Sub mode",
+                    "Pub/Sub",
                 ],
                 vec!["Value search", "Lua scripts"],
                 vec![

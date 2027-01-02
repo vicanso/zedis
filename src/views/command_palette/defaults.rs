@@ -18,10 +18,7 @@
 use super::AppChore;
 use super::{PaletteCommand, PaletteItem, PaletteSection, ZedisCommandPalette};
 use crate::connection::get_servers;
-use crate::states::{
-    Route, ServerToolsAction, ServerView, ToolCatalog, ToolGateSnapshot, ToolVerdict, i18n_command_palette,
-    i18n_shortcuts,
-};
+use crate::states::{Route, ServerView, ToolCatalog, ToolGateSnapshot, i18n_command_palette, i18n_shortcuts};
 use gpui::{Context, SharedString};
 use tracing::warn;
 
@@ -82,6 +79,7 @@ pub(super) fn build_empty_general_items(
                 ("cmd_performance", ServerView::Slowlog),
                 ("cmd_memory", ServerView::MemoryAnalysis),
                 ("cmd_clients", ServerView::Clients),
+                ("cmd_pubsub", ServerView::Pubsub),
             ];
             let gates = ToolGateSnapshot::from_server_state(palette.server_state.read(cx));
             for (key, view) in quick_views {
@@ -104,18 +102,6 @@ pub(super) fn build_empty_general_items(
                     prescore: None,
                     section: Some(PaletteSection::QuickActions),
                     command: PaletteCommand::Route(route),
-                });
-            }
-
-            if ToolCatalog::action_verdict(ServerToolsAction::PubsubMode, &gates, cx) == ToolVerdict::Enabled {
-                let pubsub_label = i18n_command_palette(cx, "cmd_pubsub");
-                items.push(PaletteItem {
-                    label: pubsub_label.clone(),
-                    hint: SharedString::default(),
-                    search: pubsub_label.to_string(),
-                    prescore: None,
-                    section: Some(PaletteSection::QuickActions),
-                    command: PaletteCommand::PubsubMode,
                 });
             }
         }

@@ -692,7 +692,6 @@ delete_keys_prompt = "Удалить %{keys}?"
 delete_keys_summary_more = "%{keys} и ещё %{more} (всего %{total})"
 delete_keys_body_bin = "Ключи можно восстановить из корзины в течение 24 часов, кроме ключа со значением больше 1 МБ."
 delete_keys_body_too_many = "Больше %{max} ключей за раз в корзину не попадают: это действие нельзя отменить."
-pubsub_mode = "Режим Pubsub"
 more_tooltip = "Дополнительные действия"
 export_selected_tooltip = "Экспортировать %{count} выбранных ключей"
 export_folder_tooltip = "Экспортировать эту папку…"
@@ -1222,6 +1221,7 @@ enable_tracking_confirm_title = "Включить отслеживание за�
 enable_tracking_confirm_body = "Выполняет CONFIG SET latency-monitor-threshold 100 на сервере. Настройка действует сразу и до перезапуска сервера — в файл конфигурации её записывает только CONFIG REWRITE. Порог можно изменить позже через панель конфигурации или redis-cli."
 
 [pubsub_editor]
+title = "Pub/Sub"
 subscribe_channel_placeholder = "Введите шаблон канала для подписки, несколько каналов через пробел"
 subscribe = "Подписаться"
 unsubscribe = "Отписаться"

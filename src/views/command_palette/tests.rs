@@ -514,7 +514,14 @@ fn empty_general_query_shows_sectioned_defaults(cx: &mut TestAppContext) {
             )
         }));
         assert!(items.iter().any(|it| {
-            it.section == Some(PaletteSection::QuickActions) && matches!(it.command, PaletteCommand::PubsubMode)
+            it.section == Some(PaletteSection::QuickActions)
+                && matches!(
+                    it.command,
+                    PaletteCommand::Route(Route::Server {
+                        view: ServerView::Pubsub,
+                        ..
+                    })
+                )
         }));
         assert!(
             items.iter().any(

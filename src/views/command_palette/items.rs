@@ -128,9 +128,6 @@ pub(super) enum PaletteCommand {
     /// to the global `ShortcutsAction` handler so the palette stays
     /// decoupled from the overlay entity.
     ShowShortcuts,
-    /// Switch the editor area into Pub/Sub (channel) mode on the active
-    /// connection — needs the ServerState entity, so handled like `Key`.
-    PubsubMode,
     /// Open the Settings window. Handed to the global `SettingsAction`
     /// handler like the shortcuts reference: Settings is a window of its
     /// own, and `Route::Settings` draws the connections page — going

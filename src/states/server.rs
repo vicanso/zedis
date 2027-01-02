@@ -181,6 +181,24 @@ impl ZedisServerState {
         self.link.server_status = RedisServerStatus::Failed;
     }
 
+    #[cfg(test)]
+    pub(crate) fn mark_connected_for_test(
+        &mut self,
+        server_id: impl Into<SharedString>,
+        db: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let server_id = server_id.into();
+        self.server_id = server_id.clone();
+        self.db = db;
+        self.link.manually_offline = false;
+        self.link.server_status = RedisServerStatus::Idle;
+        self.link.note_ping(true, server_id.as_ref());
+        cx.emit(ServerEvent::ConnectionHealthChanged);
+        cx.emit(ServerEvent::ServerInfoUpdated);
+        cx.notify();
+    }
+
     // ===== Public accessor methods =====
 
     pub fn is_terminal(&self) -> bool {

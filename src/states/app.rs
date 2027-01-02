@@ -177,8 +177,8 @@ pub enum ServerToolsAction {
     ExportKeys,
     /// Compare the keys under a prefix with another server / db.
     CompareKeys,
-    /// Switches the editor area into Pub/Sub (channel) mode.
-    PubsubMode,
+    /// Switches to the Pub/Sub panel on the active connection.
+    Pubsub,
     /// `FLUSHDB` on the active connection.
     FlushDb,
     /// `FLUSHALL` on the active connection.

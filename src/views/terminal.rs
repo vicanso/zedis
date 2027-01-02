@@ -819,7 +819,7 @@ mod tests {
         let args = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<_>>();
         for name in ["SUBSCRIBE", "psubscribe", "SSubscribe"] {
             let reason = refusal(name, &args(&["news"])).expect("refused");
-            assert!(reason.contains("Pubsub Mode"), "{name}: {reason}");
+            assert!(reason.contains("Pub/Sub"), "{name}: {reason}");
         }
         let monitor = refusal("monitor", &[]).expect("refused");
         assert!(monitor.contains("Live Monitor"), "{monitor}");

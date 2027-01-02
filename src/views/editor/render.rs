@@ -603,14 +603,6 @@ impl ZedisEditor {
                 });
                 editor.clone().into_any_element()
             }
-            KeyType::Channel => {
-                self.reset_editors(KeyType::Channel, cx);
-                let editor = self.pubsub_editor.get_or_insert_with(|| {
-                    debug!("Creating new pubsub editor");
-                    cx.new(|cx| ZedisPubsubEditor::new(self.server_state.clone(), window, cx))
-                });
-                editor.clone().into_any_element()
-            }
             KeyType::TimeSeries => {
                 self.reset_editors(KeyType::TimeSeries, cx);
                 let editor = self.timeseries_editor.get_or_insert_with(|| {
@@ -873,8 +865,7 @@ impl Render for ZedisEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.placeholders.follow(window, cx);
         let server_state = self.server_state.read(cx);
-        let is_channel_mode = server_state.is_channel_mode();
-        let no_key_selected = !is_channel_mode && server_state.key().is_none();
+        let no_key_selected = server_state.key().is_none();
 
         // Right after connecting (no key clicked yet) the pane would
         // otherwise be blank — show a centered empty-state hint instead. Not
@@ -966,7 +957,7 @@ impl Render for ZedisEditor {
             .track_focus(&self.focus_handle)
             .w_full()
             .h_full()
-            .when(!is_channel_mode, |this| this.child(self.render_select_key(window, cx)))
+            .child(self.render_select_key(window, cx))
             .children(viewer_notice)
             .children(write_limit_notice)
             // The key bar above is fixed-height; the editor body must be a

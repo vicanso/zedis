@@ -151,6 +151,21 @@ impl Zedis {
         self.tabs[self.active_tab].content.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn active_content_for_test(&self) -> Entity<ZedisContent> {
+        self.active_content()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tab_count_for_test(&self) -> usize {
+        self.tabs.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sidebar_for_test(&self) -> Entity<ZedisSidebar> {
+        self.sidebar.clone()
+    }
+
     fn render_titlebar(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let Some(title_bar) = self.title_bar.as_ref() else {
             return h_flex().into_any_element();

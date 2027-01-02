@@ -188,16 +188,6 @@ pub(super) fn on_server_tool(this: &mut Zedis, e: &ServerToolsAction, window: &m
             this.keep_focus_in_page(window, cx);
             open_key_import(server_id.into(), server_name, db, window, cx);
         }
-        // Pub/Sub lives inside the editor suite (channel mode),
-        // not on a tool route — flip the mode, then land on the
-        // editor view so the panel is visible.
-        ServerToolsAction::PubsubMode => {
-            let server_state = this.active_content().read(cx).server_state();
-            server_state.update(cx, |state, cx| state.change_channel_mode(cx));
-            cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
-            });
-        }
         // Compare a prefix of the active server / db with another
         // server / db, in its own window.
         ServerToolsAction::CompareKeys => {

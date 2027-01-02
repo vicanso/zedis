@@ -21,8 +21,8 @@ use super::items::AppChore;
 use super::items::{CMD_SIGIL, FAV_SIGIL, PaletteCommand, PaletteItem, Scope, top_matching_keys};
 use crate::helpers::{fuzzy_score_prepared, prepare_fuzzy_query};
 use crate::states::{
-    MetricsTab, RedisKeySpaceStats, Route, ServerToolsAction, ServerView, ToolCatalog, ToolGateSnapshot, ToolVerdict,
-    ZedisGlobalStore, i18n_command_palette, i18n_shortcuts,
+    MetricsTab, RedisKeySpaceStats, Route, ServerView, ToolCatalog, ToolGateSnapshot, ZedisGlobalStore,
+    i18n_command_palette, i18n_shortcuts,
 };
 use crate::views::key_tree::db_select::{selectable_db_indices, should_show_db_switcher};
 #[cfg(not(target_family = "wasm"))]
@@ -266,17 +266,6 @@ impl ZedisCommandPalette {
     }
 
     fn push_server_action_commands(&self, items: &mut Vec<PaletteItem>, gates: &ToolGateSnapshot, cx: &Context<Self>) {
-        if ToolCatalog::action_verdict(ServerToolsAction::PubsubMode, gates, cx) == ToolVerdict::Enabled {
-            let label = i18n_command_palette(cx, "cmd_pubsub");
-            items.push(PaletteItem {
-                label: label.clone(),
-                hint: SharedString::default(),
-                search: label.to_string(),
-                prescore: None,
-                section: None,
-                command: PaletteCommand::PubsubMode,
-            });
-        }
         for tool in ToolCatalog::palette_actions(gates, cx) {
             items.push(PaletteItem {
                 label: tool.label,

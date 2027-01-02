@@ -23,15 +23,21 @@ use crate::error::Error;
 /// Channels button opens the channel browser (`PUBSUB CHANNELS`), so a channel
 /// can be picked instead of typed.
 use crate::helpers::channel;
-use crate::helpers::{build_csv, format_duration, get_mono_font_family, now_datetime, pacing, saves_files, unix_ts};
-use crate::states::{ZedisGlobalStore, ZedisServerState, detect_and_decode, i18n_common, i18n_pubsub_editor};
+use crate::helpers::{
+    build_csv, format_duration, get_mono_font_family, humanize_keystroke, now_datetime, pacing, saves_files, unix_ts,
+};
+use crate::states::{
+    LinkProblem, ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, detect_and_decode, i18n_common,
+    i18n_pubsub_editor, i18n_sidebar,
+};
 use crate::views::{ChannelPick, export_to_file, open_pubsub_channels_dialog, unavailable_chip};
-use gpui::{Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui::{Context, Entity, Role, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui_kit::TestSupportExt;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, Sizable, WindowExt,
+    ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt,
     alert::Alert,
-    button::Button,
+    button::{Button, ButtonVariants},
     checkbox::Checkbox,
     empty::{Empty, EmptyHeader, EmptyTitle},
     h_flex,
@@ -45,7 +51,7 @@ use gpui_kit::component::{
 use std::rc::Rc;
 use std::time::Duration;
 use tracing::{error, info};
-use zedis_ui::{TextColumn, ZedisTextTable, fitted_table};
+use zedis_ui::{TextColumn, ZedisTextTable, fitted_table, panel_header};
 
 /// Cap on retained messages. The list is a ring buffer (like the Monitor
 /// view's `MAX_RECORDS`) so subscribing to a hot channel can't grow
@@ -122,6 +128,8 @@ fn build_table(window: &mut Window, cx: &mut gpui::App) -> ZedisTextTable {
 /// batch. Dropping `subscribe_task` cancels the loop and the connection.
 pub struct ZedisPubsubEditor {
     server_state: Entity<ZedisServerState>,
+    attached_server_id: SharedString,
+    attached_db: usize,
 
     subscribe_input_state: Entity<InputState>,
     publish_channel_input_state: Entity<InputState>,
@@ -207,11 +215,38 @@ impl ZedisPubsubEditor {
         ));
 
         let table_state = cx.new(|cx| TableState::new(build_table(window, cx), window, cx));
+        let (attached_server_id, attached_db) = {
+            let state = server_state.read(cx);
+            (SharedString::from(state.server_id()), state.db())
+        };
+
+        subscriptions.push(cx.subscribe(&server_state, |this, state, event, cx| match event {
+            ServerEvent::ConnectionHealthChanged => {
+                if matches!(state.read(cx).link_problem(), Some(LinkProblem::Disconnected)) {
+                    this.stop_subscribe(cx);
+                }
+            }
+            ServerEvent::ServerSelected(_) => {
+                let (id, db) = {
+                    let s = state.read(cx);
+                    (s.server_id(), s.db())
+                };
+                if id != this.attached_server_id.as_ref() || db != this.attached_db {
+                    this.attached_server_id = id.to_string().into();
+                    this.attached_db = db;
+                    this.stop_subscribe(cx);
+                    this.handle_clear(cx);
+                }
+            }
+            _ => {}
+        }));
 
         info!("Creating new pubsub editor");
 
         Self {
             server_state,
+            attached_server_id,
+            attached_db,
             subscribe_input_state,
             publish_channel_input_state,
             publish_message_input_state,
@@ -310,15 +345,7 @@ impl ZedisPubsubEditor {
                         }
 
                         let result = entity.update(cx, |this, cx| {
-                            let count = this.table_state.update(cx, |state, _| {
-                                let delegate = state.delegate_mut();
-                                // Newest first: prepend, the cap trims the tail.
-                                delegate.push_front_batch(batch.into_iter().map(|entry| entry.cells()));
-                                delegate.total_len()
-                            });
-                            this.message_count = count;
-                            this.last_message_at = Some(unix_ts());
-                            cx.notify();
+                            this.push_messages(batch, cx);
                         });
                         // Entity was dropped – stop the loop.
                         if result.is_err() {
@@ -359,15 +386,42 @@ impl ZedisPubsubEditor {
         }));
     }
 
-    /// Cancels the active subscription by dropping the background task,
-    /// which in turn drops the Pub/Sub connection.
-    fn handle_unsubscribe(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    /// Focus the subscribe channel box (`⌘F`), or the publish channel box when subscribed.
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.subscribe_task.is_some() || self.subscribing {
+            self.publish_channel_input_state
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            self.subscribe_input_state
+                .update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
+    fn push_messages(&mut self, batch: Vec<PubsubMessage>, cx: &mut Context<Self>) {
+        let count = self.table_state.update(cx, |state, _| {
+            let delegate = state.delegate_mut();
+            // Newest first: prepend, the cap trims the tail.
+            delegate.push_front_batch(batch.into_iter().map(|entry| entry.cells()));
+            delegate.total_len()
+        });
+        self.message_count = count;
+        self.last_message_at = Some(unix_ts());
+        cx.notify();
+    }
+
+    fn stop_subscribe(&mut self, cx: &mut Context<Self>) {
         self.subscribe_task.take();
         self.subscribing = false;
         self.subscribed_at = None;
         self.last_message_at = None;
         self._tick_task = None;
         cx.notify();
+    }
+
+    /// Cancels the active subscription by dropping the background task,
+    /// which in turn drops the Pub/Sub connection.
+    fn handle_unsubscribe(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_subscribe(cx);
     }
 
     /// Repaint every few seconds while subscribed. Without it the status
@@ -521,6 +575,37 @@ impl ZedisPubsubEditor {
         self.server_state.update(cx, move |state, cx| {
             state.publish_message(channel, message, sharded, cx);
         });
+    }
+
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let close_tooltip: SharedString = format!(
+            "{} ({})",
+            i18n_common(cx, "back_to_editor"),
+            humanize_keystroke("escape")
+        )
+        .into();
+        panel_header()
+            .justify_between()
+            .child(
+                h_flex().gap_2().items_center().child(Icon::new(IconName::Rss)).child(
+                    Label::new(i18n_pubsub_editor(cx, "title"))
+                        .font_semibold()
+                        .text_color(cx.theme().foreground),
+                ),
+            )
+            .child(
+                Button::new("pubsub-close")
+                    .ghost()
+                    .small()
+                    .icon(IconName::X)
+                    .label(i18n_sidebar(cx, "tool_keys"))
+                    .tooltip(close_tooltip)
+                    .on_click(|_, _window, cx| {
+                        cx.global::<ZedisGlobalStore>()
+                            .clone()
+                            .update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
+                    }),
+            )
     }
 
     /// Renders the top toolbar: a channel pattern input, a Sharded toggle
@@ -685,8 +770,12 @@ impl Render for ZedisPubsubEditor {
         let is_empty = self.message_count == 0;
 
         v_flex()
+            .id("pubsub-panel")
+            .role(Role::Region)
+            .test_support()
             .size_full()
             .overflow_hidden()
+            .child(self.render_header(cx))
             .child(self.render_subscribe_bar(window, cx))
             // SUBSCRIBE missing / denied on this server (proxies that don't
             // forward subscriptions, restricted ACL users).
@@ -763,3 +852,6 @@ impl Render for ZedisPubsubEditor {
             .into_any_element()
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -158,7 +158,9 @@ fn the_roots_actions_change_what_they_name(cx: &mut TestAppContext) {
     assert_eq!(stored(cx, |s| s.route().server_view()), Some(ServerView::Monitor));
     send(cx, handle, &root, ServerToolsAction::Persistence);
     assert_eq!(stored(cx, |s| s.route().server_view()), Some(ServerView::Persistence));
-    send(cx, handle, &root, ServerToolsAction::PubsubMode);
+    send(cx, handle, &root, ServerToolsAction::Pubsub);
+    assert_eq!(stored(cx, |s| s.route().server_view()), Some(ServerView::Pubsub));
+    send(cx, handle, &root, NavAction::Back);
     assert_eq!(stored(cx, |s| s.route().server_view()), Some(ServerView::Editor));
 }
 

@@ -63,6 +63,7 @@ pub enum ServerView {
     LuaScripts,
     Persistence,
     KeyspaceNotifications,
+    Pubsub,
     Topology,
     /// `HOTKEYS` tracking (Redis 8.6) — top keys by CPU time / network bytes.
     Hotkeys,
@@ -133,6 +134,7 @@ impl ServerView {
             ServerView::LuaScripts => "luascripts",
             ServerView::Persistence => "persistence",
             ServerView::KeyspaceNotifications => "keyspacenotifications",
+            ServerView::Pubsub => "pubsub",
             ServerView::Topology => "topology",
             ServerView::Hotkeys => "hotkeys",
             ServerView::ValueSearch => "valuesearch",
@@ -162,6 +164,7 @@ impl ServerView {
             | ServerView::MemoryAnalysis
             | ServerView::Search
             | ServerView::LuaScripts
+            | ServerView::Pubsub
             | ServerView::Topology => &[],
         }
     }
@@ -169,19 +172,21 @@ impl ServerView {
     /// Whether the panel is kept when the route leaves it, for as long as
     /// its tab stays on the same `(server, db)`.
     ///
-    /// Long-running scans (`MemoryAnalysis`, `ValueSearch`) and passive
-    /// form/draft/query panels (`Search`, `LuaScripts`, `Functions`,
+    /// Long-running scans (`MemoryAnalysis`, `ValueSearch`), active
+    /// capture buffers the user intentionally hops away from (`Pubsub`), and
+    /// passive form/draft/query panels (`Search`, `LuaScripts`, `Functions`,
     /// `TimeSeriesExplorer`, `Config`, `Acl`, `Clients` — zero background
-    /// polling timers) survive hops to `Keys` so unsaved drafts and complex
-    /// queries are not wiped. Background-polling (`Metrics`, `Slowlog`,
-    /// `Hotkeys`, `Topology`, `Persistence`) and live server-push (`Monitor`,
-    /// `KeyspaceNotifications`) panels drop on leave so hidden views never
-    /// issue background Redis traffic.
+    /// polling timers) survive hops to `Keys` so captured messages, unsaved
+    /// drafts, and complex queries are not wiped. Background-polling
+    /// (`Metrics`, `Slowlog`, `Hotkeys`, `Topology`, `Persistence`) and live
+    /// key/command stream (`Monitor`, `KeyspaceNotifications`) panels drop on
+    /// leave so hidden views never issue background Redis traffic.
     pub const fn survives_navigation(self) -> bool {
         matches!(
             self,
             ServerView::MemoryAnalysis
                 | ServerView::ValueSearch
+                | ServerView::Pubsub
                 | ServerView::Search
                 | ServerView::LuaScripts
                 | ServerView::Functions
@@ -213,6 +218,7 @@ impl ServerView {
             "luascripts" => ServerView::LuaScripts,
             "persistence" => ServerView::Persistence,
             "keyspacenotifications" => ServerView::KeyspaceNotifications,
+            "pubsub" => ServerView::Pubsub,
             "topology" => ServerView::Topology,
             "hotkeys" => ServerView::Hotkeys,
             "valuesearch" => ServerView::ValueSearch,
@@ -255,6 +261,7 @@ mod tests {
             "luascripts",
             "persistence",
             "keyspacenotifications",
+            "pubsub",
             "topology",
             "hotkeys",
             "valuesearch",
@@ -263,12 +270,13 @@ mod tests {
             let view = ServerView::from_name(name).expect(name);
             assert_eq!(view.as_str(), name);
             assert!(view.in_this_build(), "{name}");
-            // Scan results and passive draft/query panels survive navigation;
-            // background-polling and live stream panels are rebuilt.
+            // Scan results, captured Pub/Sub stream, and passive draft/query panels
+            // survive navigation; background-polling and Monitor/KSN panels are rebuilt.
             let kept_across_hops = matches!(
                 name,
                 "memoryanalysis"
                     | "valuesearch"
+                    | "pubsub"
                     | "search"
                     | "luascripts"
                     | "functions"

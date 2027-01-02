@@ -45,7 +45,7 @@ pub(crate) fn refusal(cmd_name: &str, args: &[String]) -> Option<String> {
     let (reason, instead) = match cmd_name.to_ascii_uppercase().as_str() {
         "SUBSCRIBE" | "PSUBSCRIBE" | "SSUBSCRIBE" => (
             SUBSCRIBE_REJECT_MSG,
-            " Use Pubsub Mode instead (≡ › Observability › Pubsub Mode).",
+            " Use Pub/Sub instead (≡ › Observability › Pub/Sub).",
         ),
         "MONITOR" => (
             MONITOR_REJECT_MSG,
