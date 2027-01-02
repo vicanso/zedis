@@ -244,3 +244,32 @@ fn key_cell_focus_button_has_a11y_label_and_keyboard_activation(cx: &mut TestApp
     })
     .expect("window is open");
 }
+
+#[gpui::test]
+fn pause_on_leave_stops_subscription_while_preserving_rows_and_filters(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+    let server_state = cx.new(|_| ZedisServerState::default());
+
+    let mut view = None;
+    let handle = cx.open_window(size(px(1000.), px(720.)), |window, cx| {
+        let panel = cx.new(|cx| ZedisKeyspaceNotifications::new(server_state.clone(), window, cx));
+        view = Some(panel.clone());
+        Root::new(panel, window, cx)
+    });
+    cx.run_until_parked();
+
+    let panel = view.expect("panel");
+    panel.update(cx, |panel, cx| {
+        panel.seed_live_subscription_for_test(cx);
+        panel.set_source_filter(SourceFilter::KeyspaceOnly, cx);
+        panel.ingest_test_notification(3, "orders:99", "set", cx);
+        assert!(panel.is_subscribed_for_test());
+        panel.pause_on_leave(cx);
+        assert!(!panel.is_subscribed_for_test());
+        assert_eq!(panel.captured_counts_for_test(), (1, 1));
+        assert_eq!(panel.source_filter, SourceFilter::KeyspaceOnly);
+    });
+    cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+        .expect("window is open");
+}

@@ -27,11 +27,11 @@ use crate::connection::{
 use crate::error::Error;
 use crate::helpers::{build_csv, channel};
 use crate::states::{
-    ServerEvent, ZedisGlobalStore, ZedisServerState, content_area_width, dialog_button_props, i18n_common,
+    LinkProblem, ServerEvent, ZedisGlobalStore, ZedisServerState, content_area_width, dialog_button_props, i18n_common,
     i18n_keyspace_notifications,
 };
 use crate::views::{
-    bridge_asks_first, confirm_dangerous_command, export_to_file, focus_button, open_key_in_editor,
+    bridge_asks_first, confirm_dangerous_command, export_to_file, focus_button, open_key_in_editor_on_db,
     open_key_timeline_dialog_for_key,
 };
 use ahash::AHashSet;
@@ -67,6 +67,7 @@ use table::*;
 
 pub struct ZedisKeyspaceNotifications {
     server_state: Entity<ZedisServerState>,
+    attached_server_id: SharedString,
     title: SharedString,
     table_state: Entity<TableState<ZedisTextTable>>,
     row_count: usize,
@@ -98,6 +99,7 @@ impl ZedisKeyspaceNotifications {
     pub fn new(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = server_state.read(cx);
         let server_id = state.server_id();
+        let attached_server_id: SharedString = server_id.to_string().into();
         let name = get_server(server_id)
             .map(|s| s.name)
             .unwrap_or_else(|_| "--".to_string());
@@ -124,8 +126,20 @@ impl ZedisKeyspaceNotifications {
                 }
             }),
         );
-        subscriptions.push(cx.subscribe(&server_state, |this, _state, event, cx| {
-            if let ServerEvent::ServerSelected(_) = event {
+        subscriptions.push(cx.subscribe(&server_state, |this, state, event, cx| match event {
+            ServerEvent::ConnectionHealthChanged
+                if matches!(state.read(cx).link_problem(), Some(LinkProblem::Disconnected)) =>
+            {
+                this.stop_subscribe(cx);
+            }
+            ServerEvent::ServerSelected(new_id) => {
+                if !new_id.is_empty() && new_id.as_ref() == this.attached_server_id.as_ref() {
+                    if !this.notify_flags_fetched || this.flags_error.is_some() {
+                        this.refresh_notify_flags(cx);
+                    }
+                    return;
+                }
+                this.attached_server_id = new_id.clone();
                 this.stop_subscribe(cx);
                 this.clear_rows(cx);
                 this.notify_flags = SharedString::default();
@@ -140,17 +154,19 @@ impl ZedisKeyspaceNotifications {
                 this.apply_filter_now(cx);
                 this.paused = false;
                 this.rate_ticks.clear();
-                let name = get_server(this.server_state.read(cx).server_id())
+                let name = get_server(new_id.as_ref())
                     .map(|s| s.name)
                     .unwrap_or_else(|_| "--".to_string());
                 this.title = name.into();
                 this.refresh_notify_flags(cx);
                 cx.notify();
             }
+            _ => {}
         }));
 
         let mut this = Self {
             server_state,
+            attached_server_id,
             title,
             table_state,
             row_count: 0,
@@ -315,8 +331,50 @@ impl ZedisKeyspaceNotifications {
         }));
     }
 
+    /// Close any live pubsub subscription when leaving the panel so zero
+    /// background Redis traffic runs while hidden, while preserving captured
+    /// rows and active filters.
+    pub(crate) fn pause_on_leave(&mut self, cx: &mut Context<Self>) {
+        self.stop_subscribe(cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_live_subscription_for_test(&mut self, cx: &mut Context<Self>) {
+        let task = cx
+            .background_executor()
+            .spawn(async { std::future::pending::<()>().await });
+        self.subscribe_task = Some(task);
+        self.subscribing = false;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ingest_test_notification(&mut self, db: u32, key: &str, event: &str, cx: &mut Context<Self>) {
+        self.ingest_batch(
+            vec![NotificationRow {
+                timestamp: "12:00:01".into(),
+                db,
+                key: SharedString::from(key.to_string()),
+                subkeys: vec![],
+                event: SharedString::from(event.to_string()),
+                source: NotificationSource::Keyspace,
+            }],
+            cx,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_subscribed_for_test(&self) -> bool {
+        self.is_subscribed()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn captured_counts_for_test(&self) -> (usize, usize) {
+        (self.row_count, self.total_count)
+    }
+
     fn stop_subscribe(&mut self, cx: &mut Context<Self>) {
-        if self.subscribe_task.take().is_some() {
+        if self.subscribe_task.take().is_some() || self.subscribing {
             self.subscribing = false;
             self.paused = false;
             cx.notify();

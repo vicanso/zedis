@@ -412,6 +412,15 @@ impl ZedisMonitor {
         self.monitor_tasks.push(task);
     }
 
+    /// Stop any live `MONITOR` attachment when leaving the panel so Redis
+    /// stops formatting commands while hidden, while preserving captured
+    /// rows, filters, and finished sample summaries.
+    pub(crate) fn pause_on_leave(&mut self, cx: &mut Context<Self>) {
+        if self.monitoring {
+            self.handle_stop(cx);
+        }
+    }
+
     pub(super) fn handle_stop(&mut self, cx: &mut Context<Self>) {
         self.monitor_tasks.clear();
         self.monitoring = false;

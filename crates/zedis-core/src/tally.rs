@@ -125,6 +125,7 @@ pub fn first_arg_is_key(command: &str) -> bool {
             | "LATENCY"
             | "LOLWUT"
             | "MEMORY"
+            | "MIGRATE"
             | "MODULE"
             | "MONITOR"
             | "MULTI"
@@ -144,6 +145,7 @@ pub fn first_arg_is_key(command: &str) -> bool {
             | "SCAN"
             | "SCRIPT"
             | "SELECT"
+            | "SENTINEL"
             | "SHUTDOWN"
             | "SLAVEOF"
             | "SLOWLOG"
@@ -309,6 +311,8 @@ mod tests {
         tally.add("10.0.0.2:6000", "SCAN", Some("0"), ":");
         tally.add("10.0.0.3:7000", "PING", None, ":");
         assert_eq!(tally.total(), 5);
+        assert!(!first_arg_is_key("SENTINEL"));
+        assert!(!first_arg_is_key("MIGRATE"));
         assert_eq!(
             tally.clients.top(2),
             [("10.0.0.1:5000".to_string(), 2), ("10.0.0.2:6000".to_string(), 2)]

@@ -172,6 +172,7 @@ fn render_key_cell(
     cx: &mut App,
 ) -> Option<gpui::AnyElement> {
     let key = cells.get(KEY_COLUMN)?.clone();
+    let db = cells.get(DB_COLUMN).and_then(|s| s.parse::<usize>().ok());
     let key_for_timeline = key.clone();
     let server_state_for_open = server_state.clone();
     let server_state_for_timeline = server_state.clone();
@@ -202,7 +203,7 @@ fn render_key_cell(
                     .hover(move |s| s.bg(hover_bg))
                     .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
                     .on_click(move |_, _, cx: &mut App| {
-                        open_key_in_editor(&server_state_for_open, key.clone(), cx);
+                        open_key_in_editor_on_db(&server_state_for_open, db, key.clone(), cx);
                     })
                     .child(
                         Label::new(cells[KEY_COLUMN].clone())

@@ -323,7 +323,8 @@ impl Zedis {
             return;
         }
         let was_active = ix == self.active_tab;
-        self.tabs.remove(ix);
+        let removed = self.tabs.remove(ix);
+        shutdown_removed_tabs(std::iter::once(removed), cx);
         if self.active_tab > ix {
             self.active_tab -= 1;
         } else if was_active {
@@ -359,6 +360,7 @@ impl Zedis {
         // Dropping a tab's content tears down its subscriptions, server
         // state and connections.
         self.tabs = surviving.keep.iter().filter_map(|&ix| tabs[ix].take()).collect();
+        shutdown_removed_tabs(tabs.into_iter().flatten(), cx);
         self.active_tab = surviving.active;
         if surviving.home {
             let tab = &mut self.tabs[self.active_tab];
@@ -413,8 +415,8 @@ impl Zedis {
         }
         let was_active = self.active_tab == ix;
         let keep = self.tabs.remove(ix);
-        self.tabs.clear();
-        self.tabs.push(keep);
+        let removed = std::mem::replace(&mut self.tabs, vec![keep]);
+        shutdown_removed_tabs(removed, cx);
         self.active_tab = 0;
         if !was_active {
             self.tabs[0]
@@ -460,7 +462,8 @@ impl Zedis {
             return;
         }
         let active_closed = self.active_tab > ix;
-        self.tabs.truncate(ix + 1);
+        let removed = self.tabs.split_off(ix + 1);
+        shutdown_removed_tabs(removed, cx);
         if active_closed {
             self.active_tab = ix;
             self.tabs[ix]
@@ -1053,6 +1056,15 @@ impl Zedis {
             self.rebind_palettes(cx);
             self.open_target_in_active_tab(pending.server_id, pending.db, pending.view, cx);
         }
+    }
+}
+
+/// Tear down live stream panels and connections for tabs being closed so
+/// background Redis subscriptions stop immediately rather than waiting for
+/// the next GPUI frame drop.
+fn shutdown_removed_tabs(tabs: impl IntoIterator<Item = ContentTab>, cx: &mut App) {
+    for tab in tabs {
+        tab.content.update(cx, |content, cx| content.prepare_close(cx));
     }
 }
 

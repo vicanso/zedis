@@ -26,7 +26,7 @@ mod summary;
 
 use crate::helpers::{MonitorAction, get_mono_font_family, group_thousands, saves_files};
 use crate::states::{
-    ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, i18n_common, i18n_hotkeys, i18n_monitor,
+    LinkProblem, ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, i18n_common, i18n_hotkeys, i18n_monitor,
     i18n_slowlog_editor, update_app_state_and_save,
 };
 use gpui::{Entity, Render, SharedString, Subscription, Task, Window, div, prelude::*, px};
@@ -46,16 +46,18 @@ use gpui_kit::component::{
 };
 use parser::{COLUMN_KEYS, RAW_LINE_CELL, build_table};
 #[cfg(test)]
-use parser::{IS_OWN_CELL, parse_monitor_line};
+use parser::{KEY_CELL, parse_monitor_line};
 use replay::MonitorReplayViewResult;
 use rust_i18n::t;
 use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use stream::AUTO_STOP_EVENTS_PER_SEC;
 use summary::{SampleCap, SampleResult, Sampling};
 use web_time::Instant;
+#[cfg(test)]
+use zedis_core::tally::MonitorTally;
 use zedis_ui::{ZedisTextTable, fitted_table, panel_header};
 
 const KEYWORD_INPUT_WIDTH: f32 = 200.0;
@@ -68,6 +70,7 @@ const SAMPLE_COUNTS: [u64; 3] = [1_000, 5_000, 10_000];
 
 pub struct ZedisMonitor {
     server_state: Entity<ZedisServerState>,
+    attached_server_id: SharedString,
     table_state: Entity<TableState<ZedisTextTable>>,
     keyword_state: Entity<InputState>,
     monitoring: bool,
@@ -104,13 +107,79 @@ pub struct ZedisMonitor {
 }
 
 impl ZedisMonitor {
+    #[cfg(test)]
+    pub(crate) fn is_monitoring_for_test(&self) -> bool {
+        self.monitoring
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_live_tasks_for_test(&self) -> bool {
+        !self.monitor_tasks.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sample_total_for_test(&self) -> Option<u64> {
+        self.sample.as_ref().map(|s| s.tally.total())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn captured_row_count_for_test(&self) -> usize {
+        self.row_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_live_session_for_test(
+        &mut self,
+        lines: &[&str],
+        sample_cmd_key: Option<(&str, &str, &str)>,
+        cx: &mut Context<Self>,
+    ) {
+        let entries: Vec<_> = lines
+            .iter()
+            .filter_map(|line| parse_monitor_line(line, "primary").map(|entry| entry.cells()))
+            .collect();
+        self.table_state.update(cx, |state, _| {
+            state.delegate_mut().push_front_batch(entries);
+        });
+        self.row_count = self.table_state.read(cx).delegate().visible_len();
+        let pending = cx
+            .background_executor()
+            .spawn(async { std::future::pending::<()>().await });
+        self.monitor_tasks.push(pending);
+        self.monitoring = true;
+        if let Some((client, cmd, key)) = sample_cmd_key {
+            let mut tally = MonitorTally::default();
+            tally.add(client, cmd, Some(key), ":");
+            let timer = cx
+                .background_executor()
+                .spawn(async { std::future::pending::<()>().await });
+            self.sampling = Some(Sampling {
+                tally,
+                cap: SampleCap::Seconds(10),
+                started: Instant::now(),
+                _timer: timer,
+            });
+        }
+        cx.notify();
+    }
+
     pub fn new(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = Vec::new();
         let delegate = build_table(server_state.clone(), window, cx);
         let table_state = cx.new(|cx| TableState::new(delegate, window, cx));
+        let attached_server_id: SharedString = server_state.read(cx).server_id().to_string().into();
 
-        subscriptions.push(cx.subscribe(&server_state, |this, _, event, cx| {
-            if matches!(event, ServerEvent::ServerSelected(_)) {
+        subscriptions.push(cx.subscribe(&server_state, |this, state, event, cx| match event {
+            ServerEvent::ConnectionHealthChanged
+                if matches!(state.read(cx).link_problem(), Some(LinkProblem::Disconnected)) =>
+            {
+                this.handle_stop(cx);
+            }
+            ServerEvent::ServerSelected(new_id) => {
+                if !new_id.is_empty() && new_id.as_ref() == this.attached_server_id.as_ref() {
+                    return;
+                }
+                this.attached_server_id = new_id.clone();
                 this.handle_stop(cx);
                 this.stop_replay(cx);
                 // Another server's sample says nothing about this one.
@@ -124,6 +193,7 @@ impl ZedisMonitor {
                 this.rate_ticks.clear();
                 cx.notify();
             }
+            _ => {}
         }));
 
         let keyword_state = cx.new(|cx| {
@@ -140,6 +210,7 @@ impl ZedisMonitor {
 
         Self {
             server_state,
+            attached_server_id,
             table_state,
             keyword_state,
             monitoring: false,
@@ -553,11 +624,20 @@ impl Render for ZedisMonitor {
     }
 }
 
+impl Drop for ZedisMonitor {
+    fn drop(&mut self) {
+        self.monitor_tasks.clear();
+        if let Some(cancel) = self.replay_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::replay::MonitorReplayDialog;
     use super::summary::{SampleResult, build_summary_csv, build_summary_json, format_csv_export};
-    use super::{IS_OWN_CELL, RAW_LINE_CELL, ZedisMonitor, parse_monitor_line};
+    use super::{KEY_CELL, RAW_LINE_CELL, ZedisMonitor, parse_monitor_line};
     use crate::connection::{RedisServer, get_servers, partition_replay_entries, set_servers_cache};
     use crate::helpers::DEFAULT_UI_FONT_SIZE;
     use crate::states::ZedisServerState;
@@ -604,8 +684,9 @@ mod tests {
         let raw = r#"1700000001.250 [0 127.0.0.1:5000] "get" "user key" """#;
         let entry = parse_monitor_line(raw, "primary").expect("valid monitor line");
         let cells = entry.cells();
-        assert_eq!(cells.len(), IS_OWN_CELL + 1);
+        assert_eq!(cells.len(), KEY_CELL + 1);
         assert_eq!(cells[RAW_LINE_CELL].as_ref(), raw);
+        assert_eq!(cells[KEY_CELL].as_ref(), "user key");
 
         let (entries, skipped) = partition_replay_entries(&[cells[RAW_LINE_CELL].to_string()]);
         assert_eq!(skipped, 0);
@@ -702,5 +783,59 @@ mod tests {
             dialog.selected_target().map(|(id, _)| id.to_string()),
             Some("dev-local".into())
         );
+    }
+
+    #[gpui::test]
+    fn open_key_preserves_spaces_skips_non_key_cmds_and_pause_on_leave_keeps_sample(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+
+        let mut view = None;
+        let handle = cx.open_window(size(px(1200.), px(720.)), |window, cx| {
+            let panel = cx.new(|cx| ZedisMonitor::new(server_state.clone(), window, cx));
+            view = Some(panel.clone());
+            Root::new(panel, window, cx)
+        });
+        cx.run_until_parked();
+        let panel = view.expect("monitor opened");
+
+        // Push PING first (ends at row 1) and GET with space-containing key second (row 0 at front).
+        panel.update(cx, |this, cx| {
+            this.seed_live_session_for_test(
+                &[
+                    r#"1700000001.000 [0 10.0.0.1:5000] "ping" "hello""#,
+                    r#"1700000002.000 [3 10.0.0.1:5000] "get" "user profile:1""#,
+                ],
+                Some(("10.0.0.1:5000", "GET", "user profile:1")),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // Row 0 (`GET "user profile:1"`) exposes the hover jump action; Row 1 (`PING`) does not.
+            assert!(window.try_find("text-td-action-0-5-0").is_some());
+            assert!(window.try_find("text-td-action-1-5-0").is_none());
+            window.within(("row", 0usize)).hover(("table-cell", 5usize), cx);
+            window.click("text-td-action-0-5-0", cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+        assert_eq!(
+            server_state.read_with(cx, |s, _| s.key().map(|k| k.to_string())),
+            Some("user profile:1".to_string())
+        );
+
+        panel.update(cx, |this, cx| {
+            assert!(this.is_monitoring_for_test());
+            assert!(this.has_live_tasks_for_test());
+            this.pause_on_leave(cx);
+            assert!(!this.is_monitoring_for_test());
+            assert!(!this.has_live_tasks_for_test());
+            assert_eq!(this.captured_row_count_for_test(), 2);
+            assert_eq!(this.sample_total_for_test(), Some(1));
+        });
     }
 }

@@ -1649,3 +1649,189 @@ fn terminal_activation_from_tool_panels_and_maximize_close_controls(cx: &mut Tes
 
     set_servers_cache(before);
 }
+
+#[gpui::test]
+fn monitor_and_keyspace_survive_hops_auto_pause_and_jump_across_dbs(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let _list = hold_the_server_list();
+    let before = get_servers().unwrap_or_default();
+    set_servers_cache(Vec::new());
+
+    let (handle, root) = open_root_with_size(cx, px(1440.), px(800.));
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |state, cx| state.connect_server("srv-obs-jump".into(), 0, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        root.update(cx, |root, cx| {
+            root.active_content()
+                .read(cx)
+                .server_state()
+                .update(cx, |state, _| state.bind_failed_server_for_test("srv-obs-jump", 0));
+        });
+    });
+
+    // 1) Visit Monitor on db 0, populate rows (including db 3 key with space) + active stream/sample.
+    send(cx, handle, &root, ServerToolsAction::Monitor);
+    assert_eq!(stored(cx, |s| s.route().server_view()), Some(ServerView::Monitor));
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("render monitor view");
+    let monitor = root
+        .read_with(cx, |r, cx| r.active_content().read(cx).monitor_for_test())
+        .expect("monitor view mounted");
+    let monitor_id = monitor.entity_id();
+    monitor.update(cx, |m, cx| {
+        m.seed_live_session_for_test(
+            &[
+                r#"1700000001.000 [0 10.0.0.1:5000] "ping" "hello""#,
+                r#"1700000002.000 [3 10.0.0.1:5000] "get" "user profile:9""#,
+            ],
+            Some(("10.0.0.1:5000", "GET", "user profile:9")),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("text-td-action-0-5-0").is_some());
+        assert!(window.try_find("text-td-action-1-5-0").is_none());
+        window.within(("row", 0usize)).hover(("table-cell", 5usize), cx);
+        window.click("text-td-action-0-5-0", cx);
+    })
+    .expect("click open key on monitor db 3 row");
+    cx.run_until_parked();
+
+    let server_state = root.read_with(cx, |r, cx| r.active_content().read(cx).server_state());
+    assert_eq!(
+        stored(cx, |s| s.route()),
+        Route::Server {
+            id: "srv-obs-jump".into(),
+            db: 3,
+            view: ServerView::Editor,
+        }
+    );
+    assert_eq!(server_state.read_with(cx, |s, _| s.db()), 3);
+    assert_eq!(
+        server_state.read_with(cx, |s, _| s.key().map(|k| k.to_string())),
+        Some("user profile:9".into())
+    );
+    assert!(root.read_with(cx, |r, cx| {
+        r.active_content().read(cx).has_kept_tool_view(ServerView::Monitor)
+    }));
+    monitor.read_with(cx, |m, _| {
+        assert!(!m.is_monitoring_for_test(), "leaving Monitor must auto-stop live feed");
+        assert!(!m.has_live_tasks_for_test());
+        assert_eq!(m.captured_row_count_for_test(), 2);
+        assert_eq!(m.sample_total_for_test(), Some(1));
+    });
+
+    // Return to Monitor: retained instance still holds rows and finished sample summary.
+    send(cx, handle, &root, ServerToolsAction::Monitor);
+    let monitor_revisited = root
+        .read_with(cx, |r, cx| r.active_content().read(cx).monitor_for_test())
+        .expect("retained monitor");
+    assert_eq!(monitor_revisited.entity_id(), monitor_id);
+    monitor_revisited.read_with(cx, |m, _| {
+        assert_eq!(m.captured_row_count_for_test(), 2);
+        assert_eq!(m.sample_total_for_test(), Some(1));
+    });
+
+    // 2) Visit Keyspace Notifications on db 3, open a key belonging to db 1, and hop back.
+    send(cx, handle, &root, ServerToolsAction::KeyspaceNotifications);
+    assert_eq!(
+        stored(cx, |s| s.route().server_view()),
+        Some(ServerView::KeyspaceNotifications)
+    );
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("render ksn view");
+    let ksn = root
+        .read_with(cx, |r, cx| {
+            r.active_content().read(cx).keyspace_notifications_for_test()
+        })
+        .expect("ksn view mounted");
+    let ksn_id = ksn.entity_id();
+    ksn.update(cx, |k, cx| {
+        k.seed_live_subscription_for_test(cx);
+        k.ingest_test_notification(1, "session:42", "set", cx);
+        assert!(k.is_subscribed_for_test());
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("ks-open-key", 0usize), cx);
+    })
+    .expect("click open key on ksn db 1 row");
+    cx.run_until_parked();
+
+    assert_eq!(
+        stored(cx, |s| s.route()),
+        Route::Server {
+            id: "srv-obs-jump".into(),
+            db: 1,
+            view: ServerView::Editor,
+        }
+    );
+    assert_eq!(server_state.read_with(cx, |s, _| s.db()), 1);
+    assert_eq!(
+        server_state.read_with(cx, |s, _| s.key().map(|k| k.to_string())),
+        Some("session:42".into())
+    );
+    assert!(root.read_with(cx, |r, cx| {
+        r.active_content()
+            .read(cx)
+            .has_kept_tool_view(ServerView::KeyspaceNotifications)
+    }));
+    ksn.read_with(cx, |k, _| {
+        assert!(!k.is_subscribed_for_test(), "leaving KSN must auto-stop subscription");
+        assert_eq!(k.captured_counts_for_test(), (1, 1));
+    });
+
+    send(cx, handle, &root, ServerToolsAction::KeyspaceNotifications);
+    let ksn_revisited = root
+        .read_with(cx, |r, cx| {
+            r.active_content().read(cx).keyspace_notifications_for_test()
+        })
+        .expect("retained ksn");
+    assert_eq!(ksn_revisited.entity_id(), ksn_id);
+    ksn_revisited.read_with(cx, |k, _| {
+        assert_eq!(k.captured_counts_for_test(), (1, 1));
+    });
+
+    // 3) Closing a tab immediately stops active Monitor/KSN streams, and going Home drops retained panels.
+    open_in_new_tabs(cx, handle, &["srv-obs-jump"], true);
+    send(cx, handle, &root, ServerToolsAction::Monitor);
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("render tab 2 monitor");
+    let tab2_monitor = root
+        .read_with(cx, |r, cx| r.active_content().read(cx).monitor_for_test())
+        .expect("tab 2 monitor mounted");
+    tab2_monitor.update(cx, |m, cx| {
+        m.seed_live_session_for_test(&[r#"1700000001.000 [0 10.0.0.1:5000] "get" "tab:k""#], None, cx);
+        assert!(m.is_monitoring_for_test());
+    });
+    root.update(cx, |r, cx| r.close_tab(1, cx));
+    cx.run_until_parked();
+    tab2_monitor.read_with(cx, |m, _| {
+        assert!(!m.is_monitoring_for_test(), "closing tab must stop active Monitor");
+        assert!(!m.has_live_tasks_for_test());
+    });
+
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |state, cx| state.clear_selected_server(cx));
+    });
+    cx.run_until_parked();
+    assert!(!root.read_with(cx, |r, cx| {
+        r.active_content().read(cx).has_kept_tool_view(ServerView::Monitor)
+    }));
+    assert!(!root.read_with(cx, |r, cx| {
+        r.active_content()
+            .read(cx)
+            .has_kept_tool_view(ServerView::KeyspaceNotifications)
+    }));
+
+    set_servers_cache(before);
+}

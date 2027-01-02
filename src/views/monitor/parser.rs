@@ -17,11 +17,12 @@
 
 use crate::helpers::format_clock;
 use crate::states::{ZedisServerState, content_area_width, i18n_common, i18n_monitor};
-use crate::views::open_key_in_editor;
+use crate::views::open_key_in_editor_on_db;
 use gpui::{App, Entity, SharedString, Window};
 use gpui_kit::assets::IconName;
 use jiff::Timestamp;
 use std::rc::Rc;
+use zedis_core::tally::first_arg_is_key;
 use zedis_ui::{CellAction, CellActionProvider, CellStyle, CellStyleProvider, TextColumn, ZedisTextTable};
 
 /// Maximum number of monitor records to keep in memory.
@@ -38,8 +39,14 @@ pub(super) const COLUMN_KEYS: [&str; 6] = [COL_TIMESTAMP, COL_NODE, COL_DB, COL_
 pub(super) const RAW_LINE_CELL: usize = COLUMN_KEYS.len();
 /// Hidden payload cell index storing `"1"` when the line came from Zedis itself.
 pub(super) const IS_OWN_CELL: usize = RAW_LINE_CELL + 1;
+/// Hidden payload cell index storing the exact parsed first argument (key).
+pub(super) const KEY_CELL: usize = IS_OWN_CELL + 1;
+/// Index of the database column in [`COLUMN_KEYS`].
+const DB_COLUMN: usize = 2;
 /// Index of the client column in [`COLUMN_KEYS`].
 const CLIENT_COLUMN: usize = 3;
+/// Index of the command column in [`COLUMN_KEYS`].
+const COMMAND_COLUMN: usize = 4;
 /// Index of the args column in [`COLUMN_KEYS`] — the cell with the
 /// open-first-arg-as-key jump.
 const ARGS_COLUMN: usize = 5;
@@ -81,8 +88,25 @@ impl MonitorEntry {
             } else {
                 SharedString::default()
             },
+            self.key.clone().unwrap_or_default(),
         ]
     }
+}
+
+/// Resolve `(db, key)` for the `"Open key"` hover jump from a MONITOR table row.
+///
+/// Returns `None` when the command's first argument is not a Redis key (e.g.
+/// `PING`, `INFO`, `SCAN`, `CONFIG`, `CLIENT`, `SELECT`, `PUBLISH`,
+/// `SUBSCRIBE`) or when no key is present; otherwise returns the exact parsed
+/// key stored in [`KEY_CELL`] (preserving spaces) together with its row `db`.
+pub(super) fn extract_open_key_target(cells: &[SharedString]) -> Option<(Option<usize>, SharedString)> {
+    let command = cells.get(COMMAND_COLUMN)?;
+    if !first_arg_is_key(command) {
+        return None;
+    }
+    let key = cells.get(KEY_CELL).filter(|s| !s.is_empty())?.clone();
+    let db = cells.get(DB_COLUMN).and_then(|s| s.parse::<usize>().ok());
+    Some((db, key))
 }
 
 /// Inline-backed quoted-token buffer so `MONITOR` commands with <=8 tokens avoid
@@ -339,27 +363,20 @@ pub(super) fn build_table(server_state: Entity<ZedisServerState>, window: &mut W
         })
         .collect();
 
-    // Args cell: the first argument is the key for most commands — offer a
-    // hover jump straight to it in the editor (heuristic; args with spaces
-    // are ambiguous, so only the first token is used).
+    // Args cell: offer a hover jump straight to the exact parsed key on its DB
+    // in the editor, suppressing commands whose first argument is not a key.
     let open_key_tooltip = i18n_common(cx, "open_key_tooltip");
     let jump: CellActionProvider = Rc::new(move |col_ix, cells| {
         let action = || -> Option<CellAction> {
             if col_ix != ARGS_COLUMN {
                 return None;
             }
-            let key: SharedString = cells
-                .get(ARGS_COLUMN)?
-                .split(' ')
-                .next()
-                .filter(|s| !s.is_empty())?
-                .to_string()
-                .into();
+            let (db, key) = extract_open_key_target(cells)?;
             let server_state = server_state.clone();
             Some(CellAction {
                 icon: IconName::Search,
                 tooltip: open_key_tooltip.clone(),
-                on_click: Rc::new(move |_window, cx| open_key_in_editor(&server_state, key.clone(), cx)),
+                on_click: Rc::new(move |_window, cx| open_key_in_editor_on_db(&server_state, db, key.clone(), cx)),
             })
         };
         action().into_iter().collect()
@@ -389,7 +406,7 @@ pub(super) fn build_table(server_state: Entity<ZedisServerState>, window: &mut W
 
 #[cfg(test)]
 mod tests {
-    use super::parse_monitor_line;
+    use super::{extract_open_key_target, parse_monitor_line};
 
     #[test]
     fn a_line_splits_into_its_columns() {
@@ -487,5 +504,42 @@ mod tests {
         assert_eq!(parsed.command.as_ref(), "XGROUP");
         assert_eq!(parsed.key.as_ref().map(|s| s.as_ref()), Some("k"));
         assert_eq!(parsed.args.as_ref(), "k a b c d e f g h i");
+    }
+
+    #[test]
+    fn open_key_target_preserves_spaces_extracts_db_and_skips_non_key_commands() {
+        let get_space = parse_monitor_line(r#"1.0 [3 127.0.0.1:5000] "get" "user profile:1""#, "n").expect("get");
+        assert_eq!(
+            extract_open_key_target(&get_space.cells()),
+            Some((Some(3), "user profile:1".into()))
+        );
+
+        let hset_space =
+            parse_monitor_line(r#"1.0 [2 127.0.0.1:5000] "hset" "user key" "field 1" "val 2""#, "n").expect("hset");
+        assert_eq!(
+            extract_open_key_target(&hset_space.cells()),
+            Some((Some(2), "user key".into()))
+        );
+
+        for line in [
+            r#"1.0 [0 127.0.0.1:5000] "ping" "hello""#,
+            r#"1.0 [0 127.0.0.1:5000] "info" "memory""#,
+            r#"1.0 [0 127.0.0.1:5000] "scan" "0" "MATCH" "user:*""#,
+            r#"1.0 [0 127.0.0.1:5000] "config" "get" "save""#,
+            r#"1.0 [0 127.0.0.1:5000] "client" "list""#,
+            r#"1.0 [0 127.0.0.1:5000] "select" "3""#,
+            r#"1.0 [0 127.0.0.1:5000] "publish" "events" "payload""#,
+            r#"1.0 [0 127.0.0.1:5000] "subscribe" "events""#,
+            r#"1.0 [0 127.0.0.1:5000] "psubscribe" "events:*""#,
+            r#"1.0 [0 127.0.0.1:5000] "unsubscribe" "events""#,
+            r#"1.0 [0 127.0.0.1:5000] "punsubscribe" "*""#,
+            r#"1.0 [0 127.0.0.1:5000] "auth" "secret""#,
+            r#"1.0 [0 127.0.0.1:5000] "hello" "3""#,
+            r#"1.0 [0 127.0.0.1:5000] "quit""#,
+            r#"1.0 [0 127.0.0.1:5000] "command" "docs""#,
+        ] {
+            let entry = parse_monitor_line(line, "n").expect("line");
+            assert_eq!(extract_open_key_target(&entry.cells()), None, "{line}");
+        }
     }
 }

@@ -260,14 +260,38 @@ pub fn unavailable_chip(cx: &App, command: ServerCommand, status: CommandStatus)
         )
 }
 
+/// Shared "jump to key" with an explicit target Redis database, used by
+/// observability views (`Monitor`, `KeyspaceNotifications`) whose rows carry
+/// a database index. When `db` differs from the active connection's DB,
+/// switches DB on the active connection and selects `key` in the editor once loaded.
+pub fn open_key_in_editor_on_db(
+    server_state: &Entity<ZedisServerState>,
+    db: Option<usize>,
+    key: SharedString,
+    cx: &mut App,
+) {
+    let (server_id, current_db) = {
+        let state = server_state.read(cx);
+        (state.server_id().to_string(), state.db())
+    };
+    let target_db = db.filter(|&target| !server_id.is_empty() && target != current_db);
+    let store = cx.global::<ZedisGlobalStore>().clone();
+    if let Some(target_db) = target_db {
+        store.update(cx, |state, cx| {
+            state.set_multi_search_pending_key(server_id.clone(), target_db, key.to_string());
+            state.connect_server(server_id, target_db, cx);
+        });
+    } else {
+        server_state.update(cx, |state, cx| state.select_key(key, cx));
+        store.update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
+    }
+}
+
 /// Shared "jump to key" used by observability views (Monitor, Keyspace
 /// notifications, Memory Analyzer, Value Search): select the key on the
 /// active connection and switch to the editor view.
 pub fn open_key_in_editor(server_state: &Entity<ZedisServerState>, key: SharedString, cx: &mut App) {
-    server_state.update(cx, |state, cx| state.select_key(key, cx));
-    cx.global::<ZedisGlobalStore>()
-        .clone()
-        .update(cx, |state, cx| state.go_to_view(ServerView::Editor, cx));
+    open_key_in_editor_on_db(server_state, None, key, cx);
 }
 
 /// Keyboard-focusable unstyled button with a visible focus ring, shared by

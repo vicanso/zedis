@@ -49,6 +49,7 @@ const LOADING_SKELETON_MAX_REMS: f32 = 37.5;
 
 type FocusSearchHook = Box<dyn Fn(&mut Window, &mut App)>;
 type RevisitHook = Box<dyn Fn(&mut App)>;
+type LeaveHook = Box<dyn Fn(&mut App)>;
 
 /// Type-erased cached tool view together with its statically bound hooks.
 struct PanelSlot {
@@ -56,6 +57,7 @@ struct PanelSlot {
     is_placeholder: bool,
     focus_search: Option<FocusSearchHook>,
     on_revisit: Option<RevisitHook>,
+    on_leave: Option<LeaveHook>,
 }
 
 impl PanelSlot {
@@ -65,6 +67,7 @@ impl PanelSlot {
             is_placeholder: true,
             focus_search: None,
             on_revisit: None,
+            on_leave: None,
         }
     }
 
@@ -74,6 +77,7 @@ impl PanelSlot {
             is_placeholder: false,
             focus_search: None,
             on_revisit: None,
+            on_leave: None,
         }
     }
 
@@ -89,6 +93,14 @@ impl PanelSlot {
         let entity = entity.clone();
         self.on_revisit = Some(Box::new(move |cx| {
             entity.update(cx, revisit);
+        }));
+        self
+    }
+
+    fn with_leave<V: Render>(mut self, entity: &Entity<V>, leave: fn(&mut V, &mut Context<V>)) -> Self {
+        let entity = entity.clone();
+        self.on_leave = Some(Box::new(move |cx| {
+            entity.update(cx, leave);
         }));
         self
     }
@@ -196,6 +208,32 @@ impl ZedisContent {
         self.tool_views.clear();
     }
 
+    /// Keep only server-wide stream panels (`Monitor`, `KeyspaceNotifications`)
+    /// across a same-server DB change (e.g., `"Open key"` jumping to another DB),
+    /// dropping DB-scoped panels so their results never leak into the new DB.
+    fn retain_server_scoped_tool_views(&mut self) {
+        self.tool_views
+            .retain(|view, _| matches!(view, ServerView::Monitor | ServerView::KeyspaceNotifications));
+    }
+
+    fn pause_live_tool_streams(&self, excluding: Option<ServerView>, cx: &mut App) {
+        for (view, slot) in &self.tool_views {
+            if Some(*view) != excluding
+                && let Some(leave) = &slot.on_leave
+            {
+                leave(cx);
+            }
+        }
+    }
+
+    /// Immediately pause/stop live streams and drop retained panels when the
+    /// enclosing workspace tab is closed.
+    pub(crate) fn prepare_close(&mut self, cx: &mut Context<Self>) {
+        self.pause_live_tool_streams(None, cx);
+        self.drop_tool_views();
+        self.drop_editor_suite(cx);
+    }
+
     fn clear_views(&mut self, cx: &mut Context<Self>) {
         let route = self.current_route.clone();
         if route != Route::Home {
@@ -220,14 +258,11 @@ impl ZedisContent {
             #[cfg(not(target_family = "wasm"))]
             self.script_editor.take();
         }
-        // Tool panels: keep the one the current route still shows — leaving
-        // a tool route drops its panel (and any large scan buffers) — and
-        // the ones whose content is a result the user ran, which is not
-        // something to throw away for having looked elsewhere
-        // (`ServerView::survives_navigation`). A placeholder is nobody's
-        // result: it goes with the route like any other, or it would stay
-        // "unavailable" after the command it waited for had come.
+        // Pause/stop active streaming feeds (Monitor, KeyspaceNotifications) on
+        // leave so hidden views never issue background Redis traffic (ADR 5),
+        // while still retaining captured rows, filters, and sample summaries.
         let current_tool = route.server_view();
+        self.pause_live_tool_streams(current_tool, cx);
         let connected = !matches!(
             self.server_state.read(cx).link_problem(),
             Some(LinkProblem::Disconnected)
@@ -237,7 +272,10 @@ impl ZedisContent {
                 || (keep_server_workspace
                     && view.survives_navigation()
                     && !slot.is_placeholder
-                    && (*view != ServerView::Pubsub || connected))
+                    && (!matches!(
+                        *view,
+                        ServerView::Pubsub | ServerView::Monitor | ServerView::KeyspaceNotifications
+                    ) || connected))
         });
     }
 
@@ -351,15 +389,22 @@ impl ZedisContent {
                     let s = this.server_state.read(cx);
                     (s.server_id().to_string(), s.db())
                 };
-                let connection_changed = prev_id.as_str() != server_id.as_str() || prev_db != *db;
+                let server_changed = prev_id.as_str() != server_id.as_str();
+                let db_changed = prev_db != *db;
                 this.server_state.update(cx, |state, cx| {
                     state.select(server_id.clone(), *db, cx);
                 });
-                // Fresh `(server, db)` ⇒ fresh editor suite and tool views
-                // so kept panels never leak state across servers or DBs.
-                if connection_changed {
+                // Fresh `(server, db)` ⇒ fresh editor suite and DB-scoped tool
+                // views so kept panels never leak state across servers or DBs;
+                // Monitor and Keyspace Notifications observe the whole server,
+                // so retain them when only `db` changes on the same server.
+                if server_changed || db_changed {
                     this.drop_editor_suite(cx);
+                }
+                if server_changed {
                     this.drop_tool_views();
+                } else if db_changed {
+                    this.retain_server_scoped_tool_views();
                 }
                 // Multi-database search handoff: if the palette queued a
                 // key for exactly this connection, select it now —
@@ -423,10 +468,23 @@ impl ZedisContent {
                 if matches!(
                     this.server_state.read(cx).link_problem(),
                     Some(LinkProblem::Disconnected)
-                ) && this.current_route.server_view() != Some(ServerView::Pubsub)
-                    && this.tool_views.remove(&ServerView::Pubsub).is_some() =>
+                ) =>
             {
-                cx.notify();
+                let active_view = this.current_route.server_view();
+                let mut removed = false;
+                this.tool_views.retain(|view, _| {
+                    let keep = !matches!(
+                        view,
+                        ServerView::Pubsub | ServerView::Monitor | ServerView::KeyspaceNotifications
+                    ) || Some(*view) == active_view;
+                    if !keep {
+                        removed = true;
+                    }
+                    keep
+                });
+                if removed {
+                    cx.notify();
+                }
             }
             _ => {}
         })
@@ -598,6 +656,20 @@ impl ZedisContent {
             .and_then(|slot| slot.view.clone().downcast::<ZedisPubsubEditor>().ok())
     }
 
+    #[cfg(test)]
+    pub(crate) fn monitor_for_test(&self) -> Option<Entity<ZedisMonitor>> {
+        self.tool_views
+            .get(&ServerView::Monitor)
+            .and_then(|slot| slot.view.clone().downcast::<ZedisMonitor>().ok())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keyspace_notifications_for_test(&self) -> Option<Entity<ZedisKeyspaceNotifications>> {
+        self.tool_views
+            .get(&ServerView::KeyspaceNotifications)
+            .and_then(|slot| slot.view.clone().downcast::<ZedisKeyspaceNotifications>().ok())
+    }
+
     /// Render the server management view (home page)
     fn render_servers(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let servers = self.ensure_servers(window, cx);
@@ -687,7 +759,9 @@ impl ZedisContent {
             }
             ServerView::Monitor => {
                 let entity = cx.new(|cx| ZedisMonitor::new(state, window, cx));
-                PanelSlot::panel(&entity).with_search(&entity, ZedisMonitor::focus_search)
+                PanelSlot::panel(&entity)
+                    .with_search(&entity, ZedisMonitor::focus_search)
+                    .with_leave(&entity, ZedisMonitor::pause_on_leave)
             }
             ServerView::Config => {
                 let entity = cx.new(|cx| ZedisConfigEditor::new(state, window, cx));
@@ -715,7 +789,9 @@ impl ZedisContent {
             }
             ServerView::KeyspaceNotifications => {
                 let entity = cx.new(|cx| ZedisKeyspaceNotifications::new(state, window, cx));
-                PanelSlot::panel(&entity).with_search(&entity, ZedisKeyspaceNotifications::focus_search)
+                PanelSlot::panel(&entity)
+                    .with_search(&entity, ZedisKeyspaceNotifications::focus_search)
+                    .with_leave(&entity, ZedisKeyspaceNotifications::pause_on_leave)
             }
             ServerView::Pubsub => {
                 let entity = cx.new(|cx| ZedisPubsubEditor::new(state, window, cx));

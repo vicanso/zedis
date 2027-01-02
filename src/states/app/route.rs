@@ -173,19 +173,22 @@ impl ServerView {
     /// its tab stays on the same `(server, db)`.
     ///
     /// Long-running scans (`MemoryAnalysis`, `ValueSearch`), active
-    /// capture buffers the user intentionally hops away from (`Pubsub`), and
-    /// passive form/draft/query panels (`Search`, `LuaScripts`, `Functions`,
-    /// `TimeSeriesExplorer`, `Config`, `Acl`, `Clients` — zero background
-    /// polling timers) survive hops to `Keys` so captured messages, unsaved
-    /// drafts, and complex queries are not wiped. Background-polling
-    /// (`Metrics`, `Slowlog`, `Hotkeys`, `Topology`, `Persistence`) and live
-    /// key/command stream (`Monitor`, `KeyspaceNotifications`) panels drop on
-    /// leave so hidden views never issue background Redis traffic.
+    /// capture/stream buffers (`Pubsub`, `Monitor`, `KeyspaceNotifications` —
+    /// live Redis feeds auto-stop when leaving so zero background streaming
+    /// runs while hidden), and passive form/draft/query panels (`Search`,
+    /// `LuaScripts`, `Functions`, `TimeSeriesExplorer`, `Config`, `Acl`,
+    /// `Clients` — zero background polling timers) survive hops to `Keys` so
+    /// captured rows, sample summaries, unsaved drafts, and complex queries are
+    /// not wiped. Background-polling (`Metrics`, `Slowlog`, `Hotkeys`,
+    /// `Topology`, `Persistence`) panels drop on leave so hidden views never
+    /// issue background Redis traffic.
     pub const fn survives_navigation(self) -> bool {
         matches!(
             self,
             ServerView::MemoryAnalysis
                 | ServerView::ValueSearch
+                | ServerView::Monitor
+                | ServerView::KeyspaceNotifications
                 | ServerView::Pubsub
                 | ServerView::Search
                 | ServerView::LuaScripts
@@ -270,12 +273,14 @@ mod tests {
             let view = ServerView::from_name(name).expect(name);
             assert_eq!(view.as_str(), name);
             assert!(view.in_this_build(), "{name}");
-            // Scan results, captured Pub/Sub stream, and passive draft/query panels
-            // survive navigation; background-polling and Monitor/KSN panels are rebuilt.
+            // Scan results, captured streams (Monitor/KSN/Pub/Sub), and passive
+            // draft/query panels survive navigation; background-polling panels are rebuilt.
             let kept_across_hops = matches!(
                 name,
                 "memoryanalysis"
                     | "valuesearch"
+                    | "monitor"
+                    | "keyspacenotifications"
                     | "pubsub"
                     | "search"
                     | "luascripts"
