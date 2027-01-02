@@ -16,7 +16,8 @@
 
 use super::*;
 use crate::states::{get_metrics_cache, update_session_and_save};
-use gpui::rems;
+use crate::views::{ServerMenuActionBuilders, ServerMenuOptions, populate_server_context_menu};
+use gpui::{ClickEvent, rems};
 
 /// Width of the toolbar search input in `rems` so it scales with UI font size.
 const SEARCH_INPUT_WIDTH_REMS: f32 = 17.5;
@@ -38,7 +39,22 @@ pub(super) struct PageLook {
     pub(super) move_up_tooltip: SharedString,
     pub(super) move_down_tooltip: SharedString,
     pub(super) ungrouped_label: SharedString,
+    pub(super) named_groups: Vec<String>,
 }
+
+const CARD_MENU_ACTIONS: ServerMenuActionBuilders = ServerMenuActionBuilders {
+    open: |id| Box::new(ServersCardAction::Open(id)),
+    open_in_new_tab: |id| Box::new(ServersCardAction::OpenInNewTab(id)),
+    edit: |id| Box::new(ServersCardAction::Edit(id)),
+    clone: |id| Box::new(ServersCardAction::Clone(id)),
+    diagnose: |id| Box::new(ServersCardAction::Diagnose(id)),
+    export: |id| Box::new(ServersCardAction::Export(id)),
+    move_to_group: |id, group| Box::new(ServersCardAction::MoveToGroup { id, group }),
+    move_to_new_group: |id| Box::new(ServersCardAction::MoveToNewGroup(id)),
+    disconnect: None,
+    reconnect: None,
+    delete: |id| Box::new(ServersCardAction::Delete(id)),
+};
 
 impl ZedisServers {
     /// The toolbar: "Connections" and how many, the search box, the
@@ -260,9 +276,207 @@ pub(super) fn group_section(
         .into_any_element()
 }
 
+/// Reorder ↑/↓ ghost buttons when Manual sort is active within a multi-server group.
+fn build_reorder_actions(
+    look: &PageLook,
+    group_servers: &[RedisServer],
+    in_group_index: usize,
+    server_id: &str,
+    cx: &Context<ZedisServers>,
+) -> Vec<Button> {
+    if !look.may_change || group_servers.len() <= 1 || look.sort != ServerSort::Manual {
+        return Vec::new();
+    }
+    let is_first = in_group_index == 0;
+    let is_last = in_group_index + 1 == group_servers.len();
+    let move_up = in_group_index
+        .checked_sub(1)
+        .and_then(|above| group_servers.get(above))
+        .map(|above| (server_id.to_string(), above.id.clone()));
+    let move_down = group_servers
+        .get(in_group_index + 1)
+        .map(|below| (server_id.to_string(), below.id.clone()));
+
+    vec![
+        Button::new(SharedString::from(format!("servers-card-action-up-{server_id}")))
+            .ghost()
+            .xsmall()
+            .tooltip(look.move_up_tooltip.clone())
+            .icon(IconName::ChevronUp)
+            .disabled(is_first)
+            .on_click(cx.listener(move |_this, _, _window, cx| {
+                cx.stop_propagation();
+                let Some((id, neighbor)) = move_up.clone() else {
+                    return;
+                };
+                cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
+                    store.update(cx, |state, cx| {
+                        state.reorder_server(&id, &neighbor, cx);
+                    });
+                });
+            })),
+        Button::new(SharedString::from(format!("servers-card-action-down-{server_id}")))
+            .ghost()
+            .xsmall()
+            .tooltip(look.move_down_tooltip.clone())
+            .icon(IconName::ChevronDown)
+            .disabled(is_last)
+            .on_click(cx.listener(move |_this, _, _window, cx| {
+                cx.stop_propagation();
+                let Some((id, neighbor)) = move_down.clone() else {
+                    return;
+                };
+                cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
+                    store.update(cx, |state, cx| {
+                        state.reorder_server(&id, &neighbor, cx);
+                    });
+                });
+            })),
+    ]
+}
+
+/// Status latency dot, TLS/SSH/Read-only flags, and relative usage/edit timestamp.
+fn build_card_meta(look: &PageLook, server: &RedisServer, last_used_at: Option<i64>, cx: &App) -> Option<AnyElement> {
+    let muted = cx.theme().muted_foreground;
+    let green = cx.theme().green;
+    let live_metrics = get_metrics_cache().latest_metrics(&server.id);
+    let updated_at = server
+        .updated_at
+        .as_deref()
+        .map(|s| s.substring(0, UPDATED_AT_SUBSTRING_LENGTH).to_string())
+        .unwrap_or_default();
+    let time_part: Option<(SharedString, SharedString)> = match last_used_at {
+        Some(at) => Some((
+            SharedString::from(format_last_used(at, &look.locale)),
+            SharedString::from(format_unix_secs(at).unwrap_or_default()),
+        )),
+        None if !updated_at.is_empty() => Some((
+            format_updated_relative(server.updated_at.as_deref().unwrap_or_default(), &look.locale).into(),
+            t!("servers.updated_at_label", date = updated_at, locale = &look.locale)
+                .to_string()
+                .into(),
+        )),
+        None if live_metrics.is_none() => Some((i18n_servers(cx, "never_connected"), SharedString::default())),
+        None => None,
+    };
+
+    let mut flags: Vec<SharedString> = Vec::new();
+    if server.tls.unwrap_or(false) {
+        flags.push(i18n_common(cx, "tls"));
+    }
+    if server.is_ssh_tunnel() {
+        flags.push(SharedString::from("SSH"));
+    }
+    if server.readonly.unwrap_or(false) {
+        flags.push(i18n_servers(cx, "writes_readonly"));
+    }
+
+    let mut meta_row = h_flex().items_center().gap_1p5();
+    let mut has_leading = false;
+    if let Some(metrics) = live_metrics {
+        meta_row = meta_row
+            .child(div().size(px(6.)).rounded_full().bg(green).flex_none())
+            .child(
+                Label::new(format!("{}ms", metrics.latency_ms))
+                    .text_xs()
+                    .font_family(look.subtitle_font.clone())
+                    .text_color(muted),
+            );
+        has_leading = true;
+    }
+    for (flag_ix, flag) in flags.into_iter().enumerate() {
+        if has_leading {
+            meta_row = meta_row.child(
+                Label::new("·")
+                    .id(("servers-card-flag-sep", flag_ix))
+                    .text_xs()
+                    .text_color(muted),
+            );
+        }
+        meta_row = meta_row.child(
+            Label::new(flag)
+                .id(("servers-card-flag", flag_ix))
+                .text_xs()
+                .text_color(muted),
+        );
+        has_leading = true;
+    }
+    if let Some((relative, tip)) = time_part {
+        if has_leading {
+            meta_row = meta_row.child(Label::new("·").text_xs().text_color(muted));
+        }
+        let updated_node = div()
+            .id(SharedString::from(format!("servers-card-updated-{}", server.id)))
+            .child(Label::new(relative).text_xs().text_color(muted))
+            .when(!tip.is_empty(), |this| {
+                this.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            });
+        meta_row = meta_row.child(updated_node);
+    }
+    Some(meta_row.into_any_element())
+}
+
+/// Trailing Edit button + "⋯" dropdown actions on a server card.
+fn build_card_footer_actions(look: &PageLook, server: &RedisServer, cx: &Context<ZedisServers>) -> impl IntoElement {
+    let server_key = &server.id;
+    let may_change = look.may_change;
+    let edit_server = server.clone();
+    let more_id: SharedString = server.id.clone().into();
+    h_flex()
+        .id(SharedString::from(format!("servers-card-footer-actions-{server_key}")))
+        .items_center()
+        .gap_1()
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .when(may_change, |actions| {
+            actions.child(
+                Button::new(SharedString::from(format!("servers-card-edit-{server_key}")))
+                    .ghost()
+                    .xsmall()
+                    .tooltip(look.update_tooltip.clone())
+                    .icon(IconName::FilePenLine)
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        cx.stop_propagation();
+                        open_server_form_dialog(&edit_server, window, cx);
+                    })),
+            )
+        })
+        .child(
+            Button::new(SharedString::from(format!("servers-card-more-{server_key}")))
+                .ghost()
+                .xsmall()
+                .tooltip(i18n_key_tree(cx, "more_tooltip"))
+                .icon(IconName::Ellipsis)
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _window, cx| {
+                    let clone_id = more_id.clone();
+                    let exp_id = more_id.clone();
+                    let del_id = more_id.clone();
+                    menu.when(may_change, |menu| {
+                        menu.menu_element_with_icon(
+                            Icon::new(IconName::Copy),
+                            Box::new(ServersCardAction::Clone(clone_id)),
+                            |_, cx| Label::new(i18n_servers(cx, "clone_tooltip")),
+                        )
+                    })
+                    .menu_element_with_icon(
+                        Icon::new(IconName::ExternalLink),
+                        Box::new(ServersCardAction::Export(exp_id)),
+                        |_, cx| Label::new(i18n_servers(cx, "export_tooltip")),
+                    )
+                    .when(may_change, |menu| {
+                        menu.item(
+                            PopupMenuItem::new(i18n_servers(cx, "remove_tooltip"))
+                                .icon(IconName::FileXCorner)
+                                .action(Box::new(ServersCardAction::Delete(del_id)))
+                                .danger(),
+                        )
+                    })
+                }),
+        )
+}
+
 /// One connection's card: its name, address, environment and note, when
 /// it was last used, the arrows that reorder it within its group, edit and
-/// a "…" menu; a click on it connects it.
+/// a "…" menu; a click on it connects it (`secondary` opens a new tab).
 fn server_card(
     look: &PageLook,
     group_servers: &[RedisServer],
@@ -271,244 +485,56 @@ fn server_card(
     last_used: &HashMap<String, i64>,
     cx: &Context<ZedisServers>,
 ) -> AnyElement {
-    let &PageLook {
-        may_change,
-        sort,
-        bg,
-        dark,
-        ref locale,
-        ref subtitle_font,
-        ref update_tooltip,
-        ref move_up_tooltip,
-        ref move_down_tooltip,
-        ..
-    } = look;
-    let is_first = in_group_index == 0;
-    let is_last = in_group_index + 1 == group_servers.len();
-    let single_in_group = group_servers.len() == 1;
-
+    let server_key = &server.id;
     let select_server_id = server.id.clone();
-    let update_server = server.clone();
-    let more_server_id: SharedString = server.id.clone().into();
-    let move_up = in_group_index
-        .checked_sub(1)
-        .and_then(|above| group_servers.get(above))
-        .map(|above| (server.id.clone(), above.id.clone()));
-    let move_down = group_servers
-        .get(in_group_index + 1)
-        .map(|below| (server.id.clone(), below.id.clone()));
-
     let description = server.description.as_deref().unwrap_or_default();
-    let updated_at = if let Some(updated_at) = &server.updated_at {
-        updated_at.substring(0, UPDATED_AT_SUBSTRING_LENGTH).to_string()
-    } else {
-        String::new()
-    };
-    let updated_relative = server
-        .updated_at
-        .as_deref()
-        .map(|s| format_updated_relative(s, locale))
-        .unwrap_or_default();
-    let last_used_at = last_used.get(&server.id).copied();
     let title = server.name.clone();
     let tag_label = server.tag_label().unwrap_or_default().to_string();
-    let tag_chip = resolve_tag_chip(server.tag_color.as_deref(), dark);
+    let tag_chip = resolve_tag_chip(server.tag_color.as_deref(), look.dark);
     let subtitle = format!("{}:{}", server.host, server.port);
-    let updated_label = if updated_at.is_empty() {
-        String::new()
-    } else {
-        t!("servers.updated_at_label", date = updated_at, locale = locale).to_string()
-    };
+    let last_used_at = last_used.get(&server.id).copied();
 
-    // Reorder ↑/↓ stay top-right as always-visible xsmall ghost buttons when
-    // Manual sort is active (never hidden behind hover, so keyboard focus
-    // reaches them directly with zero layout shift).
-    let server_key = &server.id;
-    let mut reorder_actions: Vec<Button> = Vec::new();
-    if may_change && !single_in_group && sort == ServerSort::Manual {
-        reorder_actions.push(
-            Button::new(SharedString::from(format!("servers-card-action-up-{server_key}")))
-                .ghost()
-                .xsmall()
-                .tooltip(move_up_tooltip.clone())
-                .icon(IconName::ChevronUp)
-                .disabled(is_first)
-                .on_click(cx.listener(move |_this, _, _window, cx| {
-                    cx.stop_propagation();
-                    let Some((id, neighbor)) = move_up.clone() else {
-                        return;
-                    };
-                    cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                        store.update(cx, |state, cx| {
-                            state.reorder_server(&id, &neighbor, cx);
-                        });
-                    });
-                })),
-        );
-        reorder_actions.push(
-            Button::new(SharedString::from(format!("servers-card-action-down-{server_key}")))
-                .ghost()
-                .xsmall()
-                .tooltip(move_down_tooltip.clone())
-                .icon(IconName::ChevronDown)
-                .disabled(is_last)
-                .on_click(cx.listener(move |_this, _, _window, cx| {
-                    cx.stop_propagation();
-                    let Some((id, neighbor)) = move_down.clone() else {
-                        return;
-                    };
-                    cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                        store.update(cx, |state, cx| {
-                            state.reorder_server(&id, &neighbor, cx);
-                        });
-                    });
-                })),
-        );
-    }
+    let reorder_actions = build_reorder_actions(look, group_servers, in_group_index, server_key, cx);
+    let meta = build_card_meta(look, server, last_used_at, cx);
+    let card_actions = build_card_footer_actions(look, server, cx);
 
-    let (meta, card_actions) = {
-        let muted = cx.theme().muted_foreground;
-        let green = cx.theme().green;
-        let live_metrics = get_metrics_cache().latest_metrics(&server.id);
-        let time_part: Option<(SharedString, SharedString)> = match last_used_at {
-            Some(at) => Some((
-                SharedString::from(format_last_used(at, locale)),
-                SharedString::from(format_unix_secs(at).unwrap_or_default()),
-            )),
-            None if !updated_at.is_empty() => Some((updated_relative.clone().into(), updated_label.clone().into())),
-            None if live_metrics.is_none() => Some((i18n_servers(cx, "never_connected"), SharedString::default())),
-            None => None,
-        };
-
-        let mut flags: Vec<SharedString> = Vec::new();
-        if server.tls.unwrap_or(false) {
-            flags.push(i18n_common(cx, "tls"));
-        }
-        if server.is_ssh_tunnel() {
-            flags.push(SharedString::from("SSH"));
-        }
-        if server.readonly.unwrap_or(false) {
-            flags.push(i18n_servers(cx, "writes_readonly"));
-        }
-
-        let edit_server = update_server.clone();
-        let more_id = more_server_id.clone();
-
-        let mut meta_row = h_flex().items_center().gap_1p5();
-        let mut has_leading = false;
-        if let Some(metrics) = live_metrics {
-            meta_row = meta_row
-                .child(div().size(px(6.)).rounded_full().bg(green).flex_none())
-                .child(
-                    Label::new(format!("{}ms", metrics.latency_ms))
-                        .text_xs()
-                        .font_family(subtitle_font.clone())
-                        .text_color(muted),
-                );
-            has_leading = true;
-        }
-        for (flag_ix, flag) in flags.into_iter().enumerate() {
-            if has_leading {
-                meta_row = meta_row.child(
-                    Label::new("·")
-                        .id(("servers-card-flag-sep", flag_ix))
-                        .text_xs()
-                        .text_color(muted),
-                );
-            }
-            meta_row = meta_row.child(
-                Label::new(flag)
-                    .id(("servers-card-flag", flag_ix))
-                    .text_xs()
-                    .text_color(muted),
-            );
-            has_leading = true;
-        }
-        if let Some((relative, tip)) = time_part {
-            if has_leading {
-                meta_row = meta_row.child(Label::new("·").text_xs().text_color(muted));
-            }
-            let updated_node = div()
-                .id(SharedString::from(format!("servers-card-updated-{server_key}")))
-                .child(Label::new(relative).text_xs().text_color(muted))
-                .when(!tip.is_empty(), |this| {
-                    this.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                });
-            meta_row = meta_row.child(updated_node);
-        }
-        let meta = Some(meta_row.into_any_element());
-        (
-            meta,
-            h_flex()
-                .id(SharedString::from(format!("servers-card-footer-actions-{server_key}")))
-                .items_center()
-                .gap_1()
-                .on_click(|_, _, cx| cx.stop_propagation())
-                .when(may_change, |actions| {
-                    actions.child(
-                        Button::new(SharedString::from(format!("servers-card-edit-{server_key}")))
-                            .ghost()
-                            .xsmall()
-                            .tooltip(update_tooltip.clone())
-                            .icon(IconName::FilePenLine)
-                            .on_click(cx.listener(move |_this, _, window, cx| {
-                                cx.stop_propagation();
-                                open_server_form_dialog(&edit_server, window, cx);
-                            })),
-                    )
-                })
-                .child(
-                    Button::new(SharedString::from(format!("servers-card-more-{server_key}")))
-                        .ghost()
-                        .xsmall()
-                        .tooltip(i18n_key_tree(cx, "more_tooltip"))
-                        .icon(IconName::Ellipsis)
-                        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _window, cx| {
-                            let clone_id = more_id.clone();
-                            let exp_id = more_id.clone();
-                            let del_id = more_id.clone();
-                            menu.when(may_change, |menu| {
-                                menu.menu_element_with_icon(
-                                    Icon::new(IconName::Copy),
-                                    Box::new(ServersCardAction::Clone(clone_id)),
-                                    |_, cx| Label::new(i18n_servers(cx, "clone_tooltip")),
-                                )
-                            })
-                            .menu_element_with_icon(
-                                Icon::new(IconName::ExternalLink),
-                                Box::new(ServersCardAction::Export(exp_id)),
-                                |_, cx| Label::new(i18n_servers(cx, "export_tooltip")),
-                            )
-                            .when(may_change, |menu| {
-                                menu.item(
-                                    PopupMenuItem::new(i18n_servers(cx, "remove_tooltip"))
-                                        .icon(IconName::FileXCorner)
-                                        .action(Box::new(ServersCardAction::Delete(del_id)))
-                                        .danger(),
-                                )
-                            })
-                        }),
-                ),
-        )
-    };
-
-    let handle_select_server = cx.listener(move |_this, _, _, cx| {
+    let handle_select_server = cx.listener(move |_this, e: &ClickEvent, _window, cx| {
         let select_server_id = select_server_id.clone();
+        let mods = e.modifiers();
+        let secondary = mods.secondary(cx);
+        let force_new = secondary && mods.shift;
         cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
             store.update(cx, |state, cx| {
                 let db = state.open_db_for(&select_server_id);
-                state.connect_server(select_server_id.clone(), db, cx);
+                if force_new {
+                    state.open_server_in_new_tab(select_server_id.clone(), db, cx);
+                } else if secondary {
+                    state.reveal_or_open_server_tab(select_server_id.clone(), db, cx);
+                } else {
+                    state.connect_server(select_server_id.clone(), db, cx);
+                }
             });
         });
     });
+
+    let menu_id: SharedString = server.id.clone().into();
+    let menu_group = server
+        .group
+        .as_deref()
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .map(String::from);
+    let menu_groups = look.named_groups.clone();
+    let menu_ungrouped = look.ungrouped_label.clone();
+    let may_change = look.may_change;
 
     ZedisCard::new(SharedString::from(format!("servers-card-{server_key}")))
         .icon(Icon::new(IconName::Database))
         .title(title)
         .subtitle(subtitle)
-        .subtitle_font(subtitle_font.clone())
+        .subtitle_font(look.subtitle_font.clone())
         .tag(tag_label, tag_chip)
-        .bg(bg)
+        .bg(look.bg)
         .when(!description.is_empty(), |this| {
             this.description(description.to_string())
         })
@@ -516,6 +542,17 @@ fn server_card(
         .when_some(meta, |this, meta| this.meta(meta))
         .trailing(card_actions)
         .on_click(Box::new(handle_select_server))
+        .context_menu(move |menu, window, cx| {
+            let opts = ServerMenuOptions {
+                id: menu_id.clone(),
+                group: menu_group.clone(),
+                groups: &menu_groups,
+                ungrouped: menu_ungrouped.clone(),
+                may_change,
+                link: None,
+            };
+            populate_server_context_menu(menu, &opts, CARD_MENU_ACTIONS, window, cx)
+        })
         .into_any_element()
 }
 

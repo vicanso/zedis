@@ -35,10 +35,10 @@ use crate::db::{ScriptManager, init_database, open_failure_kind};
 use crate::dialogs::evaluate_whats_new_on_launch;
 #[cfg(not(target_family = "wasm"))]
 use crate::helpers::{
-    BuildVariant, CrashContext, InstanceMessage, InstanceRole, UpdateAction, claim_instance, get_or_create_config_dir,
-    init_logger, install_panic_hook, instance_messages, is_app_store_build, logs_dir, platform_info,
-    post_instance_message, register_editing_rules, register_extra_languages, release_instance, set_configured_proxy,
-    take_instance_server, take_pending_crash,
+    BuildVariant, CrashContext, InstanceMessage, InstanceRole, UpdateAction, WorkspaceTabAction, claim_instance,
+    get_or_create_config_dir, init_logger, install_panic_hook, instance_messages, is_app_store_build, logs_dir,
+    platform_info, post_instance_message, register_editing_rules, register_extra_languages, release_instance,
+    set_configured_proxy, take_instance_server, take_pending_crash,
 };
 use crate::helpers::{
     MemuAction, MultiSearchAction, PaletteAction, RecentKeysAction, ShortcutsAction, apply_editor_font_size,
@@ -827,6 +827,7 @@ fn app_menus() -> Vec<Menu> {
         menu(
             "File",
             vec![
+                MenuItem::action("New Tab", WorkspaceTabAction::New),
                 MenuItem::action("New Connection…", MemuAction::NewConnection),
                 MenuItem::action("New Key", EditorAction::Create),
                 MenuItem::separator(),

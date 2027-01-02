@@ -18,7 +18,9 @@ mod navigation;
 mod rows;
 mod tools;
 
-pub(crate) use menu::open_new_group_dialog;
+pub(crate) use menu::{
+    ServerMenuActionBuilders, ServerMenuOptions, open_new_group_dialog, populate_server_context_menu,
+};
 
 use crate::{
     assets::Assets,
@@ -39,7 +41,9 @@ pub(super) const SIDEBAR_ACTIVE_GROUP_ID: &str = "sidebar-active-group";
 const SIDEBAR_LIST_ID: &str = "sidebar-redis-servers";
 const SIDEBAR_HOME_ROW_ID: &str = "sidebar-home-row";
 const SIDEBAR_HOME_ITEM_ID: &str = "sidebar-home-item";
+pub(crate) const SIDEBAR_ADD_SERVER_ID: &str = "sidebar-add-server";
 const SIDEBAR_EMPTY_ID: &str = "sidebar-empty";
+const SIDEBAR_EMPTY_ADD_ID: &str = "sidebar-empty-add";
 
 /// Internal state for sidebar component.
 ///

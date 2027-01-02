@@ -18,13 +18,14 @@ use super::look::{ListLook, sidebar_focus_button};
 use super::menu::ServerMenu;
 use super::navigation::{navigate_home, navigate_server};
 use super::{
-    SIDEBAR_ACTIVE_GROUP_ID, SIDEBAR_EMPTY_ID, SIDEBAR_HOME_ITEM_ID, SIDEBAR_HOME_ROW_ID, SIDEBAR_LIST_ID,
-    SidebarSection, SidebarServerEntry, ZedisSidebar, tools,
+    SIDEBAR_ACTIVE_GROUP_ID, SIDEBAR_ADD_SERVER_ID, SIDEBAR_EMPTY_ADD_ID, SIDEBAR_EMPTY_ID, SIDEBAR_HOME_ITEM_ID,
+    SIDEBAR_HOME_ROW_ID, SIDEBAR_LIST_ID, SidebarSection, SidebarServerEntry, ZedisSidebar, tools,
 };
 use crate::constants::editor_key_bar_height;
 use crate::helpers::{get_mono_font_family, is_quiet_tag, resolve_tag_chip, resolve_tag_color, unique_monograms};
 use crate::states::{
-    ConnectionHealth, ZedisGlobalStore, i18n_servers, i18n_sidebar, i18n_status_bar, update_session_and_save,
+    ConnectionHealth, ZedisGlobalStore, account_is_read_only, i18n_servers, i18n_sidebar, i18n_status_bar,
+    update_session_and_save,
 };
 use gpui::{
     AnyElement, App, ClickEvent, Context, FontWeight, Hsla, SharedString, Window, div, img, prelude::*, relative, rems,
@@ -36,7 +37,8 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme, Icon, Sizable, StyledExt, ThemeStyled,
-    empty::{Empty, EmptyHeader, EmptyTitle},
+    button::{Button, ButtonVariants},
+    empty::{Empty, EmptyContent, EmptyHeader, EmptyTitle},
     h_flex,
     label::Label,
     menu::ContextMenuExt,
@@ -124,6 +126,7 @@ impl ZedisSidebar {
     }
 
     fn render_empty_server_list(look: &ListLook, cx: &App) -> AnyElement {
+        let can_add = !account_is_read_only();
         div()
             .id(SIDEBAR_EMPTY_ID)
             .test_support()
@@ -131,15 +134,34 @@ impl ZedisSidebar {
             .mt_3()
             .px_2()
             .child(
-                Empty::new().p_2().header(
-                    EmptyHeader::new().title(
-                        EmptyTitle::new().child(
-                            Label::new(i18n_servers(cx, "empty_title"))
-                                .text_xs()
-                                .text_color(look.muted_fg),
+                Empty::new()
+                    .p_2()
+                    .header(
+                        EmptyHeader::new().title(
+                            EmptyTitle::new().child(
+                                Label::new(i18n_servers(cx, "empty_title"))
+                                    .text_xs()
+                                    .text_color(look.muted_fg),
+                            ),
                         ),
-                    ),
-                ),
+                    )
+                    .when(can_add, |this| {
+                        this.content(
+                            EmptyContent::new().child(
+                                Button::new(SIDEBAR_EMPTY_ADD_ID)
+                                    .outline()
+                                    .small()
+                                    .max_w_full()
+                                    .icon(IconName::Plus)
+                                    .label(i18n_sidebar(cx, "add_connection"))
+                                    .on_click(|_, _window, cx| {
+                                        cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
+                                            store.update(cx, |state, cx| state.new_server(cx));
+                                        });
+                                    }),
+                            ),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -293,6 +315,9 @@ impl ZedisSidebar {
             )
         };
 
+        let show_add_button = !sidebar_collapsed && !account_is_read_only();
+        let add_tooltip = i18n_sidebar(cx, "add_connection");
+
         h_flex()
             .id(SIDEBAR_HOME_ROW_ID)
             .mx_2()
@@ -300,6 +325,21 @@ impl ZedisSidebar {
             .items_center()
             .gap_1()
             .child(home_control)
+            .when(show_add_button, |this| {
+                this.child(
+                    Button::new(SIDEBAR_ADD_SERVER_ID)
+                        .ghost()
+                        .small()
+                        .flex_none()
+                        .icon(IconName::Plus)
+                        .tooltip(add_tooltip)
+                        .on_click(|_, _window, cx| {
+                            cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
+                                store.update(cx, |state, cx| state.new_server(cx));
+                            });
+                        }),
+                )
+            })
             .border_b_1()
             .border_color(look.divider_color)
             .into_any_element()

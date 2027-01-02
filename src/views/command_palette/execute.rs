@@ -26,7 +26,14 @@ use crate::views::key_tree::db_select::open_switch_db_dialog;
 use gpui::{Context, Window, prelude::*};
 
 impl ZedisCommandPalette {
-    pub(super) fn execute(&mut self, command: &PaletteCommand, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn execute(
+        &mut self,
+        command: &PaletteCommand,
+        secondary: bool,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let command = command.clone();
         // The shortcuts overlay is owned by the `Zedis` root, not the
         // palette; close here and let its global action handler open it.
@@ -82,7 +89,16 @@ impl ZedisCommandPalette {
             store.update(cx, |state, cx| match command {
                 PaletteCommand::Server(id) => {
                     let db = state.open_db_for(&id);
-                    state.connect_server(id, db, cx);
+                    if secondary && shift {
+                        state.open_server_in_new_tab(id, db, cx);
+                    } else if secondary {
+                        state.reveal_or_open_server_tab(id, db, cx);
+                    } else {
+                        state.connect_server(id, db, cx);
+                    }
+                }
+                PaletteCommand::NewTab => {
+                    state.open_server_in_new_tab(String::new(), 0, cx);
                 }
                 PaletteCommand::Route(route) => {
                     // Mirror the sidebar Home button: returning to Home leaves

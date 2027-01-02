@@ -15,7 +15,7 @@
 //! Query parsing, candidate generation, and fuzzy ranking for [`ZedisCommandPalette`].
 
 use super::ZedisCommandPalette;
-use super::defaults::{build_empty_general_items, push_servers};
+use super::defaults::{build_empty_general_items, push_new_tab_item, push_servers};
 #[cfg(not(target_family = "wasm"))]
 use super::items::AppChore;
 use super::items::{CMD_SIGIL, FAV_SIGIL, PaletteCommand, PaletteItem, Scope, top_matching_keys};
@@ -190,6 +190,7 @@ impl ZedisCommandPalette {
         if let Some((id, db)) = conn.clone() {
             Self::push_server_route_commands(items, id, db, current_route, &gates, cx);
         }
+        push_new_tab_item(items, None, cx);
         let settings_label = i18n_command_palette(cx, "cmd_settings");
         items.push(PaletteItem {
             label: settings_label.clone(),

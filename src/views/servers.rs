@@ -32,7 +32,7 @@ use crate::states::{
 };
 use crate::views::placeholders::Placeholders;
 use crate::views::{ZedisExportServersDialog, export_filename, export_to_file_global};
-use crate::views::{focus_button, open_connection_diagnostics};
+use crate::views::{focus_button, open_connection_diagnostics, open_new_group_dialog};
 use gpui::{
     Action, Anchor, AnyElement, App, ClipboardItem, Entity, FocusHandle, Focusable, Hsla, Role, SharedString,
     Subscription, Window, div, prelude::*, px,
@@ -74,6 +74,7 @@ mod transfer;
 pub(crate) use form::{open_server_form_dialog, open_server_form_for_request};
 use grid::{PageLook, group_section};
 use import_dialog::import_error_message;
+pub(crate) use transfer::open_server_export_dialog;
 
 // Constants for UI layout
 const DEFAULT_REDIS_PORT: u16 = 6379;
@@ -81,14 +82,21 @@ const VIEWPORT_BREAKPOINT_SMALL: f32 = 800.0; // Single column
 const VIEWPORT_BREAKPOINT_MEDIUM: f32 = 1200.0; // Two columns
 const UPDATED_AT_SUBSTRING_LENGTH: usize = 10; // Length of date string to display
 
-/// Per-card secondary actions dispatched from the footer "⋯" dropdown. The
-/// payload is the server id; the handlers (registered on the view's render
-/// root) look the server up / route to the existing dialog + reorder methods.
-/// Edit stays a direct footer button (no dispatch needed).
+/// Per-card actions dispatched from the right-click context menu and the
+/// footer "⋯" dropdown.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Action)]
 enum ServersCardAction {
+    Open(SharedString),
+    OpenInNewTab(SharedString),
+    Edit(SharedString),
     Export(SharedString),
     Delete(SharedString),
+    Diagnose(SharedString),
+    MoveToGroup {
+        id: SharedString,
+        group: SharedString,
+    },
+    MoveToNewGroup(SharedString),
     /// Open the add dialog pre-filled from this server, with a fresh id —
     /// the TLS material, SSH tunnel and credentials are the part worth
     /// copying, and they are also the part nobody wants to retype.
@@ -418,6 +426,47 @@ impl ZedisServers {
             });
         });
     }
+
+    fn handle_card_action(&mut self, action: &ServersCardAction, window: &mut Window, cx: &mut Context<Self>) {
+        let store = cx.global::<ZedisGlobalStore>().clone();
+        let find_server = |id: &str| get_servers().ok()?.into_iter().find(|s| s.id == id);
+        match action {
+            ServersCardAction::Open(id) => store.update(cx, |state, cx| {
+                let db = state.open_db_for(id);
+                state.connect_server(id.to_string(), db, cx);
+            }),
+            ServersCardAction::OpenInNewTab(id) => store.update(cx, |state, cx| {
+                let db = state.open_db_for(id);
+                state.open_server_in_new_tab(id.to_string(), db, cx);
+            }),
+            ServersCardAction::Edit(id) => {
+                if let Some(server) = find_server(id) {
+                    open_server_form_dialog(&server, window, cx);
+                }
+            }
+            ServersCardAction::Diagnose(id) => {
+                if let Some(server) = find_server(id) {
+                    open_connection_diagnostics(server, window, cx);
+                }
+            }
+            ServersCardAction::Export(id) => {
+                if let Some(server) = find_server(id) {
+                    self.export_server_dialog(&server, window, cx);
+                }
+            }
+            ServersCardAction::MoveToGroup { id, group } => store.update(cx, |state, cx| {
+                state.set_server_group(id, Some(group.to_string()), cx);
+            }),
+            ServersCardAction::MoveToNewGroup(id) => open_new_group_dialog(id.clone(), window, cx),
+            ServersCardAction::Delete(id) => confirm_remove_server(id, window, cx),
+            ServersCardAction::Clone(id) => {
+                if let Some(server) = find_server(id) {
+                    let locale = store.read(cx).locale().to_string();
+                    open_server_form_dialog(&clone_of(&server, &locale), window, cx);
+                }
+            }
+        }
+    }
 }
 
 /// Format a stored `updated_at` (`Local::now().to_string()`, so it begins with
@@ -526,6 +575,16 @@ impl Render for ZedisServers {
             }
         }
 
+        let mut named_groups: Vec<String> = Vec::new();
+        for g in all_servers
+            .iter()
+            .filter_map(|s| s.group.as_deref().map(str::trim).filter(|g| !g.is_empty()))
+        {
+            if !named_groups.iter().any(|existing| existing == g) {
+                named_groups.push(g.to_string());
+            }
+        }
+
         // Connect stamps feed both the card footer's "used …" line and the
         // last-used order. `get_session_option` reads the in-memory session
         // cache, so this is a map lookup per card, not a file read.
@@ -550,6 +609,7 @@ impl Render for ZedisServers {
             move_up_tooltip,
             move_down_tooltip,
             ungrouped_label,
+            named_groups,
         };
 
         // Build one section per group: header + grid of cards. Each
@@ -589,25 +649,9 @@ impl Render for ZedisServers {
                     cx.notify();
                 }
             }))
-            // Footer "⋯" dropdown actions are dispatched here.
-            .on_action(cx.listener(|this, e: &ServersCardAction, window, cx| match e {
-                ServersCardAction::Export(id) => {
-                    if let Ok(servers) = get_servers()
-                        && let Some(server) = servers.iter().find(|s| s.id == id.as_ref())
-                    {
-                        let server = server.clone();
-                        this.export_server_dialog(&server, window, cx);
-                    }
-                }
-                ServersCardAction::Delete(id) => confirm_remove_server(id, window, cx),
-                ServersCardAction::Clone(id) => {
-                    if let Ok(servers) = get_servers()
-                        && let Some(server) = servers.iter().find(|s| s.id == id.as_ref())
-                    {
-                        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
-                        open_server_form_dialog(&clone_of(server, &locale), window, cx);
-                    }
-                }
+            // Footer "⋯" dropdown and right-click context menu actions are dispatched here.
+            .on_action(cx.listener(|this, e: &ServersCardAction, window, cx| {
+                this.handle_card_action(e, window, cx);
             }))
             .child(toolbar)
             .when(sections.is_empty(), |this| {
@@ -987,6 +1031,79 @@ mod page_tests {
             assert!(window.try_find("group-header-__none__").is_some());
         })
         .expect("the window is open");
+    }
+
+    #[gpui::test]
+    fn home_server_card_secondary_click_and_context_menu_parity(cx: &mut TestAppContext) {
+        use gpui::Modifiers;
+
+        init_ui(cx);
+        let _list = hold_the_server_list();
+        let before = get_servers().unwrap_or_default();
+        let _restore = Restore(before.clone());
+        set_servers_cache(before.into_iter().chain(own_servers()).collect());
+        let (handle, page, sent) = open_page(cx);
+
+        let opened: Rc<RefCell<Vec<(String, bool)>>> = Rc::default();
+        cx.update(|cx| {
+            let global = cx.global::<ZedisGlobalStore>().state();
+            let opened = opened.clone();
+            cx.subscribe(&global, move |_, event, _| {
+                if let GlobalEvent::ServerOpenInNewTab(id, _, duplicate) = event {
+                    opened.borrow_mut().push((id.to_string(), *duplicate));
+                }
+            })
+            .detach();
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let secondary = Modifiers::secondary_key(cx);
+            let shift_secondary = Modifiers {
+                shift: true,
+                ..secondary
+            };
+            window.click_with_modifiers("servers-card-pagetest-a", secondary, cx);
+            window.click_with_modifiers("servers-card-pagetest-a", shift_secondary, cx);
+        })
+        .expect("secondary-click card");
+        cx.run_until_parked();
+        assert_eq!(
+            *opened.borrow(),
+            vec![("pagetest-a".to_string(), false), ("pagetest-a".to_string(), true)]
+        );
+
+        let right_click_card = |window: &mut Window, cx: &mut App| window.right_click("servers-card-pagetest-a", cx);
+        assert_eq!(
+            menu_items(cx, handle, &sent, right_click_card),
+            [
+                "Open(\"pagetest-a\")",
+                "OpenInNewTab(\"pagetest-a\")",
+                "-",
+                "Edit(\"pagetest-a\")",
+                "Clone(\"pagetest-a\")",
+                "Diagnose(\"pagetest-a\")",
+                "Export(\"pagetest-a\")",
+                "-",
+                "-",
+                "Delete(\"pagetest-a\")",
+            ]
+        );
+
+        pretend_account_read_only(true);
+        page.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(
+            menu_items(cx, handle, &sent, right_click_card),
+            [
+                "Open(\"pagetest-a\")",
+                "OpenInNewTab(\"pagetest-a\")",
+                "-",
+                "Diagnose(\"pagetest-a\")",
+                "Export(\"pagetest-a\")",
+            ]
+        );
+        pretend_account_read_only(false);
     }
 }
 

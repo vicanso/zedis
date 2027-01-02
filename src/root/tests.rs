@@ -1835,3 +1835,182 @@ fn monitor_and_keyspace_survive_hops_auto_pause_and_jump_across_dbs(cx: &mut Tes
 
     set_servers_cache(before);
 }
+
+#[gpui::test]
+fn item_13_multi_tab_and_add_connection_discoverability(cx: &mut TestAppContext) {
+    use crate::helpers::shortcut_reference;
+    use crate::states::i18n_shortcuts;
+    use crate::views::SIDEBAR_ADD_SERVER_ID;
+    use gpui::{Modifiers, VisualTestContext};
+
+    init_ui(cx);
+    let _list = hold_the_server_list();
+    let before = get_servers().unwrap_or_default();
+    set_servers_cache(vec![
+        RedisServer {
+            id: "srv-it13-a".into(),
+            name: "alpha-srv".into(),
+            host: "127.0.0.1".into(),
+            port: 46379,
+            tls: Some(true),
+            tls_server_name: Some("invalid host".into()),
+            ..Default::default()
+        },
+        RedisServer {
+            id: "srv-it13-b".into(),
+            name: "beta-srv".into(),
+            host: "127.0.0.1".into(),
+            port: 46380,
+            tls: Some(true),
+            tls_server_name: Some("invalid host".into()),
+            ..Default::default()
+        },
+    ]);
+
+    let (handle, root) = open_root(cx);
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |state, cx| state.connect_server("srv-it13-a".into(), 0, cx));
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("window open");
+    let expected_route = Route::Server {
+        id: "srv-it13-a".into(),
+        db: 0,
+        view: ServerView::Editor,
+    };
+    let suite_ids = root.read_with(cx, |r, cx| r.active_content().read(cx).editor_suite_entity_ids());
+
+    // 1) Sidebar `+` button opens connection form modal without leaving Route::Server or dropping editor_suite.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(SIDEBAR_ADD_SERVER_ID, cx);
+    })
+    .expect("click sidebar add button");
+    cx.run_until_parked();
+    assert!(dialog_open(cx, handle), "sidebar + must open connection dialog");
+    assert_eq!(stored(cx, |s| s.route()), expected_route);
+    assert_eq!(
+        root.read_with(cx, |r, cx| r.active_content().read(cx).editor_suite_entity_ids()),
+        suite_ids
+    );
+    send(cx, handle, &root, NavAction::Back);
+    assert!(!dialog_open(cx, handle));
+
+    // 2) `WorkspaceTabAction::New` opens a fresh Home tab, and `⌘/` lists `new_tab`.
+    send(cx, handle, &root, WorkspaceTabAction::New);
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("render tab 2");
+    assert_eq!(strip(cx, &root), (owned(&[("srv-it13-a", 0), ("", 0)]), 1));
+
+    let has_new_tab_shortcut = shortcut_reference()
+        .into_iter()
+        .any(|g| g.items.iter().any(|(_, desc)| *desc == "new_tab"));
+    assert!(has_new_tab_shortcut);
+    root.update(cx, Zedis::toggle_shortcuts);
+    cx.run_until_parked();
+    let mut vcx = VisualTestContext::from_window(handle, cx);
+    vcx.simulate_accessibility_activation();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let new_tab_label = i18n_shortcuts(cx, "new_tab").to_string();
+        assert!(
+            window
+                .debug_a11y_tree_json()
+                .expect("a11y tree")
+                .contains(&new_tab_label)
+        );
+    });
+    root.update(cx, Zedis::toggle_shortcuts);
+    cx.run_until_parked();
+
+    // 3) ⌘K "New tab" creates tab 3, and ⌘+Enter on `beta-srv` opens tab 4.
+    root.update(cx, Zedis::toggle_command_palette);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("new tab", cx);
+        window.render_frame(cx);
+    })
+    .expect("type New tab in ⌘K");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.press("enter", cx);
+    })
+    .expect("press enter in ⌘K");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("render tab 3");
+    assert_eq!(strip(cx, &root), (owned(&[("srv-it13-a", 0), ("", 0), ("", 0)]), 2));
+
+    root.update(cx, Zedis::toggle_command_palette);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("beta-srv", cx);
+        window.render_frame(cx);
+    })
+    .expect("type beta-srv in ⌘K");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.press("secondary-enter", cx);
+    })
+    .expect("secondary-enter server in ⌘K");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("render tab 4");
+    assert_eq!(
+        strip(cx, &root),
+        (owned(&[("srv-it13-a", 0), ("", 0), ("", 0), ("srv-it13-b", 0)]), 3)
+    );
+
+    // 4) On Home tab: ⌘-click reveals existing server tab; right-click opens context menu -> Open in new tab.
+    send(cx, handle, &root, WorkspaceTabAction::Select(1));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let secondary = Modifiers::secondary_key(cx);
+        window.click_with_modifiers("servers-card-srv-it13-a", secondary, cx);
+    })
+    .expect("secondary-click Home card");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("revealed tab 0");
+    assert_eq!(
+        strip(cx, &root),
+        (owned(&[("srv-it13-a", 0), ("", 0), ("", 0), ("srv-it13-b", 0)]), 0)
+    );
+
+    send(cx, handle, &root, WorkspaceTabAction::Select(1));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.right_click("servers-card-srv-it13-b", cx);
+    })
+    .expect("right-click Home card");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // Item 1 in context menu is "Open in new tab".
+        window.within("popup-menu").click(1usize, cx);
+    })
+    .expect("click Open in new tab in context menu");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("render tab 5");
+    assert_eq!(
+        strip(cx, &root),
+        (
+            owned(&[
+                ("srv-it13-a", 0),
+                ("", 0),
+                ("", 0),
+                ("srv-it13-b", 0),
+                ("srv-it13-b", 0)
+            ]),
+            4
+        )
+    );
+
+    set_servers_cache(before);
+}

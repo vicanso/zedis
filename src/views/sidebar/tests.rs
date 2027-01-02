@@ -303,6 +303,7 @@ fn a_row_opens_its_connection_and_its_menu_follows_the_link(cx: &mut TestAppCont
             Some(A::Edit(id("a"))),
             Some(A::Clone(id("a"))),
             Some(A::Diagnose(id("a"))),
+            Some(A::Export(id("a"))),
             None,
             None,
         ];
@@ -363,6 +364,7 @@ fn sidebar_controls_fit_focus_rings_unclipped_in_both_modes(cx: &mut TestAppCont
         let container = window.find(SIDEBAR_CONTAINER_ID).bounds();
         for id in [
             SIDEBAR_HOME_ITEM_ID,
+            SIDEBAR_ADD_SERVER_ID,
             "sidebar-grp-h-prod",
             "sidebar-srv-a",
             "sidebar-srv-b",
@@ -406,6 +408,7 @@ fn keyboard_activation_and_empty_state(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.find(SIDEBAR_EMPTY_ID).visible());
+        assert!(window.find(SIDEBAR_EMPTY_ADD_ID).visible());
     })
     .expect("the window is open");
 
@@ -793,4 +796,69 @@ fn route_changed_home_clears_active_server_and_allows_reconnecting(cx: &mut Test
             Route::Server { id, db: 0, view: ServerView::Editor } if id.as_ref() == "a"
         ));
     });
+}
+
+#[gpui::test]
+fn sidebar_add_buttons_emit_new_server_and_hide_when_read_only(cx: &mut TestAppContext) {
+    use crate::states::{ServerFormRequest, pretend_account_read_only};
+
+    init_ui(cx);
+    let (handle, sidebar, _) = open_sidebar(cx);
+    let requests: Rc<RefCell<Vec<ServerFormRequest>>> = Rc::default();
+    cx.update(|cx| {
+        let global = cx.global::<ZedisGlobalStore>().state();
+        let requests = requests.clone();
+        cx.subscribe(&global, move |_, event, _| {
+            if let GlobalEvent::OpenServerForm(req) = event {
+                requests.borrow_mut().push(req.clone());
+            }
+        })
+        .detach();
+    });
+
+    // Click `+` beside ZEDIS while on an active server connection.
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |state, cx| state.connect_server("a".to_string(), 0, cx));
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(SIDEBAR_ADD_SERVER_ID, cx);
+    })
+    .expect("window open");
+    cx.run_until_parked();
+    assert_eq!(requests.borrow().as_slice(), &[ServerFormRequest::New]);
+    cx.read(|cx| {
+        let state = cx.global::<ZedisGlobalStore>().read(cx);
+        assert_eq!(state.selected_server(), Some(&("a".to_string(), 0)));
+    });
+
+    // Empty server list offers an actionable `Add connection…` CTA that emits OpenServerForm::New.
+    requests.borrow_mut().clear();
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.state.sections.clear();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(SIDEBAR_EMPTY_ADD_ID, cx);
+    })
+    .expect("window open");
+    cx.run_until_parked();
+    assert_eq!(requests.borrow().as_slice(), &[ServerFormRequest::New]);
+
+    // Read-only accounts hide both `+` in home_band and empty-list CTA.
+    pretend_account_read_only(true);
+    sidebar.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(SIDEBAR_ADD_SERVER_ID).is_none());
+        assert!(window.try_find(SIDEBAR_EMPTY_ADD_ID).is_none());
+    })
+    .expect("window open");
+    pretend_account_read_only(false);
 }

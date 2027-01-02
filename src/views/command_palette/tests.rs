@@ -423,7 +423,7 @@ fn database_switch_commands_reflect_known_fallback_and_cluster(cx: &mut TestAppC
     // Executing "Switch database…" opens the Switch database dialog.
     cx.update_window(handle.into(), |_, window, cx| {
         palette.update(cx, |this, cx| {
-            this.execute(&PaletteCommand::OpenSwitchDatabaseDialog, window, cx);
+            this.execute(&PaletteCommand::OpenSwitchDatabaseDialog, false, false, window, cx);
         });
         assert!(window.has_active_dialog(cx));
     })
@@ -624,4 +624,94 @@ fn command_palette_enforces_catalog_gates_for_missing_denied_floors_and_readonly
             "readonly connection omits ImportKeys from ⌘K"
         );
     });
+}
+
+#[gpui::test]
+fn new_tab_command_and_secondary_enter_open_tabs(cx: &mut TestAppContext) {
+    use crate::connection::{RedisServer, get_servers, set_servers_cache};
+    use crate::states::GlobalEvent;
+    use crate::test_support::hold_the_server_list;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    init_ui(cx);
+    let _list = hold_the_server_list();
+    let before = get_servers().unwrap_or_default();
+    set_servers_cache(vec![RedisServer {
+        id: "srv-cmd-tab".into(),
+        name: "alpha-tab".into(),
+        host: "127.0.0.1".into(),
+        port: 6379,
+        ..Default::default()
+    }]);
+
+    let opened: Rc<RefCell<Vec<(String, usize, bool)>>> = Rc::default();
+    cx.update(|cx| {
+        let global = cx.global::<ZedisGlobalStore>().state();
+        let opened = opened.clone();
+        cx.subscribe(&global, move |_, event, _| {
+            if let GlobalEvent::ServerOpenInNewTab(id, db, dup) = event {
+                opened.borrow_mut().push((id.to_string(), *db, *dup));
+            }
+        })
+        .detach();
+    });
+
+    let server_state = cx.new(|_| ZedisServerState::default());
+    let mut palette = None;
+    let handle = cx.open_window(size(px(640.), px(480.)), |window, cx| {
+        let page_focus = cx.focus_handle();
+        let view = cx.new(|cx| ZedisCommandPalette::new(server_state.clone(), page_focus, window, cx));
+        palette = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let handle: gpui::AnyWindowHandle = handle.into();
+    let palette = palette.expect("palette built");
+
+    // 1) "New tab" appears in both Commands scope and empty Quick actions, and running it emits ServerOpenInNewTab("", 0, true).
+    palette.update(cx, |palette, cx| {
+        assert!(
+            palette
+                .build_items(Scope::Commands, "", cx)
+                .iter()
+                .any(|it| matches!(it.command, PaletteCommand::NewTab))
+        );
+        assert!(
+            palette
+                .build_items(Scope::General, "", cx)
+                .iter()
+                .any(|it| matches!(it.command, PaletteCommand::NewTab))
+        );
+        palette.toggle(cx);
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let query = palette.read(cx).query.clone();
+        query.update(cx, |state, cx| state.set_value("new tab", window, cx));
+        window.render_frame(cx);
+        window.press("enter", cx);
+    })
+    .expect("execute new tab");
+    cx.run_until_parked();
+    assert_eq!(*opened.borrow(), vec![(String::new(), 0, true)]);
+    assert!(!palette.read_with(cx, |p, _| p.is_open()));
+
+    // 2) `secondary-enter` on a server row emits reveal_or_open_server_tab (duplicate = false).
+    opened.borrow_mut().clear();
+    palette.update(cx, |palette, cx| palette.toggle(cx));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let query = palette.read(cx).query.clone();
+        query.update(cx, |state, cx| state.set_value("alpha-tab", window, cx));
+        window.render_frame(cx);
+        window.press("secondary-enter", cx);
+    })
+    .expect("secondary-enter server row");
+    cx.run_until_parked();
+    assert_eq!(*opened.borrow(), vec![("srv-cmd-tab".to_string(), 0, false)]);
+    assert!(!palette.read_with(cx, |p, _| p.is_open()));
+
+    set_servers_cache(before);
 }

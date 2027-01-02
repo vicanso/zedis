@@ -14,8 +14,8 @@
 
 use super::ZedisSidebar;
 use crate::helpers::SidebarServerAction;
-use crate::states::{ZedisGlobalStore, i18n_common, i18n_servers, i18n_sidebar};
-use gpui::{App, Context, DismissEvent, Pixels, SharedString, WeakEntity, Window, px};
+use crate::states::{ZedisGlobalStore, account_is_read_only, i18n_common, i18n_servers, i18n_sidebar};
+use gpui::{Action, App, Context, DismissEvent, Pixels, SharedString, WeakEntity, Window, px};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use zedis_ui::{ZedisFormField, ZedisFormOptions};
 
@@ -24,6 +24,120 @@ const NEW_GROUP_FIELD: &str = "group";
 
 /// Audited fixed modal width for the Move-to-New-Group prompt.
 const NEW_GROUP_DIALOG_WIDTH: Pixels = px(420.);
+
+/// Context inputs describing a saved connection for building its context menu.
+pub(crate) struct ServerMenuOptions<'a> {
+    pub id: SharedString,
+    /// The group it is in; `None` for none.
+    pub group: Option<String>,
+    /// Every named group the list shows.
+    pub groups: &'a [String],
+    pub ungrouped: SharedString,
+    /// Whether write operations (`Edit`, `Clone`, `Move to group`, `Delete`)
+    /// are permitted on this account.
+    pub may_change: bool,
+    /// Optional workspace link toggle (`Some(true)` = Disconnect,
+    /// `Some(false)` = Reconnect, `None` = omitted).
+    pub link: Option<bool>,
+}
+
+/// Action constructors decoupling the shared menu layout from the dispatching
+/// view (`SidebarServerAction` on the sidebar, `ServersCardAction` on Home cards).
+#[derive(Clone, Copy)]
+pub(crate) struct ServerMenuActionBuilders {
+    pub open: fn(SharedString) -> Box<dyn Action>,
+    pub open_in_new_tab: fn(SharedString) -> Box<dyn Action>,
+    pub edit: fn(SharedString) -> Box<dyn Action>,
+    pub clone: fn(SharedString) -> Box<dyn Action>,
+    pub diagnose: fn(SharedString) -> Box<dyn Action>,
+    pub export: fn(SharedString) -> Box<dyn Action>,
+    pub move_to_group: fn(SharedString, SharedString) -> Box<dyn Action>,
+    pub move_to_new_group: fn(SharedString) -> Box<dyn Action>,
+    pub disconnect: Option<fn(SharedString) -> Box<dyn Action>>,
+    pub reconnect: Option<fn(SharedString) -> Box<dyn Action>>,
+    pub delete: fn(SharedString) -> Box<dyn Action>,
+}
+
+/// Populate a connection's right-click context menu cleanly for both the
+/// sidebar list and Home connection cards.
+pub(crate) fn populate_server_context_menu(
+    menu: PopupMenu,
+    opts: &ServerMenuOptions<'_>,
+    actions: ServerMenuActionBuilders,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let id = opts.id.clone();
+    let act = |make: fn(SharedString) -> Box<dyn Action>| make(id.clone());
+    let mut menu = menu
+        .menu(i18n_sidebar(cx, "server_open"), act(actions.open))
+        .menu(i18n_sidebar(cx, "server_open_new_tab"), act(actions.open_in_new_tab))
+        .separator();
+    if opts.may_change {
+        menu = menu
+            .menu(i18n_sidebar(cx, "server_edit"), act(actions.edit))
+            .menu(i18n_sidebar(cx, "server_clone"), act(actions.clone));
+    }
+    menu = menu
+        .menu(i18n_sidebar(cx, "server_diagnose"), act(actions.diagnose))
+        .menu(i18n_sidebar(cx, "server_export"), act(actions.export));
+
+    if opts.may_change {
+        let (group_id, current, groups, ungrouped, new_group, move_to_group, move_to_new_group) = (
+            opts.id.clone(),
+            opts.group.clone(),
+            opts.groups.to_vec(),
+            opts.ungrouped.clone(),
+            i18n_sidebar(cx, "server_new_group"),
+            actions.move_to_group,
+            actions.move_to_new_group,
+        );
+        menu = menu.submenu(
+            i18n_sidebar(cx, "server_move_to_group"),
+            window,
+            cx,
+            move |submenu, _, _| {
+                let to = |group: &str| move_to_group(group_id.clone(), group.to_string().into());
+                let submenu = groups.iter().fold(submenu, |submenu, group| {
+                    submenu.menu_with_check(group.clone(), current.as_ref() == Some(group), to(group))
+                });
+                submenu
+                    .menu_with_check(ungrouped.clone(), current.is_none(), to(""))
+                    .separator()
+                    .menu(new_group.clone(), move_to_new_group(group_id.clone()))
+            },
+        );
+    }
+
+    if opts.link.is_some() || opts.may_change {
+        menu = menu.separator();
+    }
+    menu = match opts.link {
+        Some(true) => {
+            if let Some(disconnect) = actions.disconnect {
+                menu.menu(i18n_sidebar(cx, "server_disconnect"), act(disconnect))
+            } else {
+                menu
+            }
+        }
+        Some(false) => {
+            if let Some(reconnect) = actions.reconnect {
+                menu.menu(i18n_sidebar(cx, "server_reconnect"), act(reconnect))
+            } else {
+                menu
+            }
+        }
+        None => menu,
+    };
+    if opts.may_change {
+        menu = menu.item(
+            PopupMenuItem::new(i18n_sidebar(cx, "server_delete"))
+                .action(act(actions.delete))
+                .danger(),
+        );
+    }
+    menu
+}
 
 /// What a connection's menu in the list offers, and about which connection.
 pub(super) struct ServerMenu {
@@ -38,6 +152,20 @@ pub(super) struct ServerMenu {
     /// Reconnect, `None` (no workspace tab on it) neither.
     pub(super) link: Option<bool>,
 }
+
+const SIDEBAR_MENU_ACTIONS: ServerMenuActionBuilders = ServerMenuActionBuilders {
+    open: |id| Box::new(SidebarServerAction::Open(id)),
+    open_in_new_tab: |id| Box::new(SidebarServerAction::OpenInNewTab(id)),
+    edit: |id| Box::new(SidebarServerAction::Edit(id)),
+    clone: |id| Box::new(SidebarServerAction::Clone(id)),
+    diagnose: |id| Box::new(SidebarServerAction::Diagnose(id)),
+    export: |id| Box::new(SidebarServerAction::Export(id)),
+    move_to_group: |id, group| Box::new(SidebarServerAction::MoveToGroup { id, group }),
+    move_to_new_group: |id| Box::new(SidebarServerAction::MoveToNewGroup(id)),
+    disconnect: Some(|id| Box::new(SidebarServerAction::Disconnect(id))),
+    reconnect: Some(|id| Box::new(SidebarServerAction::Reconnect(id))),
+    delete: |id| Box::new(SidebarServerAction::Delete(id)),
+};
 
 impl ServerMenu {
     /// Populate the right-click context menu for a connection entry and keep
@@ -54,72 +182,15 @@ impl ServerMenu {
             });
         })
         .detach();
-        let id = self.id.clone();
-        let action = |make: fn(SharedString) -> SidebarServerAction| Box::new(make(id.clone()));
-        let menu = menu
-            .menu(i18n_sidebar(cx, "server_open"), action(SidebarServerAction::Open))
-            .menu(
-                i18n_sidebar(cx, "server_open_new_tab"),
-                action(SidebarServerAction::OpenInNewTab),
-            )
-            .separator()
-            .menu(i18n_sidebar(cx, "server_edit"), action(SidebarServerAction::Edit))
-            .menu(i18n_sidebar(cx, "server_clone"), action(SidebarServerAction::Clone))
-            .menu(
-                i18n_sidebar(cx, "server_diagnose"),
-                action(SidebarServerAction::Diagnose),
-            );
-        // Every group the list shows, out of the one it is in, and a new one
-        // named in a dialog (#219) — which is why the submenu is there even
-        // before any group exists: creating the first one used to mean
-        // opening the connection's form.
-        let (id, current, groups, ungrouped, new_group) = (
-            self.id.clone(),
-            self.group.clone(),
-            self.groups.clone(),
-            self.ungrouped.clone(),
-            i18n_sidebar(cx, "server_new_group"),
-        );
-        let menu = menu.submenu(
-            i18n_sidebar(cx, "server_move_to_group"),
-            window,
-            cx,
-            move |submenu, _, _| {
-                let to = |group: &str| {
-                    Box::new(SidebarServerAction::MoveToGroup {
-                        id: id.clone(),
-                        group: group.to_string().into(),
-                    })
-                };
-                let submenu = groups.iter().fold(submenu, |submenu, group| {
-                    submenu.menu_with_check(group.clone(), current.as_ref() == Some(group), to(group))
-                });
-                submenu
-                    .menu_with_check(ungrouped.clone(), current.is_none(), to(""))
-                    .separator()
-                    .menu(
-                        new_group.clone(),
-                        Box::new(SidebarServerAction::MoveToNewGroup(id.clone())),
-                    )
-            },
-        );
-        let menu = menu.separator();
-        let menu = match self.link {
-            Some(true) => menu.menu(
-                i18n_sidebar(cx, "server_disconnect"),
-                action(SidebarServerAction::Disconnect),
-            ),
-            Some(false) => menu.menu(
-                i18n_sidebar(cx, "server_reconnect"),
-                action(SidebarServerAction::Reconnect),
-            ),
-            None => menu,
+        let opts = ServerMenuOptions {
+            id: self.id.clone(),
+            group: self.group.clone(),
+            groups: &self.groups,
+            ungrouped: self.ungrouped.clone(),
+            may_change: !account_is_read_only(),
+            link: self.link,
         };
-        menu.item(
-            PopupMenuItem::new(i18n_sidebar(cx, "server_delete"))
-                .action(action(SidebarServerAction::Delete))
-                .danger(),
-        )
+        populate_server_context_menu(menu, &opts, SIDEBAR_MENU_ACTIONS, window, cx)
     }
 }
 

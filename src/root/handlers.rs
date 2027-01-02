@@ -257,13 +257,21 @@ pub(super) fn on_sidebar_server(
     this.on_sidebar_server_action(e, window, cx);
 }
 
-/// ⌘1–⌘8 / Ctrl+1–8: jump to the Nth workspace tab (1-based key).
-/// No-op when that index is not open yet (or already active).
+/// Workspace tab actions: open a fresh empty Home tab (⌘⇧T / Ctrl+Shift+T)
+/// or jump to the Nth workspace tab (⌘1–⌘8 / Ctrl+1–8).
 pub(super) fn on_workspace_tab(this: &mut Zedis, e: &WorkspaceTabAction, window: &mut Window, cx: &mut Context<Zedis>) {
-    let WorkspaceTabAction::Select(ix) = *e;
-    if ix < this.tabs.len() {
-        this.activate_tab(ix, Some(window), cx);
-        this.project_active_tab(cx);
+    match *e {
+        WorkspaceTabAction::New => {
+            cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
+                store.update(cx, |state, cx| state.open_server_in_new_tab(String::new(), 0, cx));
+            });
+        }
+        WorkspaceTabAction::Select(ix) => {
+            if ix < this.tabs.len() {
+                this.activate_tab(ix, Some(window), cx);
+                this.project_active_tab(cx);
+            }
+        }
     }
 }
 

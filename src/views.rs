@@ -189,15 +189,19 @@ pub use recent_keys_palette::ZedisRecentKeysPalette;
 pub use script_editor::{ZedisScriptEditor, open_scripts};
 pub use search_manager::ZedisSearchManager;
 pub use servers::ZedisServers;
-pub(crate) use servers::{confirm_remove_server, open_server_form_for_request};
+pub(crate) use servers::{confirm_remove_server, open_server_export_dialog, open_server_form_for_request};
 pub use set_editor::new_set_kv_table;
 pub(crate) use set_ismember_dialog::open_set_ismember_dialog;
 pub use setting_editor::open_settings;
 #[cfg(not(target_family = "wasm"))]
 pub use setting_editor::open_settings_window;
 pub use shortcuts_overlay::ZedisShortcutsOverlay;
+#[cfg(test)]
+pub(crate) use sidebar::SIDEBAR_ADD_SERVER_ID;
 pub use sidebar::ZedisSidebar;
-pub(crate) use sidebar::open_new_group_dialog;
+pub(crate) use sidebar::{
+    ServerMenuActionBuilders, ServerMenuOptions, open_new_group_dialog, populate_server_context_menu,
+};
 pub use slowlog_editor::ZedisSlowlogEditor;
 pub use status_bar::ZedisStatusBar;
 pub use stream_editor::ZedisStreamEditor;

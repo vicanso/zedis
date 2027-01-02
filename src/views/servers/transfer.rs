@@ -145,45 +145,49 @@ impl Render for SingleServerExportBody {
     }
 }
 
-impl ZedisServers {
-    /// Show the JSON export for a single server config. Defaults to
-    /// "stripped" mode where credential fields (passwords, SSH key,
-    /// TLS materials) are blanked — that's the safe state for
-    /// pasting into chat / wiki / git. A toggle reveals the
-    /// with-secrets variant for users doing personal backups.
-    pub(super) fn export_server_dialog(&mut self, server: &RedisServer, window: &mut Window, cx: &mut Context<Self>) {
-        let initial_json = server.to_export_json(false).unwrap_or_default();
-        let json_state = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(6, 16)
-                .default_value(initial_json)
-        });
-        let body_view = cx.new(|_| SingleServerExportBody::new(server.clone(), json_state.clone()));
-        let submit_json = json_state.clone();
-        let focus_json = json_state;
-        let labels = ExportLabels::new(cx);
-        let ok_label = export_ok_label(cx);
-        let suggested_name = export_filename(&server.name);
+/// Show the JSON export for a single server config. Defaults to "stripped" mode
+/// where credential fields (passwords, SSH key, TLS materials) are blanked —
+/// that's the safe state for pasting into chat / wiki / git. A toggle reveals
+/// the with-secrets variant for users doing personal backups.
+pub(crate) fn open_server_export_dialog(server: &RedisServer, window: &mut Window, cx: &mut App) {
+    let initial_json = server.to_export_json(false).unwrap_or_default();
+    let json_state = cx.new(|cx| {
+        TextareaState::new(window, cx)
+            .auto_grow(6, 16)
+            .default_value(initial_json)
+    });
+    let body_view = cx.new(|_| SingleServerExportBody::new(server.clone(), json_state.clone()));
+    let submit_json = json_state.clone();
+    let focus_json = json_state;
+    let labels = ExportLabels::new(cx);
+    let ok_label = export_ok_label(cx);
+    let suggested_name = export_filename(&server.name);
 
-        ZedisDialog::new(i18n_servers(cx, "export_title"))
-            .w(px(620.))
-            .ok_text(ok_label.clone())
-            .cancel_text(i18n_common(cx, "cancel"))
-            .button_props(
-                dialog_button_props(cx)
-                    .ok_text(ok_label)
-                    .cancel_text(i18n_common(cx, "cancel")),
-            )
-            .child(move || body_view.clone())
-            .on_ok(move |_, window, cx| {
-                // The displayed JSON, to a file — or, in a page, to the
-                // clipboard (`deliver_export`).
-                let value = submit_json.read(cx).value().to_string();
-                deliver_export(value, &suggested_name, &labels, window, cx);
-                true
-            })
-            .open(window, cx);
-        focus_json.update(cx, |state, cx| state.focus(window, cx));
+    ZedisDialog::new(i18n_servers(cx, "export_title"))
+        .w(px(620.))
+        .ok_text(ok_label.clone())
+        .cancel_text(i18n_common(cx, "cancel"))
+        .button_props(
+            dialog_button_props(cx)
+                .ok_text(ok_label)
+                .cancel_text(i18n_common(cx, "cancel")),
+        )
+        .child(move || body_view.clone())
+        .on_ok(move |_, window, cx| {
+            // The displayed JSON, to a file — or, in a page, to the
+            // clipboard (`deliver_export`).
+            let value = submit_json.read(cx).value().to_string();
+            deliver_export(value, &suggested_name, &labels, window, cx);
+            true
+        })
+        .open(window, cx);
+    focus_json.update(cx, |state, cx| state.focus(window, cx));
+}
+
+impl ZedisServers {
+    /// Show the JSON export for a single server config.
+    pub(super) fn export_server_dialog(&mut self, server: &RedisServer, window: &mut Window, cx: &mut Context<Self>) {
+        open_server_export_dialog(server, window, cx);
     }
 
     /// Show the multi-server export picker: tick which connections to export

@@ -18,12 +18,28 @@
 use super::AppChore;
 use super::{PaletteCommand, PaletteItem, PaletteSection, ZedisCommandPalette};
 use crate::connection::get_servers;
-use crate::states::{Route, ServerView, ToolCatalog, ToolGateSnapshot, i18n_command_palette, i18n_shortcuts};
-use gpui::{Context, SharedString};
+use crate::states::{
+    Route, ServerView, ToolCatalog, ToolGateSnapshot, i18n_command_palette, i18n_common, i18n_shortcuts,
+};
+use gpui::{App, Context, SharedString};
 use tracing::warn;
 
 /// Maximum number of recently opened keys surfaced in the empty `⌘K` view.
 pub(super) const RECENT_KEYS_DEFAULT_LIMIT: usize = 5;
+
+/// Append `"New tab"` command item tagged with `section`.
+pub(super) fn push_new_tab_item(items: &mut Vec<PaletteItem>, section: Option<PaletteSection>, cx: &App) {
+    let label = i18n_common(cx, "tab_new");
+    let search = format!("{label} new tab workspace");
+    items.push(PaletteItem {
+        label,
+        hint: SharedString::default(),
+        search,
+        prescore: None,
+        section,
+        command: PaletteCommand::NewTab,
+    });
+}
 
 /// Append configured servers into `items` tagged with `section`.
 pub(super) fn push_servers(items: &mut Vec<PaletteItem>, section: Option<PaletteSection>) {
@@ -115,6 +131,7 @@ pub(super) fn build_empty_general_items(
             section: Some(PaletteSection::QuickActions),
             command: PaletteCommand::OpenSettings,
         });
+        push_new_tab_item(&mut items, Some(PaletteSection::QuickActions), cx);
 
         push_servers(&mut items, Some(PaletteSection::Servers));
         return items;
@@ -122,6 +139,7 @@ pub(super) fn build_empty_general_items(
 
     push_servers(&mut items, Some(PaletteSection::Servers));
 
+    push_new_tab_item(&mut items, Some(PaletteSection::QuickActions), cx);
     let settings_label = i18n_command_palette(cx, "cmd_settings");
     items.push(PaletteItem {
         label: settings_label.clone(),

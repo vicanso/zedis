@@ -20,7 +20,8 @@ use super::Zedis;
 use crate::connection::{get_server, get_servers};
 use crate::constants::editor_key_bar_height;
 use crate::helpers::{
-    get_mono_font_family, humanize_keystroke, is_quiet_tag, resolve_tag_color, workspace_tab_bar_background,
+    get_mono_font_family, humanize_keystroke, is_quiet_tag, resolve_tag_color, with_hot_key,
+    workspace_tab_bar_background,
 };
 use crate::states::{
     GlobalEvent, MAX_WORKSPACE_TABS, ReadySessionRestore, ServerEvent, ServerView, ZedisGlobalStore,
@@ -679,10 +680,10 @@ impl Zedis {
         let muted = theme.muted_foreground;
         let mono: SharedString = get_mono_font_family().into();
         let at_limit = self.tabs.len() >= MAX_TABS;
-        let new_tab_tooltip = if at_limit {
+        let new_tab_tooltip: SharedString = if at_limit {
             i18n_common(cx, "tab_limit_title")
         } else {
-            i18n_common(cx, "tab_new")
+            with_hot_key("new_tab", &i18n_common(cx, "tab_new")).into()
         };
 
         let pills = h_flex()

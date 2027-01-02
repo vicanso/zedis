@@ -113,6 +113,8 @@ impl PaletteSection {
 pub(super) enum PaletteCommand {
     /// Connect to / switch to a configured server (by id).
     Server(String),
+    /// Open a fresh empty workspace tab.
+    NewTab,
     /// Navigate to a route.
     Route(Route),
     /// Jump to a sub-tab inside [`crate::states::ServerView::Metrics`].

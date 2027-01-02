@@ -80,6 +80,8 @@ pub enum SidebarServerAction {
     /// The staged connection diagnosis — run here on the desktop, by the
     /// bridge for a page.
     Diagnose(SharedString),
+    /// Export the single server configuration JSON dialog.
+    Export(SharedString),
     /// Into `group`; empty for no group.
     MoveToGroup {
         id: SharedString,
@@ -93,11 +95,12 @@ pub enum SidebarServerAction {
     Delete(SharedString),
 }
 
-/// Jump to a workspace tab by index. Bound as ⌘1–⌘8 / Ctrl+1–8
-/// (`secondary-1` … `secondary-8`); the payload is **0-based**. Out-of-range
-/// indexes (fewer tabs open than the number pressed) are ignored.
+/// Workspace tab actions: `New` opens an empty Home tab (⌘⇧T / Ctrl+Shift+T,
+/// desktop File menu, ⌘K palette); `Select` jumps to a tab by 0-based index
+/// (⌘1–⌘8 / Ctrl+1–8).
 #[derive(Clone, Copy, PartialEq, Debug, Deserialize, JsonSchema, Action)]
 pub enum WorkspaceTabAction {
+    New,
     Select(usize),
 }
 
@@ -831,6 +834,13 @@ static HOT_KEYS: &[HotKey] = &[
         bind: |keystroke, cx| bind_keystroke(keystroke, EditorAction::Cmd, None, cx),
         bind_skip_prompt: None,
     },
+    HotKey {
+        id: "new_tab",
+        default: "secondary-shift-t",
+        reference: Some((GROUP_NAVIGATION, "new_tab")),
+        bind: |keystroke, cx| bind_keystroke(keystroke, WorkspaceTabAction::New, None, cx),
+        bind_skip_prompt: None,
+    },
     // Close the window via ⌘W, mirroring the red close button (on macOS
     // that hides the app — `on_window_should_close` in `main.rs`). Not in
     // the overlay: it is the platform's own convention.
@@ -901,6 +911,10 @@ pub fn shortcut_reference() -> Vec<ShortcutGroup> {
             title_key: GROUP_EDITOR,
             items: Vec::new(),
         },
+        ShortcutGroup {
+            title_key: GROUP_NAVIGATION,
+            items: Vec::new(),
+        },
     ];
     for hot_key in HOT_KEYS {
         let Some((group, desc_key)) = hot_key.reference else {
@@ -913,13 +927,12 @@ pub fn shortcut_reference() -> Vec<ShortcutGroup> {
             group.items.push((hot_key.effective().to_string(), desc_key));
         }
     }
-    groups.push(ShortcutGroup {
-        title_key: GROUP_NAVIGATION,
-        items: vec![
+    if let Some(nav) = groups.iter_mut().find(|group| group.title_key == GROUP_NAVIGATION) {
+        nav.items.extend([
             ("escape".to_string(), "back"),
             ("secondary-1 … secondary-8".to_string(), "workspace_tab"),
-        ],
-    });
+        ]);
+    }
     groups
 }
 

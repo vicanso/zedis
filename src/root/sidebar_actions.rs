@@ -18,7 +18,9 @@ use super::Zedis;
 use crate::connection::get_server;
 use crate::helpers::SidebarServerAction;
 use crate::states::{ConnectionHealth, ZedisGlobalStore};
-use crate::views::{confirm_remove_server, open_connection_diagnostics, open_new_group_dialog};
+use crate::views::{
+    confirm_remove_server, open_connection_diagnostics, open_new_group_dialog, open_server_export_dialog,
+};
 use gpui::{App, Context, Window};
 use std::collections::HashMap;
 
@@ -53,6 +55,11 @@ impl Zedis {
             SidebarServerAction::Edit(id) => store.update(cx, |state, cx| state.edit_server(id, cx)),
             SidebarServerAction::Clone(id) => store.update(cx, |state, cx| state.clone_server(id, cx)),
             SidebarServerAction::Diagnose(id) => diagnose_connection(id, window, cx),
+            SidebarServerAction::Export(id) => {
+                if let Ok(server) = get_server(id) {
+                    open_server_export_dialog(&server, window, cx);
+                }
+            }
             SidebarServerAction::MoveToGroup { id, group } => store.update(cx, |state, cx| {
                 state.set_server_group(id, Some(group.to_string()), cx);
             }),

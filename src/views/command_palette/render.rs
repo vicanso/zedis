@@ -22,7 +22,9 @@ use crate::views::OverlayLayout;
 use crate::views::overlay_handoff::{
     OverlayEntrance, finish_overlay_backdrop, overlay_backdrop, overlay_dismiss_button, style_overlay_panel,
 };
-use gpui::{App, Context, Div, Hsla, KeyDownEvent, Pixels, SharedString, Stateful, Window, div, prelude::*};
+use gpui::{
+    App, ClickEvent, Context, Div, Hsla, KeyDownEvent, Pixels, SharedString, Stateful, Window, div, prelude::*,
+};
 use gpui_kit::TestSupportExt;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
@@ -116,8 +118,9 @@ impl ZedisCommandPalette {
             // cancels. stop_propagation keeps the click from
             // reaching the backdrop's close handler.
             .active(move |this| this.bg(active))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.execute(&cmd, window, cx);
+            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                let mods = e.modifiers();
+                this.execute(&cmd, mods.secondary(cx), mods.shift, window, cx);
                 cx.stop_propagation();
             }));
         if is_sel {
@@ -240,7 +243,8 @@ impl ZedisCommandPalette {
                     }
                     "enter" => {
                         if let Some(cmd) = &chosen {
-                            this.execute(cmd, window, cx);
+                            let mods = &event.keystroke.modifiers;
+                            this.execute(cmd, mods.secondary(cx), mods.shift, window, cx);
                         }
                         cx.stop_propagation();
                     }

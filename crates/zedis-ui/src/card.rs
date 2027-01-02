@@ -12,11 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use gpui::{AnyElement, App, ClickEvent, ElementId, Fill, Hsla, Role, SharedString, Window, div, prelude::*, px, rems};
+use gpui::{
+    AnyElement, App, ClickEvent, Context, ElementId, Fill, Hsla, Role, SharedString, Window, div, prelude::*, px, rems,
+};
 use gpui_kit::TestSupportExt;
 use gpui_kit::component::{
-    ActiveTheme, Colorize, Icon, Sizable, StyledExt, Theme, ThemeStyled, button::Button, h_flex, label::Label,
-    tooltip::Tooltip, v_flex,
+    ActiveTheme, Colorize, Icon, Sizable, StyledExt, Theme, ThemeStyled,
+    button::Button,
+    h_flex,
+    label::Label,
+    menu::{ContextMenuExt, PopupMenu},
+    tooltip::Tooltip,
+    v_flex,
 };
 use std::rc::Rc;
 
@@ -44,6 +51,8 @@ pub fn card_hover_colors(theme: &Theme, base_bg: Option<Hsla>) -> CardHoverColor
 
 /// Type alias for the click handler closure.
 type ZedisCardOnClick = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+/// Type alias for the right-click / Shift+F10 context-menu builder closure.
+type ZedisCardContextMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static>;
 
 /// A customizable Card component used to display grouped content.
 ///
@@ -83,6 +92,8 @@ pub struct ZedisCard {
     hover_only_actions: Option<Vec<Button>>,
     /// Handler for click events.
     on_click: Option<ZedisCardOnClick>,
+    /// Optional right-click / Shift+F10 context menu builder.
+    context_menu: Option<ZedisCardContextMenu>,
     /// An element at the start of the last row, before the description —
     /// a time stamp.
     meta: Option<AnyElement>,
@@ -108,6 +119,7 @@ impl ZedisCard {
             actions: None,
             hover_only_actions: None,
             on_click: None,
+            context_menu: None,
             meta: None,
             trailing: None,
             bg: None,
@@ -177,6 +189,15 @@ impl ZedisCard {
     /// Sets the click event handler for the card.
     pub fn on_click(mut self, handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_click = Some(Rc::new(handler));
+        self
+    }
+
+    /// Attaches a context menu (opened by right-click or Shift+F10) to the card.
+    pub fn context_menu(
+        mut self,
+        builder: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+    ) -> Self {
+        self.context_menu = Some(Rc::new(builder));
         self
     }
 
@@ -393,14 +414,21 @@ impl RenderOnce for ZedisCard {
                 ),
             );
 
-        div().group(CARD_GROUP).child(card).into_any_element()
+        let body = match self.context_menu {
+            Some(builder) => card
+                .context_menu(move |menu, window, cx| builder(menu, window, cx))
+                .into_any_element(),
+            None => card.into_any_element(),
+        };
+
+        div().group(CARD_GROUP).child(body).into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{AppContext, Context, Render, Role, TestAppContext, size};
+    use gpui::{AppContext, Render, Role, TestAppContext, size};
     use gpui_kit::assets::IconName;
     use gpui_kit::component::button::ButtonVariants;
     use gpui_kit::component::{Root, v_flex};
