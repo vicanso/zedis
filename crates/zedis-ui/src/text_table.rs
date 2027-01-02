@@ -29,8 +29,8 @@
 //! which the route switch already does.
 
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Div, Edges, Entity, Hsla, Pixels, SharedString, TextStyle, Window, canvas,
-    div, prelude::*, px, rems,
+    AnyElement, App, Bounds, ClipboardItem, Context, Div, Edges, Entity, Focusable, Hsla, KeyDownEvent, Pixels,
+    SharedString, Subscription, TextStyle, Window, canvas, div, prelude::*, px, rems,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -38,8 +38,9 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     h_flex,
     label::Label,
+    menu::{PopupMenu, PopupMenuItem},
     notification::Notification,
-    table::{Column, ColumnSort, DataTable, TableDelegate, TableState},
+    table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState},
     tag::Tag,
 };
 use std::collections::VecDeque;
@@ -137,6 +138,23 @@ impl TextColumn {
 /// What a [`CellAction`] runs when clicked.
 pub type CellClick = Rc<dyn Fn(&mut Window, &mut App)>;
 
+/// What runs when a visible row is activated via `Enter` or double-click.
+pub type RowClick = Rc<dyn Fn(&[SharedString], &mut Window, &mut App)>;
+
+enum RowActivation {
+    Handler(RowClick, Vec<SharedString>),
+    Action(CellClick),
+}
+
+impl RowActivation {
+    fn run(self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Handler(handler, row) => handler(&row, window, cx),
+            Self::Action(on_click) => on_click(window, cx),
+        }
+    }
+}
+
 /// An extra hover button on a cell, beside the copy button — "open this
 /// key", "jump to that event" — decided per cell by the panel.
 pub struct CellAction {
@@ -197,6 +215,7 @@ pub struct ZedisTextTable {
     /// Tooltip of the hover copy button; none when empty.
     copy_tooltip: SharedString,
     cell_action: Option<CellActionProvider>,
+    on_row_activate: Option<RowClick>,
     cell_style: Option<CellStyleProvider>,
     cell_render: Option<CellRenderer>,
     row_filter: Option<RowPredicate>,
@@ -208,6 +227,68 @@ pub struct ZedisTextTable {
     text_style: Option<TextStyle>,
 }
 
+/// Runs the primary activation for visible row `row_ix` in `state` after
+/// releasing the read borrow on `state`, so handlers may mutate `state` or
+/// close a hosting dialog safely. Returns `true` if any action ran.
+pub fn activate_text_table_row(
+    state: &Entity<TableState<ZedisTextTable>>,
+    row_ix: usize,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let target = state.read(cx).delegate().row_activation(row_ix);
+    let Some(target) = target else {
+        return false;
+    };
+    target.run(window, cx);
+    true
+}
+
+/// Subscribes to [`TableEvent::DoubleClickedRow`] on `state` and activates the
+/// clicked row via [`activate_text_table_row`].
+pub fn bind_text_table_double_click(
+    state: &Entity<TableState<ZedisTextTable>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Subscription {
+    window.subscribe(state, cx, |table, event: &TableEvent, window, cx| {
+        if let TableEvent::DoubleClickedRow(row_ix) = event {
+            activate_text_table_row(&table, *row_ix, window, cx);
+        }
+    })
+}
+
+/// Wraps `table` so pressing `Enter` while the table holds focus and a row is
+/// selected runs [`activate_text_table_row`].
+pub fn text_table(state: &Entity<TableState<ZedisTextTable>>, table: DataTable<ZedisTextTable>) -> Div {
+    let table_state = state.clone();
+    div()
+        .size_full()
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            if window.default_prevented()
+                || event.keystroke.modifiers.modified()
+                || !matches!(event.keystroke.key.as_str(), "enter" | "return")
+            {
+                return;
+            }
+            let (focused, selected_row) = {
+                let table = table_state.read(cx);
+                (table.focus_handle(cx).is_focused(window), table.selected_row())
+            };
+            if !focused {
+                return;
+            }
+            let Some(row_ix) = selected_row else {
+                return;
+            };
+            if activate_text_table_row(&table_state, row_ix, window, cx) {
+                cx.stop_propagation();
+                window.prevent_default();
+            }
+        })
+        .child(table)
+}
+
 /// Draw `table` — a `DataTable` over `state` — so that its filling columns
 /// ([`TextColumn::fills`]) follow the width it is laid out at: a window
 /// resized, or a sidebar folded, gives the table another width, and the
@@ -217,18 +298,18 @@ pub struct ZedisTextTable {
 /// A refit lays every column out again, so widths dragged by hand last
 /// until the table's own width next changes.
 pub fn fitted_table(state: &Entity<TableState<ZedisTextTable>>, table: DataTable<ZedisTextTable>) -> Div {
-    let state = state.clone();
+    let state_probe = state.clone();
     let probe = canvas(
         move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
             let width = bounds.size.width;
-            if state.read(cx).delegate().fitted_width == Some(width) {
+            if state_probe.read(cx).delegate().fitted_width == Some(width) {
                 return;
             }
             // After layout is where the width is known, and too late to
             // change this frame's columns: the next one has them.
-            let state = state.clone();
+            let state_probe = state_probe.clone();
             window.on_next_frame(move |_, cx| {
-                state.update(cx, |table, cx| {
+                state_probe.update(cx, |table, cx| {
                     if table.delegate_mut().fit_to(width) {
                         table.refresh(cx);
                     }
@@ -242,7 +323,7 @@ pub fn fitted_table(state: &Entity<TableState<ZedisTextTable>>, table: DataTable
     .top_0()
     .left_0()
     .size_full();
-    div().relative().size_full().child(table).child(probe)
+    text_table(state, table).relative().child(probe)
 }
 
 impl ZedisTextTable {
@@ -278,6 +359,7 @@ impl ZedisTextTable {
             copied_message: copied_message.into(),
             copy_tooltip: SharedString::default(),
             cell_action: None,
+            on_row_activate: None,
             cell_style: None,
             cell_render: None,
             row_filter: None,
@@ -363,6 +445,49 @@ impl ZedisTextTable {
     pub fn cell_action(mut self, provider: CellActionProvider) -> Self {
         self.cell_action = Some(provider);
         self
+    }
+
+    pub fn on_row_activate(mut self, handler: RowClick) -> Self {
+        self.on_row_activate = Some(handler);
+        self
+    }
+
+    pub fn visible_row_cell(&self, row_ix: usize, col_ix: usize) -> Option<SharedString> {
+        self.visible_row(row_ix).and_then(|row| row.get(col_ix)).cloned()
+    }
+
+    pub fn row_actions(&self, row_ix: usize) -> Vec<CellAction> {
+        let Some(provider) = self.cell_action.as_ref() else {
+            return Vec::new();
+        };
+        let Some(row) = self.visible_row(row_ix) else {
+            return Vec::new();
+        };
+        (0..self.columns.len())
+            .flat_map(|col_ix| provider(col_ix, row))
+            .collect()
+    }
+
+    fn row_activation(&self, row_ix: usize) -> Option<RowActivation> {
+        let row = self.visible_row(row_ix)?;
+        if let Some(handler) = self.on_row_activate.as_ref() {
+            return Some(RowActivation::Handler(handler.clone(), row.clone()));
+        }
+        self.row_actions(row_ix)
+            .into_iter()
+            .next()
+            .map(|action| RowActivation::Action(action.on_click))
+    }
+
+    /// Triggers the primary activation for visible row `row_ix`: `on_row_activate`
+    /// if set, otherwise the row's first [`CellAction`]. Returns `true` if any
+    /// action ran.
+    pub fn activate_row(&self, row_ix: usize, window: &mut Window, cx: &mut App) -> bool {
+        let Some(target) = self.row_activation(row_ix) else {
+            return false;
+        };
+        target.run(window, cx);
+        true
     }
 
     pub fn column_keys(&self) -> Vec<&'static str> {
@@ -804,6 +929,24 @@ impl TableDelegate for ZedisTextTable {
         false
     }
 
+    fn context_menu(
+        &mut self,
+        row_ix: usize,
+        mut menu: PopupMenu,
+        _window: &mut Window,
+        _cx: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
+        for action in self.row_actions(row_ix) {
+            let on_click = action.on_click;
+            menu = menu.item(
+                PopupMenuItem::new(action.tooltip)
+                    .icon(action.icon)
+                    .on_click(move |_, window, cx| on_click(window, cx)),
+            );
+        }
+        menu
+    }
+
     fn load_more_threshold(&self) -> usize {
         0
     }
@@ -1084,5 +1227,117 @@ mod tests {
         // Unparsable cells sort after numbers.
         let n = SharedString::from("n/a");
         assert_eq!(T::compare(true, &b, &n), std::cmp::Ordering::Less);
+    }
+
+    #[gpui::test]
+    fn keyboard_enter_context_menu_and_double_click_activate_rows(cx: &mut TestAppContext) {
+        use super::{CellAction, bind_text_table_double_click, text_table};
+        use gpui::{Context, Entity, Focusable, Render, Subscription, Window, div, prelude::*};
+        use gpui_kit::assets::IconName;
+        use gpui_kit::component::Root;
+        use gpui_kit::component::table::{DataTable, TableEvent};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(gpui_kit::component::init);
+
+        let picked = Rc::new(RefCell::new(Vec::<String>::new()));
+        let picked_for_action = picked.clone();
+
+        let mut table = ZedisTextTable::new(
+            vec![
+                TextColumn::new("name", "Name", 180.),
+                TextColumn::new("count", "Count", 80.),
+            ],
+            "copied",
+        )
+        .cell_action(Rc::new(move |col_ix, cells| {
+            if col_ix != 0 {
+                return Vec::new();
+            }
+            let Some(name) = cells.first().cloned() else {
+                return Vec::new();
+            };
+            let picked = picked_for_action.clone();
+            vec![CellAction {
+                icon: IconName::Play,
+                tooltip: "Open item".into(),
+                on_click: Rc::new(move |_, _| picked.borrow_mut().push(name.to_string())),
+            }]
+        }));
+        table.set_rows(vec![vec!["events".into(), "3".into()], vec!["jobs".into(), "1".into()]]);
+
+        struct Host {
+            table_state: Entity<TableState<ZedisTextTable>>,
+            _sub: Subscription,
+        }
+        impl Render for Host {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(320.))
+                    .h(px(200.))
+                    .child(text_table(&self.table_state, DataTable::new(&self.table_state)))
+            }
+        }
+
+        let mut table_state_out = None;
+        let window = cx.add_window(|window, cx| {
+            let table_state = cx.new(|cx| TableState::new(table, window, cx));
+            let _sub = bind_text_table_double_click(&table_state, window, cx);
+            table_state_out = Some(table_state.clone());
+            let host = cx.new(|_| Host { table_state, _sub });
+            Root::new(host, window, cx)
+        });
+        let any: AnyWindowHandle = window.into();
+        let table_state = table_state_out.expect("table_state initialized");
+
+        // Enter on focused row invokes its primary CellAction.
+        cx.update_window(any, |_, window, cx| {
+            window.render_frame(cx);
+            table_state.update(cx, |table, cx| {
+                table.set_selected_row(1, cx);
+                table.focus_handle(cx).focus(window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .expect("focus row 1");
+        cx.simulate_keystrokes(any, "enter");
+        cx.run_until_parked();
+        assert_eq!(*picked.borrow(), vec!["jobs"]);
+
+        // Right-clicking a row exposes CellActions in the PopupMenu.
+        cx.update_window(any, |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click(("row", 0usize), cx);
+        })
+        .expect("right click row 0");
+        cx.run_until_parked();
+        cx.update_window(any, |_, window, cx| {
+            window.render_frame(cx);
+            let mut menu = window.within("popup-menu");
+            assert!(menu.find_by_label("Open item").visible());
+            menu.click(0usize, cx);
+        })
+        .expect("click context menu item");
+        cx.run_until_parked();
+        assert_eq!(*picked.borrow(), vec!["jobs", "events"]);
+
+        // DoubleClickedRow also triggers row activation, prioritizing on_row_activate.
+        let activated = Rc::new(RefCell::new(Vec::<String>::new()));
+        let activated_cb = activated.clone();
+        table_state.update(cx, |table, cx| {
+            *table.delegate_mut() = ZedisTextTable::new(vec![TextColumn::new("name", "Name", 180.)], "copied")
+                .on_row_activate(Rc::new(move |cells, _, _| {
+                    if let Some(name) = cells.first() {
+                        activated_cb.borrow_mut().push(format!("activate:{name}"));
+                    }
+                }));
+            table
+                .delegate_mut()
+                .set_rows(vec![vec!["alpha".into()], vec!["beta".into()]]);
+            cx.emit(TableEvent::DoubleClickedRow(0));
+        });
+        cx.run_until_parked();
+        assert_eq!(*activated.borrow(), vec!["activate:alpha"]);
     }
 }

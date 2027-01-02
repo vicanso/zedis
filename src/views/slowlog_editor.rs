@@ -38,7 +38,7 @@ use crate::states::{
 };
 use crate::views::{
     ChartParams, ServerReport, ValueLabel, confirm_unlock_writes, export_to_file, format_timestamp_ms, make_line_chart,
-    open_server_report_dialog,
+    open_key_in_editor, open_server_report_dialog,
 };
 use ahash::AHashMap;
 use gpui::{
@@ -71,7 +71,7 @@ use std::time::Duration;
 use zedis_core::tally::totals_by_command;
 use zedis_ui::{
     CellAction, CellActionProvider, CellRenderer, CellStyle, CellStyleProvider, TextColumn, ZedisDialog,
-    ZedisTextTable, fitted_table, panel_header, panel_subbar,
+    ZedisTextTable, bind_text_table_double_click, fitted_table, panel_header, panel_subbar,
 };
 
 // One file per tab / subsystem that has a life of its own.
@@ -122,6 +122,7 @@ pub struct ZedisSlowlogEditor {
     script_show_supported: Rc<Cell<bool>>,
     /// Shared table state that owns the [`SlowlogTableDelegate`] and drives rendering.
     table_state: Entity<TableState<ZedisTextTable>>,
+    _table_sub: Subscription,
     /// The [`ZedisServerState::slow_logs_generation`] the rows were built
     /// from: a heartbeat that brought no new log (all but one a minute)
     /// rebuilds nothing.
@@ -244,6 +245,7 @@ impl ZedisSlowlogEditor {
                 cx,
             )
         });
+        let table_sub = bind_text_table_double_click(&table_state, window, cx);
         table_state.update(cx, |state, _| {
             state
                 .delegate_mut()
@@ -325,6 +327,7 @@ impl ZedisSlowlogEditor {
             server_state,
             script_show_supported,
             table_state,
+            _table_sub: table_sub,
             shown_slow_logs,
             row_count,
             all_rows,
@@ -1283,5 +1286,150 @@ mod tests {
             );
         })
         .expect("unlock prompt open");
+    }
+
+    #[gpui::test]
+    fn open_key_cell_action_enter_and_context_menu_skip_non_key_commands(cx: &mut gpui::TestAppContext) {
+        use super::{CommandLogKind, SlowLogRow, ZedisSlowlogEditor};
+        use crate::connection::SlowLogEntry;
+        use crate::states::{Route, ServerView, ZedisGlobalStore, ZedisServerState, i18n_common};
+        use crate::test_support::init_ui;
+        use gpui::{AppContext, Focusable, px, size};
+        use gpui_kit::component::Root;
+        use gpui_kit::component::table::TableEvent;
+        use gpui_kit::test::TestWindowExt;
+        use std::time::Duration;
+
+        init_ui(cx);
+        cx.update_global::<ZedisGlobalStore, _>(|store, cx| {
+            store.update(cx, |state, cx| {
+                state.go_to(
+                    Route::Server {
+                        id: "s1".into(),
+                        db: 0,
+                        view: ServerView::Slowlog,
+                    },
+                    cx,
+                );
+            });
+        });
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let mut view_slot = None;
+        let handle = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| ZedisSlowlogEditor::new(server_state.clone(), window, cx));
+            let entries = [
+                SlowLogEntry {
+                    id: 1,
+                    timestamp: 1_700_000_001,
+                    duration: Duration::from_micros(2_000),
+                    amount: 2_000,
+                    args: vec!["PING".into()],
+                    client_addr: None,
+                    client_name: None,
+                },
+                SlowLogEntry {
+                    id: 2,
+                    timestamp: 1_700_000_002,
+                    duration: Duration::from_micros(3_000),
+                    amount: 3_000,
+                    args: vec!["CONFIG".into(), "GET".into(), "slowlog-max-len".into()],
+                    client_addr: None,
+                    client_name: None,
+                },
+                SlowLogEntry {
+                    id: 3,
+                    timestamp: 1_700_000_003,
+                    duration: Duration::from_micros(4_000),
+                    amount: 4_000,
+                    args: vec!["GET".into(), "user:42".into()],
+                    client_addr: None,
+                    client_name: None,
+                },
+            ];
+            view.update(cx, |this, cx| {
+                this.all_rows = entries
+                    .iter()
+                    .map(|e| SlowLogRow::from_entry(e, CommandLogKind::Slow))
+                    .collect();
+                this.apply_filters(cx);
+            });
+            view_slot = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = view_slot.expect("slowlog view");
+        let any: gpui::AnyWindowHandle = handle.into();
+        cx.run_until_parked();
+
+        // Non-key commands (PING, CONFIG GET) expose no row action; GET user:42 exposes Open key.
+        view.read_with(cx, |this, cx| {
+            let delegate = this.table_state.read(cx).delegate();
+            assert!(delegate.row_actions(0).is_empty());
+            assert!(delegate.row_actions(1).is_empty());
+            let actions = delegate.row_actions(2);
+            assert_eq!(actions.len(), 1);
+            assert_eq!(actions[0].tooltip, i18n_common(cx, "open_key_tooltip"));
+        });
+
+        // Enter on focused GET row selects key and routes to Editor.
+        cx.update_window(any, |_, window, cx| {
+            window.render_frame(cx);
+            let table = view.read(cx).table_state.clone();
+            table.update(cx, |state, cx| {
+                state.set_selected_row(2, cx);
+                state.focus_handle(cx).focus(window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .expect("focus row 2");
+        cx.simulate_keystrokes(any, "enter");
+        cx.run_until_parked();
+
+        cx.read_global::<ZedisGlobalStore, _>(|store, cx| {
+            assert_eq!(store.read(cx).route().server_view(), Some(ServerView::Editor));
+        });
+        assert_eq!(server_state.read_with(cx, |s, _| s.key()), Some("user:42".into()));
+
+        // Context menu on row 2 also opens the key in Editor.
+        cx.update_global::<ZedisGlobalStore, _>(|store, cx| {
+            store.update(cx, |state, cx| state.go_to_view(ServerView::Slowlog, cx));
+        });
+        server_state.update(cx, |state, cx| state.select_key("".into(), cx));
+        cx.update_window(any, |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click(("row", 2usize), cx);
+        })
+        .expect("right click slowlog row 2");
+        cx.run_until_parked();
+
+        cx.update_window(any, |_, window, cx| {
+            window.render_frame(cx);
+            let tooltip = i18n_common(cx, "open_key_tooltip");
+            let mut menu = window.within("popup-menu");
+            assert!(menu.find_by_label(&tooltip).visible());
+            menu.click(0usize, cx);
+        })
+        .expect("click Open key context menu item");
+        cx.run_until_parked();
+
+        cx.read_global::<ZedisGlobalStore, _>(|store, cx| {
+            assert_eq!(store.read(cx).route().server_view(), Some(ServerView::Editor));
+        });
+        assert_eq!(server_state.read_with(cx, |s, _| s.key()), Some("user:42".into()));
+
+        // DoubleClickedRow opens the key too.
+        cx.update_global::<ZedisGlobalStore, _>(|store, cx| {
+            store.update(cx, |state, cx| state.go_to_view(ServerView::Slowlog, cx));
+        });
+        server_state.update(cx, |state, cx| state.select_key("".into(), cx));
+        cx.update_window(any, |_, _window, cx| {
+            let table = view.read(cx).table_state.clone();
+            table.update(cx, |_, cx| cx.emit(TableEvent::DoubleClickedRow(2)));
+        })
+        .expect("emit double click");
+        cx.run_until_parked();
+        cx.read_global::<ZedisGlobalStore, _>(|store, cx| {
+            assert_eq!(store.read(cx).route().server_view(), Some(ServerView::Editor));
+        });
+        assert_eq!(server_state.read_with(cx, |s, _| s.key()), Some("user:42".into()));
     }
 }

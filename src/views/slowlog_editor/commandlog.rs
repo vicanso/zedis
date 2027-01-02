@@ -44,6 +44,7 @@ impl ZedisSlowlogEditor {
                 cx,
             )
         });
+        self._table_sub = bind_text_table_double_click(&self.table_state, window, cx);
         self.commandlog_entries.clear();
         self._commandlog_task = None;
         self._commandlog_poll_task = None;

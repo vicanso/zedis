@@ -18,10 +18,13 @@
 
 use super::*;
 use crate::helpers::{client_counts, get_mono_font_family};
-use crate::views::{ChartParams, ChartSeries, ValueLabel, make_line_chart, make_series_chart, make_sparkline};
-use gpui::{Hsla, div, linear_color_stop, linear_gradient, prelude::*, px};
+use crate::views::{
+    ChartParams, ChartSeries, ValueLabel, focus_button, make_line_chart, make_series_chart, make_sparkline,
+};
+use gpui::{Hsla, Window, div, linear_color_stop, linear_gradient, prelude::*, px};
 use gpui_kit::TestSupportExt;
-use gpui_kit::component::{ActiveTheme, h_flex, label::Label, v_flex};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, label::Label, tooltip::Tooltip, v_flex};
 use std::sync::Arc;
 
 const CHART_CARD_HEIGHT: Pixels = px(300.);
@@ -30,6 +33,21 @@ const CHART_CARD_HEIGHT: Pixels = px(300.);
 const FLAT_SERIES_MAX: f64 = 0.01;
 const SPARKLINE_WIDTH: Pixels = px(56.);
 const SPARKLINE_HEIGHT: Pixels = px(20.);
+
+#[derive(Clone, Copy)]
+enum KpiTarget {
+    View(ServerView),
+    CommandStats,
+}
+
+struct StatTileSpec {
+    id: &'static str,
+    label: SharedString,
+    value: String,
+    series: Arc<Vec<f64>>,
+    stroke: Hsla,
+    target: Option<(KpiTarget, SharedString)>,
+}
 
 impl ZedisMetrics {
     pub(super) fn render_chart_card<E: IntoElement>(
@@ -99,32 +117,44 @@ impl ZedisMetrics {
         }
     }
 
-    fn render_stat_tile(
-        &self,
-        cx: &mut Context<Self>,
-        id: &'static str,
-        label: SharedString,
-        value: String,
-        series: Arc<Vec<f64>>,
-        stroke: Hsla,
-    ) -> impl IntoElement {
+    fn render_stat_tile(&self, window: &mut Window, cx: &mut Context<Self>, spec: StatTileSpec) -> AnyElement {
         let theme = cx.theme();
+        let border = theme.border;
+        let radius = theme.radius_lg;
+        let hover_bg = theme.list_hover;
+        let muted = theme.muted_foreground;
         let mono_font = get_mono_font_family();
-        v_flex()
-            .id(SharedString::from(format!("metrics-stat-card-{id}")))
-            .test_support()
+        let tile_id: SharedString = format!("metrics-stat-card-{}", spec.id).into();
+        let navigation = spec.target.filter(|(target, _)| match target {
+            KpiTarget::View(view) => self.server_state.read(cx).supports_view(*view),
+            KpiTarget::CommandStats => true,
+        });
+        let has_action = navigation.is_some();
+
+        let body = v_flex()
+            .w_full()
             .min_w_0()
-            .border_1()
-            .border_color(theme.border)
-            .rounded(theme.radius_lg)
             .px_3()
             .py_2()
             .gap_1()
             .child(
-                Label::new(label)
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .text_ellipsis(),
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div().min_w_0().flex_1().overflow_hidden().child(
+                            Label::new(spec.label.clone())
+                                .text_xs()
+                                .text_color(muted)
+                                .text_ellipsis(),
+                        ),
+                    )
+                    .when(has_action, |this| {
+                        this.child(Icon::new(IconName::ChevronRight).xsmall().flex_none().text_color(muted))
+                    }),
             )
             .child(
                 h_flex()
@@ -135,7 +165,7 @@ impl ZedisMetrics {
                     .gap_2()
                     .child(
                         div().min_w_0().overflow_hidden().child(
-                            Label::new(value)
+                            Label::new(spec.value.clone())
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .font_family(mono_font)
@@ -147,12 +177,43 @@ impl ZedisMetrics {
                             .w(SPARKLINE_WIDTH)
                             .h(SPARKLINE_HEIGHT)
                             .flex_none()
-                            .child(make_sparkline(series, stroke)),
+                            .child(make_sparkline(spec.series, spec.stroke)),
                     ),
-            )
+            );
+
+        if let Some((target, tooltip)) = navigation {
+            let accessibility: SharedString = format!("{}: {} ({tooltip})", spec.label, spec.value).into();
+            let btn = focus_button(tile_id, accessibility, window, cx)
+                .w_full()
+                .min_w_0()
+                .rounded(radius)
+                .border_1()
+                .border_color(border)
+                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                .hover(move |this| this.bg(hover_bg))
+                .child(body);
+            let btn = match target {
+                KpiTarget::View(view) => btn.on_click(move |_, _window, cx| {
+                    cx.global::<ZedisGlobalStore>()
+                        .clone()
+                        .update(cx, |state, cx| state.go_to_view(view, cx));
+                }),
+                KpiTarget::CommandStats => btn.on_click(cx.listener(|this, _, window, cx| {
+                    this.set_tab(MetricsTab::CommandStats, window, cx);
+                })),
+            };
+            btn.into_any_element()
+        } else {
+            body.id(tile_id)
+                .test_support()
+                .border_1()
+                .border_color(border)
+                .rounded(radius)
+                .into_any_element()
+        }
     }
 
-    pub(super) fn render_stat_cards(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_stat_cards(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(m) = self.latest_metrics else {
             return div().into_any_element();
         };
@@ -189,78 +250,88 @@ impl ZedisMetrics {
         let warn_color = cx.theme().chart_1;
         let data = &self.metrics_chart_data;
 
-        div()
-            .col_span_full()
-            .w_full()
-            .grid()
-            .gap_2()
-            .grid_cols(stat_cols)
-            .child(self.render_stat_tile(
-                cx,
-                "memory",
-                i18n_metrics(cx, "memory"),
-                memory,
-                data.memory.clone(),
-                line_color,
-            ))
+        let specs = [
+            StatTileSpec {
+                id: "memory",
+                label: i18n_metrics(cx, "memory"),
+                value: memory,
+                series: data.memory.clone(),
+                stroke: line_color,
+                target: Some((
+                    KpiTarget::View(ServerView::MemoryAnalysis),
+                    i18n_metrics(cx, "kpi_open_memory"),
+                )),
+            },
             // Named like the status bar's chip, the pair in the same order.
-            .child(self.render_stat_tile(
-                cx,
-                "clients",
-                i18n_common(cx, "clients_connected_blocked"),
-                clients,
-                data.connected_clients.clone(),
-                line_color,
-            ))
-            .child(self.render_stat_tile(
-                cx,
-                "ops",
-                i18n_metrics(cx, "ops"),
-                ops,
-                data.total_commands_processed.clone(),
-                line_color,
-            ))
-            .child(self.render_stat_tile(
-                cx,
-                "latency",
-                i18n_metrics(cx, "latency"),
-                latency,
-                data.latency.clone(),
-                line_color,
-            ))
-            .child(self.render_stat_tile(
-                cx,
-                "hit-rate",
-                i18n_metrics(cx, "hit_rate"),
-                hit_rate,
-                data.key_hit_rate.clone(),
-                line_color,
-            ))
-            .child(self.render_stat_tile(
-                cx,
-                "net",
-                i18n_metrics(cx, "net"),
-                net,
-                data.input_kbps.clone(),
-                warn_color,
-            ))
-            .child(self.render_stat_tile(
-                cx,
-                "fragmentation",
-                i18n_metrics(cx, "fragmentation"),
-                fragmentation,
-                data.fragmentation.clone(),
-                line_color,
-            ))
-            .child(self.render_stat_tile(
-                cx,
-                "evicted",
-                i18n_metrics(cx, "evicted_keys"),
-                evicted,
-                data.evicted_keys.clone(),
-                line_color,
-            ))
-            .into_any_element()
+            StatTileSpec {
+                id: "clients",
+                label: i18n_common(cx, "clients_connected_blocked"),
+                value: clients,
+                series: data.connected_clients.clone(),
+                stroke: line_color,
+                target: Some((
+                    KpiTarget::View(ServerView::Clients),
+                    i18n_metrics(cx, "kpi_open_clients"),
+                )),
+            },
+            StatTileSpec {
+                id: "ops",
+                label: i18n_metrics(cx, "ops"),
+                value: ops,
+                series: data.total_commands_processed.clone(),
+                stroke: line_color,
+                target: Some((KpiTarget::CommandStats, i18n_metrics(cx, "kpi_open_command_stats"))),
+            },
+            StatTileSpec {
+                id: "latency",
+                label: i18n_metrics(cx, "latency"),
+                value: latency,
+                series: data.latency.clone(),
+                stroke: line_color,
+                target: Some((
+                    KpiTarget::View(ServerView::Slowlog),
+                    i18n_metrics(cx, "kpi_open_slowlog"),
+                )),
+            },
+            StatTileSpec {
+                id: "hit-rate",
+                label: i18n_metrics(cx, "hit_rate"),
+                value: hit_rate,
+                series: data.key_hit_rate.clone(),
+                stroke: line_color,
+                target: None,
+            },
+            StatTileSpec {
+                id: "net",
+                label: i18n_metrics(cx, "net"),
+                value: net,
+                series: data.input_kbps.clone(),
+                stroke: warn_color,
+                target: None,
+            },
+            StatTileSpec {
+                id: "fragmentation",
+                label: i18n_metrics(cx, "fragmentation"),
+                value: fragmentation,
+                series: data.fragmentation.clone(),
+                stroke: line_color,
+                target: None,
+            },
+            StatTileSpec {
+                id: "evicted",
+                label: i18n_metrics(cx, "evicted_keys"),
+                value: evicted,
+                series: data.evicted_keys.clone(),
+                stroke: line_color,
+                target: None,
+            },
+        ];
+
+        let mut grid = div().col_span_full().w_full().grid().gap_2().grid_cols(stat_cols);
+        for spec in specs {
+            grid = grid.child(self.render_stat_tile(window, cx, spec));
+        }
+        grid.into_any_element()
     }
 
     pub(super) fn render_cpu_usage_chart(&self, cx: &mut Context<Self>) -> impl IntoElement {

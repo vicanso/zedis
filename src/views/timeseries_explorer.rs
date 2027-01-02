@@ -29,8 +29,11 @@ use crate::connection::{ServerDb, TsMRange, TsSeries, floors, has_positive_match
 use crate::error::Error;
 use crate::helpers::unix_ts_millis;
 use crate::states::{ServerEvent, ZedisServerState, content_area_width, i18n_common, i18n_timeseries};
-use crate::views::{ChartParams, ChartSeries, ValueLabel, format_timestamp_ms, make_series_chart, value_range};
-use gpui::{Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px, rems};
+use crate::views::{
+    ChartParams, ChartSeries, ValueLabel, focus_button, format_timestamp_ms, make_series_chart, open_key_in_editor,
+    value_range,
+};
+use gpui::{App, Context, Entity, Hsla, SharedString, Subscription, Task, Window, div, prelude::*, px, rems};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, IndexPath, Selectable, Sizable, StyledExt,
@@ -42,10 +45,12 @@ use gpui_kit::component::{
     label::Label,
     select::{Select, SelectEvent, SelectState},
     table::{DataTable, TableState},
+    tooltip::Tooltip,
     v_flex,
 };
+use std::rc::Rc;
 use std::sync::Arc;
-use zedis_ui::{TextColumn, ZedisTextTable, fitted_table, panel_header};
+use zedis_ui::{CellAction, TextColumn, ZedisTextTable, bind_text_table_double_click, fitted_table, panel_header};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -175,6 +180,7 @@ pub struct ZedisTimeSeriesExplorer {
     window: Window_,
     series: Vec<TsSeries>,
     table_state: Option<Entity<TableState<ZedisTextTable>>>,
+    _table_sub: Option<Subscription>,
     error: Option<SharedString>,
     loading: bool,
     load_task: Option<Task<()>>,
@@ -208,6 +214,7 @@ impl ZedisTimeSeriesExplorer {
             if let ServerEvent::ServerSelected(_) = event {
                 this.series.clear();
                 this.table_state = None;
+                this._table_sub = None;
                 this.error = None;
                 cx.notify();
             }
@@ -220,6 +227,7 @@ impl ZedisTimeSeriesExplorer {
             window: Window_::H1,
             series: Vec::new(),
             table_state: None,
+            _table_sub: None,
             error: None,
             loading: false,
             load_task: None,
@@ -376,11 +384,29 @@ impl ZedisTimeSeriesExplorer {
                 ]
             })
             .collect();
+        let open_key_tooltip = i18n_common(cx, "open_key_tooltip");
+        let server_state = self.server_state.clone();
         let mut table = ZedisTextTable::new(columns, i18n_common(cx, "copied_to_clipboard"))
             .copy_tooltip(i18n_common(cx, "copy_cell_tooltip"))
+            .cell_action(Rc::new(move |col_ix, cells| {
+                if col_ix != 0 {
+                    return Vec::new();
+                }
+                let Some(key) = cells.first().cloned().filter(|k| !k.is_empty()) else {
+                    return Vec::new();
+                };
+                let server_state = server_state.clone();
+                vec![CellAction {
+                    icon: IconName::Search,
+                    tooltip: open_key_tooltip.clone(),
+                    on_click: Rc::new(move |_window, cx| open_key_in_editor(&server_state, key.clone(), cx)),
+                }]
+            }))
             .fitted_to(content_area_width(window, cx));
         table.set_rows(rows);
-        self.table_state = Some(cx.new(|cx| TableState::new(table, window, cx)));
+        let table_state = cx.new(|cx| TableState::new(table, window, cx));
+        self._table_sub = Some(bind_text_table_double_click(&table_state, window, cx));
+        self.table_state = Some(table_state);
     }
 
     fn plottable_series(&self) -> Vec<TsSeries> {
@@ -405,13 +431,7 @@ impl ZedisTimeSeriesExplorer {
         let every: Vec<f64> = rows.iter().flat_map(|row| row.iter().copied()).collect();
         let (y_min, y_max) = value_range(&every);
         let tick_margin = (dates.len() / 6).max(1);
-        let palette = [
-            cx.theme().chart_1,
-            cx.theme().chart_2,
-            cx.theme().chart_3,
-            cx.theme().chart_4,
-            cx.theme().chart_5,
-        ];
+        let palette = series_palette(cx);
         let series = plotted
             .iter()
             .zip(rows)
@@ -439,34 +459,59 @@ impl ZedisTimeSeriesExplorer {
     }
 
     /// Which colour belongs to which series — an overlay without a legend is
-    /// a picture of nothing in particular.
-    fn render_legend(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = [
-            cx.theme().chart_1,
-            cx.theme().chart_2,
-            cx.theme().chart_3,
-            cx.theme().chart_4,
-            cx.theme().chart_5,
-        ];
+    /// a picture of nothing in particular, and clicking a key jumps to it.
+    fn render_legend(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = series_palette(cx);
+        let open_tooltip = i18n_common(cx, "open_key_tooltip");
+        let hover_bg = cx.theme().list_hover;
+        let radius = cx.theme().radius;
         let mut legend = h_flex().flex_wrap().gap_x_3().gap_y_1().items_center();
         for (index, series) in self.plottable_series().iter().enumerate() {
+            let key: SharedString = series.key.clone().into();
+            let target_key = key.clone();
+            let server_state = self.server_state.clone();
             legend = legend.child(
-                h_flex()
-                    .id(("ts-legend", index))
-                    .items_center()
-                    .gap_1()
+                focus_button(("ts-legend", index), key.clone(), window, cx)
+                    .tooltip({
+                        let tip = open_tooltip.clone();
+                        move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(radius)
+                    .hover(move |this| this.bg(hover_bg))
+                    .on_click(move |_, _window, cx| open_key_in_editor(&server_state, target_key.clone(), cx))
                     .child(
-                        div()
-                            .w(px(10.))
-                            .h(px(3.))
-                            .rounded_sm()
-                            .bg(palette[index % palette.len()]),
-                    )
-                    .child(Label::new(series.key.clone()).text_xs()),
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .w(px(10.))
+                                    .h(px(3.))
+                                    .rounded_sm()
+                                    .bg(palette[index % palette.len()]),
+                            )
+                            .child(Label::new(key).text_xs()),
+                    ),
             );
         }
         legend
     }
+}
+
+fn series_palette(cx: &App) -> [Hsla; MAX_PLOTTED] {
+    let theme = cx.theme();
+    [
+        theme.chart_1,
+        theme.chart_2,
+        theme.chart_3,
+        theme.chart_4,
+        theme.chart_5,
+        theme.magenta,
+        theme.cyan,
+        theme.yellow,
+    ]
 }
 
 impl Render for ZedisTimeSeriesExplorer {
@@ -542,7 +587,7 @@ impl Render for ZedisTimeSeriesExplorer {
                 .flex_1()
                 .min_h_0()
                 .gap_3()
-                .child(self.render_legend(cx))
+                .child(self.render_legend(window, cx))
                 .child(self.render_chart(cx))
                 // Beyond the plotted few the table is where the numbers stay
                 // readable, so it always lists every match.
@@ -690,5 +735,103 @@ mod tests {
             assert_eq!(rows[1][3].as_ref(), "NaN");
             assert_eq!(rows[1][4].as_ref(), "—");
         });
+    }
+
+    #[gpui::test]
+    fn legend_table_enter_and_palette_jump_to_key_with_distinct_colors(cx: &mut TestAppContext) {
+        use super::{MAX_PLOTTED, series_palette};
+        use crate::states::{Route, ServerView, ZedisGlobalStore};
+        use gpui::Focusable;
+        use gpui_kit::component::table::TableEvent;
+
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        cx.update_global::<ZedisGlobalStore, _>(|store, cx| {
+            store.update(cx, |state, cx| {
+                state.go_to(
+                    Route::Server {
+                        id: "s1".into(),
+                        db: 0,
+                        view: ServerView::TimeSeriesExplorer,
+                    },
+                    cx,
+                );
+            });
+        });
+
+        let palette = cx.read(series_palette);
+        assert_eq!(palette.len(), MAX_PLOTTED);
+        for i in 0..palette.len() {
+            for j in (i + 1)..palette.len() {
+                assert_ne!(palette[i], palette[j], "palette indices {i} and {j} must differ");
+            }
+        }
+
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let mut view = None;
+        let handle = cx.open_window(size(px(1080.), px(720.)), |window, cx| {
+            let panel = cx.new(|cx| ZedisTimeSeriesExplorer::new(server_state.clone(), window, cx));
+            view = Some(panel.clone());
+            Root::new(panel, window, cx)
+        });
+        let any: gpui::AnyWindowHandle = handle.into();
+        let panel = view.expect("ts explorer");
+        panel.update(cx, |explorer, cx| {
+            explorer.series = vec![
+                series("ts:cpu:a", &[(1000, 1.0), (2000, 2.0)]),
+                series("ts:cpu:b", &[(1000, 3.0), (2000, 4.0)]),
+            ];
+            explorer.table_state = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // Clicking legend item 0 jumps to ts:cpu:a in Editor.
+        cx.update_window(any, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("ts-legend", 0usize), cx);
+        })
+        .expect("click legend 0");
+        cx.run_until_parked();
+        cx.read_global::<ZedisGlobalStore, _>(|store, cx| {
+            assert_eq!(store.read(cx).route().server_view(), Some(ServerView::Editor));
+        });
+        assert_eq!(server_state.read_with(cx, |s, _| s.key()), Some("ts:cpu:a".into()));
+
+        // Pressing Enter on focused table row 1 jumps to ts:cpu:b in Editor.
+        cx.update_global::<ZedisGlobalStore, _>(|store, cx| {
+            store.update(cx, |state, cx| state.go_to_view(ServerView::TimeSeriesExplorer, cx));
+        });
+        cx.update_window(any, |_, window, cx| {
+            window.render_frame(cx);
+            let table = panel.read(cx).table_state.clone().expect("table built");
+            table.update(cx, |state, cx| {
+                state.set_selected_row(1, cx);
+                state.focus_handle(cx).focus(window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .expect("focus table row 1");
+        cx.simulate_keystrokes(any, "enter");
+        cx.run_until_parked();
+        cx.read_global::<ZedisGlobalStore, _>(|store, cx| {
+            assert_eq!(store.read(cx).route().server_view(), Some(ServerView::Editor));
+        });
+        assert_eq!(server_state.read_with(cx, |s, _| s.key()), Some("ts:cpu:b".into()));
+
+        // DoubleClickedRow opens row 0 cleanly too.
+        cx.update_global::<ZedisGlobalStore, _>(|store, cx| {
+            store.update(cx, |state, cx| state.go_to_view(ServerView::TimeSeriesExplorer, cx));
+        });
+        cx.update_window(any, |_, _window, cx| {
+            let table = panel.read(cx).table_state.clone().expect("table built");
+            table.update(cx, |_, cx| cx.emit(TableEvent::DoubleClickedRow(0)));
+        })
+        .expect("double click row 0");
+        cx.run_until_parked();
+        cx.read_global::<ZedisGlobalStore, _>(|store, cx| {
+            assert_eq!(store.read(cx).route().server_view(), Some(ServerView::Editor));
+        });
+        assert_eq!(server_state.read_with(cx, |s, _| s.key()), Some("ts:cpu:a".into()));
     }
 }

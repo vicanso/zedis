@@ -640,3 +640,72 @@ fn evaluated_alerts_update_snapshot_and_dispatch_webhook(cx: &mut TestAppContext
     set_configured_proxy("");
     get_active_alerts_snapshot().clear();
 }
+
+#[gpui::test]
+fn kpi_stat_cards_navigate_to_target_panels_and_command_stats_tab(cx: &mut TestAppContext) {
+    init_ui(cx);
+    cx.update_global::<ZedisGlobalStore, _>(|store, cx| {
+        store.update(cx, |state, cx| {
+            state.go_to(
+                Route::Server {
+                    id: "s1".into(),
+                    db: 0,
+                    view: ServerView::Metrics,
+                },
+                cx,
+            );
+        });
+    });
+
+    let server_state = cx.new(|_| ZedisServerState::default());
+    let mut view_slot = None;
+    let handle = cx.open_window(size(px(1100.), px(800.)), |window, cx| {
+        let view = cx.new(|cx| ZedisMetrics::new(server_state.clone(), window, cx));
+        view.update(cx, |this, cx| {
+            this.latest_metrics = Some(RedisMetrics {
+                used_memory: 4096,
+                connected_clients: 5,
+                blocked_clients: 1,
+                instantaneous_ops_per_sec: 120,
+                latency_ms: 8,
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        view_slot = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = view_slot.expect("metrics view");
+    let any: gpui::AnyWindowHandle = handle.into();
+    cx.run_until_parked();
+
+    for (card_id, expected_view) in [
+        ("metrics-stat-card-memory", ServerView::MemoryAnalysis),
+        ("metrics-stat-card-clients", ServerView::Clients),
+        ("metrics-stat-card-latency", ServerView::Slowlog),
+    ] {
+        cx.update_global::<ZedisGlobalStore, _>(|store, cx| {
+            store.update(cx, |state, cx| state.go_to_view(ServerView::Metrics, cx));
+        });
+        cx.update_window(any, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(card_id, cx);
+        })
+        .expect("click KPI stat card");
+        cx.run_until_parked();
+        cx.read_global::<ZedisGlobalStore, _>(|store, cx| {
+            assert_eq!(store.read(cx).route().server_view(), Some(expected_view));
+        });
+    }
+
+    // Ops card switches to the CommandStats tab within Metrics.
+    cx.update_window(any, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("metrics-stat-card-ops", cx);
+    })
+    .expect("click ops KPI stat card");
+    cx.run_until_parked();
+    view.read_with(cx, |this, _| {
+        assert_eq!(this.active_tab, MetricsTab::CommandStats);
+    });
+}

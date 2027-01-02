@@ -18,6 +18,7 @@
 use super::top_commands::{format_bytes, format_us_as_ms};
 use super::*;
 use crate::helpers::format_human_duration;
+use zedis_core::tally::first_arg_is_key;
 
 /// A single row in the slowlog table, pre-formatted for display.
 #[derive(Clone, Debug)]
@@ -304,21 +305,38 @@ pub(super) fn build_table(
     });
     // An `EVALSHA` names a script by its digest and nothing else; where the
     // server can show the source (Valkey's `SCRIPT SHOW`), the arguments
-    // cell grows a button that does.
+    // cell offers it. Commands whose first argument is a key get "Open key".
     let show_script_tooltip = i18n_slowlog_editor(cx, "show_script_tooltip");
-    let show_script: CellActionProvider = Rc::new(move |col_ix, cells| {
-        if col_ix != ARGS_COLUMN || !script_show_supported.get() {
+    let open_key_tooltip = i18n_common(cx, "open_key_tooltip");
+    let row_actions: CellActionProvider = Rc::new(move |col_ix, cells| {
+        if col_ix != ARGS_COLUMN {
             return Vec::new();
         }
-        let Some(sha) = evalsha_digest(cells) else {
-            return Vec::new();
-        };
-        let editor = editor.clone();
-        vec![CellAction {
-            icon: IconName::Search,
-            tooltip: show_script_tooltip.clone(),
-            on_click: Rc::new(move |window, cx| open_script_source(editor.clone(), sha.clone(), window, cx)),
-        }]
+        let mut actions = Vec::new();
+        if script_show_supported.get()
+            && let Some(sha) = evalsha_digest(cells)
+        {
+            let editor = editor.clone();
+            actions.push(CellAction {
+                icon: IconName::Search,
+                tooltip: show_script_tooltip.clone(),
+                on_click: Rc::new(move |window, cx| open_script_source(editor.clone(), sha.clone(), window, cx)),
+            });
+        }
+        if let Some(key) = open_key_target(cells) {
+            let editor = editor.clone();
+            actions.push(CellAction {
+                icon: IconName::Search,
+                tooltip: open_key_tooltip.clone(),
+                on_click: Rc::new(move |_window, cx| {
+                    if let Some(editor) = editor.upgrade() {
+                        let server_state = editor.read(cx).server_state.clone();
+                        open_key_in_editor(&server_state, key.clone(), cx);
+                    }
+                }),
+            });
+        }
+        actions
     });
     let this_app_label = i18n_common(cx, "this_app");
     let cell_style: CellStyleProvider = Rc::new(move |col_ix, cells, _cx| {
@@ -335,8 +353,19 @@ pub(super) fn build_table(
         .copy_tooltip(i18n_common(cx, "copy_cell_tooltip"))
         .cell_style(cell_style)
         .cell_render(chip)
-        .cell_action(show_script)
+        .cell_action(row_actions)
         .fitted_to(content_width)
+}
+
+/// First key argument for commands whose first parameter is a Redis key.
+fn open_key_target(cells: &[SharedString]) -> Option<SharedString> {
+    let command = cells.get(COMMAND_COLUMN)?;
+    let command_word = command.split_whitespace().next()?;
+    if !first_arg_is_key(command_word) {
+        return None;
+    }
+    let key = cells.get(ARGS_COLUMN)?.split_whitespace().next()?;
+    (!key.is_empty()).then(|| SharedString::from(key.to_string()))
 }
 
 /// The digest an `EVALSHA` / `EVALSHA_RO` row names — its first argument,
