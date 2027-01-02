@@ -186,13 +186,17 @@ impl ZedisBytesEditor {
                 .update(cx, |state, cx| state.restore_bytes_value_view_as(saved, cx));
         }
 
-        let server_state = self.server_state.read(cx);
-        let value = server_state.value();
-        if value.map(|value| value.is_loading()).unwrap_or(false) {
-            return;
-        }
-        let readonly = server_state.readonly();
-        let bitmap_candidate = value.is_some_and(is_bitmap_candidate);
+        let (readonly, reason_key, bitmap_candidate) = {
+            let server_state = self.server_state.read(cx);
+            if server_state.value().is_some_and(|v| v.is_loading()) {
+                return;
+            }
+            (
+                server_state.readonly(),
+                server_state.readonly_reason_key(),
+                server_state.value().is_some_and(is_bitmap_candidate),
+            )
+        };
 
         // Reset modification flag since we're loading a new value
         self.set_value_modified(false, cx);
@@ -234,7 +238,7 @@ impl ZedisBytesEditor {
             let unsendable = past_write_limit(redis_bytes_value.bytes.len());
             self.hex_editable = !(readonly || module_dump || preview || unsendable);
             self.hex_disabled_reason = if readonly {
-                Some(i18n_common(cx, "disable_in_readonly"))
+                Some(i18n_common(cx, reason_key))
             } else if unsendable {
                 Some(i18n_editor(cx, "read_only_past_write_limit_title"))
             } else if module_dump || preview {

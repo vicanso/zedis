@@ -13,8 +13,10 @@
 // limitations under the License.
 
 use super::ZedisArrayEditor;
-use crate::states::{i18n_array_editor, i18n_common};
-use gpui::{Context, Window, canvas, div, prelude::*, px, rems};
+use crate::connection::WRITE_UNLOCK_SECS;
+use crate::states::{i18n_array_editor, i18n_common, i18n_editor, i18n_status_bar};
+use crate::views::confirm_unlock_writes;
+use gpui::{Context, SharedString, Window, canvas, div, prelude::*, px, rems};
 use gpui_kit::{
     assets::IconName,
     component::{
@@ -37,6 +39,7 @@ use zedis_ui::{ZedisSkeletonLoading, stat_chip};
 impl ZedisArrayEditor {
     fn render_summary_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let readonly = self.readonly(cx);
+        let is_write_locked = self.server_state.read(cx).is_write_locked();
         let mut chips = h_flex().flex_wrap().items_center().gap_2();
         if let Some(info) = self.info.as_ref() {
             chips = chips
@@ -77,7 +80,24 @@ impl ZedisArrayEditor {
             .border_b_1()
             .border_color(cx.theme().border)
             .child(chips)
-            .when(readonly, |this| {
+            .when(is_write_locked, |this| {
+                let tooltip: SharedString = i18n_status_bar(cx, "write_locked_tooltip")
+                    .replace("%{minutes}", &(WRITE_UNLOCK_SECS / 60).to_string())
+                    .into();
+                this.child(
+                    Button::new("array-unlock-writes")
+                        .warning()
+                        .small()
+                        .compact()
+                        .icon(IconName::Lock)
+                        .label(i18n_editor(cx, "unlock_writes"))
+                        .tooltip(tooltip)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            confirm_unlock_writes(this.server_state.clone(), None, None, window, cx, |_, _| {});
+                        })),
+                )
+            })
+            .when(readonly && !is_write_locked, |this| {
                 this.child(
                     div().id("array-readonly-badge").child(
                         Tag::secondary().small().child(

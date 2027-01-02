@@ -180,6 +180,10 @@ impl ZedisStatusBar {
         let tag_text = server_state.tag.clone();
         let tag_chip = resolve_tag_chip(server_state.tag_color_key.as_deref(), cx.theme().is_dark());
         let is_replica = server_state.is_replica;
+        let (is_write_locked, is_strict_readonly) = {
+            let s = self.server_state.read(cx);
+            (s.is_write_locked(), s.is_strict_readonly())
+        };
         let gates = ToolGateSnapshot {
             has_server_state: true,
             facts_loaded: server_state.facts_loaded,
@@ -190,6 +194,8 @@ impl ZedisStatusBar {
             supports_hotkeys: server_state.supports_hotkeys,
             supports_timeseries: server_state.supports_timeseries,
             readonly: self.readonly,
+            write_locked: is_write_locked,
+            strict_readonly: is_strict_readonly,
             features: server_state.features.clone(),
         };
         let status_text = cx.theme().muted_foreground;
@@ -306,68 +312,78 @@ impl ZedisStatusBar {
                     })
                     .child({
                         // A locked entry's lock is a window, not a switch (ADR
-                        // 14): closed, the button asks the lock's question and
-                        // opens it for a while; open, it shows what is left and
-                        // closes it. Any other entry keeps the plain toggle.
-                        let (windowed, remaining) = {
+                        // 14): closed, the button warns and opens the unlock
+                        // confirm; open, it shows what is left and locks early.
+                        // Strict read-only cannot toggle or unlock, and normal
+                        // entries keep the plain session toggle.
+                        let (is_write_locked, is_strict_readonly, windowed, remaining) = {
                             let state = self.server_state.read(cx);
-                            // Not for an account or ACL user that may not
-                            // write at all: there is no window to open.
                             (
+                                state.is_write_locked(),
+                                state.is_strict_readonly(),
                                 state.write_locked() && !state.strict_readonly(),
                                 state.unlock_remaining(),
                             )
                         };
                         let minutes_left = remaining.map(|left| left.as_secs().div_ceil(60));
-                        let tooltip: SharedString = match (windowed, minutes_left) {
-                            (true, Some(minutes)) => i18n_status_bar(cx, "unlocked_tooltip")
+                        let tooltip: SharedString = if is_strict_readonly {
+                            i18n_common(cx, "strict_readonly_locked")
+                        } else if let Some(minutes) = minutes_left.filter(|_| windowed) {
+                            i18n_status_bar(cx, "unlocked_tooltip")
                                 .replace("%{minutes}", &minutes.to_string())
-                                .into(),
-                            (true, None) => i18n_status_bar(cx, "write_locked_tooltip")
+                                .into()
+                        } else if is_write_locked {
+                            i18n_status_bar(cx, "write_locked_tooltip")
                                 .replace("%{minutes}", &(WRITE_UNLOCK_SECS / 60).to_string())
-                                .into(),
-                            (false, _) => readonly_tooltip,
+                                .into()
+                        } else {
+                            readonly_tooltip
                         };
-                        Button::new("zedis-status-bar-server-toggle-readonly")
-                            .ghost()
+                        let mut readonly_btn = Button::new("zedis-status-bar-server-toggle-readonly")
                             .small()
-                            .tooltip(tooltip)
-                            .when(self.readonly, |this| {
-                                this.icon(Icon::new(IconName::Lock).text_color(status_text))
-                            })
-                            .when(!self.readonly, |this| {
-                                this.icon(Icon::new(IconName::LockOpen).text_color(status_text))
-                            })
-                            .when_some(minutes_left.filter(|_| windowed), |this, minutes| {
-                                this.label(
-                                    i18n_status_bar(cx, "unlocked_chip").replace("%{minutes}", &minutes.to_string()),
-                                )
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if !windowed {
-                                    this.server_state.update(cx, |state, cx| state.toggle_readonly(cx));
-                                    return;
-                                }
-                                if minutes_left.is_some() {
-                                    this.server_state.update(cx, |state, cx| state.lock_writes(cx));
-                                    return;
-                                }
-                                let Ok(server) = get_server(this.server_state.read(cx).server_id()) else {
-                                    return;
-                                };
-                                let server_state = this.server_state.clone();
-                                confirm_dangerous_command(
-                                    &server,
-                                    server_state.read(cx).db(),
-                                    &DangerKind::WriteLocked,
-                                    None,
-                                    window,
-                                    cx,
-                                    move |_, cx| {
-                                        server_state.update(cx, |state, cx| state.unlock_writes(cx));
-                                    },
-                                );
-                            }))
+                            .tooltip(tooltip);
+                        if is_write_locked {
+                            readonly_btn = readonly_btn
+                                .warning()
+                                .compact()
+                                .icon(Icon::new(IconName::Lock))
+                                .label(i18n_status_bar(cx, "locked_chip"));
+                        } else {
+                            readonly_btn = readonly_btn
+                                .ghost()
+                                .when(is_strict_readonly, |this| {
+                                    this.compact()
+                                        .disabled(true)
+                                        .icon(Icon::new(IconName::Lock).text_color(status_text))
+                                        .label(i18n_status_bar(cx, "readonly_chip"))
+                                })
+                                .when(!is_strict_readonly && self.readonly, |this| {
+                                    this.icon(Icon::new(IconName::Lock).text_color(status_text))
+                                })
+                                .when(!is_strict_readonly && !self.readonly, |this| {
+                                    this.icon(Icon::new(IconName::LockOpen).text_color(status_text))
+                                })
+                                .when_some(minutes_left.filter(|_| windowed), |this, minutes| {
+                                    this.label(
+                                        i18n_status_bar(cx, "unlocked_chip")
+                                            .replace("%{minutes}", &minutes.to_string()),
+                                    )
+                                });
+                        }
+                        readonly_btn.on_click(cx.listener(move |this, _, window, cx| {
+                            if is_strict_readonly {
+                                return;
+                            }
+                            if minutes_left.is_some() && windowed {
+                                this.server_state.update(cx, |state, cx| state.lock_writes(cx));
+                                return;
+                            }
+                            if is_write_locked {
+                                confirm_unlock_writes(this.server_state.clone(), None, None, window, cx, |_, _| {});
+                                return;
+                            }
+                            this.server_state.update(cx, |state, cx| state.toggle_readonly(cx));
+                        }))
                     })
                     .child(
                         Button::new("zedis-status-bar-tools")

@@ -176,6 +176,15 @@ impl ZedisKvTable {
     }
 
     pub(super) fn handle_add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.server_state.read(cx).is_write_locked() && self.base_mode.contains(KvTableMode::ADD) {
+            let table = cx.entity().downgrade();
+            confirm_unlock_writes(self.server_state.clone(), None, None, window, cx, move |window, cx| {
+                if let Some(table) = table.upgrade() {
+                    table.update(cx, |this, cx| this.handle_add_row(window, cx));
+                }
+            });
+            return;
+        }
         if !self.mode.contains(KvTableMode::ADD) {
             return;
         }
@@ -360,18 +369,26 @@ impl ZedisKvTable {
         self.confirm_remove_row(row_ix, window, cx);
     }
 
-    pub(super) fn row_menu(&self) -> KvRowMenu {
+    pub(super) fn row_menu(&self, cx: &App) -> KvRowMenu {
+        let is_write_locked = self.server_state.read(cx).is_write_locked();
         let mutates = self
             .mode
             .intersects(KvTableMode::UPDATE | KvTableMode::REMOVE | KvTableMode::ADD);
         let editable = self.mode.contains(KvTableMode::UPDATE)
             && Capability::MutateContainer.allowed(self.readonly)
             && !self.projection.spec().readonly_on_edit;
+        let removable = self.mode.contains(KvTableMode::REMOVE)
+            || (is_write_locked && self.base_mode.contains(KvTableMode::REMOVE));
+        let ttl = (editable
+            || (is_write_locked
+                && self.base_mode.contains(KvTableMode::UPDATE)
+                && !self.projection.spec().readonly_on_edit))
+            && self.projection.supports_row_ttl();
         KvRowMenu {
             openable: Capability::ViewEntry.allowed(self.readonly) || mutates,
             editable,
-            removable: self.mode.contains(KvTableMode::REMOVE),
-            ttl: editable && self.projection.supports_row_ttl(),
+            removable,
+            ttl,
         }
     }
 
@@ -382,6 +399,17 @@ impl ZedisKvTable {
                 .update(cx, |state, cx| state.set_selected_row(row_ix, cx)),
             KvRowAction::Remove(row_ix) => self.confirm_remove_row(row_ix, window, cx),
             KvRowAction::SetTtl(row_ix) => {
+                if self.server_state.read(cx).is_write_locked() {
+                    let table = cx.entity().downgrade();
+                    confirm_unlock_writes(self.server_state.clone(), None, None, window, cx, move |window, cx| {
+                        if let Some(table) = table.upgrade() {
+                            table.update(cx, |this, cx| {
+                                this.run_row_action(KvRowAction::SetTtl(row_ix), window, cx)
+                            });
+                        }
+                    });
+                    return;
+                }
                 let name = self.projection.get(row_ix, PRIMARY_COL_IX).unwrap_or_default();
                 let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
                 let prompt = t!("kv_table.field_ttl_prompt", field = name, locale = locale).to_string();
@@ -396,11 +424,33 @@ impl ZedisKvTable {
                     cx,
                 );
             }
-            KvRowAction::RemoveTtl(row_ix) => self.dispatch_set_row_ttl(row_ix, None, cx),
+            KvRowAction::RemoveTtl(row_ix) => {
+                if self.server_state.read(cx).is_write_locked() {
+                    let table = cx.entity().downgrade();
+                    confirm_unlock_writes(self.server_state.clone(), None, None, window, cx, move |window, cx| {
+                        if let Some(table) = table.upgrade() {
+                            table.update(cx, |this, cx| {
+                                this.run_row_action(KvRowAction::RemoveTtl(row_ix), window, cx)
+                            });
+                        }
+                    });
+                    return;
+                }
+                self.dispatch_set_row_ttl(row_ix, None, cx);
+            }
         }
     }
 
     pub(super) fn confirm_remove_row(&mut self, row_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.server_state.read(cx).is_write_locked() && self.base_mode.contains(KvTableMode::REMOVE) {
+            let table = cx.entity().downgrade();
+            confirm_unlock_writes(self.server_state.clone(), None, None, window, cx, move |window, cx| {
+                if let Some(table) = table.upgrade() {
+                    table.update(cx, |this, cx| this.confirm_remove_row(row_ix, window, cx));
+                }
+            });
+            return;
+        }
         if !self.mode.contains(KvTableMode::REMOVE) {
             return;
         }

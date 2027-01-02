@@ -892,3 +892,82 @@ fn filtered_empty_partial_scan_exposes_load_more_and_advances_past_page_15(cx: &
     assert_eq!(scan_cmds.len(), 16);
     assert_eq!(scan_cmds[15].get(1).map(String::as_str), Some("15"));
 }
+
+#[gpui::test]
+fn write_locked_key_tree_keeps_add_and_batch_triggers_clickable_unlike_strict_readonly(cx: &mut TestAppContext) {
+    use crate::connection::{AccessMode, RedisServer, ScriptedRespCarrier, register_test_server};
+    use crate::states::ServerEvent;
+    use gpui::AppContext;
+
+    init_ui(cx);
+    let server = RedisServer {
+        name: "prod-key-tree".into(),
+        host: "127.0.0.1".into(),
+        port: 6379,
+        write_lock: Some(true),
+        ..Default::default()
+    };
+    let guard = register_test_server(server, ScriptedRespCarrier::standalone("7.2.4"));
+    let server_id = guard.server_id().to_string();
+
+    let server_state = cx.new(|_| ZedisServerState::default());
+    server_state.update(cx, |state, cx| {
+        state.select(server_id.into(), 0, cx);
+        state.set_access_mode_for_test(AccessMode::SafeMode);
+        cx.emit(ServerEvent::ServerInfoUpdated);
+    });
+    cx.run_until_parked();
+
+    let mut tree_slot = None;
+    let handle = cx.open_window(size(px(420.), px(640.)), |window, cx| {
+        let view = cx.new(|cx| ZedisKeyTree::new(server_state.clone(), window, cx));
+        tree_slot = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let handle: AnyWindowHandle = handle.into();
+    let tree = tree_slot.expect("tree built");
+    cx.run_until_parked();
+
+    // Multi-select picks keep batch delete & TTL buttons visible when write-locked.
+    tree.update(cx, |tree, cx| {
+        tree.key_tree_list_state.update(cx, |list, cx| {
+            list.delegate_mut().set_pick("a".into(), true, 0);
+            cx.notify();
+        });
+        cx.notify();
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("key-tree-add-btn").disabled(), None);
+        assert!(window.try_find("key-tree-batch-delete").is_some());
+        assert!(window.try_find("key-tree-batch-ttl").is_some());
+        window.click("key-tree-add-btn", cx);
+    })
+    .expect("click add key while write-locked");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "clicking + on write-locked tree prompts unlock"
+        );
+        window.within("dialog").click("cancel", cx);
+    })
+    .expect("cancel add-key unlock confirm");
+    cx.run_until_parked();
+
+    // StrictReadOnly: add key disabled and batch delete/TTL hidden.
+    server_state.update(cx, |state, cx| {
+        state.set_access_mode_for_test(AccessMode::StrictReadOnly);
+        cx.emit(ServerEvent::ServerInfoUpdated);
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("key-tree-add-btn").disabled(), Some(true));
+        assert!(window.try_find("key-tree-batch-delete").is_none());
+        assert!(window.try_find("key-tree-batch-ttl").is_none());
+    })
+    .expect("strict readonly tree");
+}

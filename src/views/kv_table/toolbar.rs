@@ -41,7 +41,9 @@ impl ZedisKvTable {
         let selected_count = self.table_state.read(cx).delegate().selected_count();
         let key_ops = self.key_ops();
         let score_range = self.server_state.read(cx).zset_score_range();
-        let can_add = self.mode.contains(KvTableMode::ADD);
+        let is_write_locked = self.server_state.read(cx).is_write_locked();
+        let can_add =
+            self.mode.contains(KvTableMode::ADD) || (is_write_locked && self.base_mode.contains(KvTableMode::ADD));
         let can_filter = self.mode.contains(KvTableMode::FILTER);
         let show_export = saves_files() && self.items_count > 0 && Capability::ExportCsv.allowed(self.readonly);
         let has_key_ops = !key_ops.is_empty();
@@ -85,12 +87,17 @@ impl ZedisKvTable {
                     .min_w_0()
                     .gap_2()
                     .when(can_add, |this| {
+                        let tooltip = if is_write_locked {
+                            i18n_common(cx, "unlock_to_continue")
+                        } else {
+                            i18n_kv_table(cx, "add_value_tooltip")
+                        };
                         this.child(
                             Button::new("add-value-btn")
                                 .outline()
                                 .icon(IconName::FilePlusCorner)
                                 .label(i18n_common(cx, "add"))
-                                .tooltip(i18n_kv_table(cx, "add_value_tooltip"))
+                                .tooltip(tooltip)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.handle_add_row(window, cx);
                                 })),

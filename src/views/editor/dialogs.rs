@@ -45,6 +45,15 @@ impl ZedisEditor {
     /// fires a `RENAMENX`; a destination collision comes back via
     /// `ServerEvent::RenameTargetExists` and routes to the overwrite confirm.
     pub(super) fn open_rename_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.server_state.read(cx).is_write_locked() {
+            let editor = cx.entity().downgrade();
+            confirm_unlock_writes(self.server_state.clone(), None, None, window, cx, move |window, cx| {
+                if let Some(editor) = editor.upgrade() {
+                    editor.update(cx, |this, cx| this.open_rename_dialog(window, cx));
+                }
+            });
+            return;
+        }
         if self.readonly {
             return;
         }
@@ -590,7 +599,7 @@ fn open_delete_anyway_flow(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let (can_delete, gate, server_id, db) = server_state.read_with(cx, |state, _| {
+    let (can_delete, gate, server_id, _db) = server_state.read_with(cx, |state, _| {
         (
             state.can(Capability::DeleteKey),
             state.write_gate(),
@@ -609,26 +618,10 @@ fn open_delete_anyway_flow(
         });
         return;
     }
-    if gate == WriteGate::Locked
-        && let Ok(server) = get_server(&server_id)
-    {
-        let state_for_unlock = server_state.clone();
-        confirm_dangerous_command(
-            &server,
-            db,
-            &DangerKind::WriteLocked,
-            None,
-            window,
-            cx,
-            move |window, cx| {
-                state_for_unlock.update(cx, |state, cx| state.unlock_writes(cx));
-                let state_after = state_for_unlock.clone();
-                let key = key.clone();
-                window.defer(cx, move |window, cx| {
-                    open_delete_anyway_flow(state_after, key, window, cx);
-                });
-            },
-        );
+    if gate == WriteGate::Locked {
+        confirm_unlock_writes(server_state.clone(), None, None, window, cx, move |window, cx| {
+            open_delete_anyway_flow(server_state.clone(), key.clone(), window, cx);
+        });
     }
 }
 

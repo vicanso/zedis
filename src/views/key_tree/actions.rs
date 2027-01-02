@@ -343,6 +343,12 @@ fn on_tree_target_action(
         }
         KeyTreeAction::RenameKey(key) => {
             let key = key.clone();
+            let key_for_unlock = key.clone();
+            if this.prompt_unlock_if_locked(window, cx, move |this, window, cx| {
+                on_tree_target_action(this, &KeyTreeAction::RenameKey(key_for_unlock.clone()), window, cx);
+            }) {
+                return;
+            }
             let different_key = this.server_state.read(cx).key().as_ref() != Some(&key);
             if different_key && this.has_unsaved_edits(cx) {
                 let tree = cx.entity().downgrade();
@@ -376,10 +382,17 @@ fn on_tree_target_action(
             });
         }
         KeyTreeAction::DeleteFolder(id) => {
+            let id = id.clone();
+            let id_for_unlock = id.clone();
+            if this.prompt_unlock_if_locked(window, cx, move |this, window, cx| {
+                on_tree_target_action(this, &KeyTreeAction::DeleteFolder(id_for_unlock.clone()), window, cx);
+            }) {
+                return;
+            }
             if !this.server_state.read(cx).can(Capability::DeleteFolder) {
                 return;
             }
-            folder_delete::open_folder_delete_dialog(this, id.clone(), window, cx);
+            folder_delete::open_folder_delete_dialog(this, id, window, cx);
         }
         KeyTreeAction::PersistMultipleKeys => persist_picks(this, window, cx),
         KeyTreeAction::PersistFolder(id) => persist_folder(this, id, window, cx),
@@ -387,15 +400,52 @@ fn on_tree_target_action(
         KeyTreeAction::SetTtlFolder(id) => set_ttl_folder(this, id, window, cx),
         KeyTreeAction::SetTtlKey(id) => set_ttl_key(this, id, window, cx),
         KeyTreeAction::PersistKey(id) => {
-            let keys = vec![id.clone()];
+            let id = id.clone();
+            let id_for_unlock = id.clone();
+            if this.prompt_unlock_if_locked(window, cx, move |this, window, cx| {
+                on_tree_target_action(this, &KeyTreeAction::PersistKey(id_for_unlock.clone()), window, cx);
+            }) {
+                return;
+            }
+            let keys = vec![id];
             this.server_state
                 .update(cx, |state, cx| state.batch_set_ttl_keys(keys, None, None, cx));
         }
         KeyTreeAction::ExportSelectedKeys => export_picks(this, window, cx),
         KeyTreeAction::ExportFolder(folder) => export_folder(this, folder, window, cx),
         KeyTreeAction::ExportKey(id) => export_key(this, id, window, cx),
-        KeyTreeAction::PatternBulkOps => pattern_ops::open_pattern_ops_dialog(this, window, cx),
+        KeyTreeAction::PatternBulkOps => {
+            if this.prompt_unlock_if_locked(window, cx, |this, window, cx| {
+                pattern_ops::open_pattern_ops_dialog(this, window, cx);
+            }) {
+                return;
+            }
+            pattern_ops::open_pattern_ops_dialog(this, window, cx);
+        }
         _ => {}
+    }
+}
+
+impl ZedisKeyTree {
+    /// If writes are blocked solely by an active entry-level `SafeMode` lock,
+    /// ask the user to unlock writes first and run `after_unlock` once the
+    /// confirm dialog closes.
+    pub(super) fn prompt_unlock_if_locked(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        after_unlock: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> bool {
+        if !self.server_state.read(cx).is_write_locked() {
+            return false;
+        }
+        let tree = cx.entity().downgrade();
+        confirm_unlock_writes(self.server_state.clone(), None, None, window, cx, move |window, cx| {
+            if let Some(tree) = tree.upgrade() {
+                tree.update(cx, |this, cx| after_unlock(this, window, cx));
+            }
+        });
+        true
     }
 }
 
@@ -415,9 +465,10 @@ fn delete_selected_tree_target(this: &mut ZedisKeyTree, window: &mut Window, cx:
             selected_leaf,
         )
     };
-    let (can_delete_keys, can_delete_folder, can_delete_key, open_key) = {
+    let (is_write_locked, can_delete_keys, can_delete_folder, can_delete_key, open_key) = {
         let server = this.server_state.read(cx);
         (
+            server.is_write_locked(),
             server.can(Capability::DeleteKeys),
             server.can(Capability::DeleteFolder),
             server.can(Capability::DeleteKey),
@@ -425,15 +476,19 @@ fn delete_selected_tree_target(this: &mut ZedisKeyTree, window: &mut Window, cx:
         )
     };
     if multi {
-        if can_delete_keys {
+        if can_delete_keys || is_write_locked {
             delete_picks(this, window, cx);
         }
     } else if let Some(folder) = selected_folder {
-        if can_delete_folder {
+        if is_write_locked {
+            this.prompt_unlock_if_locked(window, cx, move |this, window, cx| {
+                on_tree_target_action(this, &KeyTreeAction::DeleteFolder(folder.clone()), window, cx);
+            });
+        } else if can_delete_folder {
             folder_delete::open_folder_delete_dialog(this, folder, window, cx);
         }
     } else if let Some(key) = open_key.or(selected_leaf)
-        && can_delete_key
+        && (can_delete_key || is_write_locked)
     {
         delete_key(this, &key, window, cx);
     }

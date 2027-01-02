@@ -30,7 +30,7 @@ use crate::{
         ServerEvent, WriteGate, ZedisGlobalStore, ZedisServerState, command_history, i18n_common, i18n_terminal,
         record_command, update_app_state_and_save_quiet,
     },
-    views::{bridge_danger, confirm_dangerous_command},
+    views::{bridge_danger, confirm_dangerous_command, confirm_unlock_writes},
 };
 #[cfg(not(target_family = "wasm"))]
 use gpui::Task;

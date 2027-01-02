@@ -34,8 +34,8 @@ use crate::{
     },
     views::{
         JsonTreeEvent, JsonTreeTarget, ZedisJsonTree, confirm_discard_unsaved_edits,
-        confirm_discard_unsaved_edits_with_cancel, export_to_file, key_op_title_key, open_key_op_dialog,
-        open_score_filter_dialog, open_ttl_dialog,
+        confirm_discard_unsaved_edits_with_cancel, confirm_unlock_writes, export_to_file, key_op_title_key,
+        open_key_op_dialog, open_score_filter_dialog, open_ttl_dialog,
         placeholders::Placeholders,
         value_preview::{ReadonlyPreviewEditor, render_decoded_image_box},
     },
@@ -753,7 +753,7 @@ impl Render for ZedisKvTable {
             .filter(|row| *row != usize::MAX)
             .or_else(|| self.table_state.read(cx).selected_row());
         let inspector_open = self.edit_row.is_some();
-        let row_menu = self.row_menu();
+        let row_menu = self.row_menu(cx);
         self.table_state.update(cx, |state, _| {
             let delegate = state.delegate_mut();
             delegate.set_open_row(open_row);

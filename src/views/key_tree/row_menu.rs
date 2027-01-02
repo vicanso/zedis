@@ -28,6 +28,9 @@ pub(super) struct RowMenu {
     pub(super) selected: bool,
     pub(super) selected_items_count: usize,
     pub(super) readonly: bool,
+    /// Whether writes are gated solely by an active entry-level `SafeMode`
+    /// lock (so write items stay discoverable and ask to unlock first).
+    pub(super) is_write_locked: bool,
     /// Whether the key may still expire: Remove TTL is offered then.
     pub(super) may_expire: bool,
 }
@@ -58,12 +61,14 @@ impl RowMenu {
             selected,
             selected_items_count,
             readonly,
+            is_write_locked,
             may_expire,
         } = self;
+        let write_readonly = readonly && !is_write_locked;
         // Capability matrix (`connection::Capability`) is the
         // source of truth for what survives read-only mode.
         if selected && selected_items_count > 1 {
-            if Capability::DeleteKeys.allowed(readonly) {
+            if Capability::DeleteKeys.allowed(write_readonly) {
                 let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();
                 let text = t!(
                     "key_tree.delete_keys_tooltip",
@@ -77,14 +82,14 @@ impl RowMenu {
                         .danger(),
                 );
             }
-            if Capability::SetTtl.allowed(readonly) {
+            if Capability::SetTtl.allowed(write_readonly) {
                 menu = menu.menu_element_with_icon(
                     IconName::Clock3,
                     Box::new(KeyTreeAction::SetTtlMultipleKeys),
                     move |_, cx| Label::new(i18n_key_tree(cx, "set_ttl_tooltip")),
                 );
             }
-            if Capability::PersistTtl.allowed(readonly) {
+            if Capability::PersistTtl.allowed(write_readonly) {
                 menu = menu.menu_element_with_icon(
                     IconName::Clock3,
                     Box::new(KeyTreeAction::PersistMultipleKeys),
@@ -106,7 +111,7 @@ impl RowMenu {
                     move |_, cx| Label::new(i18n_key_tree(cx, "watch_prefix")),
                 );
             }
-            if Capability::DeleteFolder.allowed(readonly) {
+            if Capability::DeleteFolder.allowed(write_readonly) {
                 menu = menu.item(
                     PopupMenuItem::new(i18n_key_tree(cx, "delete_folder_tooltip"))
                         .icon(IconName::X)
@@ -114,14 +119,14 @@ impl RowMenu {
                         .danger(),
                 );
             }
-            if Capability::SetTtl.allowed(readonly) {
+            if Capability::SetTtl.allowed(write_readonly) {
                 menu = menu.menu_element_with_icon(
                     IconName::Clock3,
                     Box::new(KeyTreeAction::SetTtlFolder(id.clone())),
                     move |_, cx| Label::new(i18n_key_tree(cx, "set_ttl_tooltip")),
                 );
             }
-            if Capability::PersistTtl.allowed(readonly) {
+            if Capability::PersistTtl.allowed(write_readonly) {
                 menu = menu.menu_element_with_icon(
                     IconName::Clock3,
                     Box::new(KeyTreeAction::PersistFolder(id.clone())),
@@ -129,7 +134,7 @@ impl RowMenu {
                 );
             }
         } else {
-            if Capability::DeleteKey.allowed(readonly) {
+            if Capability::DeleteKey.allowed(write_readonly) {
                 menu = menu.item(
                     PopupMenuItem::new(i18n_key_tree(cx, "delete_key_tooltip"))
                         .icon(IconName::X)
@@ -139,14 +144,14 @@ impl RowMenu {
             }
             // What a folder and a selection offer, for one
             // key (#226).
-            if Capability::SetTtl.allowed(readonly) {
+            if Capability::SetTtl.allowed(write_readonly) {
                 menu = menu.menu_element_with_icon(
                     IconName::Clock3,
                     Box::new(KeyTreeAction::SetTtlKey(id.clone())),
                     move |_, cx| Label::new(i18n_key_tree(cx, "set_ttl_tooltip")),
                 );
             }
-            if may_expire && Capability::PersistTtl.allowed(readonly) {
+            if may_expire && Capability::PersistTtl.allowed(write_readonly) {
                 menu = menu.menu_element_with_icon(
                     IconName::Clock3,
                     Box::new(KeyTreeAction::PersistKey(id.clone())),
@@ -253,8 +258,10 @@ impl RowMenu {
             ref id,
             is_folder,
             readonly,
+            is_write_locked,
             ..
         } = self;
+        let write_readonly = readonly && !is_write_locked;
         // Single-row affordances: copy name / prefix,
         // rename, favorite toggle.
         if multi_selection_count == 0 {
@@ -279,7 +286,7 @@ impl RowMenu {
                 }
             }
             if !is_folder {
-                if Capability::RenameKey.allowed(readonly) {
+                if Capability::RenameKey.allowed(write_readonly) {
                     menu = menu.menu_element_with_icon(
                         IconName::FilePenLine,
                         Box::new(KeyTreeAction::RenameKey(id.clone())),
@@ -331,6 +338,7 @@ mod tests {
             selected: true,
             selected_items_count: 1,
             readonly: false,
+            is_write_locked: false,
             may_expire: true,
         };
         assert_eq!(menu.effective_multi_selection_count(), 0);

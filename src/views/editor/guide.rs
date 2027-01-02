@@ -196,21 +196,60 @@ impl ZedisEditor {
         // be created: on a read-only connection or account the press did
         // nothing at all (`emit_editor_action` refuses it), while the tree's
         // own button says why it is grey.
-        let can_create = self.server_state.read(cx).can(Capability::CreateKey);
-        let quick_actions = h_flex().mt_3().justify_center().when(can_create, |row| {
-            row.child(
-                Button::new(EMPTY_NEW_KEY_ID)
-                    .outline()
-                    .small()
-                    .icon(IconName::Plus)
-                    .label(i18n_shortcuts(cx, "new_key"))
-                    .when_some(hot_key_label("new_key"), |button, chord| button.tooltip(chord))
-                    .on_click(cx.listener(|this, _, _window, cx| {
-                        this.server_state
-                            .update(cx, |state, cx| state.emit_editor_action(EditorAction::Create, cx));
-                    })),
-            )
-        });
+        let (can_create, is_write_locked) = {
+            let state = self.server_state.read(cx);
+            (state.can(Capability::CreateKey), state.is_write_locked())
+        };
+        let write_locked_tooltip: SharedString = i18n_status_bar(cx, "write_locked_tooltip")
+            .replace("%{minutes}", &(WRITE_UNLOCK_SECS / 60).to_string())
+            .into();
+        let quick_actions = h_flex()
+            .mt_3()
+            .gap_2()
+            .flex_wrap()
+            .justify_center()
+            .when(is_write_locked, |row| {
+                row.child(
+                    Button::new("zedis-editor-unlock-writes")
+                        .warning()
+                        .small()
+                        .compact()
+                        .icon(IconName::Lock)
+                        .label(i18n_editor(cx, "unlock_writes"))
+                        .tooltip(write_locked_tooltip)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            confirm_unlock_writes(this.server_state.clone(), None, None, window, cx, |_, _| {});
+                        })),
+                )
+            })
+            .when(can_create || is_write_locked, |row| {
+                let tooltip = if is_write_locked {
+                    Some(i18n_common(cx, "unlock_to_continue"))
+                } else {
+                    hot_key_label("new_key").map(SharedString::from)
+                };
+                row.child(
+                    Button::new(EMPTY_NEW_KEY_ID)
+                        .outline()
+                        .small()
+                        .icon(IconName::Plus)
+                        .label(i18n_shortcuts(cx, "new_key"))
+                        .when_some(tooltip, |button, tip| button.tooltip(tip))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.server_state.read(cx).is_write_locked() {
+                                let server_state = this.server_state.clone();
+                                confirm_unlock_writes(server_state.clone(), None, None, window, cx, move |_, cx| {
+                                    server_state.update(cx, |state, cx| {
+                                        state.emit_editor_action(EditorAction::Create, cx);
+                                    });
+                                });
+                                return;
+                            }
+                            this.server_state
+                                .update(cx, |state, cx| state.emit_editor_action(EditorAction::Create, cx));
+                        })),
+                )
+            });
 
         let shortcut = hot_key_label("command_palette")
             .unwrap_or_default()

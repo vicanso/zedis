@@ -357,6 +357,11 @@ fn append_module_key_fields(
 
 impl ZedisKeyTree {
     pub(super) fn handle_add_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prompt_unlock_if_locked(window, cx, |this, window, cx| {
+            this.handle_add_key(window, cx);
+        }) {
+            return;
+        }
         let separator = self.server_state.read(cx).key_separator().to_string();
         let prefix: Option<SharedString> = if let Some(key) = self.server_state.read(cx).key()
             && let Some((prefix, _)) = key.rsplit_once(&separator)

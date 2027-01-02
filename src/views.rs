@@ -123,6 +123,7 @@ pub use content::{ContentEvent, ZedisContent};
 pub use copy_key_dialog::{CopyDialogPurpose, ZedisCopyKeyDialog};
 pub use danger_confirm::{
     BridgeMonitor, bridge_asks_first, bridge_danger, bridge_monitor, confirm_dangerous_command, confirm_delete_key,
+    confirm_unlock_writes,
 };
 pub use editor::{EditorEvent, ZedisEditor};
 pub(crate) use editor::{

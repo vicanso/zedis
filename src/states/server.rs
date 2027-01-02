@@ -259,6 +259,29 @@ impl ZedisServerState {
         self.lock.strict_readonly()
     }
 
+    /// Whether writes are permanently refused by a strict read-only ACL user
+    /// or read-only bridge account.
+    pub fn is_strict_readonly(&self) -> bool {
+        self.lock.strict_readonly()
+    }
+
+    /// Whether writes are locked solely by an active entry-level `SafeMode`
+    /// write-lock (unlockable for a temporary window via `unlock_writes`).
+    pub fn is_write_locked(&self) -> bool {
+        matches!(self.lock.access_mode(), AccessMode::SafeMode) && self.write_locked()
+    }
+
+    /// Translation key in `[common]` explaining why writes are currently blocked.
+    pub fn readonly_reason_key(&self) -> &'static str {
+        if self.is_write_locked() {
+            "disable_when_write_locked"
+        } else if self.is_strict_readonly() {
+            "strict_readonly_locked"
+        } else {
+            "disable_in_readonly"
+        }
+    }
+
     /// Get whether the server is readonly
     pub fn readonly(&self) -> bool {
         self.lock.readonly()
@@ -1055,6 +1078,71 @@ mod tests {
         // No window to open for a user or an account that may not write.
         assert_eq!(write_gate_for(AccessMode::StrictReadOnly, true), WriteGate::ReadOnly);
         assert_eq!(write_gate_for(AccessMode::StrictReadOnly, false), WriteGate::ReadOnly);
+    }
+
+    #[gpui::test]
+    fn write_locked_is_distinct_from_strict_and_manual_readonly(cx: &mut TestAppContext) {
+        use crate::connection::{RedisServer, ScriptedRespCarrier, register_test_server};
+
+        init_ui(cx);
+        let locked_server = RedisServer {
+            name: "prod-lock-check".into(),
+            host: "127.0.0.1".into(),
+            port: 6379,
+            write_lock: Some(true),
+            ..Default::default()
+        };
+        let carrier = ScriptedRespCarrier::standalone("7.2.4");
+        let guard = register_test_server(locked_server, carrier);
+        let locked_id = guard.server_id().to_string();
+
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| state.select(locked_id.into(), 0, cx));
+
+        // 1) Locked entry in SafeMode: write-locked, NOT strict read-only.
+        server_state.update(cx, |state, _| state.set_access_mode_for_test(AccessMode::SafeMode));
+        server_state.read_with(cx, |state, _| {
+            assert!(state.is_write_locked());
+            assert!(!state.is_strict_readonly());
+            assert!(state.readonly());
+            assert_eq!(state.write_gate(), WriteGate::Locked);
+            assert_eq!(state.readonly_reason_key(), "disable_when_write_locked");
+        });
+
+        // 2) After unlocking writes: neither write-locked nor strict read-only.
+        server_state.update(cx, |state, cx| state.unlock_writes(cx));
+        server_state.read_with(cx, |state, _| {
+            assert!(!state.is_write_locked());
+            assert!(!state.is_strict_readonly());
+            assert!(!state.readonly());
+            assert_eq!(state.write_gate(), WriteGate::Open);
+        });
+
+        // 3) StrictReadOnly on the same write_locked entry: strict read-only wins, not unlockable.
+        server_state.update(cx, |state, _| {
+            state.set_access_mode_for_test(AccessMode::StrictReadOnly)
+        });
+        server_state.read_with(cx, |state, _| {
+            assert!(!state.is_write_locked());
+            assert!(state.is_strict_readonly());
+            assert!(state.readonly());
+            assert_eq!(state.write_gate(), WriteGate::ReadOnly);
+            assert_eq!(state.readonly_reason_key(), "strict_readonly_locked");
+        });
+
+        // 4) Non-write_locked server toggled manually: manual readonly only.
+        let manual_state = cx.new(|_| ZedisServerState::default());
+        manual_state.update(cx, |state, cx| {
+            state.select("scratch-manual-ro".into(), 0, cx);
+            state.toggle_readonly(cx);
+        });
+        manual_state.read_with(cx, |state, _| {
+            assert!(!state.is_write_locked());
+            assert!(!state.is_strict_readonly());
+            assert!(state.readonly());
+            assert_eq!(state.write_gate(), WriteGate::ReadOnly);
+            assert_eq!(state.readonly_reason_key(), "disable_in_readonly");
+        });
     }
 
     /// A load the link failed is owed one retry per failure, only while it is

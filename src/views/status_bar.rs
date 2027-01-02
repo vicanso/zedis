@@ -16,8 +16,8 @@ use super::key_tree::db_select::should_show_db_switcher;
 use crate::states::command_status_label;
 use crate::{
     connection::{
-        DangerKind, KillTarget, RedisClientDescription, ServerCommand, ServerFeatures, ServerFlavor, WRITE_UNLOCK_SECS,
-        floors, get_server,
+        KillTarget, RedisClientDescription, ServerCommand, ServerFeatures, ServerFlavor, WRITE_UNLOCK_SECS, floors,
+        get_server,
     },
     constants::status_bar_height,
     helpers::{
@@ -29,7 +29,7 @@ use crate::{
         ToolCatalog, ToolGateSnapshot, ZedisGlobalStore, ZedisServerState, content_area_width, i18n_common,
         i18n_sidebar, i18n_status_bar,
     },
-    views::{confirm_dangerous_command, open_connection_diagnostics},
+    views::{confirm_unlock_writes, open_connection_diagnostics},
 };
 use gpui::{Anchor, App, ClipboardItem, Entity, Hsla, SharedString, Subscription, Task, Window, div, prelude::*, rems};
 use gpui_kit::assets::IconName;
@@ -1343,5 +1343,156 @@ mod tests {
             );
         })
         .expect("20px narrow bar frame");
+    }
+
+    #[gpui::test]
+    fn status_bar_distinguishes_write_locked_from_strict_readonly_and_fits_narrow_bar(cx: &mut TestAppContext) {
+        use crate::connection::{AccessMode, RedisServer, ScriptedRespCarrier, register_test_server};
+        use crate::constants::sidebar_collapsed_width;
+
+        struct ShellWithCollapsedSidebar {
+            bar: Entity<ZedisStatusBar>,
+        }
+        impl Render for ShellWithCollapsedSidebar {
+            fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                h_flex()
+                    .w_full()
+                    .child(div().w(sidebar_collapsed_width(window.rem_size())).flex_none())
+                    .child(div().flex_1().min_w_0().child(self.bar.clone()))
+            }
+        }
+
+        init_ui(cx);
+        let server = RedisServer {
+            name: "prod-status-bar".into(),
+            host: "127.0.0.1".into(),
+            port: 6379,
+            write_lock: Some(true),
+            ..Default::default()
+        };
+        let guard = register_test_server(server, ScriptedRespCarrier::standalone("7.2.4"));
+        let server_id = guard.server_id().to_string();
+
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let mut bar_entity = None;
+        let window_width = px(960.);
+        let window_handle = cx.open_window(size(window_width, px(260.)), |window, cx| {
+            let bar = cx.new(|cx| ZedisStatusBar::new(server_state.clone(), window, cx));
+            bar_entity = Some(bar.clone());
+            let shell = cx.new(|_| ShellWithCollapsedSidebar { bar });
+            Root::new(shell, window, cx)
+        });
+        let handle: AnyWindowHandle = window_handle.into();
+        cx.run_until_parked();
+
+        server_state.update(cx, |state, cx| {
+            state.select(server_id.into(), 0, cx);
+            state.set_access_mode_for_test(AccessMode::SafeMode);
+            cx.emit(ServerEvent::ServerInfoUpdated);
+        });
+        cx.run_until_parked();
+
+        let bar = bar_entity.expect("bar built");
+        bar.update(cx, |bar, cx| {
+            bar.databases = 16;
+            bar.databases_known = true;
+            bar.state.server_state.health = ConnectionHealth::Connected;
+            bar.state.server_state.latency = ("1ms".into(), healthy_color(false));
+            bar.state.server_state.used_memory = "1.2 MiB".into();
+            bar.state.server_state.clients = "4".into();
+            bar.state.server_state.slow_log_tips = "0".into();
+            bar.state.server_state.size = "100,032/100,032".into();
+            bar.state.server_state.nodes = "1 / 0".into();
+            bar.state.server_state.show_nodes = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // Write-locked: renders "Locked" chip (not "Read-only") and stays unclipped at 960px / 20px font.
+        cx.update(|cx| {
+            Theme::update(cx, |theme| theme.font_size = px(20.));
+            cx.global::<ZedisGlobalStore>().clone().update(cx, |state, cx| {
+                state.set_sidebar_collapsed(true);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("zedis-status-bar-server-toggle-readonly").disabled(), None);
+            assert_eq!(
+                window.find("zedis-status-bar-server-toggle-readonly").label(),
+                Some(i18n_status_bar(cx, "locked_chip").as_ref())
+            );
+            let slow = window.find("zedis-status-bar-server-slow-logs").bounds();
+            let clients = window.find("zedis-status-bar-clients").bounds();
+            assert!(slow.right() <= window_width, "slow clipped: {slow:?}");
+            assert!(clients.right() <= slow.left(), "clients overlaps slow");
+        })
+        .expect("write-locked narrow 20px check");
+
+        // Tools menu explains write lock instead of "Disabled in read-only mode".
+        let (_, groups) = walk_tools_menu(cx, handle);
+        let import_label = groups[2]
+            .iter()
+            .find(|item| item.starts_with("Import keys…"))
+            .expect("Import keys item present");
+        assert!(
+            import_label.contains("Writes are locked"),
+            "expected write-locked wording in Tools menu: {import_label}"
+        );
+
+        // Clicking the Locked chip opens unlock confirm; confirming unlocks to "15 min", and clicking again relocks.
+        cx.update_window(handle, |_, window, cx| {
+            window.set_rem_size(px(DEFAULT_UI_FONT_SIZE));
+            window.render_frame(cx);
+            window.click("zedis-status-bar-server-toggle-readonly", cx);
+        })
+        .expect("click Locked chip");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx), "Locked chip opens unlock confirm");
+            window.within("dialog").click("ok", cx);
+        })
+        .expect("confirm unlock");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(!server_state.read(cx).is_write_locked());
+            assert_eq!(
+                window.find("zedis-status-bar-server-toggle-readonly").label(),
+                Some("15 min")
+            );
+            window.click("zedis-status-bar-server-toggle-readonly", cx);
+        })
+        .expect("relock early");
+        cx.run_until_parked();
+        assert!(server_state.read_with(cx, |state, _| state.is_write_locked()));
+
+        // StrictReadOnly: disabled "Read-only" indicator (NOT "Locked"), even at 20px font & dark mode.
+        server_state.update(cx, |state, cx| {
+            state.set_access_mode_for_test(AccessMode::StrictReadOnly);
+            cx.emit(ServerEvent::ServerInfoUpdated);
+        });
+        cx.update(|cx| {
+            Theme::change(ThemeMode::Dark, None, cx);
+            Theme::update(cx, |theme| theme.font_size = px(20.));
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("zedis-status-bar-server-toggle-readonly").disabled(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("zedis-status-bar-server-toggle-readonly").label(),
+                Some(i18n_status_bar(cx, "readonly_chip").as_ref())
+            );
+            let slow = window.find("zedis-status-bar-server-slow-logs").bounds();
+            assert!(slow.right() <= window_width, "slow clipped under strict ro: {slow:?}");
+        })
+        .expect("strict read-only check");
     }
 }

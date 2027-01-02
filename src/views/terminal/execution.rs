@@ -165,7 +165,8 @@ impl ZedisTerminal {
             match gate {
                 WriteGate::Locked => self.ask_to_unlock(command, line, window, cx),
                 _ => {
-                    let reason = i18n_common(cx, "disable_in_readonly").to_string();
+                    let reason_key = self.server_state.read(cx).readonly_reason_key();
+                    let reason = i18n_common(cx, reason_key).to_string();
                     self.push_entry(TranscriptEntry::Command {
                         line,
                         reply: LineReply::Message(reason),
@@ -231,28 +232,17 @@ impl ZedisTerminal {
     /// production), and on a yes the window opens and the input is run from
     /// the top — so a line that is also dangerous is still asked about.
     fn ask_to_unlock(&mut self, command: SharedString, line: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Ok(server) = get_server(self.server_state.read(cx).server_id()) else {
-            return;
-        };
-        let server_state = self.server_state.clone();
         let entity = cx.entity().downgrade();
-        confirm_dangerous_command(
-            &server,
-            self.current_db(cx),
-            &DangerKind::WriteLocked,
+        confirm_unlock_writes(
+            self.server_state.clone(),
+            self.terminal_db,
             Some(&line),
             window,
             cx,
             move |window, cx| {
-                server_state.update(cx, |state, cx| state.unlock_writes(cx));
-                let entity = entity.clone();
+                let Some(this) = entity.upgrade() else { return };
                 let command = command.clone();
-                // After this dialog has closed: the run may open one of
-                // its own, and closing would take that one instead.
-                window.defer(cx, move |window, cx| {
-                    let Some(this) = entity.upgrade() else { return };
-                    this.update(cx, |this, cx| this.execute_command(command, window, cx));
-                });
+                this.update(cx, |this, cx| this.execute_command(command, window, cx));
             },
         );
     }

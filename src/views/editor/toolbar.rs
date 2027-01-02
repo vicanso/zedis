@@ -122,8 +122,13 @@ impl ZedisEditor {
         // Show loading only if busy and not recently selected (avoid flashing)
         let should_show_loading = is_busy && !self.is_selected_key_recently();
         let actions_locked = pending_first_load || should_show_loading;
+        let is_write_locked = server_state.is_write_locked();
         let size_el = self.size_chip(size, cx);
         let object_el = object_chip(encoding, heat, cx);
+
+        if is_write_locked {
+            btns.push(self.unlock_writes_button(actions_locked, cx));
+        }
 
         btns.extend(self.save_buttons(pending_first_load, actions_locked, cx));
 
@@ -260,6 +265,26 @@ impl ZedisEditor {
         }
     }
 
+    /// Compact warning trigger shown in the key bar when writes are gated by
+    /// an entry-level `SafeMode` lock so users can unlock writes inline.
+    fn unlock_writes_button(&self, actions_locked: bool, cx: &Context<Self>) -> AnyElement {
+        let tooltip: SharedString = i18n_status_bar(cx, "write_locked_tooltip")
+            .replace("%{minutes}", &(WRITE_UNLOCK_SECS / 60).to_string())
+            .into();
+        Button::new("zedis-editor-unlock-writes")
+            .warning()
+            .small()
+            .compact()
+            .disabled(actions_locked)
+            .icon(IconName::Lock)
+            .label(i18n_editor(cx, "unlock_writes"))
+            .tooltip(tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                confirm_unlock_writes(this.server_state.clone(), None, None, window, cx, |_, _| {});
+            }))
+            .into_any_element()
+    }
+
     /// Save, for a string value: primary once the value has been edited.
     fn save_buttons(&self, pending_first_load: bool, actions_locked: bool, cx: &Context<Self>) -> Vec<AnyElement> {
         let mut out = Vec::with_capacity(2);
@@ -268,8 +293,12 @@ impl ZedisEditor {
             let state = bytes_editor.read(cx);
             let value_modified = state.is_value_modified();
             let readonly = state.is_readonly();
+            let (is_write_locked, reason_key) = {
+                let s = self.server_state.read(cx);
+                (s.is_write_locked(), s.readonly_reason_key())
+            };
             let tooltip = if self.readonly {
-                i18n_common(cx, "disable_in_readonly")
+                i18n_common(cx, reason_key)
             } else if readonly {
                 i18n_editor(cx, "can_not_edit_value")
             } else {
@@ -293,6 +322,9 @@ impl ZedisEditor {
                 );
             }
 
+            // While `Unlock…` is already in the bar, collapse the disabled Save
+            // control to its icon so the key name stays readable on narrow panes.
+            let show_save_label = !(self.readonly && is_write_locked);
             out.push(
                 Button::new("zedis-editor-save-key")
                     .small()
@@ -300,7 +332,7 @@ impl ZedisEditor {
                     .disabled(self.readonly || !value_modified || actions_locked)
                     .when(value_modified, |this| this.primary())
                     .when(!value_modified, |this| this.outline())
-                    .label(i18n_common(cx, "save"))
+                    .when(show_save_label, |this| this.label(i18n_common(cx, "save")))
                     .tooltip(tooltip)
                     .icon(IconName::Save)
                     .on_click(cx.listener(move |this, _event, window, cx| {
@@ -346,9 +378,16 @@ impl ZedisEditor {
                 )
                 .into_any_element()
         } else {
-            // Show TTL button that switches to edit mode on click
-            let action = if self.readonly {
-                i18n_common(cx, "disable_in_readonly")
+            let (is_write_locked, reason_key) = {
+                let state = self.server_state.read(cx);
+                (state.is_write_locked(), state.readonly_reason_key())
+            };
+            // Show TTL button that switches to edit mode (or asks to unlock
+            // first when writes are temporarily locked).
+            let action = if self.readonly && is_write_locked {
+                i18n_common(cx, "unlock_to_continue")
+            } else if self.readonly {
+                i18n_common(cx, reason_key)
             } else {
                 with_hot_key("update_ttl", &i18n_editor(cx, "update_ttl_tooltip")).into()
             };
@@ -364,11 +403,20 @@ impl ZedisEditor {
                 .small()
                 .compact()
                 .font_family(get_mono_font_family())
-                .disabled(self.readonly || actions_locked)
+                .disabled(actions_locked || (self.readonly && !is_write_locked))
                 .tooltip(ttl_tooltip)
                 .label(ttl.clone())
                 .icon(IconName::Clock3)
                 .on_click(cx.listener(move |this, _event, window, cx| {
+                    if this.server_state.read(cx).is_write_locked() {
+                        let editor = cx.entity().downgrade();
+                        confirm_unlock_writes(this.server_state.clone(), None, None, window, cx, move |window, cx| {
+                            if let Some(editor) = editor.upgrade() {
+                                editor.update(cx, |this, cx| this.enter_ttl_edit_mode(window, cx));
+                            }
+                        });
+                        return;
+                    }
                     this.enter_ttl_edit_mode(window, cx);
                 }));
             if self.readonly {
@@ -515,13 +563,14 @@ impl ZedisEditor {
             && key_type == KeyType::String
             && server_state.supports(floors::LCS)
             && server_state.features().is_usable(ServerCommand::Lcs);
-        let import_item = opens_files() && has_bytes_value && !preview && !self.readonly;
-        let rename_item = !self.readonly;
+        let show_write_actions = !self.readonly || server_state.is_write_locked();
+        let import_item = opens_files() && has_bytes_value && !preview && show_write_actions;
+        let rename_item = show_write_actions;
         // Cross-server copy reads the source and writes a (possibly
         // different, writable) target, so it stays available even when the
         // source connection is read-only.
         let copy_item = true;
-        let delete_item = !self.readonly;
+        let delete_item = show_write_actions;
         // Diff submenu: editable string value with at least one saved
         // version to compare the live value against.
         let diff_editable = !pending_first_load
@@ -1286,5 +1335,165 @@ mod tests {
             assert_eq!(window.find("zedis-editor-save-key").disabled(), Some(true));
         })
         .expect("verify reverted state");
+    }
+
+    #[gpui::test]
+    fn write_locked_editor_shows_inline_unlock_and_prompts_write_actions(cx: &mut gpui::TestAppContext) {
+        use crate::connection::{AccessMode, RedisServer, ScriptedRespCarrier, register_test_server};
+        use crate::states::{ServerEvent, ZedisServerState};
+        use crate::test_support::init_ui;
+        use gpui::{AppContext, Role, size};
+        use gpui_kit::component::Root;
+
+        init_ui(cx);
+        let server = RedisServer {
+            name: "prod-editor-toolbar".into(),
+            host: "127.0.0.1".into(),
+            port: 6379,
+            write_lock: Some(true),
+            ..Default::default()
+        };
+        let guard = register_test_server(server, ScriptedRespCarrier::standalone("7.2.4"));
+        let server_id = guard.server_id().to_string();
+
+        // 1) BarHarness verifies more-menu keeps Rename and Delete discoverable under SafeMode.
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| {
+            state.select(server_id.into(), 0, cx);
+            state.set_access_mode_for_test(AccessMode::SafeMode);
+            state.select_key("json:order_test".into(), cx);
+        });
+        cx.run_until_parked();
+        server_state.update(cx, |state, cx| {
+            state.show_value_for_test(string_value());
+            cx.emit(ServerEvent::ServerInfoUpdated);
+        });
+
+        let sent = Sent::default();
+        let mut harness_editor = None;
+        let harness_handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+            let view = cx.new(|cx| ZedisEditor::new(server_state.clone(), window, cx));
+            harness_editor = Some(view.clone());
+            let harness = cx.new(|_| BarHarness {
+                editor: view,
+                sent: sent.clone(),
+            });
+            Root::new(harness, window, cx)
+        });
+        let harness_handle: gpui::AnyWindowHandle = harness_handle.into();
+        let editor = harness_editor.expect("editor built");
+        cx.run_until_parked();
+
+        // Check narrow 450px key bar keeps key name readable beside Unlock… and collapsed Save icon.
+        let narrow_handle = cx.open_window(size(px(450.), px(600.)), |window, cx| {
+            let view = cx.new(|cx| ZedisEditor::new(server_state.clone(), window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update_window(narrow_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.find("zedis-editor-unlock-writes").visible());
+            assert_eq!(window.find("zedis-editor-ttl-btn").disabled(), None);
+            let key_labels = window.within("zedis-editor-key-name").find_all_by_role(Role::Label);
+            assert_eq!(key_labels.len(), 1);
+            assert!(
+                key_labels[0].bounds().size.width >= px(30.),
+                "narrow bar must keep key name readable beside Unlock…: {:?}",
+                key_labels[0].bounds()
+            );
+        })
+        .expect("write-locked narrow bar");
+
+        let locked_menu = menu_items(cx, harness_handle, &sent, more_menu);
+        assert!(locked_menu.contains(&"Rename".to_string()), "{locked_menu:?}");
+        assert!(locked_menu.contains(&"Delete".to_string()), "{locked_menu:?}");
+        assert_eq!(
+            locked_menu.contains(&"ImportValue".to_string()),
+            crate::helpers::opens_files(),
+            "{locked_menu:?}"
+        );
+
+        // 2) Live ZedisEditor (without BarHarness) opens confirm dialog on Unlock… / TTL, and unlocking flips BytesEditor writable.
+        let handle = cx.open_window(size(px(720.), px(520.)), |window, cx| {
+            let view = cx.new(|cx| ZedisEditor::new(server_state.clone(), window, cx));
+            Root::new(view, window, cx)
+        });
+        let handle: gpui::AnyWindowHandle = handle.into();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                editor
+                    .read(cx)
+                    .bytes_editor_for_test()
+                    .expect("bytes editor")
+                    .read(cx)
+                    .is_readonly()
+            );
+            window.click("zedis-editor-ttl-btn", cx);
+        })
+        .expect("click TTL while write-locked");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "TTL click while write-locked opens unlock confirm"
+            );
+            window.within("dialog").click("cancel", cx);
+        })
+        .expect("cancel TTL unlock");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("zedis-editor-unlock-writes", cx);
+        })
+        .expect("click inline Unlock…");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx), "Unlock… opens confirm dialog");
+            window.within("dialog").click("ok", cx);
+        })
+        .expect("confirm inline Unlock…");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(!server_state.read(cx).is_write_locked());
+            assert!(window.try_find("zedis-editor-unlock-writes").is_none());
+            assert!(
+                !editor
+                    .read(cx)
+                    .bytes_editor_for_test()
+                    .expect("bytes editor")
+                    .read(cx)
+                    .is_readonly(),
+                "unlocking writes immediately unlocks bytes editor"
+            );
+        })
+        .expect("verify unlocked editor state");
+
+        // 3) StrictReadOnly: no Unlock…, disabled TTL, no Rename/Delete in More menu.
+        server_state.update(cx, |state, cx| {
+            state.set_access_mode_for_test(AccessMode::StrictReadOnly);
+            cx.emit(ServerEvent::ServerInfoUpdated);
+        });
+        cx.run_until_parked();
+        cx.update_window(harness_handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("zedis-editor-unlock-writes").is_none());
+            assert_eq!(window.find("zedis-editor-ttl-btn").disabled(), Some(true));
+            assert_eq!(window.find("zedis-editor-save-key").disabled(), Some(true));
+        })
+        .expect("strict read-only editor bar");
+        let strict_menu = menu_items(cx, harness_handle, &sent, more_menu);
+        assert!(!strict_menu.contains(&"ImportValue".to_string()), "{strict_menu:?}");
+        assert!(!strict_menu.contains(&"Rename".to_string()), "{strict_menu:?}");
+        assert!(!strict_menu.contains(&"Delete".to_string()), "{strict_menu:?}");
+        assert!(strict_menu.contains(&"ExportValue".to_string()), "{strict_menu:?}");
     }
 }

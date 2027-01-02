@@ -37,8 +37,8 @@ use crate::{
         save_session_option,
     },
     views::{
-        OnTagDialogDone, confirm_delete_key, focus_button, open_batch_key_tag_dialog, open_batch_ttl_dialog,
-        open_key_tag_dialog, open_ttl_dialog, render_ttl_jitter_section,
+        OnTagDialogDone, confirm_delete_key, confirm_unlock_writes, focus_button, open_batch_key_tag_dialog,
+        open_batch_ttl_dialog, open_key_tag_dialog, open_ttl_dialog, render_ttl_jitter_section,
     },
 };
 use ahash::{AHashMap, AHashSet};

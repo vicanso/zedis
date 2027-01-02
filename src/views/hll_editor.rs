@@ -145,7 +145,8 @@ impl ZedisHllEditor {
         // A write, so it asks the connection like the table editors do — the
         // Enter key reaches here even where the button is not shown.
         if !self.server_state.read(cx).can(Capability::MutateContainer) {
-            self.add_error = Some(i18n_common(cx, "disable_in_readonly"));
+            let reason_key = self.server_state.read(cx).readonly_reason_key();
+            self.add_error = Some(i18n_common(cx, reason_key));
             cx.notify();
             return;
         }

@@ -989,7 +989,7 @@ impl Render for ZedisEditor {
                     this.export_value_to_file(cx);
                 }
                 EditorAction::ImportValue => {
-                    this.import_value_from_file(cx);
+                    this.import_value_from_file(window, cx);
                 }
                 EditorAction::ViewBitmap => {
                     this.bitmap_override = Some(true);

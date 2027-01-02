@@ -19,7 +19,7 @@ use crate::{
     components::KeyTypeBadge,
     connection::HeatMetric,
     connection::{
-        Capability, ConflictMode, CopyLoss, CopyPreflight, DangerKind, RestoreStatus, ServerDb, copy_key,
+        Capability, ConflictMode, CopyLoss, CopyPreflight, RestoreStatus, ServerDb, WRITE_UNLOCK_SECS, copy_key,
         copy_preflight, floors, get_server, get_servers, key_bytes, zset_looks_geo,
     },
     constants::editor_key_bar_height,
@@ -39,7 +39,7 @@ use crate::{
         BitmapEvent, BytesEditorEvent, CopyDialogPurpose, DiffCloseCallback, GeoMapEvent, ZedisArrayEditor,
         ZedisBitmapEditor, ZedisBytesEditor, ZedisCopyKeyDialog, ZedisExpireAtDialog, ZedisGeoMap, ZedisHllEditor,
         ZedisKvTable, ZedisProbabilisticEditor, ZedisStreamEditor, ZedisTimeSeriesEditor, ZedisValueDiff,
-        ZedisVectorSetEditor, confirm_dangerous_command, confirm_delete_key, export_to_file, geo_view_switch,
+        ZedisVectorSetEditor, confirm_delete_key, confirm_unlock_writes, export_to_file, geo_view_switch,
         is_bitmap_candidate, key_op_title_key, looks_like_bitmap, looks_like_hll, new_hash_kv_table, new_list_kv_table,
         new_set_kv_table, new_zset_kv_table, open_change_log_dialog, open_file, open_key_op_dialog,
         open_key_timeline_dialog, open_lcs_dialog,
@@ -790,6 +790,15 @@ impl ZedisEditor {
     /// Delete the currently selected key with confirmation dialog (or
     /// immediately on non-PROD servers when `skip_confirm` is true).
     fn delete_key(&mut self, skip_confirm: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.server_state.read(cx).is_write_locked() {
+            let editor = cx.entity().downgrade();
+            confirm_unlock_writes(self.server_state.clone(), None, None, window, cx, move |window, cx| {
+                if let Some(editor) = editor.upgrade() {
+                    editor.update(cx, |this, cx| this.delete_key(skip_confirm, window, cx));
+                }
+            });
+            return;
+        }
         if !self.server_state.read(cx).can(Capability::DeleteKey) {
             return;
         }
@@ -844,13 +853,23 @@ impl ZedisEditor {
         });
     }
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.server_state.read(cx).is_write_locked() {
+            let editor = cx.entity().downgrade();
+            confirm_unlock_writes(self.server_state.clone(), None, None, window, cx, move |window, cx| {
+                if let Some(editor) = editor.upgrade() {
+                    editor.update(cx, |this, cx| this.save(window, cx));
+                }
+            });
+            return;
+        }
         if let Some(editor) = self.bytes_editor.clone() {
             editor.update(cx, |state, cx| {
                 let _ = state.save(true, window, cx);
             });
         } else if self.readonly {
+            let reason_key = self.server_state.read(cx).readonly_reason_key();
             self.server_state.update(cx, |state, cx| {
-                state.emit_warning_notification(i18n_common(cx, "disable_in_readonly"), cx);
+                state.emit_warning_notification(i18n_common(cx, reason_key), cx);
             });
         }
     }
@@ -898,7 +917,16 @@ impl ZedisEditor {
     /// Pick a file and overwrite the current string value with its bytes.
     /// Reuses the regular save path (`SET … KEEPTTL` + local write history),
     /// so a failed write rolls back and the change is diffable/undoable.
-    fn import_value_from_file(&mut self, cx: &mut Context<Self>) {
+    fn import_value_from_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.server_state.read(cx).is_write_locked() {
+            let editor = cx.entity().downgrade();
+            confirm_unlock_writes(self.server_state.clone(), None, None, window, cx, move |window, cx| {
+                if let Some(editor) = editor.upgrade() {
+                    editor.update(cx, |this, cx| this.import_value_from_file(window, cx));
+                }
+            });
+            return;
+        }
         if self.readonly {
             return;
         }

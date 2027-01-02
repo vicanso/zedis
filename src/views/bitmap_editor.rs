@@ -373,7 +373,8 @@ impl ZedisBitmapEditor {
         // read-only session or a locked production entry refuses them here
         // as it does a click on a bit. A `GET`-only line still reads.
         if bitfield_writes(&args) && !self.server_state.read(cx).can(Capability::MutateContainer) {
-            self.bitfield_error = Some(i18n_common(cx, "disable_in_readonly"));
+            let reason_key = self.server_state.read(cx).readonly_reason_key();
+            self.bitfield_error = Some(i18n_common(cx, reason_key));
             self.bitfield_result = None;
             cx.notify();
             return;

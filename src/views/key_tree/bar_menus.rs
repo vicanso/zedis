@@ -392,6 +392,7 @@ impl FilterMenu {
 /// The bar's "…" menu, decided when the bar is drawn.
 pub(super) struct TreeMoreMenu {
     pub(super) readonly: bool,
+    pub(super) is_write_locked: bool,
     pub(super) enabled_multiple_selection: bool,
     pub(super) refresh_interval_sec: u32,
     pub(super) flat_view: bool,
@@ -404,6 +405,7 @@ impl TreeMoreMenu {
     pub(super) fn build(&self, menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
         let &Self {
             readonly,
+            is_write_locked,
             enabled_multiple_selection,
             refresh_interval_sec,
             flat_view,
@@ -437,7 +439,7 @@ impl TreeMoreMenu {
             })
         })
         .when(
-            Capability::DeleteKeys.allowed(readonly) || Capability::SetTtl.allowed(readonly),
+            Capability::DeleteKeys.allowed(readonly) || Capability::SetTtl.allowed(readonly) || is_write_locked,
             |this| {
                 this.menu_element_with_icon(
                     Icon::new(IconName::Eraser),

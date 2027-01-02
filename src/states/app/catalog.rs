@@ -521,6 +521,8 @@ pub struct ToolGateSnapshot {
     pub supports_hotkeys: bool,
     pub supports_timeseries: bool,
     pub readonly: bool,
+    pub write_locked: bool,
+    pub strict_readonly: bool,
     pub features: Arc<ServerFeatures>,
 }
 
@@ -536,6 +538,8 @@ impl ToolGateSnapshot {
             supports_hotkeys: state.supports(floors::HOTKEYS),
             supports_timeseries: state.supports_timeseries(),
             readonly: state.readonly(),
+            write_locked: state.is_write_locked(),
+            strict_readonly: state.is_strict_readonly(),
             features: state.features(),
         }
     }
@@ -552,6 +556,8 @@ impl ToolGateSnapshot {
             supports_hotkeys: true,
             supports_timeseries: true,
             readonly,
+            write_locked: false,
+            strict_readonly: false,
             features,
         }
     }
@@ -660,10 +666,18 @@ impl ToolCatalog {
                 denied = Some((cmd, status));
             }
         }
-        // Read-only wins the wording: it is the reason the user can undo.
+        // Access lock wins the wording: it tells the user whether they can
+        // toggle/unlock it or if strict read-only refuses writes.
         if spec.requires_write && gates.readonly {
+            let reason_key = if gates.write_locked {
+                "disable_when_write_locked"
+            } else if gates.strict_readonly {
+                "strict_readonly_locked"
+            } else {
+                "disable_in_readonly"
+            };
             return ToolVerdict::Disabled {
-                reason: i18n_common(cx, "disable_in_readonly"),
+                reason: i18n_common(cx, reason_key),
                 denied_command: denied,
             };
         }
@@ -822,6 +836,8 @@ mod tests {
             supports_hotkeys: false,
             supports_timeseries: false,
             readonly: true,
+            write_locked: false,
+            strict_readonly: false,
             features: Arc::new(features),
         };
 
@@ -890,6 +906,32 @@ mod tests {
                 !ToolCatalog::palette_actions(&gates, cx)
                     .iter()
                     .any(|item| item.action == ServerToolsAction::ImportKeys)
+            );
+
+            // Write-locked vs strict read-only reasons are distinct from manual readonly.
+            let locked_gates = ToolGateSnapshot {
+                write_locked: true,
+                strict_readonly: false,
+                ..gates.clone()
+            };
+            assert_eq!(
+                ToolCatalog::action_verdict(ServerToolsAction::ImportKeys, &locked_gates, cx),
+                ToolVerdict::Disabled {
+                    reason: i18n_common(cx, "disable_when_write_locked"),
+                    denied_command: None,
+                }
+            );
+            let strict_gates = ToolGateSnapshot {
+                write_locked: false,
+                strict_readonly: true,
+                ..gates.clone()
+            };
+            assert_eq!(
+                ToolCatalog::action_verdict(ServerToolsAction::ImportKeys, &strict_gates, cx),
+                ToolVerdict::Disabled {
+                    reason: i18n_common(cx, "strict_readonly_locked"),
+                    denied_command: None,
+                }
             );
 
             // Admin submenu puts a separator before FlushDb when preceding items exist.

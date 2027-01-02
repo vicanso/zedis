@@ -124,7 +124,10 @@ impl ZedisKeyTree {
             || self.state.selected_tag_filter.is_some()
             || query.regex_mode()
             || self.state.sort != KeySort::NameAsc;
-        let can_create = Capability::CreateKey.allowed(server_state.readonly());
+        let (can_create, is_write_locked) = {
+            let s = self.server_state.read(cx);
+            (Capability::CreateKey.allowed(s.readonly()), s.is_write_locked())
+        };
 
         let mut empty = Empty::new().w_full().pt_5().px_2().header(
             EmptyHeader::new()
@@ -143,7 +146,14 @@ impl ZedisKeyTree {
                     ),
                 ),
         );
-        let actions = self.empty_status_actions(is_exact, scan_incomplete, has_active_filter, can_create, cx);
+        let actions = self.empty_status_actions(
+            is_exact,
+            scan_incomplete,
+            has_active_filter,
+            can_create,
+            is_write_locked,
+            cx,
+        );
         if !actions.is_empty() {
             empty = empty.content(
                 EmptyContent::new().child(h_flex().w_full().flex_wrap().justify_center().gap_2().children(actions)),
@@ -158,6 +168,7 @@ impl ZedisKeyTree {
         scan_incomplete: bool,
         has_active_filter: bool,
         can_create: bool,
+        is_write_locked: bool,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         let mut actions = Vec::new();
@@ -190,16 +201,18 @@ impl ZedisKeyTree {
                     }))
                     .into_any_element(),
             );
-        } else if !is_exact && can_create {
+        } else if !is_exact && (can_create || is_write_locked) {
             actions.push(
                 Button::new("key-tree-empty-new-key")
                     .outline()
                     .small()
                     .icon(IconName::Plus)
                     .label(i18n_shortcuts(cx, "new_key"))
-                    .on_click(cx.listener(|this, _, _window, cx| {
-                        this.server_state
-                            .update(cx, |state, cx| state.emit_editor_action(EditorAction::Create, cx));
+                    .when(is_write_locked, |this| {
+                        this.tooltip(i18n_common(cx, "unlock_to_continue"))
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.handle_add_key(window, cx);
                     }))
                     .into_any_element(),
             );
@@ -473,13 +486,25 @@ impl ZedisKeyTree {
 
     /// Render the search/filter input bar with query mode selector
     pub(super) fn render_keyword_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (scanning, readonly, server_id, recent_scope, query, module_types, show_key_tree_ttl) = {
+        let (
+            scanning,
+            readonly,
+            is_write_locked,
+            reason_key,
+            server_id,
+            recent_scope,
+            query,
+            module_types,
+            show_key_tree_ttl,
+        ) = {
             let server_state = self.server_state.read(cx);
             let server_id = server_state.server_id().to_string();
             let recent_scope = recent_keys_scope(server_id.as_str(), server_state.db());
             (
                 server_state.scanning(),
                 server_state.readonly(),
+                server_state.is_write_locked(),
+                server_state.readonly_reason_key(),
                 server_id,
                 recent_scope,
                 server_state.query_spec().clone(),
@@ -526,6 +551,7 @@ impl ZedisKeyTree {
         let enabled_multiple_selection = multi_select_mode || selected_count > 0;
         let more_menu = TreeMoreMenu {
             readonly,
+            is_write_locked,
             enabled_multiple_selection,
             refresh_interval_sec: self.state.refresh_interval_sec,
             flat_view: self.state.flat_view,
@@ -552,7 +578,7 @@ impl ZedisKeyTree {
             .gap_x_1()
             .when(show_db_select, |this| this.child(self.db_select.clone()))
             .child(keyword_input)
-            .child(add_key_button(readonly, cx))
+            .child(add_key_button(readonly, is_write_locked, reason_key, cx))
             .child(more_dropdown);
 
         v_flex()
@@ -562,7 +588,7 @@ impl ZedisKeyTree {
             .border_color(cx.theme().border)
             .child(bar)
             .when(enabled_multiple_selection, |this| {
-                this.child(self.render_multi_select_bar(selected_count, readonly, &server_id, cx))
+                this.child(self.render_multi_select_bar(selected_count, readonly, is_write_locked, &server_id, cx))
             })
             .children((!active_filters.is_empty()).then(|| {
                 h_flex()
@@ -686,6 +712,7 @@ impl ZedisKeyTree {
         &self,
         selected_count: usize,
         readonly: bool,
+        is_write_locked: bool,
         server_id: &str,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -733,30 +760,46 @@ impl ZedisKeyTree {
                         window.dispatch_action(Box::new(KeyTreeAction::SelectAllVisibleKeys), cx);
                     })),
             )
-            .when(has_picks && Capability::DeleteKeys.allowed(readonly), |this| {
-                this.child(
-                    Button::new("key-tree-batch-delete")
-                        .danger()
-                        .xsmall()
-                        .icon(IconName::Delete)
-                        .tooltip(i18n_common(cx, "delete"))
-                        .on_click(cx.listener(|_this, _, window, cx| {
-                            window.dispatch_action(Box::new(KeyTreeAction::DeleteMultipleKeys), cx);
-                        })),
-                )
-            })
-            .when(has_picks && Capability::SetTtl.allowed(readonly), |this| {
-                this.child(
-                    Button::new("key-tree-batch-ttl")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Clock3)
-                        .tooltip(i18n_key_tree(cx, "set_ttl_tooltip"))
-                        .on_click(cx.listener(|_this, _, window, cx| {
-                            window.dispatch_action(Box::new(KeyTreeAction::SetTtlMultipleKeys), cx);
-                        })),
-                )
-            })
+            .when(
+                has_picks && (Capability::DeleteKeys.allowed(readonly) || is_write_locked),
+                |this| {
+                    let tooltip = if is_write_locked {
+                        i18n_common(cx, "unlock_to_continue")
+                    } else {
+                        i18n_common(cx, "delete")
+                    };
+                    this.child(
+                        Button::new("key-tree-batch-delete")
+                            .danger()
+                            .xsmall()
+                            .icon(IconName::Delete)
+                            .tooltip(tooltip)
+                            .on_click(cx.listener(|_this, _, window, cx| {
+                                window.dispatch_action(Box::new(KeyTreeAction::DeleteMultipleKeys), cx);
+                            })),
+                    )
+                },
+            )
+            .when(
+                has_picks && (Capability::SetTtl.allowed(readonly) || is_write_locked),
+                |this| {
+                    let tooltip = if is_write_locked {
+                        i18n_common(cx, "unlock_to_continue")
+                    } else {
+                        i18n_key_tree(cx, "set_ttl_tooltip")
+                    };
+                    this.child(
+                        Button::new("key-tree-batch-ttl")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Clock3)
+                            .tooltip(tooltip)
+                            .on_click(cx.listener(|_this, _, window, cx| {
+                                window.dispatch_action(Box::new(KeyTreeAction::SetTtlMultipleKeys), cx);
+                            })),
+                    )
+                },
+            )
             .when(
                 has_picks && Capability::EditLocalMetadata.allowed(readonly) && notes_writable,
                 |this| {
@@ -891,15 +934,25 @@ impl ZedisKeyTree {
     }
 }
 
-/// New key, where the connection may write.
-fn add_key_button(readonly: bool, cx: &Context<ZedisKeyTree>) -> Button {
+/// New key, where the connection may write or can be temporarily unlocked.
+fn add_key_button(
+    readonly: bool,
+    is_write_locked: bool,
+    reason_key: &'static str,
+    cx: &Context<ZedisKeyTree>,
+) -> Button {
     let can_create = Capability::CreateKey.allowed(readonly);
+    let disabled = !can_create && !is_write_locked;
+    let tooltip: SharedString = if can_create {
+        with_hot_key("new_key", &i18n_key_tree(cx, "add_key_tooltip")).into()
+    } else if is_write_locked {
+        i18n_common(cx, "unlock_to_continue")
+    } else {
+        i18n_common(cx, reason_key)
+    };
     Button::new("key-tree-add-btn")
-        .disabled(!can_create)
-        .when(!can_create, |this| this.tooltip(i18n_common(cx, "disable_in_readonly")))
-        .when(can_create, |this| {
-            this.tooltip(with_hot_key("new_key", &i18n_key_tree(cx, "add_key_tooltip")))
-        })
+        .disabled(disabled)
+        .tooltip(tooltip)
         .outline()
         .icon(IconName::FilePlusCorner)
         .on_click(cx.listener(|this, _, window, cx| {

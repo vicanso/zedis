@@ -3035,3 +3035,80 @@ fn data_table_escape_and_open_row_respect_dirty_drawer(cx: &mut TestAppContext) 
     })
     .expect("verify clean OpenRow");
 }
+
+#[gpui::test]
+fn write_locked_kv_table_keeps_add_trigger_and_prompts_unlock_unlike_strict_readonly(cx: &mut TestAppContext) {
+    use crate::connection::AccessMode;
+
+    init_ui(cx);
+    let server = RedisServer {
+        name: "prod-kv-table".into(),
+        host: "127.0.0.1".into(),
+        port: 6379,
+        write_lock: Some(true),
+        ..Default::default()
+    };
+    let guard = register_test_server(server, ScriptedRespCarrier::standalone("7.2.4"));
+    let server_id = guard.server_id().to_string();
+
+    let server_state = cx.new(|_| ZedisServerState::default());
+    server_state.update(cx, |state, cx| {
+        state.select(server_id.into(), 0, cx);
+        state.set_access_mode_for_test(AccessMode::SafeMode);
+        state.select_key("hash:prod".into(), cx);
+    });
+    cx.run_until_parked();
+    server_state.update(cx, |state, cx| {
+        state.show_value_for_test(hash_value(vec![(
+            KvElement::from_text("f1"),
+            KvElement::from_text("v1"),
+        )]));
+        cx.emit(ServerEvent::ServerInfoUpdated);
+    });
+
+    let cols = cx.read(|cx| hash_columns(false, cx));
+    let handle = cx.open_window(size(px(800.), px(520.)), |window, cx| {
+        let table = cx.new(|cx| ZedisKvTable::new(cols, server_state.clone(), window, cx));
+        Root::new(table, window, cx)
+    });
+    let handle: AnyWindowHandle = handle.into();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("add-value-btn").visible());
+        window.click("add-value-btn", cx);
+    })
+    .expect("click add-value-btn while write-locked");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "clicking Add on write-locked table prompts unlock"
+        );
+        window.within("dialog").click("ok", cx);
+    })
+    .expect("confirm unlock from Add button");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!server_state.read(cx).is_write_locked());
+    })
+    .expect("unlocked via table add");
+
+    server_state.update(cx, |state, cx| {
+        state.set_access_mode_for_test(AccessMode::StrictReadOnly);
+        cx.emit(ServerEvent::ServerInfoUpdated);
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("add-value-btn").is_none(),
+            "StrictReadOnly hides Add button"
+        );
+    })
+    .expect("strict readonly hides Add");
+}

@@ -15,9 +15,11 @@
 #[cfg(target_family = "wasm")]
 use crate::connection::classify_guarded_script;
 use crate::{
-    connection::{ConfirmStrictness, DangerKind, RedisServer, WRITE_UNLOCK_SECS, confirm_strictness},
+    connection::{ConfirmStrictness, DangerKind, RedisServer, WRITE_UNLOCK_SECS, confirm_strictness, get_server},
     helpers::humanize_keystroke,
-    states::{WriteGate, ZedisGlobalStore, dialog_button_props, escalate_dangerous_body, i18n_common},
+    states::{
+        WriteGate, ZedisGlobalStore, ZedisServerState, dialog_button_props, escalate_dangerous_body, i18n_common,
+    },
 };
 use gpui::{App, Context, Entity, SharedString, Subscription, Window, div, prelude::*};
 use gpui_kit::assets::IconName;
@@ -93,6 +95,44 @@ pub fn bridge_monitor(strict_readonly: bool, gate: WriteGate) -> BridgeMonitor {
     } else {
         BridgeMonitor::Go
     }
+}
+
+/// Prompt the user to confirm unlocking writes (`DangerKind::WriteLocked`),
+/// open the temporary unlock window on confirm, and invoke `after_unlock` on
+/// the next frame once this dialog has finished closing.
+pub fn confirm_unlock_writes<F>(
+    server_state: Entity<ZedisServerState>,
+    db_override: Option<usize>,
+    line: Option<&str>,
+    window: &mut Window,
+    cx: &mut App,
+    after_unlock: F,
+) where
+    F: Fn(&mut Window, &mut App) + 'static,
+{
+    let (server_id, db) = {
+        let state = server_state.read(cx);
+        (state.server_id().to_string(), db_override.unwrap_or_else(|| state.db()))
+    };
+    let Ok(server) = get_server(&server_id) else {
+        return;
+    };
+    let after_unlock = Rc::new(after_unlock);
+    confirm_dangerous_command(
+        &server,
+        db,
+        &DangerKind::WriteLocked,
+        line,
+        window,
+        cx,
+        move |window, cx| {
+            server_state.update(cx, |state, cx| state.unlock_writes(cx));
+            let after_unlock = after_unlock.clone();
+            window.defer(cx, move |window, cx| {
+                after_unlock(window, cx);
+            });
+        },
+    );
 }
 
 /// Open a confirm dialog before running a dangerous Redis command.

@@ -351,7 +351,9 @@ impl ListDelegate for KeyTreeDelegate {
             .tag
             .map(|c| theme_color_for_tag(c, cx))
             .unwrap_or(gpui::transparent_black());
-        let show_inline_delete = !is_folder && !show_check_icon && Capability::DeleteKey.allowed(self.readonly);
+        let is_write_locked = self.server_state.read(cx).is_write_locked();
+        let show_inline_delete =
+            !is_folder && !show_check_icon && Capability::DeleteKey.allowed(self.readonly && !is_write_locked);
         let pin_delete = show_inline_delete && (is_selected_row || self.highlighted_row == Some(ix.row));
 
         let max_label_cols = compute_leaf_label_cols(
@@ -370,6 +372,7 @@ impl ListDelegate for KeyTreeDelegate {
             selected,
             selected_items_count: self.selected_items.len(),
             readonly: self.readonly,
+            is_write_locked,
             may_expire: entry.ttl_secs.is_none_or(|secs| secs >= 0),
         };
         let content = Self::render_row_content(

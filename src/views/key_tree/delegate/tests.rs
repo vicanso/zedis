@@ -1022,3 +1022,46 @@ fn compact_density_shrinks_item_and_load_more_heights_uniformly(cx: &mut TestApp
         "compact rows must share uniform height for List/sticky_ancestors: leaf={comp_item}, folder={comp_folder}, load_more={comp_load_more}"
     );
 }
+
+#[gpui::test]
+fn write_locked_row_menu_keeps_write_actions_unlike_strict_readonly(cx: &mut TestAppContext) {
+    use crate::connection::{AccessMode, RedisServer, ScriptedRespCarrier, register_test_server};
+    use crate::states::ServerEvent;
+    use KeyTreeAction as A;
+
+    init_ui(cx);
+    let server = RedisServer {
+        name: "prod-row-menu".into(),
+        host: "127.0.0.1".into(),
+        port: 6379,
+        write_lock: Some(true),
+        ..Default::default()
+    };
+    let guard = register_test_server(server, ScriptedRespCarrier::standalone("7.2.4"));
+    let server_id = guard.server_id().to_string();
+
+    let (handle, list, dispatched) = open_rows(cx, vec![leaf("a")], true);
+    let server_state = list.read_with(cx, |state, _| state.delegate().server_state.clone());
+    server_state.update(cx, |state, cx| {
+        state.select(server_id.into(), 0, cx);
+        state.set_access_mode_for_test(AccessMode::SafeMode);
+        cx.emit(ServerEvent::ServerInfoUpdated);
+    });
+    cx.run_until_parked();
+
+    let locked_actions = menu_actions(cx, handle, 0, &dispatched);
+    let id = SharedString::from("a");
+    assert!(locked_actions.contains(&A::DeleteKey(id.clone())), "{locked_actions:?}");
+    assert!(locked_actions.contains(&A::SetTtlKey(id.clone())), "{locked_actions:?}");
+    assert!(locked_actions.contains(&A::RenameKey(id.clone())), "{locked_actions:?}");
+
+    server_state.update(cx, |state, cx| {
+        state.set_access_mode_for_test(AccessMode::StrictReadOnly);
+        cx.emit(ServerEvent::ServerInfoUpdated);
+    });
+    cx.run_until_parked();
+    let strict_actions = menu_actions(cx, handle, 0, &dispatched);
+    assert!(!strict_actions.contains(&A::DeleteKey(id.clone())));
+    assert!(!strict_actions.contains(&A::SetTtlKey(id.clone())));
+    assert!(!strict_actions.contains(&A::RenameKey(id)));
+}

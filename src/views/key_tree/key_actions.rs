@@ -138,6 +138,9 @@ fn format_delete_keys_summary(keys: &[SharedString], locale: &str) -> String {
 
 /// Delete the picks, once the question about them is answered.
 pub(super) fn delete_picks(this: &mut ZedisKeyTree, window: &mut Window, cx: &mut Context<ZedisKeyTree>) {
+    if this.prompt_unlock_if_locked(window, cx, delete_picks) {
+        return;
+    }
     let keys = picked_keys(this, cx);
     let server_state = this.server_state.clone();
     let store = cx.global::<ZedisGlobalStore>().read(cx);
@@ -184,6 +187,12 @@ pub(super) fn delete_key(
     cx: &mut Context<ZedisKeyTree>,
 ) {
     let id = id.clone();
+    let id_for_unlock = id.clone();
+    if this.prompt_unlock_if_locked(window, cx, move |this, window, cx| {
+        delete_key(this, &id_for_unlock, window, cx);
+    }) {
+        return;
+    }
     let server_state = this.server_state.clone();
     let server_id = this.server_state.read(cx).server_id().to_string();
     let name = id.clone();
@@ -196,6 +205,9 @@ pub(super) fn delete_key(
 
 /// Take the picks' TTLs away, once asked.
 pub(super) fn persist_picks(this: &mut ZedisKeyTree, window: &mut Window, cx: &mut Context<ZedisKeyTree>) {
+    if this.prompt_unlock_if_locked(window, cx, persist_picks) {
+        return;
+    }
     let keys = picked_keys(this, cx);
     if keys.is_empty() {
         return;
@@ -220,6 +232,12 @@ pub(super) fn persist_folder(
     cx: &mut Context<ZedisKeyTree>,
 ) {
     let id = id.clone();
+    let id_for_unlock = id.clone();
+    if this.prompt_unlock_if_locked(window, cx, move |this, window, cx| {
+        persist_folder(this, &id_for_unlock, window, cx);
+    }) {
+        return;
+    }
     let server_state = this.server_state.clone();
     // The shared buttons say "Delete", and this deletes
     // nothing: the button is named for the PERSIST it sends.
@@ -235,6 +253,9 @@ pub(super) fn persist_folder(
 /// One TTL (with optional anti-stampede jitter for multi-key selections) for
 /// every pick, as the dialog asks for it.
 pub(super) fn set_ttl_picks(this: &mut ZedisKeyTree, window: &mut Window, cx: &mut Context<ZedisKeyTree>) {
+    if this.prompt_unlock_if_locked(window, cx, set_ttl_picks) {
+        return;
+    }
     let keys = picked_keys(this, cx);
     if keys.is_empty() {
         return;
@@ -265,6 +286,12 @@ pub(super) fn set_ttl_folder(
     cx: &mut Context<ZedisKeyTree>,
 ) {
     let id = id.clone();
+    let id_for_unlock = id.clone();
+    if this.prompt_unlock_if_locked(window, cx, move |this, window, cx| {
+        set_ttl_folder(this, &id_for_unlock, window, cx);
+    }) {
+        return;
+    }
     let server_state = this.server_state.clone();
     let show_condition = server_state.read(cx).supports_expire_conditions();
     open_batch_ttl_dialog(
@@ -288,6 +315,12 @@ pub(super) fn set_ttl_key(
     window: &mut Window,
     cx: &mut Context<ZedisKeyTree>,
 ) {
+    let id_for_unlock = id.clone();
+    if this.prompt_unlock_if_locked(window, cx, move |this, window, cx| {
+        set_ttl_key(this, &id_for_unlock, window, cx);
+    }) {
+        return;
+    }
     let keys = vec![id.clone()];
     let server_state = this.server_state.clone();
     let locale = cx.global::<ZedisGlobalStore>().read(cx).locale();

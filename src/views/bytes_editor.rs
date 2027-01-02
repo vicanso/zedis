@@ -37,6 +37,7 @@ use std::rc::Rc;
 use super::bitmap_editor::bitmap_view_switch;
 use super::jsonpath_completion::{JsonDoc, JsonPathCompletionProvider};
 use super::{JsonTreeEvent, ZedisJsonTree};
+use crate::views::confirm_unlock_writes;
 mod bars;
 mod data;
 mod hex_dump;
@@ -213,6 +214,19 @@ impl ZedisBytesEditor {
                     this.update_editor_data(cx);
                     this.should_update_editor = true;
                     cx.notify();
+                }
+                ServerEvent::ServerInfoUpdated => {
+                    let server_readonly = _server_state.read(cx).readonly();
+                    if server_readonly != this.readonly {
+                        if !this.value_modified {
+                            this.update_editor_data(cx);
+                        } else {
+                            this.readonly = server_readonly;
+                            this.editor
+                                .update(cx, |state, cx| state.set_readonly(server_readonly, cx));
+                        }
+                        cx.notify();
+                    }
                 }
                 ServerEvent::ValueUpdated => {
                     this.leave_hex_editing_once_saved(cx);
@@ -527,10 +541,24 @@ impl ZedisBytesEditor {
     /// When `warn_if_readonly` is true, surfaces a warning toast if the
     /// connection or decoded preview is read-only.
     pub fn save(&mut self, warn_if_readonly: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.server_state.read(cx).is_write_locked() {
+            if warn_if_readonly {
+                let bytes_editor = cx.entity().downgrade();
+                confirm_unlock_writes(self.server_state.clone(), None, None, window, cx, move |window, cx| {
+                    if let Some(bytes_editor) = bytes_editor.upgrade() {
+                        bytes_editor.update(cx, |this, cx| {
+                            let _ = this.save(false, window, cx);
+                        });
+                    }
+                });
+            }
+            return false;
+        }
         if self.readonly {
             if warn_if_readonly {
+                let reason_key = self.server_state.read(cx).readonly_reason_key();
                 self.server_state.update(cx, |state, cx| {
-                    state.emit_warning_notification(i18n_common(cx, "disable_in_readonly"), cx);
+                    state.emit_warning_notification(i18n_common(cx, reason_key), cx);
                 });
             }
             return false;
