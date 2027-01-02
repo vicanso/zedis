@@ -503,6 +503,14 @@ impl ZedisServerState {
         self.readings.clear_slow_logs();
         cx.emit(ServerEvent::ServerRedisInfoUpdated);
     }
+    /// Store freshly fetched slow-log entries from a manual panel refresh and
+    /// notify listeners immediately.
+    pub fn apply_slow_logs(&mut self, entries: Vec<SlowLogEntry>, cx: &mut Context<Self>) {
+        let since = self.readings.slow_logs_checked_at();
+        self.readings.note_slow_logs(entries, since);
+        cx.emit(ServerEvent::ServerRedisInfoUpdated);
+        cx.notify();
+    }
 
     /// `(processed, total)` slots of the in-flight reshard, `None` when idle.
     pub fn reshard_progress(&self) -> Option<(u32, u32)> {

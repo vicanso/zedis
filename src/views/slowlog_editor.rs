@@ -12,19 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::connection::ServerCommand;
 /// Redis Slow Log viewer.
 ///
 /// Displays a table of slow-query log entries fetched from the server's
-/// periodic `SLOWLOG GET` refresh cycle. Columns: Timestamp, Duration,
-/// Command, Client. Rows are sortable by arrival order (newest first).
-/// On Valkey 8.1 the same table shows either of `COMMANDLOG`'s size logs
-/// (large requests / large replies, fetched by the panel with a 30s poll)
-/// behind a log-kind switch; the Duration column reads Size there.
+/// periodic `SLOWLOG GET` refresh cycle (plus manual refresh). Columns:
+/// Timestamp, Duration, Command, Client. Rows are sortable by arrival order
+/// (newest first). On Valkey 8.1 the same table shows either of `COMMANDLOG`'s
+/// size logs (large requests / large replies, fetched by the panel with a 30s
+/// poll) behind a log-kind switch; the Duration column reads Size there.
 use crate::connection::{
-    CommandLogKind, LatencyEvent, LatencySample, ServerDb, SlowLogEntry, SlowLogSettings, command_log_reset,
-    command_logs, config_set, floors, get_server, is_subcommand, is_zedis_client_name, latency_history, latency_latest,
-    latency_monitor_threshold, latency_reset, script_show, slowlog_settings,
+    Capability, CommandLogKind, LatencyEvent, LatencySample, ServerCommand, ServerDb, SlowLogEntry, SlowLogSettings,
+    command_log_reset, command_logs, config_set, floors, get_server, is_subcommand, is_zedis_client_name,
+    latency_history, latency_latest, latency_monitor_threshold, latency_reset, script_show, slow_logs,
+    slowlog_settings,
 };
 use crate::error::Error;
 use crate::helpers::saves_files;
@@ -32,11 +32,14 @@ use crate::helpers::{
     SlowlogAction, build_csv, djb2_hash, format_unix_secs, get_mono_font_family, humanize_keystroke, pacing,
 };
 use crate::states::{
-    ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, content_area_width, dialog_button_props,
-    escalate_dangerous_body, i18n_common, i18n_hotkeys, i18n_monitor, i18n_slowlog_editor, update_app_state_and_save,
+    ServerEvent, ServerView, ZedisGlobalStore, ZedisServerState, command_unavailable_message, content_area_width,
+    dialog_button_props, escalate_dangerous_body, i18n_common, i18n_hotkeys, i18n_monitor, i18n_slowlog_editor,
+    update_app_state_and_save,
 };
-use crate::views::{ChartParams, ValueLabel, format_timestamp_ms, make_line_chart};
-use crate::views::{ServerReport, export_to_file, open_server_report_dialog};
+use crate::views::{
+    ChartParams, ServerReport, ValueLabel, confirm_unlock_writes, export_to_file, format_timestamp_ms, make_line_chart,
+    open_server_report_dialog,
+};
 use ahash::AHashMap;
 use gpui::{
     AnyElement, Edges, Entity, SharedString, Subscription, Task, WeakEntity, Window, div, prelude::*, px, rems,
@@ -48,7 +51,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme, Icon, Selectable, Sizable, StyledExt, WindowExt,
+    ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, WindowExt,
     alert::Alert,
     button::{Button, ButtonGroup, ButtonVariants},
     checkbox::Checkbox,
@@ -200,6 +203,8 @@ pub struct ZedisSlowlogEditor {
     /// say nothing about why its table was empty or short (#238). `None`
     /// until read, and when the server would not say.
     slowlog_settings: Option<SlowLogSettings>,
+    slowlog_loading: bool,
+    _slowlog_fetch_task: Option<Task<()>>,
     _slowlog_settings_task: Option<Task<()>>,
 
     _subscriptions: Vec<Subscription>,
@@ -349,11 +354,106 @@ impl ZedisSlowlogEditor {
             window_filter: None,
             window_filter_label: None,
             slowlog_settings: None,
+            slowlog_loading: false,
+            _slowlog_fetch_task: None,
             _slowlog_settings_task: None,
             _subscriptions: subscriptions,
         };
         editor.fetch_slowlog_settings(cx);
         editor
+    }
+
+    /// Manually pull `SLOWLOG GET` now so users don't have to wait for the next
+    /// background heartbeat tick after running a slow query.
+    pub(super) fn fetch_slowlog_now(&mut self, cx: &mut gpui::Context<Self>) {
+        if !self.log_kind.is_slow() {
+            self.fetch_commandlog(cx);
+            return;
+        }
+        if self.slowlog_loading {
+            return;
+        }
+        let state = self.server_state.read(cx);
+        if state.server_id().is_empty() {
+            return;
+        }
+        let at = state.at();
+        self.slowlog_loading = true;
+        cx.notify();
+        self._slowlog_fetch_task = Some(cx.spawn(async move |handle, cx| {
+            let result: std::result::Result<Vec<SlowLogEntry>, Error> =
+                cx.background_spawn(async move { Ok(slow_logs(&at).await?) }).await;
+            let _ = handle.update(cx, |this, cx| {
+                this.slowlog_loading = false;
+                match result {
+                    Ok(entries) => {
+                        this.server_state.update(cx, |state, cx| {
+                            state.apply_slow_logs(entries, cx);
+                        });
+                        this.fetch_slowlog_settings(cx);
+                    }
+                    Err(err) => {
+                        this.server_state.update(cx, |state, cx| {
+                            if !state.note_command_error(&err, cx) {
+                                state.emit_error_notification(err.to_string().into(), cx);
+                            }
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Returns why a destructive or config write action is hard-blocked here
+    /// (StrictReadOnly, non-SafeMode read-only, or denied `ConfigSet` probe).
+    /// SafeMode `write_locked` stays clickable and unlocks via `confirm_unlock_writes`.
+    pub(super) fn write_block_reason(&self, requires_config_write: bool, cx: &gpui::App) -> Option<SharedString> {
+        let state = self.server_state.read(cx);
+        if state.is_strict_readonly() {
+            return Some(i18n_common(cx, "strict_readonly_locked"));
+        }
+        if !state.is_write_locked() && state.readonly() {
+            return Some(i18n_common(cx, state.readonly_reason_key()));
+        }
+        if requires_config_write && let Some((cmd, status)) = state.blocked_by(Capability::ConfigWrite) {
+            return Some(command_unavailable_message(cx, cmd, status));
+        }
+        None
+    }
+
+    /// Gate a write action cleanly against read-only / denied capability and
+    /// prompt `confirm_unlock_writes` when in entry-level SafeMode lock.
+    pub(super) fn guard_write_action<F>(
+        &mut self,
+        requires_config_write: bool,
+        command_line: Option<&str>,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+        action: F,
+    ) where
+        F: Fn(&mut Self, &mut Window, &mut gpui::Context<Self>) + 'static,
+    {
+        if self.write_block_reason(requires_config_write, cx).is_some() || window.has_active_dialog(cx) {
+            return;
+        }
+        if self.server_state.read(cx).is_write_locked() {
+            let editor = cx.entity().downgrade();
+            confirm_unlock_writes(
+                self.server_state.clone(),
+                None,
+                command_line,
+                window,
+                cx,
+                move |window, cx| {
+                    if let Some(editor) = editor.upgrade() {
+                        editor.update(cx, |this, cx| action(this, window, cx));
+                    }
+                },
+            );
+            return;
+        }
+        action(self, window, cx);
     }
 
     /// Read the two settings behind the slow log, best-effort: a refusal
@@ -968,5 +1068,220 @@ mod tests {
             assert!(window.find(("agg-view-rows", djb2_hash("SCAN"))).visible());
         })
         .expect("window is open");
+    }
+
+    #[gpui::test]
+    fn slowlog_refresh_button_loads_entries_via_scripted_carrier(cx: &mut gpui::TestAppContext) {
+        use super::ZedisSlowlogEditor;
+        use crate::connection::{RedisServer, ScriptedRespCarrier, register_test_server};
+        use crate::helpers::DEFAULT_UI_FONT_SIZE;
+        use crate::states::ZedisServerState;
+        use crate::test_support::init_ui;
+        use gpui::{AppContext, px, size};
+        use gpui_kit::component::{Root, Theme};
+        use gpui_kit::test::TestWindowExt;
+
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let carrier = ScriptedRespCarrier::standalone("7.2.4");
+        carrier.on_command(
+            &["SLOWLOG", "GET"],
+            b"*1\r\n*6\r\n:42\r\n:1700000000\r\n:18000\r\n*2\r\n$3\r\nGET\r\n$3\r\nfoo\r\n$15\r\n127.0.0.1:50000\r\n$0\r\n\r\n",
+        );
+        let guard = register_test_server(
+            RedisServer {
+                name: "slowlog-refresh-test".into(),
+                host: "127.0.0.1".into(),
+                port: 6379,
+                ..Default::default()
+            },
+            carrier,
+        );
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| {
+            state.select(guard.server_id().to_string().into(), 0, cx);
+        });
+        cx.run_until_parked();
+
+        let mut view_slot = None;
+        let handle = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| ZedisSlowlogEditor::new(server_state.clone(), window, cx));
+            view_slot = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let view = view_slot.expect("slowlog editor");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).row_count, 0);
+            assert!(window.find("slowlog-refresh").visible());
+            window.click("slowlog-refresh", cx);
+        })
+        .expect("click slowlog-refresh");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).row_count, 1);
+            assert_eq!(view.read(cx).all_rows[0].command.as_ref(), "GET");
+            assert_eq!(window.find("slowlog-reset").disabled(), None);
+        })
+        .expect("slowlog refreshed");
+    }
+
+    #[gpui::test]
+    fn reset_and_enable_buttons_gate_on_empty_strict_readonly_safe_mode_and_confirm(cx: &mut gpui::TestAppContext) {
+        use super::{PerformanceTab, ZedisSlowlogEditor};
+        use crate::connection::{AccessMode, LatencyEvent, RedisServer, ScriptedRespCarrier, register_test_server};
+        use crate::helpers::DEFAULT_UI_FONT_SIZE;
+        use crate::states::ZedisServerState;
+        use crate::test_support::init_ui;
+        use gpui::{AppContext, px, size};
+        use gpui_kit::component::{Root, Theme, WindowExt};
+        use gpui_kit::test::TestWindowExt;
+        use std::time::Duration;
+
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let guard = register_test_server(
+            RedisServer {
+                name: "slowlog-gate-prod".into(),
+                host: "127.0.0.1".into(),
+                port: 6379,
+                write_lock: Some(true),
+                ..Default::default()
+            },
+            ScriptedRespCarrier::standalone("7.2.4"),
+        );
+        let server_state = cx.new(|_| ZedisServerState::default());
+        server_state.update(cx, |state, cx| {
+            state.select(guard.server_id().to_string().into(), 0, cx);
+            state.set_access_mode_for_test(AccessMode::ReadWrite);
+        });
+        cx.run_until_parked();
+
+        let mut view_slot = None;
+        let handle = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| ZedisSlowlogEditor::new(server_state.clone(), window, cx));
+            view_slot = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let view = view_slot.expect("slowlog editor");
+
+        // Empty logs disable reset buttons; populate rows and events next.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("slowlog-reset").disabled(), Some(true));
+            view.update(cx, |this, cx| {
+                this.current_tab = PerformanceTab::Latency;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(window.find("latency-reset").disabled(), Some(true));
+            view.update(cx, |this, cx| {
+                let entry = SlowLogEntry {
+                    id: 1,
+                    timestamp: 1_700_000_000,
+                    duration: Duration::from_micros(15_000),
+                    amount: 15_000,
+                    args: vec!["GET".into(), "k".into()],
+                    client_addr: Some("127.0.0.1:50000".into()),
+                    client_name: None,
+                };
+                this.all_rows = vec![SlowLogRow::from_entry(&entry, CommandLogKind::Slow)];
+                this.latency_events = vec![LatencyEvent {
+                    event: "command".into(),
+                    timestamp: 1_700_000_000,
+                    latest_ms: 42,
+                    max_ms: 120,
+                    avg_ms: Some(64.5),
+                    avg_samples: 10,
+                    avg_exact: true,
+                }];
+                this.apply_filters(cx);
+            });
+        })
+        .expect("empty states disabled");
+        cx.run_until_parked();
+
+        // Clicking latency-reset opens a danger confirm dialog without wiping events first.
+        server_state.update(cx, |state, cx| {
+            state.set_access_mode_for_test(AccessMode::ReadWrite);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(!server_state.read(cx).is_write_locked());
+            assert_eq!(window.find("latency-reset").disabled(), None);
+            assert_eq!(window.find("latency-enable-tracking").disabled(), None);
+            assert!(!window.has_active_dialog(cx));
+            window.click("latency-reset", cx);
+        })
+        .expect("click latency-reset");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx), "latency-reset must confirm first");
+            assert_eq!(window.find("zedis-dialog-ok").label(), Some("Reset"));
+            assert_eq!(view.read(cx).latency_events.len(), 1);
+            window.close_dialog(cx);
+        })
+        .expect("latency reset confirm visible");
+        cx.run_until_parked();
+
+        // StrictReadOnly disables latency-reset, latency-enable-tracking, and slowlog-reset.
+        server_state.update(cx, |state, cx| {
+            state.set_access_mode_for_test(AccessMode::StrictReadOnly);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("latency-reset").disabled(), Some(true));
+            assert_eq!(window.find("latency-enable-tracking").disabled(), Some(true));
+            view.update(cx, |this, cx| {
+                this.current_tab = PerformanceTab::SlowLog;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(window.find("slowlog-reset").disabled(), Some(true));
+        })
+        .expect("strict readonly disables writes");
+        cx.run_until_parked();
+
+        // SafeMode keeps buttons enabled and prompts to unlock writes on click.
+        server_state.update(cx, |state, cx| {
+            state.set_access_mode_for_test(AccessMode::SafeMode);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.current_tab = PerformanceTab::Latency;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(window.find("latency-enable-tracking").disabled(), None);
+            assert!(!window.has_active_dialog(cx));
+            window.click("latency-enable-tracking", cx);
+        })
+        .expect("safe mode prompts unlock");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "SafeMode click must prompt confirm_unlock_writes"
+            );
+        })
+        .expect("unlock prompt open");
     }
 }

@@ -31,13 +31,13 @@ use crate::{
     connection::{Capability, ProbInfo, ProbeOutcome, ServerDb, prob_info, prob_probe},
     states::{ProbKind, ZedisGlobalStore, ZedisServerState, i18n_probabilistic},
 };
-use gpui::{App, Context, Entity, SharedString, Task, Window, div, prelude::*, px};
+use gpui::{App, Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px};
 use gpui_kit::component::{
     ActiveTheme, Disableable, Sizable, StyledExt,
     button::Button,
     empty::{Empty, EmptyHeader, EmptyTitle},
     h_flex,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     label::Label,
     tag::Tag,
     v_flex,
@@ -74,6 +74,7 @@ pub struct ZedisProbabilisticEditor {
     probe_failed: bool,
     probing: bool,
     probe_task: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl ZedisProbabilisticEditor {
@@ -91,6 +92,11 @@ impl ZedisProbabilisticEditor {
             "probe_placeholder_item"
         };
         let probe_input = cx.new(|cx| InputState::new(window, cx).placeholder(i18n_probabilistic(cx, placeholder_key)));
+        let subscriptions = vec![cx.subscribe(&probe_input, |this, _state, event, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                this.run_probe(false, cx);
+            }
+        })];
         let mut this = Self {
             server_state,
             key,
@@ -104,6 +110,7 @@ impl ZedisProbabilisticEditor {
             probe_failed: false,
             probing: false,
             probe_task: None,
+            _subscriptions: subscriptions,
         };
         this.load(cx);
         this
@@ -389,5 +396,66 @@ fn probe_outcome_label(outcome: &ProbeOutcome, cx: &App) -> SharedString {
         ProbeOutcome::TopkDropped(item) => t!("probabilistic.probe_topk_dropped", item = item, locale = locale)
             .to_string()
             .into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
+    use crate::test_support::init_ui;
+    use gpui::{Keystroke, TestAppContext, size};
+    use gpui_kit::component::{Root, Theme};
+    use gpui_kit::test::TestWindowExt;
+
+    #[gpui::test]
+    fn press_enter_in_probe_input_runs_query_probe(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+            let view = cx.new(|cx| ZedisProbabilisticEditor::new(server_state.clone(), ProbKind::TDigest, window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |root, window, cx| {
+            window.render_frame(cx);
+            let view = root
+                .downcast::<Root>()
+                .expect("root")
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<ZedisProbabilisticEditor>()
+                .expect("probabilistic editor");
+            let probe_input = view.read(cx).probe_input.clone();
+            probe_input.update(cx, |input, cx| {
+                input.set_value("not-a-number", window, cx);
+                input.focus(window, cx);
+            });
+            window.render_frame(cx);
+            assert!(view.read(cx).probe_result.is_none());
+            window.dispatch_keystroke(Keystroke::parse("enter").expect("enter"), cx);
+        })
+        .expect("dispatch enter");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |root, _window, cx| {
+            let view = root
+                .downcast::<Root>()
+                .expect("root")
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<ZedisProbabilisticEditor>()
+                .expect("probabilistic editor");
+            assert!(view.read(cx).probe_failed);
+            assert_eq!(
+                view.read(cx).probe_result,
+                Some(i18n_probabilistic(cx, "probe_need_number"))
+            );
+        })
+        .expect("probe triggered on enter");
     }
 }

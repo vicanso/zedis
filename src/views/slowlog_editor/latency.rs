@@ -263,6 +263,7 @@ impl ZedisSlowlogEditor {
         if server_id.is_empty() {
             return;
         }
+        let server_state = self.server_state.clone();
         self._latency_task = Some(cx.spawn(async move |handle, cx| {
             let task = cx.background_spawn(async move {
                 // 100ms — the same default Redis docs suggest. Users
@@ -270,14 +271,54 @@ impl ZedisSlowlogEditor {
                 config_set(&ServerDb::new(server_id, db), "latency-monitor-threshold", "100").await?;
                 Ok::<_, Error>(())
             });
-            let _ = task.await;
+            let result = task.await;
             let _ = handle.update(cx, |this, cx| {
-                // Immediate refetch so the threshold banner flips from
-                // "disabled" to "100 ms" without waiting for the next
-                // auto-poll tick.
-                this.fetch_latency(cx);
+                match result {
+                    Ok(()) => {
+                        // Immediate refetch so the threshold banner flips from
+                        // "disabled" to "100 ms" without waiting for the next
+                        // auto-poll tick.
+                        this.fetch_latency(cx);
+                    }
+                    Err(err) => {
+                        server_state.update(cx, |state, cx| {
+                            if !state.note_command_error(&err, cx) {
+                                state.emit_error_notification(err.to_string().into(), cx);
+                            }
+                        });
+                    }
+                }
+                cx.notify();
             });
         }));
+    }
+
+    /// Ask for destructive confirmation before running `LATENCY RESET`.
+    pub(super) fn confirm_reset_latency(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        let server_id = self.server_state.read(cx).server_id().to_string();
+        if server_id.is_empty() {
+            return;
+        }
+        let title = i18n_slowlog_editor(cx, "latency_reset_confirm_title");
+        let body = escalate_dangerous_body(
+            cx,
+            &server_id,
+            i18n_slowlog_editor(cx, "latency_reset_confirm_body").to_string(),
+        );
+        let editor = cx.entity().downgrade();
+        ZedisDialog::new_alert(title, body)
+            .danger()
+            .ok_text(i18n_slowlog_editor(cx, "latency_reset"))
+            .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
+            .on_ok(move |_, window, cx| {
+                if let Some(editor) = editor.upgrade() {
+                    editor.update(cx, |this, cx| this.reset_latency(cx));
+                }
+                window.close_dialog(cx);
+                true
+            })
+            .open(window, cx);
     }
 
     /// `LATENCY RESET` without args — wipes every event. After reset
@@ -288,14 +329,34 @@ impl ZedisSlowlogEditor {
         if server_id.is_empty() {
             return;
         }
+        let server_state = self.server_state.clone();
         self._latency_task = Some(cx.spawn(async move |handle, cx| {
-            let task = cx.background_spawn(async move { latency_reset(&ServerDb::new(server_id, db), &[]).await });
-            let _ = task.await;
+            let task = cx.background_spawn(async move {
+                latency_reset(&ServerDb::new(server_id, db), &[]).await?;
+                Ok::<_, Error>(())
+            });
+            let result = task.await;
             let _ = handle.update(cx, |this, cx| {
-                this.latency_events.clear();
-                this.event_histories.clear();
-                this.expanded_event = None;
-                this.fetch_latency(cx);
+                match result {
+                    Ok(_) => {
+                        this.latency_events.clear();
+                        this.event_histories.clear();
+                        this.expanded_event = None;
+                        let message = i18n_slowlog_editor(cx, "latency_reset_done");
+                        server_state.update(cx, |state, cx| {
+                            state.emit_success_notification(message, "LATENCY RESET".into(), cx);
+                        });
+                        this.fetch_latency(cx);
+                    }
+                    Err(err) => {
+                        server_state.update(cx, |state, cx| {
+                            if !state.note_command_error(&err, cx) {
+                                state.emit_error_notification(err.to_string().into(), cx);
+                            }
+                        });
+                    }
+                }
+                cx.notify();
             });
         }));
     }
@@ -401,12 +462,23 @@ impl ZedisSlowlogEditor {
                     .items_center()
                     .child(Label::new(threshold_label).text_xs().text_color(banner_color).flex_1())
                     .when(show_enable_button, |this| {
+                        let enable_block = self.write_block_reason(true, cx);
                         this.child(
                             Button::new("latency-enable-tracking")
                                 .primary()
                                 .xsmall()
                                 .label(i18n_slowlog_editor(cx, "enable_tracking_button"))
-                                .on_click(cx.listener(|this, _, w, cx| this.enable_latency_tracking(w, cx))),
+                                .disabled(enable_block.is_some())
+                                .when_some(enable_block, |btn, tip| btn.tooltip(tip))
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.guard_write_action(
+                                        true,
+                                        Some("CONFIG SET latency-monitor-threshold 100"),
+                                        w,
+                                        cx,
+                                        Self::enable_latency_tracking,
+                                    );
+                                })),
                         )
                     })
                     .when(show_doctor, |this| {

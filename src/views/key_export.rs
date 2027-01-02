@@ -23,9 +23,12 @@
 //! or `ReadableDocument` the desktop writes, held in memory, so it stops at
 //! [`MAX_EXPORT_BYTES`] rather than at whatever the tab can take.
 
-use super::export::{CopyPreset, ExportSource, export_filename_with, export_to_file_global, open_file};
+use super::export::{
+    CopyPreset, CopyTargetOption, ExportSource, build_copy_target_select, confirm_target_write_if_needed,
+    export_filename_with, export_to_file_global, is_target_server_readonly, load_writable_copy_targets, open_file,
+};
 use crate::connection::{
-    ConflictMode, ConflictPreview, DumpHeader, ImportFormat, ReadableEntry, ServerDb, get_server, get_servers,
+    ConflictMode, ConflictPreview, DumpHeader, ImportFormat, ReadableEntry, ServerDb, get_server,
     parse_readable_entries, preview_dump_bytes_conflicts, preview_key_conflicts, server_summary, sniff_import_format,
 };
 use crate::error::Error;
@@ -42,7 +45,7 @@ use crate::states::{ExecutorTimer, PaceDecision, PacedNotifier, ZedisGlobalStore
 use gpui::{AnyElement, App, Entity, SharedString, Subscription, Task, Window, prelude::*, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, Selectable, Sizable, WindowExt,
+    ActiveTheme, Disableable, Icon, Sizable, WindowExt,
     button::{Button, ButtonVariants},
     dialog::DialogFooter,
     h_flex,
@@ -57,7 +60,7 @@ use humansize::{DECIMAL, format_size};
 use rust_i18n::t;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use zedis_ui::ZedisDialog;
+use zedis_ui::{ZedisDialog, ZedisSelect, ZedisSelectEvent};
 
 mod import;
 mod render;
@@ -146,7 +149,8 @@ pub struct ZedisKeyExport {
     source: ExportSource,
     destination: Destination,
     prefix_input_state: Entity<InputState>,
-    servers: Vec<(SharedString, SharedString)>,
+    targets: Vec<CopyTargetOption>,
+    target_select: Entity<ZedisSelect>,
     target_server_id: Option<SharedString>,
     target_db_input: Entity<InputState>,
     conflict_mode: ConflictMode,
@@ -186,18 +190,24 @@ impl ZedisKeyExport {
                 .clean_on_escape()
                 .placeholder(i18n_migration(cx, "prefix_filter_placeholder"))
         });
-        let servers: Vec<(SharedString, SharedString)> = get_servers()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|s| (s.id.into(), s.name.into()))
-            .collect();
-        let target_server_id = preset.as_ref().map(|preset| preset.target_id.clone()).or_else(|| {
-            servers
+        let targets = load_writable_copy_targets(cx);
+        let target_server_id = if let Some(preset) = preset.as_ref() {
+            (!is_target_server_readonly(preset.target_id.as_str())).then(|| preset.target_id.clone())
+        } else {
+            targets
                 .iter()
-                .find(|(id, _)| *id != server_id)
-                .or_else(|| servers.first())
-                .map(|(id, _)| id.clone())
-        });
+                .find(|t| t.id != server_id)
+                .or_else(|| targets.first())
+                .map(|t| t.id.clone())
+        };
+        let target_select = build_copy_target_select(
+            "key-export-target-select",
+            &targets,
+            target_server_id.as_ref(),
+            targets.is_empty(),
+            window,
+            cx,
+        );
         let target_db = preset.as_ref().map(|preset| preset.target_db).unwrap_or(db);
         let target_db_input = cx.new(|cx| InputState::new(window, cx).default_value(target_db.to_string()));
         let destination = if preset.is_some() {
@@ -208,6 +218,19 @@ impl ZedisKeyExport {
         let conflict_mode = preset.as_ref().map(|preset| preset.conflict).unwrap_or_default();
 
         let mut subs = Vec::new();
+        subs.push(
+            cx.subscribe(&target_select, |view, _state, event: &ZedisSelectEvent, cx| {
+                if view.is_running() {
+                    return;
+                }
+                let ZedisSelectEvent::Change(index) = event;
+                if let Some(target) = view.targets.get(*index) {
+                    view.target_server_id = Some(target.id.clone());
+                    view.drop_preview();
+                    cx.notify();
+                }
+            }),
+        );
         subs.push(
             cx.subscribe_in(&prefix_input_state, window, |view, _state, event, _window, cx| {
                 if let InputEvent::Change = event {
@@ -233,7 +256,8 @@ impl ZedisKeyExport {
             source,
             destination,
             prefix_input_state,
-            servers,
+            targets,
+            target_select,
             target_server_id,
             target_db_input,
             conflict_mode,
@@ -284,15 +308,6 @@ impl ZedisKeyExport {
         self.destination = destination;
         self.drop_preview();
         self.phase = Phase::Idle;
-        cx.notify();
-    }
-
-    fn select_target(&mut self, id: SharedString, cx: &mut Context<Self>) {
-        if self.is_running() {
-            return;
-        }
-        self.target_server_id = Some(id);
-        self.drop_preview();
         cx.notify();
     }
 
@@ -373,6 +388,9 @@ impl ZedisKeyExport {
                         view.phase = Phase::Failed(e.to_string().into());
                     }
                 }
+                let disabled = view.targets.is_empty();
+                view.target_select
+                    .update(cx, |select, cx| select.set_disabled(disabled, cx));
                 cx.notify();
             });
         }));
@@ -425,11 +443,39 @@ impl ZedisKeyExport {
         }));
     }
 
-    fn start_copy(&mut self, cx: &mut Context<Self>) {
+    fn start_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target_id) = self.target_server_id.clone() else {
             return;
         };
-        if self.is_running() || self.target_is_source(cx) {
+        if self.is_running() || self.target_is_source(cx) || window.has_active_dialog(cx) {
+            return;
+        }
+        if self.filtered_keys(cx).is_empty() {
+            return;
+        }
+        let target_db = self.target_db(cx);
+        let summary = self.destination_summary(cx);
+        let view = cx.entity().downgrade();
+        confirm_target_write_if_needed(
+            target_id.as_str(),
+            target_db,
+            summary.as_deref(),
+            window,
+            cx,
+            move |token, _window, cx| {
+                if let Some(view) = view.upgrade() {
+                    let token = token.clone();
+                    view.update(cx, |this, cx| this.run_copy(token, cx));
+                }
+            },
+        );
+    }
+
+    fn run_copy(&mut self, confirm_token: Option<String>, cx: &mut Context<Self>) {
+        let Some(target_id) = self.target_server_id.clone() else {
+            return;
+        };
+        if self.is_running() || self.target_is_source(cx) || is_target_server_readonly(target_id.as_str()) {
             return;
         }
         let keys = self.filtered_keys(cx);
@@ -439,9 +485,14 @@ impl ZedisKeyExport {
         self.drop_preview();
         self._progress_task = None;
         self.pacer.reset();
+        self.target_select
+            .update(cx, |select, cx| select.set_disabled(true, cx));
         let total = keys.len();
         let src = ServerDb::new(self.server_id.as_str(), self.db);
-        let dst = ServerDb::new(target_id.as_str(), self.target_db(cx));
+        let mut dst = ServerDb::new(target_id.as_str(), self.target_db(cx));
+        if let Some(token) = confirm_token {
+            dst = dst.confirmed(token);
+        }
         let conflict = self.conflict_mode;
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
@@ -532,6 +583,9 @@ impl ZedisKeyExport {
                         view.phase = Phase::Failed(e.to_string().into());
                     }
                 }
+                let disabled = view.targets.is_empty();
+                view.target_select
+                    .update(cx, |select, cx| select.set_disabled(disabled, cx));
                 cx.notify();
             });
         }));
@@ -790,8 +844,8 @@ mod tests {
     use super::import::{ImportPhase, LoadedImportFile, ZedisKeyImport, parse_picked_import};
     use super::*;
     use crate::connection::{
-        DumpEntry, DumpWriter, ReadableValue, RedisServer, ScriptedRespCarrier, TypeHint, register_test_server,
-        resp_bulk, set_servers_cache,
+        DumpEntry, DumpWriter, ReadableValue, RedisServer, ScriptedRespCarrier, TypeHint, get_servers,
+        register_test_server, resp_bulk, set_servers_cache,
     };
     use crate::test_support::{hold_the_server_list, init_ui};
     use gpui::{AnyWindowHandle, AppContext, Background, Render, Role, TestAppContext, div, size};
@@ -1063,8 +1117,8 @@ mod tests {
         // Server-to-server copy through ZedisKeyExport view entity.
         export_view.update(cx, |v, cx| {
             v.set_destination(Destination::Server, cx);
-            v.select_target(dst_guard.server_id().to_string().into(), cx);
-            v.start_copy(cx);
+            v.target_server_id = Some(dst_guard.server_id().to_string().into());
+            v.run_copy(None, cx);
         });
         cx.run_until_parked();
         export_view.read_with(cx, |v, _| {
@@ -1100,7 +1154,7 @@ mod tests {
             ));
             import
         });
-        import_view.update(cx, |v, cx| v.start_import(cx));
+        import_view.update(cx, |v, cx| v.run_import(None, cx));
         cx.run_until_parked();
         import_view.read_with(cx, |v, _| {
             assert!(
@@ -1150,7 +1204,7 @@ mod tests {
             });
             import
         });
-        bin_import_view.update(cx, |v, cx| v.start_import(cx));
+        bin_import_view.update(cx, |v, cx| v.run_import(None, cx));
         cx.run_until_parked();
         bin_import_view.read_with(cx, |v, _| {
             assert!(
@@ -1166,5 +1220,147 @@ mod tests {
                 "unexpected binary import phase"
             );
         });
+    }
+
+    #[gpui::test]
+    fn key_export_and_import_exclude_readonly_and_confirm_prod_targets(cx: &mut gpui::TestAppContext) {
+        use crate::connection::{RedisServer, get_servers, set_servers_cache};
+        use crate::test_support::{hold_the_server_list, init_ui};
+        use gpui::{AnyWindowHandle, px, size};
+        use gpui_kit::component::Root;
+        use gpui_kit::test::TestWindowExt;
+
+        struct RestoreServers(Vec<RedisServer>);
+        impl Drop for RestoreServers {
+            fn drop(&mut self) {
+                set_servers_cache(std::mem::take(&mut self.0));
+            }
+        }
+
+        init_ui(cx);
+        let _lock = hold_the_server_list();
+        let _restore = RestoreServers(get_servers().unwrap_or_default());
+        set_servers_cache(vec![
+            RedisServer {
+                id: "ke-src".into(),
+                name: "ke-src".into(),
+                host: "127.0.0.1".into(),
+                port: 0,
+                ..Default::default()
+            },
+            RedisServer {
+                id: "ke-ro".into(),
+                name: "ke-ro".into(),
+                host: "127.0.0.1".into(),
+                port: 0,
+                readonly: Some(true),
+                ..Default::default()
+            },
+            RedisServer {
+                id: "ke-prod".into(),
+                name: "ke-prod".into(),
+                group: Some("Core".into()),
+                tag_color: Some("magenta".into()),
+                write_lock: Some(true),
+                host: "127.0.0.1".into(),
+                port: 0,
+                ..Default::default()
+            },
+        ]);
+
+        let mut export_slot = None;
+        let export_handle: AnyWindowHandle = cx
+            .open_window(size(px(720.), px(620.)), |window, cx| {
+                let view = cx.new(|cx| {
+                    ZedisKeyExport::new(
+                        KeyExportOptions {
+                            server_id: "ke-src".into(),
+                            server_name: "ke-src".into(),
+                            db: 0,
+                            keys: vec!["k1".into()],
+                            source: ExportSource::Selection,
+                            preset: Some(CopyPreset {
+                                target_id: "ke-prod".into(),
+                                target_db: 1,
+                                conflict: ConflictMode::Skip,
+                            }),
+                        },
+                        window,
+                        cx,
+                    )
+                });
+                export_slot = Some(view.clone());
+                Root::new(view, window, cx)
+            })
+            .into();
+        cx.run_until_parked();
+        let export_view = export_slot.expect("key export view");
+
+        cx.update_window(export_handle, |_, window, cx| {
+            window.render_frame(cx);
+            export_view.read_with(cx, |v, _| {
+                let ids: Vec<&str> = v.targets.iter().map(|t| t.id.as_ref()).collect();
+                assert!(!ids.contains(&"ke-ro"), "readonly target must be excluded: {ids:?}");
+                let prod = v.targets.iter().find(|t| t.id == "ke-prod").expect("prod target");
+                assert_eq!(prod.title.as_ref(), "Core / ke-prod [PROD]");
+            });
+            assert!(window.try_find("key-export-target-select").is_some());
+            assert!(!window.has_active_dialog(cx));
+            window.click("key-export-start-copy", cx);
+        })
+        .expect("click key-export-start-copy");
+        cx.run_until_parked();
+
+        cx.update_window(export_handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "copying to PROD server must require confirmation"
+            );
+            assert!(matches!(export_view.read(cx).phase, Phase::Idle));
+        })
+        .expect("export PROD confirmation open");
+
+        let mut import_slot = None;
+        let import_handle: AnyWindowHandle = cx
+            .open_window(size(px(720.), px(620.)), |window, cx| {
+                let view = cx.new(|_| {
+                    let mut imp = ZedisKeyImport::new("ke-prod".into(), "ke-prod".into(), 0);
+                    imp.chosen_file = Some(LoadedImportFile::readable(
+                        "imp.json",
+                        vec![ReadableEntry {
+                            key: "k1".into(),
+                            key_type: "string".into(),
+                            pttl_ms: -1,
+                            value: Some(ReadableValue::Text("v".into())),
+                            truncated: false,
+                        }],
+                    ));
+                    imp
+                });
+                import_slot = Some(view.clone());
+                Root::new(view, window, cx)
+            })
+            .into();
+        cx.run_until_parked();
+        let import_view = import_slot.expect("key import view");
+
+        cx.update_window(import_handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(!window.has_active_dialog(cx));
+            window.click("key-import-start", cx);
+        })
+        .expect("click key-import-start");
+        cx.run_until_parked();
+
+        cx.update_window(import_handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "importing to PROD server must require confirmation"
+            );
+            assert!(matches!(import_view.read(cx).phase, ImportPhase::Idle));
+        })
+        .expect("import PROD confirmation open");
     }
 }

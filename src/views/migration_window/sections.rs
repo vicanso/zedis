@@ -37,6 +37,9 @@ impl ZedisMigrationWindow {
     pub(super) fn header(&self, look: &JobLook, cx: &App) -> impl IntoElement + use<> {
         let &JobLook { muted, .. } = look;
         div()
+            .id("migration-header")
+            .test_support()
+            .flex_none()
             .px_6()
             .pt_6()
             .child(Label::new(self.title_label(cx)).text_lg().font_semibold())
@@ -353,20 +356,6 @@ impl ZedisMigrationWindow {
         } = look;
         let theme = cx.theme();
         let selected = self.target_server_id.clone();
-        let mut server_row = h_flex().gap_2().flex_wrap();
-        for (id, name) in &self.servers {
-            let is_selected = selected.as_ref() == Some(id);
-            let id_click = id.clone();
-            let button = Button::new(SharedString::from(format!("migration-target-{id}")))
-                .outline()
-                .small()
-                .selected(is_selected)
-                .label(name.clone())
-                .disabled(is_running);
-            server_row = server_row.child(
-                button.on_click(cx.listener(move |this, _, _window, cx| this.select_target(id_click.clone(), cx))),
-            );
-        }
         let same_server = match &self.mode {
             MigrationWindowMode::Export { server_id, .. } => selected.as_ref() == Some(server_id),
             MigrationWindowMode::Import { .. } => false,
@@ -385,7 +374,14 @@ impl ZedisMigrationWindow {
             .pt_3()
             .gap_2()
             .child(Label::new(i18n_copy(cx, "target_server")).text_sm())
-            .child(server_row)
+            .child(div().w(rems(22.0)).max_w_full().child(self.target_select.clone()))
+            .when(self.targets.is_empty(), |this| {
+                this.child(
+                    Label::new(i18n_migration(cx, "no_writable_targets"))
+                        .text_xs()
+                        .text_color(theme.yellow),
+                )
+            })
             .child(
                 h_flex()
                     .gap_2()
@@ -592,8 +588,9 @@ impl ZedisMigrationWindow {
         gpui_kit::component::v_flex()
             .px_6()
             .pt_4()
-            .flex_1()
-            .min_h_0()
+            .pb_2()
+            .flex_none()
+            .h(rems(9.5))
             .child(Label::new(i18n_migration(cx, "log_label")).text_sm().text_color(muted))
             .child(
                 div()
@@ -690,6 +687,10 @@ impl ZedisMigrationWindow {
             );
         } else if is_import {
             let has_file = self.chosen_path.is_some();
+            let target_readonly = match &self.mode {
+                MigrationWindowMode::Import { server_id, .. } => is_target_server_readonly(server_id.as_str()),
+                _ => false,
+            };
             let pick_label = if has_file {
                 i18n_migration(cx, "pick_file_again")
             } else {
@@ -712,12 +713,16 @@ impl ZedisMigrationWindow {
                 .child(
                     Button::new("migration-start")
                         .primary()
-                        .disabled(!has_file)
+                        .disabled(!has_file || target_readonly)
                         .label(i18n_migration(cx, "start_import"))
-                        .on_click(cx.listener(|this, _, _, cx| this.handle_start_import(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.handle_start_import(window, cx))),
                 );
         } else if is_copy {
-            let can_copy = self.target_server_id.is_some() && !target_is_source && has_source;
+            let target_readonly = self.target_server_id.as_deref().is_some_and(is_target_server_readonly);
+            let can_copy = self.target_server_id.is_some() && !target_is_source && has_source && !target_readonly;
+            let has_copied = matches!(phase, MigrationPhase::Finished | MigrationPhase::Cancelled)
+                && !self.state.read(cx).copied_keys().is_empty();
+            let can_verify = can_copy && has_copied;
             let label_key = if matches!(phase, MigrationPhase::Idle) {
                 "start_copy"
             } else {
@@ -734,7 +739,10 @@ impl ZedisMigrationWindow {
                 .child(
                     Button::new("migration-verify")
                         .outline()
-                        .disabled(!can_copy)
+                        .disabled(!can_verify)
+                        .when(!has_copied, |btn| {
+                            btn.tooltip(i18n_migration(cx, "verify_requires_copy"))
+                        })
                         .label(i18n_migration(cx, "verify_copy"))
                         .on_click(cx.listener(|this, _, _, cx| this.verify_copy(cx))),
                 )
@@ -743,7 +751,7 @@ impl ZedisMigrationWindow {
                         .primary()
                         .disabled(!can_copy)
                         .label(i18n_migration(cx, label_key))
-                        .on_click(cx.listener(|this, _, _, cx| this.start_copy(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.start_copy(window, cx))),
                 );
         } else {
             let (idle_key, again_key, disabled) = match &self.mode {
@@ -773,7 +781,13 @@ impl ZedisMigrationWindow {
                 .pt_4()
                 .child(Label::new(err).text_sm().text_color(cx.theme().danger))
         });
-        v_flex().w_full().children(error).child(row)
+        v_flex()
+            .id("migration-footer")
+            .test_support()
+            .flex_none()
+            .w_full()
+            .children(error)
+            .child(row)
     }
 
     /// The dry run in a line: on its way, failed, cancelled, what it

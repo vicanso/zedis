@@ -32,13 +32,15 @@
 //! (remove) — `VADD` stays out: pasting a whole float vector by hand is
 //! the terminal's job.
 
-use crate::helpers::get_mono_font_family;
+use crate::helpers::{get_mono_font_family, humanize_keystroke};
 use crate::{
     connection::{
         Capability, ServerDb, VectorNeighbour, VectorSetInfo, VectorSimOptions, floors, vset_info, vset_remove,
         vset_set_attr, vset_sim,
     },
-    states::{ZedisServerState, dialog_button_props, i18n_common, i18n_vector_set},
+    states::{
+        ZedisGlobalStore, ZedisServerState, dialog_button_props, escalate_dangerous_body, i18n_common, i18n_vector_set,
+    },
     views::focus_button,
 };
 use gpui::{App, ClipboardItem, Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px, rems};
@@ -53,6 +55,7 @@ use gpui_kit::component::{
     tag::Tag,
     v_flex,
 };
+use rust_i18n::t;
 use tracing::info;
 use zedis_ui::ZedisDialog;
 
@@ -323,9 +326,48 @@ impl ZedisVectorSetEditor {
         }));
     }
 
+    /// Confirm before running `VREM` on the currently queried element.
+    fn confirm_remove_queried(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(element) = self.data.as_ref().and_then(|d| d.queried.clone()) else {
+            return;
+        };
+        if !self.server_state.read(cx).can(Capability::MutateContainer) {
+            return;
+        }
+        let server_id = self.server_state.read(cx).server_id().to_string();
+        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+        let title = t!(
+            "vector_set.remove_confirm_title",
+            element = element.as_ref(),
+            locale = &locale
+        )
+        .to_string();
+        let body = t!(
+            "vector_set.remove_confirm_body",
+            element = element.as_ref(),
+            key = self.key.as_ref(),
+            locale = &locale
+        )
+        .to_string();
+        let body = escalate_dangerous_body(cx, &server_id, body);
+        let editor = cx.entity().downgrade();
+        ZedisDialog::new_alert(title, body)
+            .danger()
+            .ok_text(i18n_common(cx, "delete"))
+            .cancel_text(i18n_common(cx, "cancel"))
+            .ok_shortcut(humanize_keystroke("secondary-enter"))
+            .on_ok(move |_, window, cx| {
+                if let Some(editor) = editor.upgrade() {
+                    editor.update(cx, |this, cx| this.remove_queried(cx));
+                }
+                window.close_dialog(cx);
+                true
+            })
+            .open(window, cx);
+    }
+
     /// `VREM` the currently queried element, then reload — the sample,
-    /// cardinality and neighbours all change. Element-level removal is
-    /// direct (no confirm), matching hash-field / stream-entry deletes.
+    /// cardinality and neighbours all change.
     fn remove_queried(&mut self, cx: &mut Context<Self>) {
         let Some(element) = self.data.as_ref().and_then(|d| d.queried.clone()) else {
             return;
@@ -521,10 +563,10 @@ impl ZedisVectorSetEditor {
                     Button::new("vector-set-remove")
                         .xsmall()
                         .danger()
-                        .icon(IconName::Close)
+                        .icon(IconName::Delete)
                         .tooltip(i18n_vector_set(cx, "remove_tooltip"))
                         .disabled(self.searching)
-                        .on_click(cx.listener(|this, _, _window, cx| this.remove_queried(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.confirm_remove_queried(window, cx))),
                 );
         }
         col = col.child(header);
@@ -767,5 +809,60 @@ impl Render for VectorAttrsForm {
                 .text_color(cx.theme().muted_foreground)
                 .whitespace_normal(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::helpers::DEFAULT_UI_FONT_SIZE;
+    use crate::test_support::init_ui;
+    use gpui::{TestAppContext, size};
+    use gpui_kit::component::{Root, Theme};
+    use gpui_kit::test::TestWindowExt;
+
+    #[gpui::test]
+    fn remove_button_opens_danger_confirmation_dialog(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let handle = cx.open_window(size(px(1000.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| ZedisVectorSetEditor::new(server_state.clone(), window, cx));
+            view.update(cx, |this, cx| {
+                this.key = "vecs".into();
+                this.data = Some(VectorSetData {
+                    card: 2,
+                    dim: 3,
+                    sample: vec!["alpha".into(), "beta".into()],
+                    queried: Some("alpha".into()),
+                    ..Default::default()
+                });
+                cx.notify();
+            });
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |root, window, cx| {
+            window.render_frame(cx);
+            assert!(!window.has_active_dialog(cx));
+            window.click("vector-set-remove", cx);
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx));
+            assert_eq!(window.find("zedis-dialog-ok").label(), Some("Delete"));
+            let view = root
+                .downcast::<Root>()
+                .expect("root")
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<ZedisVectorSetEditor>()
+                .expect("vector set editor");
+            assert!(
+                !view.read(cx).searching,
+                "VREM must wait for confirmation before dispatching"
+            );
+        })
+        .expect("vector set confirmation");
     }
 }

@@ -227,11 +227,37 @@ impl ZedisKeyImport {
         }));
     }
 
-    pub(super) fn start_import(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn start_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(loaded) = &self.chosen_file else {
             return;
         };
-        if self.is_running() || loaded.is_empty() {
+        if self.is_running() || loaded.is_empty() || window.has_active_dialog(cx) {
+            return;
+        }
+        let server_id = self.server_id.to_string();
+        let db = self.db;
+        let summary = loaded.name.to_string();
+        let view = cx.entity().downgrade();
+        confirm_target_write_if_needed(
+            &server_id,
+            db,
+            Some(summary.as_str()),
+            window,
+            cx,
+            move |token, _window, cx| {
+                if let Some(view) = view.upgrade() {
+                    let token = token.clone();
+                    view.update(cx, |this, cx| this.run_import(token, cx));
+                }
+            },
+        );
+    }
+
+    pub(super) fn run_import(&mut self, confirm_token: Option<String>, cx: &mut Context<Self>) {
+        let Some(loaded) = &self.chosen_file else {
+            return;
+        };
+        if self.is_running() || loaded.is_empty() || is_target_server_readonly(self.server_id.as_str()) {
             return;
         }
         let payload = loaded.payload.clone();
@@ -239,7 +265,10 @@ impl ZedisKeyImport {
         self.drop_preview();
         self._progress_task = None;
         self.pacer.reset();
-        let at = ServerDb::new(self.server_id.as_str(), self.db);
+        let mut at = ServerDb::new(self.server_id.as_str(), self.db);
+        if let Some(token) = confirm_token {
+            at = at.confirmed(token);
+        }
         let conflict = self.conflict_mode;
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
@@ -467,6 +496,7 @@ impl Render for ZedisKeyImport {
             ImportPhase::Failed(err) => Some(Label::new(err.clone()).text_xs().text_color(danger).into_any_element()),
         };
 
+        let target_readonly = is_target_server_readonly(self.server_id.as_str());
         let mut action_row = h_flex().w_full().gap_2().justify_end();
         if is_running || self.preview_running {
             action_row = action_row.child(
@@ -499,9 +529,9 @@ impl Render for ZedisKeyImport {
                     Button::new("key-import-start")
                         .small()
                         .primary()
-                        .disabled(!has_file)
+                        .disabled(!has_file || target_readonly)
                         .label(i18n_migration(cx, "start_import"))
-                        .on_click(cx.listener(|this, _, _window, cx| this.start_import(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.start_import(window, cx))),
                 );
         }
 

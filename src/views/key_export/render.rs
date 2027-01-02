@@ -147,21 +147,6 @@ impl Render for ZedisKeyExport {
         };
 
         let copy_controls = is_copy.then(|| {
-            let selected = self.target_server_id.clone();
-            let mut server_row = h_flex().gap_2().flex_wrap();
-            for (id, name) in &self.servers {
-                let is_selected = selected.as_ref() == Some(id);
-                let id_click = id.clone();
-                let button = Button::new(SharedString::from(format!("key-export-target-{id}")))
-                    .small()
-                    .outline()
-                    .selected(is_selected)
-                    .label(name.clone())
-                    .disabled(is_running);
-                server_row = server_row.child(
-                    button.on_click(cx.listener(move |this, _, _window, cx| this.select_target(id_click.clone(), cx))),
-                );
-            }
             let conflict_labels = vec![
                 i18n_migration(cx, "conflict_skip").to_string(),
                 i18n_migration(cx, "conflict_overwrite").to_string(),
@@ -171,7 +156,14 @@ impl Render for ZedisKeyExport {
             v_flex()
                 .gap_2()
                 .child(Label::new(i18n_copy(cx, "target_server")).text_sm())
-                .child(server_row)
+                .child(gpui::div().w_full().child(self.target_select.clone()))
+                .when(self.targets.is_empty(), |this| {
+                    this.child(
+                        Label::new(i18n_migration(cx, "no_writable_targets"))
+                            .text_xs()
+                            .text_color(theme.yellow),
+                    )
+                })
                 .child(
                     h_flex()
                         .gap_2()
@@ -214,7 +206,12 @@ impl Render for ZedisKeyExport {
         });
 
         let action_row = if is_copy {
-            let can_copy = self.target_server_id.is_some() && !target_is_source && filtered_count > 0;
+            let target_readonly = self.target_server_id.as_deref().is_some_and(is_target_server_readonly);
+            let can_copy = !self.targets.is_empty()
+                && self.target_server_id.is_some()
+                && !target_is_source
+                && filtered_count > 0
+                && !target_readonly;
             let start_label = if matches!(self.phase, Phase::FinishedCopy { .. }) {
                 "start_copy_again"
             } else {
@@ -247,7 +244,7 @@ impl Render for ZedisKeyExport {
                             .primary()
                             .disabled(!can_copy)
                             .label(i18n_migration(cx, start_label))
-                            .on_click(cx.listener(|this, _, _window, cx| this.start_copy(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.start_copy(window, cx))),
                     );
             }
             row

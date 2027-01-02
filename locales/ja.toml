@@ -1247,6 +1247,10 @@ sparkline_no_history = "履歴サンプルがありません — サーバーに
 enable_tracking_button = "監視を有効化 (100 ms)"
 enable_tracking_confirm_title = "Latency 監視を有効化しますか?"
 enable_tracking_confirm_body = "サーバーで CONFIG SET latency-monitor-threshold 100 を実行します。すぐに反映され、サーバーの再起動まで有効です（設定ファイルに書き込むには CONFIG REWRITE が必要です）。後で Config パネルまたは redis-cli から閾値を変更できます。"
+slowlog_refresh_tooltip = "スローログを再読み込み (SLOWLOG GET)"
+latency_reset_confirm_title = "レイテンシイベントをリセットしますか？"
+latency_reset_confirm_body = "LATENCY RESET はサーバー上の記録済みレイテンシイベントをすべて消去します。この操作は取り消せません。"
+latency_reset_done = "レイテンシイベントを消去しました"
 
 [pubsub_editor]
 title = "Pub/Sub"
@@ -1403,6 +1407,9 @@ readonly_blocked = "読み取り専用モード — クライアント操作コ�
 idle_prefix = "アイドル ≥"
 age_prefix = "接続 ≥"
 unit_seconds = "秒"
+batch_kill_button = "一致を切断 (%{count})…"
+unpause_button = "再開"
+paused_badge = "一時停止中 (%{mode})"
 
 [tray]
 header = "Zedis"
@@ -1830,6 +1837,9 @@ format_redis_commands = "Redis CLI コマンド (.redis)"
 close_running_title = "実行中のタスクを停止して閉じますか？"
 close_running_body = "移行、プレビュー、検証、またはライブ追従がまだ実行中です。閉じるとキャンセルされます。"
 close_running_confirm = "停止して閉じる"
+no_writable_targets = "書き込み可能な移行先サーバーがありません（読み取り専用接続にはコピーできません）。"
+verify_requires_copy = "移行先のキーを検証するには、まずコピーを実行してください。"
+prod_tag = "PROD"
 
 [compare]
 title = "キーを比較"
@@ -3164,6 +3174,8 @@ vector_label = "ベクトル（逆量子化値）:"
 vector_copy_tooltip = "全成分をカンマ区切りでコピー"
 vector_copied = "ベクトルをコピーしました"
 remove_tooltip = "この要素を削除 (VREM)"
+remove_confirm_title = "「%{element}」を削除しますか？"
+remove_confirm_body = "%{key} から要素「%{element}」を削除しますか？ベクターセットが即座に更新されます。"
 load_more = "さらに読み込む"
 sample = "要素サンプル"
 loading = "読み込み中…"

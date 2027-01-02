@@ -93,13 +93,27 @@ impl Render for ZedisMigrationWindow {
                 v_flex()
                     .size_full()
                     .child(header)
-                    .children(unfinished_section)
-                    .child(status_section)
-                    .children(format_section)
-                    .children(copy_section)
-                    .children(follow_section)
-                    .children(conflict_section)
-                    .child(log_section)
+                    .child(
+                        v_flex()
+                            .id("migration-config-viewport")
+                            .test_support()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(
+                                v_flex()
+                                    .id("migration-config-scroll")
+                                    .size_full()
+                                    .overflow_y_scrollbar()
+                                    .children(unfinished_section)
+                                    .child(status_section)
+                                    .children(format_section)
+                                    .children(copy_section)
+                                    .children(follow_section)
+                                    .children(conflict_section)
+                                    .child(log_section),
+                            ),
+                    )
                     .child(footer),
             )
     }

@@ -37,34 +37,21 @@ impl ZedisMigrationWindow {
             MigrationCheckpointJob::Copy {
                 target_id, target_db, ..
             } => {
-                if let Ok(target_server) = get_server(target_id.as_str()) {
-                    if target_server.readonly.unwrap_or(false) {
-                        return;
-                    }
-                    if target_server.is_high_risk_tag()
-                        || target_server.require_confirm_writes.unwrap_or(false)
-                        || target_server.write_locked()
-                    {
-                        let state = self.state.clone();
-                        let summary = cp.summary.clone();
-                        let target_db = *target_db;
-                        let job = cp.into_migration_job();
-                        confirm_dangerous_command(
-                            &target_server,
-                            target_db,
-                            &DangerKind::GenericWrite,
-                            Some(&summary),
-                            window,
-                            cx,
-                            move |_window, cx| {
-                                state.update(cx, |s, cx| s.start(job.clone(), cx));
-                            },
-                        );
-                        return;
-                    }
-                }
-                let job = cp.into_migration_job();
-                self.state.update(cx, |s, cx| s.start(job, cx));
+                let state = self.state.clone();
+                let summary = cp.summary.clone();
+                let target_id = target_id.clone();
+                let target_db = *target_db;
+                confirm_target_write_if_needed(
+                    target_id.as_str(),
+                    target_db,
+                    Some(&summary),
+                    window,
+                    cx,
+                    move |_token, _window, cx| {
+                        let job = cp.clone().into_migration_job();
+                        state.update(cx, |s, cx| s.start(job, cx));
+                    },
+                );
             }
             MigrationCheckpointJob::Export { .. } => {
                 let job = cp.into_migration_job();
@@ -88,6 +75,9 @@ impl ZedisMigrationWindow {
                 self.destination = Destination::Server;
                 window.set_window_title(&self.title_label(cx));
                 self.target_server_id = Some(SharedString::from(target_id.clone()));
+                let selected = find_copy_target_index(&self.targets, self.target_server_id.as_ref());
+                self.target_select
+                    .update(cx, |select, cx| select.set_selected_index(selected, window, cx));
                 self.conflict_mode = *conflict;
                 self.throttle = *throttle;
                 self.target_db_input
@@ -419,21 +409,26 @@ impl ZedisMigrationWindow {
         .detach();
     }
 
-    /// Dry run of a copy: `EXISTS` for the filtered keys on the target.
+    /// Dry run of a copy: `EXISTS` for the active key source on the target
+    /// (loaded filtered keys or a bounded `SCAN` sample when using patterns).
     pub(super) fn preview_copy(&mut self, cx: &mut Context<Self>) {
+        let MigrationWindowMode::Export { server_id, db, .. } = &self.mode else {
+            return;
+        };
         let Some(target_id) = self.target_server_id.clone() else {
             return;
         };
         if self.preview_running || self.target_is_source(cx) {
             return;
         }
-        let keys: Vec<String> = self
-            .filtered_export_keys(cx)
-            .iter()
-            .map(|key| key.to_string())
-            .collect();
-        let target_id = target_id.to_string();
-        let target_db = self.target_db(cx);
+        let target_at = ServerDb::new(target_id.as_str(), self.target_db(cx));
+        let source_at = ServerDb::new(server_id.as_str(), *db);
+        let source = self.active_key_source(cx);
+        match &source {
+            KeySource::Keys { keys } if keys.is_empty() => return,
+            KeySource::Patterns { patterns, .. } if patterns.is_empty() => return,
+            _ => {}
+        }
         self.preview_cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.preview_cancel.clone();
         let superseded = self.preview_cancel.clone();
@@ -444,7 +439,30 @@ impl ZedisMigrationWindow {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    preview_key_conflicts(&target_id, target_db, &keys, PREVIEW_SAMPLE_LIMIT, &cancel).await
+                    match source {
+                        KeySource::Keys { keys } => {
+                            preview_key_conflicts(
+                                target_at.server_id(),
+                                target_at.db(),
+                                &keys,
+                                PREVIEW_SAMPLE_LIMIT,
+                                &cancel,
+                            )
+                            .await
+                        }
+                        KeySource::Patterns { patterns, types } => {
+                            preview_pattern_conflicts(
+                                &source_at,
+                                &target_at,
+                                &patterns,
+                                &types,
+                                PATTERN_PREVIEW_MAX_KEYS,
+                                PREVIEW_SAMPLE_LIMIT,
+                                &cancel,
+                            )
+                            .await
+                        }
+                    }
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {

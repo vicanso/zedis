@@ -1247,6 +1247,10 @@ sparkline_no_history = "Sin muestras de historial — el servidor aún no ha reg
 enable_tracking_button = "Habilitar seguimiento (100 ms)"
 enable_tracking_confirm_title = "¿Habilitar el seguimiento de latencia?"
 enable_tracking_confirm_body = "Esto ejecuta CONFIG SET latency-monitor-threshold 100 en el servidor. Tiene efecto inmediato y dura hasta que el servidor se reinicie; solo CONFIG REWRITE lo escribe en el archivo de configuración. El umbral puede cambiarse después desde el panel de configuración o redis-cli."
+slowlog_refresh_tooltip = "Recargar el registro lento (SLOWLOG GET)"
+latency_reset_confirm_title = "¿Restablecer eventos de latencia?"
+latency_reset_confirm_body = "LATENCY RESET borra todos los eventos de latencia registrados en el servidor. Esta acción no se puede deshacer."
+latency_reset_done = "Eventos de latencia borrados"
 
 [pubsub_editor]
 title = "Pub/Sub"
@@ -1403,6 +1407,9 @@ readonly_blocked = "Modo de solo lectura — los comandos de clientes están blo
 idle_prefix = "Inactivo ≥"
 age_prefix = "Edad ≥"
 unit_seconds = "s"
+batch_kill_button = "Cerrar coincidentes (%{count})…"
+unpause_button = "Reanudar"
+paused_badge = "Pausado (%{mode})"
 
 [tray]
 header = "Zedis"
@@ -1830,6 +1837,9 @@ format_redis_commands = "Comandos Redis CLI (.redis)"
 close_running_title = "¿Detener la tarea en curso y cerrar?"
 close_running_body = "Aún hay una migración, vista previa, verificación o seguimiento en vivo en ejecución. Al cerrar se cancelará."
 close_running_confirm = "Detener y cerrar"
+no_writable_targets = "No hay servidores de destino con permisos de escritura (las conexiones de solo lectura no pueden recibir copias)."
+verify_requires_copy = "Ejecuta primero una copia para verificar las claves copiadas en el destino."
+prod_tag = "PROD"
 
 [compare]
 title = "Comparar claves"
@@ -3164,6 +3174,8 @@ vector_label = "Vector (descuantizado):"
 vector_copy_tooltip = "Copiar todos los componentes separados por comas"
 vector_copied = "Vector copiado"
 remove_tooltip = "Eliminar este elemento (VREM)"
+remove_confirm_title = "¿Eliminar \"%{element}\"?"
+remove_confirm_body = "¿Eliminar el elemento \"%{element}\" de %{key}? Esto modifica el Vector Set de inmediato."
 load_more = "Cargar más"
 sample = "Elementos de muestra"
 loading = "Cargando…"

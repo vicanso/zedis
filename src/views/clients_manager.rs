@@ -48,6 +48,7 @@ use gpui_kit::component::{
     label::Label,
     select::{Select, SelectEvent, SelectItem, SelectState},
     table::{DataTable, TableState},
+    tag::Tag,
     tooltip::Tooltip,
     v_flex,
 };
@@ -148,9 +149,8 @@ impl ZedisClientsManager {
         let age_state = cx.new(|cx| InputState::new(window, cx).clean_on_escape().placeholder("0"));
 
         for state in [&keyword_state, &idle_state, &age_state] {
-            subscriptions.push(cx.subscribe(state, |this, input, event, cx| match event {
-                InputEvent::PressEnter { .. } => this.handle_filter(cx),
-                InputEvent::Change if input.read(cx).value().is_empty() => this.handle_filter(cx),
+            subscriptions.push(cx.subscribe(state, |this, _input, event, cx| match event {
+                InputEvent::PressEnter { .. } | InputEvent::Change => this.handle_filter(cx),
                 _ => {}
             }));
         }
@@ -733,6 +733,107 @@ impl ZedisClientsManager {
             });
         }));
     }
+    fn render_header_actions(
+        &self,
+        readonly: bool,
+        is_all_mode: bool,
+        killable: usize,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl IntoElement {
+        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+        let client_pause = self.server_state.read(cx).client_pause();
+        let is_paused = client_pause.is_some();
+
+        h_flex()
+            .gap_2()
+            .items_center()
+            .when_some(
+                self.server_state.read(cx).blocked_by(Capability::KillClient),
+                |this, (command, status)| this.child(unavailable_chip(cx, command, status)),
+            )
+            .when_some(client_pause.as_ref(), |this, pause| {
+                let mode = if pause.actions.is_empty() {
+                    "all"
+                } else {
+                    pause.actions.as_str()
+                };
+                let badge = t!("clients_manager.paused_badge", mode = mode, locale = &locale).to_string();
+                this.child(
+                    div().id("clients-paused-badge").child(
+                        Tag::warning()
+                            .outline()
+                            .small()
+                            .px_1p5()
+                            .py_0()
+                            .rounded(cx.theme().radius)
+                            .child(Label::new(badge).text_xs().text_color(cx.theme().warning)),
+                    ),
+                )
+            })
+            .when(!readonly, |this| {
+                let batch_kill_label =
+                    t!("clients_manager.batch_kill_button", count = killable, locale = &locale).to_string();
+                let unpause_button = if is_paused {
+                    Button::new("unpause-clients")
+                        .primary()
+                        .small()
+                        .icon(IconName::Play)
+                        .label(i18n_clients_manager(cx, "unpause_button"))
+                } else {
+                    Button::new("unpause-clients").ghost().small().icon(IconName::Play)
+                }
+                .tooltip(i18n_clients_manager(cx, "unpause_tooltip"))
+                .on_click(cx.listener(|this, _, _window, cx| {
+                    this.handle_unpause(cx);
+                }));
+
+                this.when(is_all_mode, |this| {
+                    this.child(
+                        Button::new("batch-kill-clients")
+                            .danger()
+                            .small()
+                            .icon(Icon::new(IconName::Delete))
+                            .label(batch_kill_label)
+                            .tooltip(i18n_clients_manager(cx, "batch_kill_tooltip"))
+                            .disabled(killable == 0)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.handle_batch_kill(window, cx);
+                            })),
+                    )
+                })
+                .child(unpause_button)
+                .child(
+                    Button::new("pause-clients")
+                        .outline()
+                        .small()
+                        .label(i18n_clients_manager(cx, "pause_button"))
+                        .tooltip(i18n_clients_manager(cx, "pause_tooltip"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_pause_dialog(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("kill-filter-clients")
+                        .outline()
+                        .small()
+                        .label(i18n_clients_manager(cx, "kill_filter_button"))
+                        .tooltip(i18n_clients_manager(cx, "kill_filter_tooltip"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_kill_filter_dialog(window, cx);
+                        })),
+                )
+            })
+            .child(
+                Button::new("refresh-clients")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(IconName::RotateCw))
+                    .tooltip(i18n_clients_manager(cx, "refresh_tooltip"))
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.fetch_clients(cx);
+                    })),
+            )
+    }
 }
 
 impl gpui::Render for ZedisClientsManager {
@@ -793,70 +894,7 @@ impl gpui::Render for ZedisClientsManager {
                                     })),
                             ),
                     )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .when_some(
-                                self.server_state.read(cx).blocked_by(Capability::KillClient),
-                                |this, (command, status)| this.child(unavailable_chip(cx, command, status)),
-                            )
-                            .when(!readonly, |this| {
-                                this.when(is_all_mode, |this| {
-                                    this.child(
-                                        Button::new("batch-kill-clients")
-                                            .danger()
-                                            .small()
-                                            .icon(Icon::new(IconName::FileXCorner))
-                                            .tooltip(i18n_clients_manager(cx, "batch_kill_tooltip"))
-                                            .disabled(killable == 0)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.handle_batch_kill(window, cx);
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    Button::new("unpause-clients")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Play)
-                                        .tooltip(i18n_clients_manager(cx, "unpause_tooltip"))
-                                        .on_click(cx.listener(|this, _, _window, cx| {
-                                            this.handle_unpause(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("pause-clients")
-                                        .outline()
-                                        .small()
-                                        .label(i18n_clients_manager(cx, "pause_button"))
-                                        .tooltip(i18n_clients_manager(cx, "pause_tooltip"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_pause_dialog(window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("kill-filter-clients")
-                                        .outline()
-                                        .small()
-                                        .label(i18n_clients_manager(cx, "kill_filter_button"))
-                                        .tooltip(i18n_clients_manager(cx, "kill_filter_tooltip"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_kill_filter_dialog(window, cx);
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new("refresh-clients")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::new(IconName::RotateCw))
-                                    .tooltip(i18n_clients_manager(cx, "refresh_tooltip"))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.fetch_clients(cx);
-                                    })),
-                            ),
-                    ),
+                    .child(self.render_header_actions(readonly, is_all_mode, killable, cx)),
             )
             .child(
                 panel_subbar()
@@ -1293,5 +1331,150 @@ mod tests {
             );
         })
         .expect("clients row and badge visible");
+    }
+
+    #[gpui::test]
+    fn live_filter_updates_killable_count_and_batch_kill_label_on_change(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt;
+
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let handle = cx.open_window(size(px(1200.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| ZedisClientsManager::new(server_state.clone(), window, cx));
+            view.update(cx, |this, cx| {
+                let rows = parse_client_list(
+                    "id=1 addr=10.0.0.9:50001 age=10 idle=5 flags=N db=0 name=api cmd=get\n\
+                     id=2 addr=10.0.0.8:50002 age=20 idle=90 flags=N db=0 name=worker cmd=scan\n",
+                    &RedisServer::default(),
+                );
+                this.apply_fetched_rows(rows, cx);
+            });
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |root, window, cx| {
+            window.render_frame(cx);
+            let view = root
+                .downcast::<Root>()
+                .expect("root")
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<ZedisClientsManager>()
+                .expect("clients manager");
+            assert_eq!(view.read(cx).killable_count, 2);
+            assert_eq!(window.find("batch-kill-clients").label(), Some("Kill matching (2)…"));
+            let keyword_state = view.read(cx).keyword_state.clone();
+            keyword_state.update(cx, |input, cx| input.replace_all("10.0.0.9", window, cx));
+        })
+        .expect("keyword filter");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |root, window, cx| {
+            window.render_frame(cx);
+            let view = root
+                .downcast::<Root>()
+                .expect("root")
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<ZedisClientsManager>()
+                .expect("clients manager");
+            assert_eq!(view.read(cx).row_count, 1);
+            assert_eq!(view.read(cx).killable_count, 1);
+            assert_eq!(window.find("batch-kill-clients").label(), Some("Kill matching (1)…"));
+            let keyword_state = view.read(cx).keyword_state.clone();
+            keyword_state.update(cx, |input, cx| input.replace_all("", window, cx));
+            let idle_state = view.read(cx).idle_state.clone();
+            idle_state.update(cx, |input, cx| input.replace_all("60", window, cx));
+        })
+        .expect("idle filter");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |root, window, cx| {
+            window.render_frame(cx);
+            let view = root
+                .downcast::<Root>()
+                .expect("root")
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<ZedisClientsManager>()
+                .expect("clients manager");
+            assert_eq!(view.read(cx).row_count, 1);
+            assert_eq!(view.read(cx).killable_count, 1);
+            assert_eq!(window.find("batch-kill-clients").label(), Some("Kill matching (1)…"));
+        })
+        .expect("idle filter applied");
+    }
+
+    #[gpui::test]
+    fn pause_state_renders_badge_and_prominent_unpause_button(cx: &mut TestAppContext) {
+        use gpui::Role;
+        use gpui_kit::test::{TestQueryExt, TestWindowExt};
+
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let handle = cx.open_window(size(px(1200.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| ZedisClientsManager::new(server_state.clone(), window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("unpause-clients").label(),
+                Some(i18n_clients_manager(cx, "unpause_tooltip").as_ref())
+            );
+            let labels: Vec<String> = window
+                .find_all_by_role(Role::Label)
+                .into_iter()
+                .filter_map(|l| l.value().map(str::to_string))
+                .collect();
+            assert!(!labels.iter().any(|l| l == "Paused (write)"));
+            server_state.update(cx, |state, cx| {
+                state.note_client_pause(PauseMode::Write, 60_000, cx);
+            });
+        })
+        .expect("idle then paused");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("unpause-clients").label(), Some("Unpause"));
+            let labels: Vec<String> = window
+                .find_all_by_role(Role::Label)
+                .into_iter()
+                .filter_map(|l| l.value().map(str::to_string))
+                .collect();
+            assert!(
+                labels.iter().any(|l| l == "Paused (write)"),
+                "expected 'Paused (write)' label in {labels:?}"
+            );
+            server_state.update(cx, |state, cx| {
+                state.note_client_unpause(cx);
+            });
+        })
+        .expect("paused then unpaused");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("unpause-clients").label(),
+                Some(i18n_clients_manager(cx, "unpause_tooltip").as_ref())
+            );
+            let labels: Vec<String> = window
+                .find_all_by_role(Role::Label)
+                .into_iter()
+                .filter_map(|l| l.value().map(str::to_string))
+                .collect();
+            assert!(!labels.iter().any(|l| l == "Paused (write)"));
+        })
+        .expect("badge cleared");
     }
 }

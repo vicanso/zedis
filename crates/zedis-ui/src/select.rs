@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use gpui::{Entity, EventEmitter, SharedString, Subscription, Window, prelude::*};
+use gpui::{ElementId, Entity, EventEmitter, SharedString, Subscription, Window, prelude::*};
 use gpui_kit::component::{
-    IndexPath,
+    IndexPath, Sizable,
     select::{Select, SelectEvent, SelectItem, SelectState},
 };
 
@@ -40,6 +40,9 @@ pub enum ZedisSelectEvent {
 
 pub struct ZedisSelect {
     state: Entity<SelectState<Vec<ZedisSelectOption>>>,
+    id: Option<ElementId>,
+    disabled: bool,
+    small: bool,
     _subscription: Subscription,
 }
 
@@ -59,6 +62,34 @@ impl ZedisSelect {
         cx: &mut Context<Self>,
     ) -> Self {
         Self::build(items, selected_index, true, window, cx)
+    }
+
+    pub fn with_id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    pub fn with_small(mut self) -> Self {
+        self.small = true;
+        self
+    }
+
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
+        if self.disabled != disabled {
+            self.disabled = disabled;
+            cx.notify();
+        }
+    }
+
+    pub fn set_selected_index(&mut self, selected_index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| {
+            state.set_selected_index(selected_index.map(IndexPath::new), window, cx);
+        });
+        cx.notify();
     }
 
     fn build(
@@ -93,6 +124,9 @@ impl ZedisSelect {
         );
         Self {
             state,
+            id: None,
+            disabled: false,
+            small: false,
             _subscription: subscription,
         }
     }
@@ -100,6 +134,13 @@ impl ZedisSelect {
 
 impl Render for ZedisSelect {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        Select::new(&self.state)
+        let mut select = Select::new(&self.state).disabled(self.disabled);
+        if let Some(id) = &self.id {
+            select = select.id(id.clone());
+        }
+        if self.small {
+            select = select.small();
+        }
+        select
     }
 }

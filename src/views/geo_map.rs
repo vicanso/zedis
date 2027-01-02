@@ -177,8 +177,8 @@ impl ZedisGeoMap {
         let height_input = make_input("km", window, cx);
 
         let mut subscriptions = Vec::new();
-        // Enter in any field runs the radius search.
-        for input in [&lon_input, &lat_input, &radius_input] {
+        // Enter in any field runs the spatial search.
+        for input in [&lon_input, &lat_input, &radius_input, &height_input] {
             subscriptions.push(cx.subscribe_in(input, window, |this, _state, event, _window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     this.run_search(cx);
@@ -1006,5 +1006,75 @@ mod tests {
         assert!(same.degenerate);
         // Nothing to draw: the box is the whole world, not an inverted one.
         assert_eq!(project_geo(GeoSample::default()).bbox, (0.0, 0.0, 1.0, 1.0));
+    }
+
+    #[gpui::test]
+    fn enter_in_height_input_triggers_box_search(cx: &mut gpui::TestAppContext) {
+        use crate::helpers::DEFAULT_UI_FONT_SIZE;
+        use crate::test_support::init_ui;
+        use gpui::{Keystroke, size};
+        use gpui_kit::component::{Root, Theme};
+        use gpui_kit::test::TestWindowExt;
+
+        init_ui(cx);
+        cx.update(|cx| Theme::update(cx, |theme| theme.font_size = px(DEFAULT_UI_FONT_SIZE)));
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let handle = cx.open_window(size(px(1000.), px(700.)), |window, cx| {
+            let view = cx.new(|cx| ZedisGeoMap::new(server_state.clone(), window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |root, window, cx| {
+            let view = root
+                .downcast::<Root>()
+                .expect("root")
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<ZedisGeoMap>()
+                .expect("geo map");
+            let (lon_input, lat_input, radius_input, height_input) = view.update(cx, |this, cx| {
+                this.data = Some(project_geo(GeoSample {
+                    total: 1,
+                    members: vec![GeoMember {
+                        member: "beijing".to_string(),
+                        position: Some((116.4, 39.9)),
+                    }],
+                }));
+                this.box_search = true;
+                cx.notify();
+                (
+                    this.lon_input.clone(),
+                    this.lat_input.clone(),
+                    this.radius_input.clone(),
+                    this.height_input.clone(),
+                )
+            });
+            lon_input.update(cx, |s, cx| s.set_value("116.4", window, cx));
+            lat_input.update(cx, |s, cx| s.set_value("39.9", window, cx));
+            radius_input.update(cx, |s, cx| s.set_value("5", window, cx));
+            height_input.update(cx, |s, cx| s.set_value("bad-height", window, cx));
+            window.render_frame(cx);
+            height_input.update(cx, |s, cx| s.focus(window, cx));
+            window.render_frame(cx);
+            assert!(view.read(cx).search_error.is_none());
+            window.dispatch_keystroke(Keystroke::parse("enter").expect("enter"), cx);
+        })
+        .expect("dispatch enter in height input");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |root, _window, cx| {
+            let view = root
+                .downcast::<Root>()
+                .expect("root")
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<ZedisGeoMap>()
+                .expect("geo map");
+            assert_eq!(view.read(cx).search_error, Some(i18n_geo_map(cx, "search_invalid")));
+        })
+        .expect("height enter ran search");
     }
 }

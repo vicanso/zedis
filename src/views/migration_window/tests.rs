@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::*;
-use crate::connection::{DifferingKey, KeyDifference, RedisServer, set_servers_cache};
+use crate::connection::{DifferingKey, KeyDifference, RedisServer, get_servers, set_servers_cache};
 use crate::states::{
     MigrationCheckpointJob, MigrationResumeCursor, delete_migration_checkpoint, save_migration_checkpoint,
 };
@@ -131,7 +131,7 @@ fn an_export_goes_to_a_file_or_to_another_server(cx: &mut TestAppContext) {
             Some(true)
         );
         for absent in [
-            "migration-target-migtest-b",
+            "migration-target-select",
             "migration-preview",
             "migration-pick",
             "migration-cancel",
@@ -177,8 +177,7 @@ fn an_export_goes_to_a_file_or_to_another_server(cx: &mut TestAppContext) {
                 .checked(),
             Some(true)
         );
-        assert!(window.try_find("migration-target-migtest-a").is_some());
-        assert!(window.try_find("migration-target-migtest-b").is_some());
+        assert!(window.try_find("migration-target-select").is_some());
         assert_eq!(window.find("migration-preview").disabled(), None);
         assert_eq!(window.find("migration-start").disabled(), None);
         assert_eq!(
@@ -339,6 +338,11 @@ fn throttle_pause_and_verify_controls_follow_job_state(cx: &mut TestAppContext) 
         assert_eq!(radios(window, "migration-throttle"), 4);
         assert!(window.try_find("migration-pause").is_none());
         assert!(window.try_find("migration-verify").is_some());
+        assert_eq!(
+            window.find("migration-verify").disabled(),
+            Some(true),
+            "verify requires at least one copied key first"
+        );
         window.within("migration-throttle").click("200 keys/s", cx);
     });
     assert_eq!(view.read_with(cx, |view, _| view.throttle), MigrationThrottle::Rate200);
@@ -368,7 +372,16 @@ fn throttle_pause_and_verify_controls_follow_job_state(cx: &mut TestAppContext) 
     mig_state.update(cx, |s, cx| s.set_phase_for_test(MigrationPhase::Finished, cx));
     frame(cx, handle, |window, _| {
         assert!(window.try_find("migration-pause").is_none());
-        assert!(window.try_find("migration-verify").is_some());
+        assert_eq!(
+            window.find("migration-verify").disabled(),
+            Some(true),
+            "verify remains disabled when zero keys were copied"
+        );
+    });
+
+    mig_state.update(cx, |s, cx| s.set_copied_keys_for_test(vec!["user:1".into()], cx));
+    frame(cx, handle, |window, _| {
+        assert_eq!(window.find("migration-verify").disabled(), None);
     });
 }
 
@@ -663,5 +676,135 @@ fn escape_clears_filter_inputs_and_guards_active_work(cx: &mut TestAppContext) {
     assert!(
         cx.update_window(handle, |_, _, _| ()).is_err(),
         "confirming Stop & close closes Migration window"
+    );
+}
+
+#[gpui::test]
+fn writable_target_selector_excludes_readonly_and_confirms_prod_copy(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let _list = hold_the_server_list();
+    let _restore = own_servers();
+    set_servers_cache(vec![
+        RedisServer {
+            id: "migtest-a".into(),
+            name: "migtest-a".into(),
+            host: "127.0.0.1".into(),
+            port: 0,
+            ..Default::default()
+        },
+        RedisServer {
+            id: "mig-ro".into(),
+            name: "mig-ro".into(),
+            host: "127.0.0.1".into(),
+            port: 0,
+            readonly: Some(true),
+            ..Default::default()
+        },
+        RedisServer {
+            id: "mig-prod".into(),
+            name: "mig-prod".into(),
+            group: Some("Primary".into()),
+            tag_color: Some("magenta".into()),
+            write_lock: Some(true),
+            host: "127.0.0.1".into(),
+            port: 0,
+            ..Default::default()
+        },
+    ]);
+
+    let preset = CopyPreset {
+        target_id: "mig-prod".into(),
+        target_db: 2,
+        conflict: ConflictMode::Skip,
+    };
+    let (handle, view) = open(cx, export_mode(Some(preset)));
+
+    view.read_with(cx, |view, _| {
+        let ids: Vec<&str> = view.targets.iter().map(|t| t.id.as_ref()).collect();
+        assert!(!ids.contains(&"mig-ro"), "readonly target must be excluded: {ids:?}");
+        assert!(ids.contains(&"mig-prod"));
+        let prod = view.targets.iter().find(|t| t.id == "mig-prod").expect("prod target");
+        assert_eq!(prod.title.as_ref(), "Primary / mig-prod [PROD]");
+    });
+
+    frame(cx, handle, |window, cx| {
+        assert!(!window.has_active_dialog(cx));
+        window.click("migration-start", cx);
+    });
+    frame(cx, handle, |window, cx| {
+        assert!(window.has_active_dialog(cx), "PROD copy must open write confirm");
+        assert_eq!(
+            *view.read(cx).state.read(cx).phase(),
+            MigrationPhase::Idle,
+            "copy job must not start before PROD confirm"
+        );
+    });
+}
+
+#[gpui::test]
+fn scroll_viewport_pins_header_and_footer_and_pattern_edits_drop_preview(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let _list = hold_the_server_list();
+    let _restore = own_servers();
+    let preset = CopyPreset {
+        target_id: "migtest-b".into(),
+        target_db: 1,
+        conflict: ConflictMode::Skip,
+    };
+    let mut view = None;
+    let handle = cx.open_window(size(px(WINDOW_WIDTH), px(420.)), |window, cx| {
+        let migration = cx.new(|cx| ZedisMigrationWindow::new(export_mode(Some(preset)), window, cx));
+        view = Some(migration.clone());
+        Root::new(migration, window, cx)
+    });
+    cx.run_until_parked();
+    let handle: AnyWindowHandle = handle.into();
+    let view = view.expect("migration view");
+
+    frame(cx, handle, |window, _| {
+        let header = window.find("migration-header").bounds();
+        let viewport = window.find("migration-config-viewport").bounds();
+        let footer = window.find("migration-footer").bounds();
+        let close_btn = window.find("migration-close").bounds();
+        assert!(header.bottom() <= viewport.top() + px(1.0));
+        assert!(viewport.bottom() <= footer.top() + px(1.0));
+        assert!(close_btn.bottom() <= px(420.5));
+    });
+
+    view.update(cx, |v, cx| {
+        v.set_source_mode(KeySourceMode::ScanPatterns, cx);
+        v.preview = Some(ConflictPreview {
+            total: 3,
+            conflicting: 1,
+            free: 2,
+            sample_keys: vec!["user:1".into()],
+            cancelled: false,
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    frame(cx, handle, |window, cx| {
+        let patterns = view.read(cx).patterns_input_state.clone();
+        patterns.update(cx, |input, cx| input.replace_all("session:*", window, cx));
+    });
+    assert!(
+        view.read_with(cx, |v, _| v.preview.is_none()),
+        "editing pattern must drop stale preview"
+    );
+
+    view.update(cx, |v, cx| {
+        v.preview = Some(ConflictPreview {
+            total: 1,
+            conflicting: 0,
+            free: 1,
+            sample_keys: Vec::new(),
+            cancelled: false,
+        });
+        v.toggle_pattern_type("hash", cx);
+    });
+    assert!(
+        view.read_with(cx, |v, _| v.preview.is_none()),
+        "toggling type filter must drop stale preview"
     );
 }

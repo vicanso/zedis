@@ -398,6 +398,63 @@ pub async fn scan_pattern_batch(
     Ok((keys, next_cursors, done))
 }
 
+/// Bounded read-only dry-run conflict scan for pattern-based server copies:
+/// samples up to `max_keys` matching keys on `source` via `SCAN`, then
+/// checks `EXISTS` against `target`.
+pub async fn preview_pattern_conflicts(
+    source: &ServerDb,
+    target: &ServerDb,
+    patterns: &[String],
+    types: &[String],
+    max_keys: usize,
+    sample_limit: usize,
+    cancel: &AtomicBool,
+) -> Result<ConflictPreview> {
+    const MAX_ROUNDS_PER_PAIR: usize = 20;
+    const SCAN_BATCH_COUNT: usize = 100;
+    let max_keys = max_keys.max(1);
+    let mut keys = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let type_filters: Vec<Option<&str>> = if types.is_empty() {
+        vec![None]
+    } else {
+        types.iter().map(|t| Some(t.as_str())).collect()
+    };
+
+    'outer: for pattern in patterns {
+        for &key_type in &type_filters {
+            let mut cursors: Option<Vec<u64>> = None;
+            for _ in 0..MAX_ROUNDS_PER_PAIR {
+                if cancel.load(Ordering::Acquire) || keys.len() >= max_keys {
+                    break 'outer;
+                }
+                let (batch, next, done) =
+                    scan_pattern_batch(source, pattern, key_type, cursors, SCAN_BATCH_COUNT).await?;
+                for key in batch {
+                    if seen.insert(key.clone()) {
+                        keys.push(key);
+                        if keys.len() >= max_keys {
+                            break 'outer;
+                        }
+                    }
+                }
+                if done {
+                    break;
+                }
+                cursors = Some(next);
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        return Ok(ConflictPreview {
+            cancelled: true,
+            ..Default::default()
+        });
+    }
+    preview_key_conflicts(target.server_id(), target.db(), &keys, sample_limit, cancel).await
+}
+
 /// Copies a batch of keys from `source` to `target` using `DUMP`/`RESTORE`
 /// with logical recreation fallback on cross-engine incompatibilities.
 pub async fn copy_keys_batch(

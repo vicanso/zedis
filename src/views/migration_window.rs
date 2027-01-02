@@ -21,12 +21,13 @@
 //! follow mode via keyspace notifications.
 
 use super::export::{
-    CopyPreset, DialogAnswer, ExportSource, dialog_answer, dirs_default_directory, file_dialog_failed_message,
-    log_file_dialog_failure,
+    CopyPreset, CopyTargetOption, DialogAnswer, ExportSource, build_copy_target_select, confirm_target_write_if_needed,
+    dialog_answer, dirs_default_directory, file_dialog_failed_message, find_copy_target_index,
+    is_target_server_readonly, load_writable_copy_targets, log_file_dialog_failure,
 };
 use crate::connection::{
-    ConflictMode, ConflictPreview, CopyVerificationReport, SERVER_TYPE_CLUSTER, get_server, get_servers,
-    preview_import_conflicts,
+    ConflictMode, ConflictPreview, CopyVerificationReport, SERVER_TYPE_CLUSTER, get_server, preview_import_conflicts,
+    preview_pattern_conflicts,
 };
 use crate::helpers::{apply_font_fallbacks, humanize_keystroke, with_app_identity};
 use crate::states::{
@@ -36,8 +37,9 @@ use crate::states::{
 };
 use gpui::{
     App, Bounds, Entity, FocusHandle, Focusable, KeyDownEvent, SharedString, Subscription, Task, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
+    Window, WindowBounds, WindowOptions, div, prelude::*, px, rems, size,
 };
+use gpui_kit::TestSupportExt;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Root, Selectable, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
@@ -53,7 +55,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::error;
-use zedis_ui::ZedisDialog;
+use zedis_ui::{ZedisDialog, ZedisSelect, ZedisSelectEvent};
 
 mod ops;
 mod render;
@@ -67,6 +69,7 @@ use sections::JobLook;
 const WINDOW_WIDTH: f32 = 760.0;
 const WINDOW_HEIGHT: f32 = 680.0;
 const PREVIEW_SAMPLE_LIMIT: usize = 40;
+pub(super) const PATTERN_PREVIEW_MAX_KEYS: usize = 500;
 pub(super) const VERIFY_MISMATCH_DISPLAY_LIMIT: usize = 15;
 
 /// Selectable Redis key types for pattern-based export / copy.
@@ -155,8 +158,9 @@ pub struct ZedisMigrationWindow {
     pub(super) selected_types: Vec<SharedString>,
     /// Export only: a file, or another server / db.
     destination: Destination,
-    /// Export to a server: `(id, name)` of every configured server.
-    servers: Vec<(SharedString, SharedString)>,
+    /// Export to a server: writable configured servers (`!readonly`).
+    pub(super) targets: Vec<CopyTargetOption>,
+    target_select: Entity<ZedisSelect>,
     target_server_id: Option<SharedString>,
     target_db_input: Entity<InputState>,
     /// Import / Copy: last dry-run result (if any).
@@ -203,24 +207,30 @@ impl ZedisMigrationWindow {
                 .default_value("*")
                 .placeholder(i18n_migration(cx, "patterns_placeholder"))
         });
-        let servers: Vec<(SharedString, SharedString)> = get_servers()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|s| (s.id.into(), s.name.into()))
-            .collect();
+        let targets = load_writable_copy_targets(cx);
         let (source_id, source_db, preset) = match &mode {
             MigrationWindowMode::Export {
                 server_id, db, preset, ..
             } => (server_id.clone(), *db, preset.clone()),
             MigrationWindowMode::Import { server_id, db, .. } => (server_id.clone(), *db, None),
         };
-        let target_server_id = preset.as_ref().map(|preset| preset.target_id.clone()).or_else(|| {
-            servers
+        let target_server_id = if let Some(preset) = preset.as_ref() {
+            (!is_target_server_readonly(preset.target_id.as_str())).then(|| preset.target_id.clone())
+        } else {
+            targets
                 .iter()
-                .find(|(id, _)| *id == source_id)
-                .or_else(|| servers.first())
-                .map(|(id, _)| id.clone())
-        });
+                .find(|t| t.id == source_id)
+                .or_else(|| targets.first())
+                .map(|t| t.id.clone())
+        };
+        let target_select = build_copy_target_select(
+            "migration-target-select",
+            &targets,
+            target_server_id.as_ref(),
+            targets.is_empty(),
+            window,
+            cx,
+        );
         let is_cluster = get_server(source_id.as_str())
             .ok()
             .and_then(|s| s.server_type)
@@ -247,26 +257,49 @@ impl ZedisMigrationWindow {
         subs.push(cx.subscribe(&state, |view, _state, event: &MigrationEvent, cx| {
             if matches!(event, MigrationEvent::PhaseChanged) {
                 view.unfinished_jobs = load_migration_checkpoints();
+                let is_running = matches!(
+                    view.state.read(cx).phase(),
+                    MigrationPhase::Running | MigrationPhase::Paused
+                );
+                let disabled = is_running || view.targets.is_empty();
+                view.target_select.update(cx, |select, cx| {
+                    if select.is_disabled() != disabled {
+                        select.set_disabled(disabled, cx);
+                    }
+                });
             }
             cx.notify();
         }));
         subs.push(
-            cx.subscribe_in(&target_db_input, window, |_view, _state, event, _window, cx| {
-                if let InputEvent::Change = event {
+            cx.subscribe(&target_select, |view, _state, event: &ZedisSelectEvent, cx| {
+                let ZedisSelectEvent::Change(index) = event;
+                if let Some(target) = view.targets.get(*index) {
+                    view.target_server_id = Some(target.id.clone());
+                    view.drop_preview();
                     cx.notify();
                 }
             }),
         );
         subs.push(
-            cx.subscribe_in(&prefix_input_state, window, |_view, _state, event, _window, cx| {
+            cx.subscribe_in(&target_db_input, window, |view, _state, event, _window, cx| {
                 if let InputEvent::Change = event {
+                    view.drop_preview();
                     cx.notify();
                 }
             }),
         );
         subs.push(
-            cx.subscribe_in(&patterns_input_state, window, |_view, _state, event, _window, cx| {
+            cx.subscribe_in(&prefix_input_state, window, |view, _state, event, _window, cx| {
                 if let InputEvent::Change = event {
+                    view.drop_preview();
+                    cx.notify();
+                }
+            }),
+        );
+        subs.push(
+            cx.subscribe_in(&patterns_input_state, window, |view, _state, event, _window, cx| {
+                if let InputEvent::Change = event {
+                    view.drop_preview();
                     cx.notify();
                 }
             }),
@@ -283,7 +316,8 @@ impl ZedisMigrationWindow {
             patterns_input_state,
             selected_types: Vec::new(),
             destination,
-            servers,
+            targets,
+            target_select,
             target_server_id,
             target_db_input,
             preview: None,
@@ -388,18 +422,51 @@ impl ZedisMigrationWindow {
         } else {
             self.selected_types.push(ty);
         }
+        self.drop_preview();
         cx.notify();
     }
 
     pub(super) fn clear_pattern_types(&mut self, cx: &mut Context<Self>) {
         if !self.selected_types.is_empty() {
             self.selected_types.clear();
+            self.drop_preview();
             cx.notify();
         }
     }
 
-    /// Start the server-to-server copy of the active key source.
-    fn start_copy(&mut self, cx: &mut Context<Self>) {
+    /// Gate server-to-server copy against read-only refusal and high-risk
+    /// confirmation before launching [`Self::run_copy`].
+    fn start_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target_id) = self.target_server_id.clone() else {
+            return;
+        };
+        if self.target_is_source(cx) || window.has_active_dialog(cx) {
+            return;
+        }
+        if let KeySource::Keys { keys } = self.active_key_source(cx)
+            && keys.is_empty()
+        {
+            return;
+        }
+        let target_db = self.target_db(cx);
+        let summary = self.destination_summary(cx);
+        let view = cx.entity().downgrade();
+        confirm_target_write_if_needed(
+            target_id.as_str(),
+            target_db,
+            summary.as_deref(),
+            window,
+            cx,
+            move |_token, _window, cx| {
+                if let Some(view) = view.upgrade() {
+                    view.update(cx, |this, cx| this.run_copy(cx));
+                }
+            },
+        );
+    }
+
+    /// Execute the server-to-server copy of the active key source.
+    fn run_copy(&mut self, cx: &mut Context<Self>) {
         let (server_id, db) = match &self.mode {
             MigrationWindowMode::Export { server_id, db, .. } => (server_id.clone(), *db),
             _ => return,
@@ -407,7 +474,7 @@ impl ZedisMigrationWindow {
         let Some(target_id) = self.target_server_id.clone() else {
             return;
         };
-        if self.target_is_source(cx) {
+        if self.target_is_source(cx) || is_target_server_readonly(target_id.as_str()) {
             return;
         }
         let source = self.active_key_source(cx);
@@ -447,12 +514,6 @@ impl ZedisMigrationWindow {
         }
         self.destination = destination;
         window.set_window_title(&self.title_label(cx));
-        self.drop_preview();
-        cx.notify();
-    }
-
-    fn select_target(&mut self, id: SharedString, cx: &mut Context<Self>) {
-        self.target_server_id = Some(id);
         self.drop_preview();
         cx.notify();
     }
@@ -541,10 +602,10 @@ impl ZedisMigrationWindow {
         cx.notify();
     }
 
-    fn handle_pick_and_start(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_pick_and_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match &self.mode {
             MigrationWindowMode::Export { .. } if self.destination == Destination::Server => {
-                self.start_copy(cx);
+                self.start_copy(window, cx);
             }
             MigrationWindowMode::Export { .. } => {
                 let suggested = self.suggested_filename();
@@ -616,13 +677,37 @@ impl ZedisMigrationWindow {
         self.state.update(cx, |s, cx| s.start(job, cx));
     }
 
-    fn handle_start_import(&mut self, cx: &mut Context<Self>) {
+    fn handle_start_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.chosen_path.clone() else {
             return;
         };
-        self.preview_cancel.store(true, Ordering::Release);
-        self.preview_running = false;
-        self.start_with_path(path, cx);
+        let MigrationWindowMode::Import { server_id, db, .. } = &self.mode else {
+            return;
+        };
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let server_id = server_id.to_string();
+        let db = *db;
+        let path_display = path.display().to_string();
+        let view = cx.entity().downgrade();
+        confirm_target_write_if_needed(
+            &server_id,
+            db,
+            Some(path_display.as_str()),
+            window,
+            cx,
+            move |_token, _window, cx| {
+                if let Some(view) = view.upgrade() {
+                    let path = path.clone();
+                    view.update(cx, |this, cx| {
+                        this.preview_cancel.store(true, Ordering::Release);
+                        this.preview_running = false;
+                        this.start_with_path(path, cx);
+                    });
+                }
+            },
+        );
     }
 
     fn handle_preview(&mut self, cx: &mut Context<Self>) {

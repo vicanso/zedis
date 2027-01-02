@@ -19,7 +19,7 @@
 //! (`helpers::web_files`), so a caller is written once and asks
 //! `saves_files()` / `opens_files()` whether to offer itself.
 
-use crate::connection::ConflictMode;
+use crate::connection::{ConflictMode, DangerKind, get_server, get_servers};
 use crate::helpers::{PickFailure, PickedFile};
 #[cfg(not(target_family = "wasm"))]
 use crate::helpers::{get_download_dir, get_home_dir};
@@ -27,12 +27,14 @@ use crate::helpers::{get_download_dir, get_home_dir};
 use crate::helpers::{media_type_for, web_download, web_upload};
 #[cfg(not(target_family = "wasm"))]
 use crate::states::i18n_common;
-use crate::states::{GlobalEvent, NotificationAction, ZedisGlobalStore, ZedisServerState};
-use gpui::{App, Context, Entity, SharedString, Task, Window};
+use crate::states::{GlobalEvent, NotificationAction, ZedisGlobalStore, ZedisServerState, i18n_migration};
+use crate::views::confirm_dangerous_command;
 #[cfg(not(target_family = "wasm"))]
-use gpui::{PathPromptOptions, prelude::*};
+use gpui::PathPromptOptions;
+use gpui::{App, Context, Entity, SharedString, Task, Window, prelude::*};
 #[cfg(not(target_family = "wasm"))]
 use std::path::PathBuf;
+use zedis_ui::ZedisSelect;
 
 /// Where an export's key list came from. Only the caller knows whether the
 /// user hand-picked the keys or handed over "whatever the tree has loaded",
@@ -415,6 +417,117 @@ pub(crate) fn export_filename_with(stem: &str, extension: &str) -> String {
     } else {
         format!("zedis-{slug}-{ts}.{extension}")
     }
+}
+
+/// A writable server option presented in copy/migration target selectors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CopyTargetOption {
+    pub id: SharedString,
+    pub name: SharedString,
+    pub title: SharedString,
+    pub is_high_risk: bool,
+}
+
+/// Format writable configured servers (`!readonly`) for copy target selection,
+/// including group name and an explicit `[PROD]` indicator on high-risk servers.
+pub(crate) fn load_writable_copy_targets(cx: &App) -> Vec<CopyTargetOption> {
+    let prod_tag = i18n_migration(cx, "prod_tag");
+    get_servers()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|server| !server.readonly.unwrap_or(false))
+        .map(|server| {
+            let group = server.group.as_deref().map(str::trim).filter(|g| !g.is_empty());
+            let is_high_risk = server.is_high_risk_tag();
+            let base = match group {
+                Some(group) => format!("{group} / {}", server.name),
+                None => server.name.clone(),
+            };
+            let title = if is_high_risk {
+                format!("{base} [{prod_tag}]")
+            } else {
+                base
+            };
+            CopyTargetOption {
+                id: server.id.into(),
+                name: server.name.into(),
+                title: title.into(),
+                is_high_risk,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn find_copy_target_index(targets: &[CopyTargetOption], target_id: Option<&SharedString>) -> Option<usize> {
+    let id = target_id?;
+    targets.iter().position(|target| &target.id == id)
+}
+
+pub(crate) fn is_target_server_readonly(server_id: &str) -> bool {
+    get_server(server_id).is_ok_and(|server| server.readonly.unwrap_or(false))
+}
+
+/// Build the searchable [`ZedisSelect`] used by copy/migration views for target servers.
+pub(crate) fn build_copy_target_select(
+    id: &'static str,
+    targets: &[CopyTargetOption],
+    selected_id: Option<&SharedString>,
+    disabled: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ZedisSelect> {
+    let items: Vec<String> = targets.iter().map(|t| t.title.to_string()).collect();
+    let selected_index = find_copy_target_index(targets, selected_id);
+    cx.new(|cx| {
+        let mut select = ZedisSelect::new_searchable(items, selected_index, window, cx)
+            .with_id(id)
+            .with_small();
+        if disabled {
+            select.set_disabled(true, cx);
+        }
+        select
+    })
+}
+
+/// Refuse `readonly` targets, confirm high-risk / SafeMode / write-confirmed
+/// targets before writing via copy or import, and pass an optional confirmation
+/// token (`server.name`) to `on_confirmed` so bridge calls also verify cleanly.
+pub(crate) fn confirm_target_write_if_needed<F>(
+    target_id: &str,
+    target_db: usize,
+    summary: Option<&str>,
+    window: &mut Window,
+    cx: &mut App,
+    on_confirmed: F,
+) -> bool
+where
+    F: Fn(Option<String>, &mut Window, &mut App) + 'static,
+{
+    if let Ok(target_server) = get_server(target_id) {
+        if target_server.readonly.unwrap_or(false) {
+            return false;
+        }
+        if target_server.is_high_risk_tag()
+            || target_server.require_confirm_writes.unwrap_or(false)
+            || target_server.write_locked()
+        {
+            let token = target_server.name.clone();
+            confirm_dangerous_command(
+                &target_server,
+                target_db,
+                &DangerKind::GenericWrite,
+                summary,
+                window,
+                cx,
+                move |window, cx| {
+                    on_confirmed(Some(token.clone()), window, cx);
+                },
+            );
+            return true;
+        }
+    }
+    on_confirmed(None, window, cx);
+    true
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

@@ -293,6 +293,17 @@ impl ZedisSlowlogEditor {
                             }),
                     )
                 })
+                .when(self.log_kind.is_slow(), |this| {
+                    this.child(
+                        Button::new("slowlog-refresh")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(IconName::RotateCw))
+                            .tooltip(i18n_slowlog_editor(cx, "slowlog_refresh_tooltip"))
+                            .loading(self.slowlog_loading)
+                            .on_click(cx.listener(|this, _, _w, cx| this.fetch_slowlog_now(cx))),
+                    )
+                })
                 // A size log is the panel's own fetch (30s poll): let the
                 // user pull it now.
                 .when(!self.log_kind.is_slow(), |this| {
@@ -314,27 +325,42 @@ impl ZedisSlowlogEditor {
                 .when_some(log_kind_switch, |this, switch| this.child(switch))
                 .child(self.reset_slowlog_button(cx))
                 .into_any_element(),
-            PerformanceTab::Latency => h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    Button::new("latency-refresh")
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(IconName::RotateCw))
-                        .tooltip(i18n_slowlog_editor(cx, "latency_refresh_tooltip"))
-                        .on_click(cx.listener(|this, _, _w, cx| this.fetch_latency(cx))),
-                )
-                .child(
-                    Button::new("latency-reset")
-                        .outline()
-                        .small()
-                        .icon(IconName::CircleX)
-                        .label(i18n_slowlog_editor(cx, "latency_reset"))
-                        .tooltip(i18n_slowlog_editor(cx, "latency_reset_tooltip"))
-                        .on_click(cx.listener(|this, _, _w, cx| this.reset_latency(cx))),
-                )
-                .into_any_element(),
+            PerformanceTab::Latency => {
+                let write_block = self.write_block_reason(false, cx);
+                let reset_disabled =
+                    self.latency_events.is_empty() || self.latency_unsupported || write_block.is_some();
+                let reset_tooltip = write_block.unwrap_or_else(|| i18n_slowlog_editor(cx, "latency_reset_tooltip"));
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("latency-refresh")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(IconName::RotateCw))
+                            .tooltip(i18n_slowlog_editor(cx, "latency_refresh_tooltip"))
+                            .on_click(cx.listener(|this, _, _w, cx| this.fetch_latency(cx))),
+                    )
+                    .child(
+                        Button::new("latency-reset")
+                            .outline()
+                            .small()
+                            .icon(IconName::CircleX)
+                            .label(i18n_slowlog_editor(cx, "latency_reset"))
+                            .tooltip(reset_tooltip)
+                            .disabled(reset_disabled)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.guard_write_action(
+                                    false,
+                                    Some("LATENCY RESET"),
+                                    window,
+                                    cx,
+                                    Self::confirm_reset_latency,
+                                );
+                            })),
+                    )
+                    .into_any_element()
+            }
         }
     }
 
@@ -505,25 +531,37 @@ impl ZedisSlowlogEditor {
     /// `COMMANDLOG RESET <type>`.
     fn reset_slowlog_button(&self, cx: &mut gpui::Context<Self>) -> Button {
         let kind = self.log_kind;
-        let tooltip: SharedString = if kind.is_slow() {
-            i18n_slowlog_editor(cx, "slowlog_reset_tooltip")
+        let write_block = self.write_block_reason(false, cx);
+        let disabled = self.all_rows.is_empty() || write_block.is_some();
+        let command_line = if kind.is_slow() {
+            "SLOWLOG RESET".to_string()
         } else {
-            let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
-            rust_i18n::t!(
-                "slowlog_editor.commandlog_reset_tooltip",
-                kind = kind.wire(),
-                locale = &locale
-            )
-            .to_string()
-            .into()
+            format!("COMMANDLOG RESET {}", kind.wire())
         };
+        let tooltip: SharedString = write_block.unwrap_or_else(|| {
+            if kind.is_slow() {
+                i18n_slowlog_editor(cx, "slowlog_reset_tooltip")
+            } else {
+                let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+                rust_i18n::t!(
+                    "slowlog_editor.commandlog_reset_tooltip",
+                    kind = kind.wire(),
+                    locale = &locale
+                )
+                .to_string()
+                .into()
+            }
+        });
         Button::new("slowlog-reset")
             .outline()
             .small()
             .icon(IconName::CircleX)
             .label(i18n_slowlog_editor(cx, "slowlog_reset"))
             .tooltip(tooltip)
-            .on_click(cx.listener(|this, _, window, cx| this.confirm_reset_slowlog(window, cx)))
+            .disabled(disabled)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.guard_write_action(false, Some(&command_line), window, cx, Self::confirm_reset_slowlog);
+            }))
     }
 
     /// The Top Commands tab body: slow-log entries grouped by command and

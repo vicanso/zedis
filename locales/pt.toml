@@ -1247,6 +1247,10 @@ sparkline_no_history = "Sem amostras de histórico — o servidor ainda não reg
 enable_tracking_button = "Habilitar rastreamento (100 ms)"
 enable_tracking_confirm_title = "Habilitar rastreamento de latência?"
 enable_tracking_confirm_body = "Isso executa CONFIG SET latency-monitor-threshold 100 no servidor. Vale na hora e dura até o servidor reiniciar — só o CONFIG REWRITE grava no arquivo de configuração. O limite pode ser alterado depois pelo painel de Configuração ou pelo redis-cli."
+slowlog_refresh_tooltip = "Recarregar slow log (SLOWLOG GET)"
+latency_reset_confirm_title = "Redefinir eventos de latência?"
+latency_reset_confirm_body = "LATENCY RESET apaga todos os eventos de latência registrados no servidor. Isso não pode ser desfeito."
+latency_reset_done = "Eventos de latência limpos"
 
 [pubsub_editor]
 title = "Pub/Sub"
@@ -1403,6 +1407,9 @@ readonly_blocked = "Modo somente leitura — comandos de clientes estão bloquea
 idle_prefix = "Ocioso ≥"
 age_prefix = "Idade ≥"
 unit_seconds = "s"
+batch_kill_button = "Desconectar correspondentes (%{count})…"
+unpause_button = "Retomar"
+paused_badge = "Pausado (%{mode})"
 
 [tray]
 header = "Zedis"
@@ -1830,6 +1837,9 @@ format_redis_commands = "Comandos Redis CLI (.redis)"
 close_running_title = "Parar a tarefa em execução e fechar?"
 close_running_body = "Ainda há uma migração, prévia, verificação ou acompanhamento ao vivo em execução. Fechar irá cancelá-la."
 close_running_confirm = "Parar e fechar"
+no_writable_targets = "Nenhum servidor de destino gravável disponível (conexões somente leitura não podem receber cópias)."
+verify_requires_copy = "Execute uma cópia primeiro para verificar as chaves copiadas no destino."
+prod_tag = "PROD"
 
 [compare]
 title = "Comparar chaves"
@@ -3164,6 +3174,8 @@ vector_label = "Vetor (desquantizado):"
 vector_copy_tooltip = "Copiar todos os componentes separados por vírgula"
 vector_copied = "Vetor copiado"
 remove_tooltip = "Remover este elemento (VREM)"
+remove_confirm_title = "Excluir \"%{element}\"?"
+remove_confirm_body = "Remover o elemento \"%{element}\" de %{key}? Isso modifica o conjunto de vetores imediatamente."
 load_more = "Carregar mais"
 sample = "Elementos de amostra"
 loading = "Carregando…"

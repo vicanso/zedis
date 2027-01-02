@@ -1247,6 +1247,10 @@ sparkline_no_history = "기록 샘플이 없습니다 — 서버에 아직 기�
 enable_tracking_button = "추적 활성화 (100 ms)"
 enable_tracking_confirm_title = "지연 시간 추적을 활성화할까요?"
 enable_tracking_confirm_body = "서버에서 CONFIG SET latency-monitor-threshold 100을 실행합니다. 즉시 적용되어 서버가 재시작될 때까지 유지되며, 구성 파일에 영구 반영하려면 CONFIG REWRITE가 필요합니다. 임계값은 나중에 구성 패널이나 redis-cli에서 변경할 수 있습니다."
+slowlog_refresh_tooltip = "슬로우 로그 새로고침 (SLOWLOG GET)"
+latency_reset_confirm_title = "지연 시간 이벤트를 초기화할까요?"
+latency_reset_confirm_body = "LATENCY RESET은 서버에 기록된 모든 지연 시간 이벤트를 삭제합니다. 이 작업은 되돌릴 수 없습니다."
+latency_reset_done = "지연 시간 이벤트가 초기화되었습니다"
 
 [pubsub_editor]
 title = "Pub/Sub"
@@ -1403,6 +1407,9 @@ readonly_blocked = "읽기 전용 모드 — 클라이언트 제어 명령이 �
 idle_prefix = "유휴 ≥"
 age_prefix = "연결 ≥"
 unit_seconds = "초"
+batch_kill_button = "일치 연결 끊기 (%{count})…"
+unpause_button = "일시정지 해제"
+paused_badge = "일시정지됨 (%{mode})"
 
 [tray]
 header = "Zedis"
@@ -1830,6 +1837,9 @@ format_redis_commands = "Redis CLI 명령 (.redis)"
 close_running_title = "실행 중인 작업을 중지하고 닫을까요?"
 close_running_body = "마이그레이션, 미리보기, 검증 또는 실시간 추적이 아직 실행 중입니다. 창을 닫으면 작업이 취소됩니다."
 close_running_confirm = "중지하고 닫기"
+no_writable_targets = "쓰기 가능한 대상 서버가 없습니다 (읽기 전용 연결에는 복사할 수 없습니다)."
+verify_requires_copy = "대상에서 복사된 키를 검증하려면 먼저 복사를 실행하세요."
+prod_tag = "PROD"
 
 [compare]
 title = "키 비교"
@@ -3167,6 +3177,8 @@ vector_label = "벡터 (역양자화됨):"
 vector_copy_tooltip = "모든 성분을 쉼표로 구분하여 복사"
 vector_copied = "벡터를 복사했습니다"
 remove_tooltip = "이 요소 제거 (VREM)"
+remove_confirm_title = "\"%{element}\"을(를) 삭제할까요?"
+remove_confirm_body = "%{key}에서 요소 \"%{element}\"을(를) 제거할까요? 벡터 집합이 즉시 수정됩니다."
 load_more = "더 불러오기"
 sample = "샘플 요소"
 loading = "불러오는 중…"

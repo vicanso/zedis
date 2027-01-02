@@ -507,6 +507,12 @@ impl MigrationState {
         self.set_phase(phase, cx);
     }
 
+    #[cfg(test)]
+    pub fn set_copied_keys_for_test(&mut self, keys: Vec<SharedString>, cx: &mut Context<Self>) {
+        self.copied_keys = keys;
+        cx.notify();
+    }
+
     fn record_copied_keys(&mut self, keys: &[String]) {
         for key in keys {
             if self.copied_keys.len() >= COPIED_KEYS_CAP {

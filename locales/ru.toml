@@ -1247,6 +1247,10 @@ sparkline_no_history = "Нет исторических измерений — �
 enable_tracking_button = "Включить отслеживание (100 мс)"
 enable_tracking_confirm_title = "Включить отслеживание задержки?"
 enable_tracking_confirm_body = "Выполняет CONFIG SET latency-monitor-threshold 100 на сервере. Настройка действует сразу и до перезапуска сервера — в файл конфигурации её записывает только CONFIG REWRITE. Порог можно изменить позже через панель конфигурации или redis-cli."
+slowlog_refresh_tooltip = "Обновить slow log (SLOWLOG GET)"
+latency_reset_confirm_title = "Сбросить события задержек?"
+latency_reset_confirm_body = "LATENCY RESET удаляет все записанные события задержек на сервере. Это действие нельзя отменить."
+latency_reset_done = "События задержек очищены"
 
 [pubsub_editor]
 title = "Pub/Sub"
@@ -1403,6 +1407,9 @@ readonly_blocked = "Режим только для чтения — команд
 idle_prefix = "Простой ≥"
 age_prefix = "Возраст ≥"
 unit_seconds = "с"
+batch_kill_button = "Отключить найденные (%{count})…"
+unpause_button = "Возобновить"
+paused_badge = "Приостановлено (%{mode})"
 
 [tray]
 header = "Zedis"
@@ -1830,6 +1837,9 @@ format_redis_commands = "Команды Redis CLI (.redis)"
 close_running_title = "Остановить выполняемую задачу и закрыть?"
 close_running_body = "Миграция, предпросмотр, проверка или слежение в реальном времени всё ещё выполняются. Закрытие отменит задачу."
 close_running_confirm = "Остановить и закрыть"
+no_writable_targets = "Нет доступных для записи серверов назначения (подключения только для чтения не принимают копии)."
+verify_requires_copy = "Сначала выполните копирование, чтобы проверить скопированные ключи на сервере назначения."
+prod_tag = "PROD"
 
 [compare]
 title = "Сравнение ключей"
@@ -3164,6 +3174,8 @@ vector_label = "Вектор (деквантованный):"
 vector_copy_tooltip = "Скопировать все компоненты через запятую"
 vector_copied = "Вектор скопирован"
 remove_tooltip = "Удалить этот элемент (VREM)"
+remove_confirm_title = "Удалить «%{element}»?"
+remove_confirm_body = "Удалить элемент «%{element}» из %{key}? Векторное множество будет изменено сразу."
 load_more = "Загрузить ещё"
 sample = "Примеры элементов"
 loading = "Загрузка…"
