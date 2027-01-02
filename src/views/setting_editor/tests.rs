@@ -794,3 +794,76 @@ fn unblurred_edits_persist_on_change_and_invalid_values_snap_back(cx: &mut TestA
     );
     assert_eq!(stored(cx, |s| s.http_proxy()), "http://127.0.0.1:8899");
 }
+
+#[gpui::test]
+fn restore_session_on_startup_switch_toggles_and_persists_in_light_and_dark(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let (handle, view) = open_settings(cx);
+    cx.run_until_parked();
+
+    // Navigate via the Tabs section nav button and confirm default state (`true`).
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("section_tabs", cx);
+    })
+    .expect("click section_tabs");
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.section), SettingsSection::Tabs);
+    assert!(stored(cx, |s| s.restore_session_on_startup()));
+
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        cx.update(|cx| Theme::change(mode, None, cx));
+        cx.update_window(handle, |_, window, cx| {
+            window.set_rem_size(px(18.));
+            window.render_frame(cx);
+            let switch = window.find("restore-session-on-startup");
+            assert!(switch.visible());
+            assert!(switch.bounds().right() <= px(700.));
+            let row_parts: Vec<_> = window
+                .elements()
+                .into_iter()
+                .filter(|element| {
+                    element
+                        .path()
+                        .contains(&ElementId::from("setting-row-restore_session_on_startup"))
+                })
+                .collect();
+            assert!(!row_parts.is_empty());
+            assert!(
+                row_parts
+                    .iter()
+                    .all(|part| part.visible() && part.bounds().right() <= px(700.))
+            );
+            window.set_rem_size(px(14.));
+        })
+        .expect("render tabs section in light/dark");
+    }
+
+    // Turn off: updates view, store, and persisted state.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("restore-session-on-startup").checked(), Some(true));
+        window.click("restore-session-on-startup", cx);
+    })
+    .expect("toggle restore-session-on-startup off");
+    cx.run_until_parked();
+
+    assert!(!view.read_with(cx, |v, _| v.restore_session_on_startup));
+    assert!(!stored(cx, |s| s.restore_session_on_startup()));
+    let persisted = reload_persisted_app_state(cx);
+    assert!(!persisted.restore_session_on_startup());
+
+    // Turn back on: updates view, store, and persisted state.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("restore-session-on-startup").checked(), Some(false));
+        window.click("restore-session-on-startup", cx);
+    })
+    .expect("toggle restore-session-on-startup on");
+    cx.run_until_parked();
+
+    assert!(view.read_with(cx, |v, _| v.restore_session_on_startup));
+    assert!(stored(cx, |s| s.restore_session_on_startup()));
+    let persisted = reload_persisted_app_state(cx);
+    assert!(persisted.restore_session_on_startup());
+}

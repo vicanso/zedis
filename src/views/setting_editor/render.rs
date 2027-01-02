@@ -120,6 +120,19 @@ impl ZedisSettingEditor {
             .section(cx, SettingsSection::Tabs)
             .child(Self::render_setting_row(
                 cx,
+                "restore_session_on_startup",
+                Switch::new("restore-session-on-startup")
+                    .checked(self.restore_session_on_startup)
+                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                        this.restore_session_on_startup = *checked;
+                        let enabled = *checked;
+                        update_app_state_and_save(cx, "save_restore_session_on_startup", move |state, _| {
+                            state.set_restore_session_on_startup(enabled);
+                        });
+                    })),
+            ))
+            .child(Self::render_setting_row(
+                cx,
                 "sidebar_click_new_tab",
                 Switch::new("sidebar-click-new-tab")
                     .checked(self.sidebar_click_new_tab)

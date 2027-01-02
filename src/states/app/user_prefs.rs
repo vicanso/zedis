@@ -67,6 +67,9 @@ pub struct UserPreferences {
     pub(super) clients_show_own: Option<bool>,
     /// When `true`, clicking a server in the sidebar opens a workspace tab.
     pub(super) sidebar_click_new_tab: Option<bool>,
+    /// When `true` (default), reopen the previous session's connection and workspace tabs on launch.
+    #[serde(default)]
+    pub(super) restore_session_on_startup: Option<bool>,
     /// Preferred row density in the key tree and collection tables.
     #[serde(default)]
     pub(super) row_density: Option<RowDensity>,
@@ -324,6 +327,17 @@ impl ZedisAppState {
 
     pub fn set_sidebar_click_new_tab(&mut self, enabled: bool) {
         self.prefs.sidebar_click_new_tab = Some(enabled);
+    }
+
+    /// Whether launching the app reopens the previous session's active
+    /// connection and workspace tabs (`true` by default; `false` always starts
+    /// on the Connections page unless overridden by a CLI/URL deep link).
+    pub fn restore_session_on_startup(&self) -> bool {
+        self.prefs.restore_session_on_startup.unwrap_or(true)
+    }
+
+    pub fn set_restore_session_on_startup(&mut self, enabled: bool) {
+        self.prefs.restore_session_on_startup = Some(enabled);
     }
 
     /// Whether a delete puts the key in the recycle bin first — the local

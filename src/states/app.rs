@@ -523,7 +523,15 @@ impl ZedisAppState {
             self.prefs.locale = Some(system_language().to_string());
         }
         self.servers_ready = servers_ready;
-        if servers_ready {
+        if !self.restore_session_on_startup() {
+            self.session.selected_server = None;
+            self.session.open_tabs.clear();
+            self.session.route_token = Route::Home.as_str().to_string();
+            self.pending_restore = None;
+            self.ready_restore = None;
+            self.pending_metrics_tab = None;
+            self.route = Route::Home;
+        } else if servers_ready {
             let (route, _, metrics_tab) = workspace_session::resolve_restored_route(
                 &self.session.route_token,
                 self.session.selected_server.as_ref(),
@@ -1260,6 +1268,7 @@ mod tests {
         let mut state = ZedisAppState::default();
         state.set_locale("zh".to_string());
         state.set_theme_name(Some("Ayu Dark".to_string()));
+        state.set_restore_session_on_startup(false);
         state.set_ai_base_url("https://example.invalid/v1".to_string());
         state.set_redis_connection_timeout(Some(Duration::from_secs(7)));
         state.set_redis_response_timeout(Some(Duration::from_secs(15)));
@@ -1300,9 +1309,12 @@ mod tests {
         assert_eq!(reparsed.redis_connection_timeout(), "7");
 
         let prefs_toml = to_state_toml(&state.prefs).expect("prefs serialize");
+        let direct_prefs_toml = toml::to_string(&state.prefs).expect("direct prefs serialize without ValueAfterTable");
+        assert!(direct_prefs_toml.contains("restore_session_on_startup = false"));
         let parsed_prefs: toml::Value = toml::from_str(&prefs_toml).expect("prefs TOML valid");
         let prefs_table = parsed_prefs.as_table().expect("table");
         assert!(prefs_table.contains_key("locale"));
+        assert!(prefs_table.contains_key("restore_session_on_startup"));
         assert!(prefs_table.contains_key("ai_base_url"));
         for session_key in [
             "route",
@@ -1329,9 +1341,64 @@ mod tests {
         assert!(session_table.contains_key("route"));
         assert!(session_table.contains_key("open_tabs"));
         assert!(session_table.contains_key("last_db"));
-        for pref_key in ["locale", "theme", "theme_name", "ai_base_url", "soft_delete"] {
+        for pref_key in [
+            "locale",
+            "theme",
+            "theme_name",
+            "ai_base_url",
+            "soft_delete",
+            "restore_session_on_startup",
+        ] {
             assert!(!session_table.contains_key(pref_key), "leaked {pref_key} into session");
         }
+    }
+
+    #[test]
+    fn disabling_restore_session_on_startup_starts_on_home_and_keeps_layout_and_last_db() {
+        assert!(ZedisAppState::default().restore_session_on_startup());
+
+        let mut saved = ZedisAppState::for_test();
+        let path = saved.test_file_path();
+        saved.set_restore_session_on_startup(false);
+        saved.set_open_tabs(vec![("srv-a".to_string(), 0), ("srv-b".to_string(), 2)]);
+        saved.session.selected_server = Some(("srv-a".to_string(), 2));
+        saved.session.route_token = "metrics".to_string();
+        saved.session.last_db.insert("srv-b".to_string(), 2);
+        saved.set_key_tree_width(px(300.));
+        saved.set_sidebar_width(Some(px(220.)));
+        saved.set_sidebar_collapsed(true);
+        save_app_state(&saved).expect("save app state");
+
+        let loaded = ZedisAppState::try_load_from(&path).expect("reload persisted state");
+        assert!(!loaded.restore_session_on_startup());
+        assert_eq!(loaded.route(), Route::Home);
+        assert_eq!(loaded.selected_server(), None);
+        assert!(loaded.open_tabs().is_empty());
+        assert!(!loaded.has_pending_server_restore());
+        assert_eq!(loaded.pending_metrics_tab(), None);
+        assert_eq!(loaded.open_db_for("srv-b"), 2);
+        assert_eq!(loaded.key_tree_width(), px(300.));
+        assert_eq!(loaded.sidebar_width(), Some(px(220.)));
+        assert!(loaded.sidebar_collapsed());
+
+        // Deferred / web boot (`servers_ready = false`) must also start cleanly on Home.
+        let prefs = UserPreferences {
+            restore_session_on_startup: Some(false),
+            ..Default::default()
+        };
+        let mut session = WorkspaceSession::default();
+        session.set_route_and_selection_for_test(
+            "config",
+            Some(("srv-a".to_string(), 1)),
+            vec![("srv-a".to_string(), 1), ("srv-b".to_string(), 3)],
+        );
+        session.last_db.insert("srv-b".to_string(), 3);
+        let deferred = ZedisAppState::from_parts(prefs, session, false);
+        assert!(!deferred.has_pending_server_restore());
+        assert_eq!(deferred.route(), Route::Home);
+        assert_eq!(deferred.selected_server(), None);
+        assert!(deferred.open_tabs().is_empty());
+        assert_eq!(deferred.open_db_for("srv-b"), 3);
     }
 }
 

@@ -2040,3 +2040,62 @@ fn toggle_sidebar_action_and_hotkey_toggle_collapsed_state(cx: &mut TestAppConte
     send(cx, handle, &root, ToggleSidebar);
     assert!(!stored(cx, |s| s.sidebar_collapsed()));
 }
+
+#[gpui::test]
+fn disabling_restore_session_on_startup_opens_only_home_tab_across_boot_modes(cx: &mut TestAppContext) {
+    use crate::states::{UserPreferences, WorkspaceSession};
+
+    init_ui(cx);
+    let _list = hold_the_server_list();
+    let before = get_servers().unwrap_or_default();
+    let entry = |id: &str| RedisServer {
+        id: id.to_string(),
+        name: id.to_string(),
+        ..Default::default()
+    };
+    set_servers_cache(vec![entry("srv-314-a"), entry("srv-314-b")]);
+
+    let make_prefs =
+        || -> UserPreferences { toml::from_str("restore_session_on_startup = false").expect("valid prefs toml") };
+    let make_session = || {
+        let mut session = WorkspaceSession::default();
+        session.set_route_and_selection_for_test(
+            "config",
+            Some(("srv-314-b".to_string(), 2)),
+            owned(&[("srv-314-a", 0), ("srv-314-b", 2)]),
+        );
+        session
+    };
+
+    // Case 1: Desktop-like boot (`servers_ready = true`).
+    let desktop_state = cx.new(|_| ZedisAppState::from_parts(make_prefs(), make_session(), true));
+    cx.update(|cx| {
+        cx.set_global(ZedisGlobalStore::new(desktop_state.clone()));
+    });
+    let (_handle1, root1) = open_root(cx);
+    assert_eq!(strip(cx, &root1), (owned(&[("", 0)]), 0));
+    assert_eq!(stored(cx, |s| s.route()), Route::Home);
+    assert_eq!(stored(cx, |s| s.selected_server().cloned()), None);
+
+    // Case 2: Web-like deferred boot (`servers_ready = false` -> `on_initial_server_list_loaded`).
+    let web_state = cx.new(|_| ZedisAppState::from_parts(make_prefs(), make_session(), false));
+    cx.update(|cx| {
+        cx.set_global(ZedisGlobalStore::new(web_state.clone()));
+        web_state.update(cx, |state, cx| state.activate_deferred_boot(cx));
+    });
+    let (handle2, root2) = open_root(cx);
+    cx.update(|cx| {
+        web_state.update(cx, |state, cx| state.on_initial_server_list_loaded(cx));
+    });
+    cx.run_until_parked();
+    cx.update_window(handle2, |_, window, cx| window.render_frame(cx))
+        .expect("the window is open");
+    cx.run_until_parked();
+
+    assert!(!stored(cx, |s| s.has_pending_server_restore()));
+    assert_eq!(strip(cx, &root2), (owned(&[("", 0)]), 0));
+    assert_eq!(stored(cx, |s| s.route()), Route::Home);
+    assert_eq!(stored(cx, |s| s.selected_server().cloned()), None);
+
+    set_servers_cache(before);
+}

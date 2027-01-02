@@ -342,6 +342,7 @@ pub struct ZedisSettingEditor {
     tray_enabled: bool,
     show_key_tree_ttl: bool,
     soft_delete: bool,
+    restore_session_on_startup: bool,
     sidebar_click_new_tab: bool,
     #[cfg(not(target_family = "wasm"))]
     auto_update_check: bool,
@@ -407,6 +408,7 @@ impl ZedisSettingEditor {
         let tray_enabled = store.tray_enabled();
         let show_key_tree_ttl = store.show_key_tree_ttl();
         let soft_delete = store.soft_delete();
+        let restore_session_on_startup = store.restore_session_on_startup();
         let sidebar_click_new_tab = store.sidebar_click_new_tab();
         #[cfg(not(target_family = "wasm"))]
         let auto_update_check = store.auto_update_check();
@@ -496,6 +498,7 @@ impl ZedisSettingEditor {
             tray_enabled,
             show_key_tree_ttl,
             soft_delete,
+            restore_session_on_startup,
             sidebar_click_new_tab,
             #[cfg(not(target_family = "wasm"))]
             auto_update_check,
