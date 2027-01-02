@@ -14,7 +14,7 @@
 
 use super::rows::{ResolvedServerRow, expanded_server_button, rail_monogram_button};
 use super::*;
-use crate::states::{ServerView, i18n_sidebar, update_session_and_save};
+use crate::states::{ServerView, update_session_and_save};
 use crate::test_support::init_ui;
 use gpui::{AnyWindowHandle, Entity, Fill, Hsla, Modifiers, MouseButton, Pixels, TestAppContext, point, px, size};
 use gpui_kit::component::{Root, Theme, ThemeMode};
@@ -168,13 +168,8 @@ fn the_list_draws_home_its_rows_and_closes_a_group(cx: &mut TestAppContext) {
     let (handle, sidebar, _) = open_sidebar(cx);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        for id in [
-            SIDEBAR_HOME_ITEM_ID,
-            SIDEBAR_RAIL_TOGGLE_ID,
-            "sidebar-srv-a",
-            "sidebar-srv-b",
-            "sidebar-srv-c",
-        ] {
+        assert!(window.try_find("sidebar-rail-toggle").is_none());
+        for id in [SIDEBAR_HOME_ITEM_ID, "sidebar-srv-a", "sidebar-srv-b", "sidebar-srv-c"] {
             assert!(window.try_find(id).is_some(), "{id}");
         }
         let first = window.find("sidebar-srv-a").bounds();
@@ -202,7 +197,7 @@ fn the_list_draws_home_its_rows_and_closes_a_group(cx: &mut TestAppContext) {
     sidebar.update(cx, |_, cx| cx.notify());
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert_eq!(window.find(SIDEBAR_RAIL_TOGGLE_ID).expanded(), Some(false));
+        assert!(window.try_find("sidebar-rail-toggle").is_none());
         for id in [SIDEBAR_HOME_ITEM_ID, "sidebar-srv-a", "sidebar-srv-b", "sidebar-srv-c"] {
             assert!(window.try_find(id).is_some(), "{id} in the rail");
         }
@@ -359,66 +354,8 @@ fn home_and_server_rows_reflect_selection_and_group_expanded_state(cx: &mut Test
     .expect("the window is open");
 }
 
-/// Collapse and expand are one control at one anchor: the toggle that
-/// collapses the sidebar is where the rail's expand toggle appears, so
-/// the pointer that collapsed it can expand it again without moving.
 #[gpui::test]
-fn the_collapse_toggle_keeps_one_anchor_in_both_states(cx: &mut TestAppContext) {
-    init_ui(cx);
-    let (handle, sidebar, _) = open_sidebar(cx);
-    let anchor = |cx: &mut TestAppContext| {
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            let container = window.find(SIDEBAR_CONTAINER_ID).bounds();
-            let toggle = window.find(SIDEBAR_RAIL_TOGGLE_ID);
-            let bounds = toggle.bounds();
-            (
-                bounds.center().x - container.left(),
-                container.bottom() - bounds.center().y,
-                toggle.expanded(),
-                toggle.label().map(str::to_string),
-            )
-        })
-        .expect("the window is open")
-    };
-
-    let (expanded_x, expanded_y, expanded_state, expanded_label) = anchor(cx);
-    assert_eq!(expanded_state, Some(true));
-    assert_eq!(
-        expanded_label.as_deref(),
-        Some(cx.read(|cx| i18n_sidebar(cx, "collapse")).as_ref())
-    );
-
-    cx.update_window(handle, |_, window, cx| {
-        window.click(SIDEBAR_RAIL_TOGGLE_ID, cx);
-    })
-    .expect("the window is open");
-    cx.run_until_parked();
-    sidebar.update(cx, |_, cx| cx.notify());
-    assert!(cx.read(|cx| cx.global::<ZedisGlobalStore>().read(cx).sidebar_collapsed()));
-
-    let (rail_x, rail_y, rail_state, rail_label) = anchor(cx);
-    assert_eq!(rail_state, Some(false));
-    assert_eq!(
-        rail_label.as_deref(),
-        Some(cx.read(|cx| i18n_sidebar(cx, "expand")).as_ref())
-    );
-    assert!(
-        (expanded_x - rail_x).abs() <= px(0.5) && (expanded_y - rail_y).abs() <= px(0.5),
-        "expanded ({expanded_x:?}, {expanded_y:?}) vs rail ({rail_x:?}, {rail_y:?})"
-    );
-
-    // The same click, from the same place, expands it again.
-    cx.update_window(handle, |_, window, cx| {
-        window.click(SIDEBAR_RAIL_TOGGLE_ID, cx);
-    })
-    .expect("the window is open");
-    cx.run_until_parked();
-    assert!(!cx.read(|cx| cx.global::<ZedisGlobalStore>().read(cx).sidebar_collapsed()));
-}
-
-#[gpui::test]
-fn rail_toggle_carries_expand_tooltip_and_focus_rings_fit_unclipped(cx: &mut TestAppContext) {
+fn sidebar_controls_fit_focus_rings_unclipped_in_both_modes(cx: &mut TestAppContext) {
     init_ui(cx);
     let (handle, _, _) = open_sidebar_with_size(cx, px(180.), px(640.));
     cx.update_window(handle, |_, window, cx| {
@@ -426,7 +363,6 @@ fn rail_toggle_carries_expand_tooltip_and_focus_rings_fit_unclipped(cx: &mut Tes
         let container = window.find(SIDEBAR_CONTAINER_ID).bounds();
         for id in [
             SIDEBAR_HOME_ITEM_ID,
-            SIDEBAR_RAIL_TOGGLE_ID,
             "sidebar-grp-h-prod",
             "sidebar-srv-a",
             "sidebar-srv-b",
@@ -448,19 +384,8 @@ fn rail_toggle_carries_expand_tooltip_and_focus_rings_fit_unclipped(cx: &mut Tes
     cx.run_until_parked();
     cx.update_window(rail_handle, |_, window, cx| {
         window.render_frame(cx);
-        assert_eq!(
-            window.find(SIDEBAR_RAIL_TOGGLE_ID).label(),
-            Some(i18n_sidebar(cx, "expand").as_ref()),
-            "collapsed rail expand button must expose an expand tooltip"
-        );
         let container = window.find(SIDEBAR_CONTAINER_ID).bounds();
-        for id in [
-            SIDEBAR_HOME_ITEM_ID,
-            "sidebar-srv-a",
-            "sidebar-srv-b",
-            "sidebar-srv-c",
-            SIDEBAR_RAIL_TOGGLE_ID,
-        ] {
+        for id in [SIDEBAR_HOME_ITEM_ID, "sidebar-srv-a", "sidebar-srv-b", "sidebar-srv-c"] {
             assert_inset_for_focus_ring(window, id, container);
         }
     })

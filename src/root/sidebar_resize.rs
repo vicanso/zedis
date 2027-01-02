@@ -232,6 +232,9 @@ impl Zedis {
         cx.notify();
         if collapsed_changed {
             self.sidebar.update(cx, |_, cx| cx.notify());
+            if let Some(title_bar) = &self.title_bar {
+                title_bar.update(cx, |_, cx| cx.notify());
+            }
         }
         let content = self.active_content();
         let status_bar = content.read(cx).status_bar();

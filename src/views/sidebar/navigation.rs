@@ -12,18 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Route navigation and rail collapse/expand controls for [`super::ZedisSidebar`].
+//! Route navigation helpers for [`super::ZedisSidebar`].
 
-use super::SIDEBAR_RAIL_TOGGLE_ID;
-use crate::constants::{sidebar_collapsed_width, status_bar_height};
-use crate::states::{Route, ZedisGlobalStore, i18n_sidebar, update_session_and_save};
-use gpui::{App, Modifiers, SharedString, Window, prelude::*};
-use gpui_kit::assets::IconName;
-use gpui_kit::component::{
-    Sizable,
-    button::{Button, ButtonVariants},
-    h_flex,
-};
+use crate::states::{Route, ZedisGlobalStore};
+use gpui::{App, BorrowAppContext, Modifiers, SharedString};
 
 /// Whether the Home control belongs to the sidebar's top band.
 #[cfg(not(target_family = "wasm"))]
@@ -79,44 +71,4 @@ pub(super) fn navigate_server(server_id: &SharedString, is_current: bool, mods: 
             }
         });
     });
-}
-
-pub(super) fn toggle_sidebar_collapsed(cx: &mut App) {
-    update_session_and_save(cx, "toggle_sidebar_collapsed", |state, _| {
-        state.toggle_sidebar_collapsed();
-    });
-}
-
-/// The bottom band's collapse / expand toggle, centred in a leading slot as
-/// wide as the rail: the button sits at the same place in both states.
-pub(super) fn collapse_toggle(sidebar_collapsed: bool, window: &Window, cx: &App) -> impl IntoElement {
-    let tooltip = if sidebar_collapsed {
-        i18n_sidebar(cx, "expand")
-    } else {
-        i18n_sidebar(cx, "collapse")
-    };
-    h_flex()
-        .flex_none()
-        .w_full()
-        .h(status_bar_height(window.rem_size()))
-        .items_center()
-        .child(
-            h_flex()
-                .flex_none()
-                .w(sidebar_collapsed_width(window.rem_size()))
-                .justify_center()
-                .child(
-                    Button::new(SIDEBAR_RAIL_TOGGLE_ID)
-                        .ghost()
-                        .small()
-                        .aria_expanded(!sidebar_collapsed)
-                        .icon(if sidebar_collapsed {
-                            IconName::ChevronRight
-                        } else {
-                            IconName::ChevronLeft
-                        })
-                        .tooltip(tooltip)
-                        .on_click(move |_, _window, cx| toggle_sidebar_collapsed(cx)),
-                ),
-        )
 }

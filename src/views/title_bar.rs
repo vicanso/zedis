@@ -32,7 +32,7 @@ use crate::{
     connection::{get_server, signed_in_to_bridge},
     states::{
         GlobalEvent, LocaleAction, Route, SelectThemeAction, SettingsAction, ThemeAction, ZedisGlobalStore,
-        i18n_sidebar, i18n_status_bar,
+        i18n_sidebar, i18n_status_bar, update_session_and_save,
     },
 };
 use gpui::{Anchor, App, Context, Decorations, Div, Rems, SharedString, Subscription, Window, prelude::*, rems};
@@ -87,6 +87,9 @@ fn fallback_menu_kbd(hot_key_id: &str, _cx: &App) -> Option<Kbd> {
 
 /// Centered title-bar server identity trigger (tooltip + UI test target).
 pub(crate) const TITLE_SERVER_IDENTITY_ID: &str = "zedis-titlebar-identity";
+
+/// Title-bar sidebar collapse/expand button ID (shared across desktop, web, and root tests).
+pub(crate) const SIDEBAR_RAIL_TOGGLE_ID: &str = "sidebar-rail-toggle";
 
 /// Rem cap so long connection names truncate with ellipsis before squeezing window controls.
 const TITLE_SERVER_NAME_MAX_WIDTH: Rems = rems(16.0);
@@ -162,9 +165,10 @@ impl ZedisTitleBar {
                 cx.notify();
             }
         });
+        let observation = cx.observe(&global_state, |_this, _global_state, cx| cx.notify());
 
         Self {
-            _subscriptions: vec![subscription],
+            _subscriptions: vec![subscription, observation],
         }
     }
 
@@ -448,13 +452,42 @@ impl ZedisTitleBar {
     }
 }
 
-/// The title bar's left slot.
-///
-/// A spacer, and only that: it balances `right_actions` so the centred title
-/// stays centred between them.
+fn toggle_sidebar_collapsed(cx: &mut App) {
+    let next = !cx.global::<ZedisGlobalStore>().read(cx).sidebar_collapsed();
+    cx.global::<ZedisGlobalStore>().clone().update(cx, |state, cx| {
+        state.set_sidebar_collapsed(next);
+        cx.notify();
+    });
+    update_session_and_save(cx, "toggle_sidebar_collapsed", move |state, _| {
+        state.set_sidebar_collapsed(next);
+    });
+}
+
+fn sidebar_toggle_button(cx: &App) -> Button {
+    let sidebar_collapsed = cx.global::<ZedisGlobalStore>().read(cx).sidebar_collapsed();
+    let tooltip = if sidebar_collapsed {
+        i18n_sidebar(cx, "expand")
+    } else {
+        i18n_sidebar(cx, "collapse")
+    };
+    Button::new(SIDEBAR_RAIL_TOGGLE_ID)
+        .ghost()
+        .small()
+        .aria_expanded(!sidebar_collapsed)
+        .icon(if sidebar_collapsed {
+            IconName::PanelLeftOpen
+        } else {
+            IconName::PanelLeftClose
+        })
+        .tooltip(tooltip)
+        .on_click(|_, _window, cx| toggle_sidebar_collapsed(cx))
+}
+
+/// The title bar's left slot on desktop: carries the sidebar toggle
+/// while `flex_1` balances `right_actions` so the centered title stays centered.
 #[cfg(not(target_family = "wasm"))]
-fn left_slot(_window: &mut Window, _cx: &mut App) -> Div {
-    h_flex().flex_1()
+fn left_slot(_window: &mut Window, cx: &mut App) -> Div {
+    h_flex().flex_1().items_center().child(sidebar_toggle_button(cx))
 }
 
 /// The app mark, decoded once. The theme picks which of the two: the logo is
@@ -476,13 +509,14 @@ fn logo(dark: bool) -> Arc<Image> {
     .clone()
 }
 
-/// The browser's left slot, which carries the Home control.
+/// The browser's left slot, which carries the Home control and sidebar toggle.
 ///
-/// On the desktop that control is the sidebar's top pill, and it stays
+/// On the desktop the Home control is the sidebar's top pill, and it stays
 /// there. A browser tab has no window chrome of its own, so this bar is
 /// nearly empty at its left edge — and an app mark at the top-left that
 /// returns to the connection list is what a page in a tab is read as
-/// meaning. Same command, same artwork, same wording, one place further up.
+/// meaning. Same command, same artwork, same wording, one place further up,
+/// followed by the sidebar collapse/expand toggle.
 ///
 /// Built like the sidebar's pill rather than as a `Button`, for two reasons
 /// that turned out to be the same one: `ButtonIcon` takes an SVG `Icon` and
@@ -490,7 +524,7 @@ fn logo(dark: bool) -> Arc<Image> {
 /// this is the one piece of branding the browser's chrome has. It reads at
 /// full `foreground` there, exactly as it did in the sidebar.
 ///
-/// Still a spacer as well: `flex_1` with the pill inside it keeps the three
+/// Still a spacer as well: `flex_1` with the controls inside it keeps the three
 /// slots equal, so the centred title does not drift.
 #[cfg(target_family = "wasm")]
 fn left_slot(window: &mut Window, cx: &mut App) -> Div {
@@ -504,37 +538,42 @@ fn left_slot(window: &mut Window, cx: &mut App) -> Div {
     // mark 26px from the window edge — a gap wide enough to read as a missing
     // element. The pill's own inset is halved for the same reason; between
     // them the mark now starts at 14px, flush with the bar's own inset.
-    h_flex().flex_1().items_center().child(
-        focus_button("title-bar-home", tooltip.clone(), window, cx)
-            .justify_start()
-            .gap_2()
-            .px_1()
-            .py_0p5()
-            .rounded(cx.theme().radius)
-            .when(!is_home, |this| this.hover(move |s| s.bg(hover_bg)))
-            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-            .child(img(mark).flex_none().size(rems(1.125)))
-            .child(
-                Label::new("ZEDIS")
-                    .text_sm()
-                    .font_semibold()
-                    .text_color(label_color)
-                    .whitespace_nowrap(),
-            )
-            .on_click(move |_, _window, cx| {
-                // Already there: nothing to navigate to. The sidebar's pill
-                // answers a click on Home the same way.
-                if is_home {
-                    return;
-                }
-                cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                    store.update(cx, |state, cx| {
-                        state.go_to(Route::Home, cx);
-                        state.clear_selected_server(cx);
+    h_flex()
+        .flex_1()
+        .items_center()
+        .gap_1p5()
+        .child(
+            focus_button("title-bar-home", tooltip.clone(), window, cx)
+                .justify_start()
+                .gap_2()
+                .px_1()
+                .py_0p5()
+                .rounded(cx.theme().radius)
+                .when(!is_home, |this| this.hover(move |s| s.bg(hover_bg)))
+                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                .child(img(mark).flex_none().size(rems(1.125)))
+                .child(
+                    Label::new("ZEDIS")
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(label_color)
+                        .whitespace_nowrap(),
+                )
+                .on_click(move |_, _window, cx| {
+                    // Already there: nothing to navigate to. The sidebar's pill
+                    // answers a click on Home the same way.
+                    if is_home {
+                        return;
+                    }
+                    cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
+                        store.update(cx, |state, cx| {
+                            state.go_to(Route::Home, cx);
+                            state.clear_selected_server(cx);
+                        });
                     });
-                });
-            }),
-    )
+                }),
+        )
+        .child(sidebar_toggle_button(cx))
 }
 
 impl Render for ZedisTitleBar {
@@ -723,12 +762,12 @@ impl Render for ZedisTitleBar {
 
 #[cfg(test)]
 mod tests {
-    use super::{TITLE_SERVER_IDENTITY_ID, ZedisTitleBar, title_parts};
+    use super::{SIDEBAR_RAIL_TOGGLE_ID, TITLE_SERVER_IDENTITY_ID, ZedisTitleBar, title_parts};
     use crate::connection::{RedisServer, get_servers, set_servers_cache};
-    use crate::states::ZedisGlobalStore;
+    use crate::states::{ZedisGlobalStore, i18n_sidebar};
     use crate::test_support::{hold_the_server_list, init_ui};
     use gpui::{AppContext, Role, TestAppContext, px, size};
-    use gpui_kit::component::Root;
+    use gpui_kit::component::{Root, TITLE_BAR_HEIGHT, Theme, ThemeMode};
     use gpui_kit::test::TestWindowExt;
 
     #[test]
@@ -927,5 +966,131 @@ mod tests {
             }
         })
         .expect("the window is open");
+    }
+
+    #[gpui::test]
+    fn sidebar_toggle_in_title_bar_keeps_one_anchor_and_supports_keyboard(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let handle = cx.open_window(size(px(1100.), px(600.)), |window, cx| {
+            let view = cx.new(|cx| ZedisTitleBar::new(window, cx));
+            Root::new(view, window, cx)
+        });
+        let window_handle: gpui::AnyWindowHandle = handle.into();
+
+        let anchor = |cx: &mut TestAppContext| {
+            cx.update_window(window_handle, |_, window, cx| {
+                window.render_frame(cx);
+                let toggle = window.find(SIDEBAR_RAIL_TOGGLE_ID);
+                let bounds = toggle.bounds();
+                (
+                    bounds.center().x,
+                    bounds.center().y,
+                    toggle.expanded(),
+                    toggle.label().map(str::to_string),
+                )
+            })
+            .expect("the window is open")
+        };
+
+        let (expanded_x, expanded_y, expanded_state, expanded_label) = anchor(cx);
+        assert_eq!(expanded_state, Some(true));
+        assert_eq!(
+            expanded_label.as_deref(),
+            Some(cx.read(|cx| i18n_sidebar(cx, "collapse")).as_ref())
+        );
+
+        cx.update_window(window_handle, |_, window, cx| {
+            window.click(SIDEBAR_RAIL_TOGGLE_ID, cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        assert!(cx.read(|cx| cx.global::<ZedisGlobalStore>().read(cx).sidebar_collapsed()));
+
+        let (rail_x, rail_y, rail_state, rail_label) = anchor(cx);
+        assert_eq!(rail_state, Some(false));
+        assert_eq!(
+            rail_label.as_deref(),
+            Some(cx.read(|cx| i18n_sidebar(cx, "expand")).as_ref())
+        );
+        assert!(
+            (expanded_x - rail_x).abs() <= px(0.5) && (expanded_y - rail_y).abs() <= px(0.5),
+            "expanded ({expanded_x:?}, {expanded_y:?}) vs rail ({rail_x:?}, {rail_y:?})"
+        );
+
+        cx.update_window(window_handle, |_, window, cx| {
+            window.render_frame(cx);
+            for _ in 0..16 {
+                if window.find(SIDEBAR_RAIL_TOGGLE_ID).focused() == Some(true) {
+                    break;
+                }
+                window.press("tab", cx);
+            }
+            assert_eq!(window.find(SIDEBAR_RAIL_TOGGLE_ID).focused(), Some(true));
+            window.press("enter", cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+        assert!(!cx.read(|cx| cx.global::<ZedisGlobalStore>().read(cx).sidebar_collapsed()));
+    }
+
+    #[gpui::test]
+    fn sidebar_toggle_fits_unclipped_across_themes_min_width_and_large_font(cx: &mut TestAppContext) {
+        init_ui(cx);
+        let _list = hold_the_server_list();
+        let before = get_servers().unwrap_or_default();
+        set_servers_cache(vec![RedisServer {
+            id: "prod-custom".to_string(),
+            name: "prod-cache".to_string(),
+            host: "10.0.0.1".to_string(),
+            port: 6379,
+            tag: Some("PROD".to_string()),
+            tag_color: Some("magenta".to_string()),
+            ..Default::default()
+        }]);
+
+        let handle = cx.open_window(size(px(960.), px(600.)), |window, cx| {
+            let view = cx.new(|cx| ZedisTitleBar::new(window, cx));
+            Root::new(view, window, cx)
+        });
+        let window_handle: gpui::AnyWindowHandle = handle.into();
+
+        cx.update(|cx| {
+            cx.global::<ZedisGlobalStore>()
+                .clone()
+                .update(cx, |state, cx| state.connect_server("prod-custom".into(), 2, cx));
+        });
+        cx.run_until_parked();
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            cx.update(|cx| Theme::change(mode, None, cx));
+            for rem in [px(14.), px(18.)] {
+                cx.update_window(window_handle, |_, window, cx| {
+                    window.set_rem_size(rem);
+                    window.render_frame(cx);
+                    let toggle = window.find(SIDEBAR_RAIL_TOGGLE_ID).bounds();
+                    let identity = window.find(TITLE_SERVER_IDENTITY_ID).bounds();
+                    let ring = px(3.);
+                    assert!(
+                        toggle.left() >= ring,
+                        "left edge clips focus ring ({mode:?}, {rem:?}): {toggle:?}"
+                    );
+                    assert!(
+                        toggle.top() >= ring,
+                        "top edge clips focus ring ({mode:?}, {rem:?}): {toggle:?}"
+                    );
+                    assert!(
+                        TITLE_BAR_HEIGHT - toggle.bottom() >= ring,
+                        "bottom edge clips focus ring ({mode:?}, {rem:?}): {toggle:?}"
+                    );
+                    assert!(
+                        toggle.right() < identity.left(),
+                        "toggle {toggle:?} overlaps identity {identity:?} ({mode:?}, {rem:?})"
+                    );
+                })
+                .expect("the window is open");
+            }
+        }
+
+        set_servers_cache(before);
     }
 }

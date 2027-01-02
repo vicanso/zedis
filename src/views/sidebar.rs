@@ -29,7 +29,7 @@ use gpui::{Context, Entity, Image, ImageFormat, SharedString, Subscription, Wind
 use gpui_kit::TestSupportExt;
 use gpui_kit::component::{ActiveTheme, v_flex};
 use look::{ListLook, list_look, sidebar_focus_button};
-use navigation::{collapse_toggle, home_lives_in_the_sidebar};
+use navigation::home_lives_in_the_sidebar;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::info;
@@ -39,9 +39,6 @@ pub(super) const SIDEBAR_ACTIVE_GROUP_ID: &str = "sidebar-active-group";
 const SIDEBAR_LIST_ID: &str = "sidebar-redis-servers";
 const SIDEBAR_HOME_ROW_ID: &str = "sidebar-home-row";
 const SIDEBAR_HOME_ITEM_ID: &str = "sidebar-home-item";
-/// The one collapse / expand control. It sits in the same slot whether the
-/// sidebar is expanded or a rail, so it leaves and returns along one path.
-const SIDEBAR_RAIL_TOGGLE_ID: &str = "sidebar-rail-toggle";
 const SIDEBAR_EMPTY_ID: &str = "sidebar-empty";
 
 /// Internal state for sidebar component.
@@ -297,7 +294,6 @@ impl Render for ZedisSidebar {
                 window,
                 cx,
             )))
-            .child(collapse_toggle(sidebar_collapsed, window, cx))
     }
 }
 

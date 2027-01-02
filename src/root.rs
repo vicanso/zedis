@@ -203,6 +203,9 @@ impl Render for Zedis {
             let store = cx.global::<ZedisGlobalStore>().clone();
             if store.read(cx).sidebar_auto_collapsed() != narrow {
                 store.update(cx, |state, _| state.set_sidebar_auto_collapsed(narrow));
+                if let Some(title_bar) = &self.title_bar {
+                    title_bar.update(cx, |_, cx| cx.notify());
+                }
             }
             let state = store.read(cx);
             (state.sidebar_collapsed(), state.sidebar_width())
