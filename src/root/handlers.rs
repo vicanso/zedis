@@ -26,9 +26,11 @@ use crate::states::{
     GlobalEvent, LocaleAction, NotificationCategory, Route, SelectThemeAction, ServerToolsAction, ServerView,
     SettingsAction, ThemeAction, ZedisGlobalStore, save_ui_locale, update_app_state_and_save,
 };
+#[cfg(not(target_family = "wasm"))]
+use crate::views::open_scripts;
 use crate::views::{
     ExportSource, confirm_dangerous_command, open_account, open_compare, open_features_dialog, open_key_export,
-    open_key_import, open_settings, open_trash_dialog, open_troubleshoot_report,
+    open_key_import, open_protos, open_settings, open_trash_dialog, open_troubleshoot_report,
 };
 use crate::window_setup::{apply_named_theme, restore_default_themes, theme_mode_for_appearance};
 use gpui::{Context, Window, prelude::*};
@@ -94,7 +96,7 @@ pub(super) fn on_locale(_this: &mut Zedis, e: &LocaleAction, _window: &mut Windo
     save_ui_locale(cx, locale);
 }
 
-/// Settings, and the Protos and Scripts pages.
+/// Settings, and the Protos and Scripts editors.
 pub(super) fn on_settings(this: &mut Zedis, e: &SettingsAction, window: &mut Window, cx: &mut Context<Zedis>) {
     match e {
         SettingsAction::Editor => {
@@ -102,18 +104,17 @@ pub(super) fn on_settings(this: &mut Zedis, e: &SettingsAction, window: &mut Win
             open_settings(window, cx)
         }
         SettingsAction::Protos => {
-            cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                store.update(cx, |state, cx| {
-                    state.go_to(Route::Protos, cx);
-                });
-            });
+            this.keep_focus_in_page(window, cx);
+            let server_state = this.active_content().read(cx).server_state();
+            open_protos(server_state, window, cx);
         }
         SettingsAction::Scripts => {
-            cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                store.update(cx, |state, cx| {
-                    state.go_to(Route::Scripts, cx);
-                });
-            });
+            #[cfg(not(target_family = "wasm"))]
+            {
+                this.keep_focus_in_page(window, cx);
+                let server_state = this.active_content().read(cx).server_state();
+                open_scripts(server_state, window, cx);
+            }
         }
     }
 }
@@ -369,7 +370,13 @@ pub(super) fn on_nav(_this: &mut Zedis, _e: &NavAction, window: &mut Window, cx:
                         ..
                     }
             ) {
-                state.go_to_view(ServerView::Editor, cx);
+                let has_server = state.route().server().is_some()
+                    || state.selected_server().is_some_and(|(id, _)| get_server(id).is_ok());
+                if has_server {
+                    state.go_to_view(ServerView::Editor, cx);
+                } else {
+                    state.go_to(Route::Home, cx);
+                }
             }
         });
     });
@@ -377,7 +384,7 @@ pub(super) fn on_nav(_this: &mut Zedis, _e: &NavAction, window: &mut Window, cx:
 
 /// What the app announces that the root answers for: a notification to show,
 /// the active tab's connection, a request for a tab, and the server list.
-pub(super) fn on_global_event(this: &mut Zedis, event: &GlobalEvent, cx: &mut Context<Zedis>) {
+pub(super) fn on_global_event(this: &mut Zedis, event: &GlobalEvent, window: &mut Window, cx: &mut Context<Zedis>) {
     match event {
         GlobalEvent::Notification(e) => {
             let message = e.message.clone();
@@ -462,6 +469,12 @@ pub(super) fn on_global_event(this: &mut Zedis, event: &GlobalEvent, cx: &mut Co
         }
         GlobalEvent::OpenServerMetrics(server_id) => {
             this.open_server_metrics(server_id, cx);
+        }
+        GlobalEvent::OpenServerForm(request) => {
+            this.pending_server_form = Some(request.clone());
+            cx.defer_in(window, |this, window, cx| {
+                this.open_pending_server_form(window, cx);
+            });
         }
         GlobalEvent::ServerListUpdated => {
             let restored = cx

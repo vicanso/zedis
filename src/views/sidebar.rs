@@ -133,6 +133,9 @@ impl ZedisSidebar {
                 GlobalEvent::RouteChanged(Route::Server { id, .. }) => {
                     this.state.server_id = id.clone();
                 }
+                GlobalEvent::RouteChanged(Route::Home) => {
+                    this.state.server_id = SharedString::default();
+                }
                 _ => {}
             }
             cx.notify();

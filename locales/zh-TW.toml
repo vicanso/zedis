@@ -16,6 +16,7 @@ tab_limit_body = "最多同時開啟 %{max} 個分頁，已改為在目前分頁
 submit = "送出"
 cancel = "取消"
 close = "關閉"
+back = "返回"
 confirm = "確認"
 enable = "啟用"
 strict_readonly_locked = "此連線已啟用嚴格唯讀模式，無法解鎖。"

@@ -16,6 +16,7 @@ tab_limit_body = "Höchstens %{max} Tabs können offen sein, daher wurde dies im
 submit = "Senden"
 cancel = "Abbrechen"
 close = "Schließen"
+back = "Zurück"
 confirm = "Bestätigen"
 enable = "Aktivieren"
 strict_readonly_locked = "Der strenge Schreibschutz ist für diese Verbindung aktiviert und kann nicht entsperrt werden."

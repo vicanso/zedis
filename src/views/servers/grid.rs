@@ -127,8 +127,8 @@ impl ZedisServers {
                                     .primary()
                                     .icon(IconName::Plus)
                                     .label(i18n_servers(cx, "toolbar_new"))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.add_or_update_server_dialog(
+                                    .on_click(cx.listener(move |_this, _, window, cx| {
+                                        open_server_form_dialog(
                                             &RedisServer {
                                                 port: DEFAULT_REDIS_PORT,
                                                 ..Default::default()
@@ -451,9 +451,9 @@ fn server_card(
                             .xsmall()
                             .tooltip(update_tooltip.clone())
                             .icon(IconName::FilePenLine)
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_click(cx.listener(move |_this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.add_or_update_server_dialog(&edit_server, window, cx);
+                                open_server_form_dialog(&edit_server, window, cx);
                             })),
                     )
                 })

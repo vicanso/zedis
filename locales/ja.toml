@@ -16,6 +16,7 @@ tab_limit_body = "開けるタブは %{max} 個までなので、現在のタブ
 submit = "送信"
 cancel = "キャンセル"
 close = "閉じる"
+back = "戻る"
 confirm = "確認"
 enable = "有効にする"
 strict_readonly_locked = "この接続では厳格な読み取り専用モードが有効なため、ロックを解除できません。"

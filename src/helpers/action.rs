@@ -322,6 +322,18 @@ pub enum ConfigEditAction {
     Cancel,
 }
 
+/// Cancel editing inside `ZedisProtoEditor` / `ZedisScriptEditor` (`ViewMode::Edit -> ViewMode::Table`).
+#[derive(Clone, Copy, PartialEq, Debug, Deserialize, JsonSchema, Action)]
+pub enum SubEditorEditAction {
+    Cancel,
+}
+
+/// Close a secondary window (`Settings`, `About`, `Protos`, `Scripts`) when no inner consumer took Esc.
+#[derive(Clone, Copy, PartialEq, Debug, Deserialize, JsonSchema, Action)]
+pub enum SecondaryWindowAction {
+    Close,
+}
+
 /// Navigation and selection actions scoped to the key tree (`KeyTree` context).
 #[derive(Clone, Copy, PartialEq, Debug, Deserialize, JsonSchema, Action)]
 pub enum KeyTreeNavAction {
@@ -1008,6 +1020,13 @@ pub fn new_hot_keys(cx: &App) -> Vec<KeyBinding> {
         // an edit is active), so it wins over the page-back binding then and
         // falls through to it otherwise.
         KeyBinding::new("escape", ConfigEditAction::Cancel, Some("ConfigEdit")),
+        // Esc while adding/editing inside Proto or Custom Decoder settings
+        // returns to the table instead of closing the dialog/window or
+        // leaving the route.
+        KeyBinding::new("escape", SubEditorEditAction::Cancel, Some("SubEditorEdit")),
+        // Esc inside a secondary window closes it once inner dialogs,
+        // popups, inputs, and sub-editor edit views have passed it up.
+        KeyBinding::new("escape", SecondaryWindowAction::Close, Some("SecondaryWindow")),
         // Scoped to the JSONPath bar so it only overrides `tab` there;
         // the handler propagates when no completion menu is open, so
         // normal focus movement still works.

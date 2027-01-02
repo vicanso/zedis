@@ -16,6 +16,7 @@ tab_limit_body = "최대 %{max}개의 탭을 열 수 있어 현재 탭에서 열
 submit = "제출"
 cancel = "취소"
 close = "닫기"
+back = "뒤로"
 confirm = "확인"
 enable = "활성화"
 strict_readonly_locked = "이 연결에는 엄격한 읽기 전용 모드가 설정되어 있어 잠금을 해제할 수 없습니다."

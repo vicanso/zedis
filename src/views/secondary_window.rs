@@ -12,17 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::helpers::{MemuAction, apply_font_fallbacks, with_app_identity};
+use crate::helpers::{MemuAction, SecondaryWindowAction, apply_font_fallbacks, with_app_identity};
 #[cfg(target_os = "macos")]
 use gpui::WindowBounds;
 use gpui::{
-    AnyWindowHandle, App, AppContext, DisplayId, Entity, FocusHandle, Focusable, Global, KeyDownEvent, Role,
+    AnyWindowHandle, App, AppContext, DisplayId, Entity, FocusHandle, Focusable, Global, KeyBinding, Role,
     SharedString, Window, WindowOptions, prelude::*, rems,
 };
 use gpui_kit::TestSupportExt as _;
 #[cfg(target_os = "macos")]
 use gpui_kit::component::TitleBar;
-use gpui_kit::component::{ActiveTheme, Root, StyledExt, TITLE_BAR_HEIGHT, h_flex, label::Label, v_flex};
+use gpui_kit::component::{ActiveTheme, Root, StyledExt, TITLE_BAR_HEIGHT, WindowExt, h_flex, label::Label, v_flex};
 use std::{any::TypeId, collections::HashMap, rc::Rc};
 use tracing::error;
 
@@ -98,6 +98,21 @@ impl SecondaryWindowRegistry {
     }
 }
 
+struct SecondaryWindowKeysBound;
+
+impl Global for SecondaryWindowKeysBound {}
+
+fn ensure_secondary_window_keys(cx: &mut App) {
+    if cx.try_global::<SecondaryWindowKeysBound>().is_none() {
+        cx.set_global(SecondaryWindowKeysBound);
+        cx.bind_keys([KeyBinding::new(
+            "escape",
+            SecondaryWindowAction::Close,
+            Some("SecondaryWindow"),
+        )]);
+    }
+}
+
 /// Wrapper view that takes focus on creation and closes the window on ESC.
 ///
 /// Used as the content layer inside [`Root`] for all secondary windows
@@ -124,6 +139,7 @@ impl<V: Render + 'static> SecondaryWindow<V> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        ensure_secondary_window_keys(cx);
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         Self {
@@ -170,8 +186,11 @@ impl<V: Render + 'static> Render for SecondaryWindow<V> {
             .role(Role::Main)
             .size_full()
             .track_focus(&self.focus_handle)
-            .capture_key_down(cx.listener(|_this, event: &KeyDownEvent, window, _cx| {
-                if event.keystroke.key == "escape" {
+            .key_context("SecondaryWindow")
+            .on_action(cx.listener(|_this, _: &SecondaryWindowAction, window, cx| {
+                if window.has_active_dialog(cx) {
+                    cx.propagate();
+                } else {
                     window.remove_window();
                 }
             }))

@@ -26,7 +26,7 @@ use crate::helpers::{
     humanize_keystroke, resolve_tag_chip, saves_files, unix_ts,
 };
 use crate::states::{
-    CLONE_SERVER_QUERY, EDIT_SERVER_QUERY, GlobalEvent, NotificationAction, Route, ZedisGlobalStore,
+    CLONE_SERVER_QUERY, EDIT_SERVER_QUERY, GlobalEvent, NotificationAction, Route, ServerFormRequest, ZedisGlobalStore,
     account_is_read_only, dialog_button_props, escalate_dangerous_body, get_session_option, i18n_common, i18n_key_tree,
     i18n_servers, update_app_state_and_save,
 };
@@ -71,6 +71,7 @@ mod import_dialog;
 mod quick_connect;
 mod transfer;
 
+pub(crate) use form::{open_server_form_dialog, open_server_form_for_request};
 use grid::{PageLook, group_section};
 use import_dialog::import_error_message;
 
@@ -333,8 +334,8 @@ impl ZedisServers {
         }));
         let state = global_state.read(cx);
         if let Some(server) = form_asked_for(state.get_route_query(), state.locale()) {
-            cx.defer_in(window, move |this, window, cx| {
-                this.add_or_update_server_dialog(&server, window, cx);
+            cx.defer_in(window, move |_this, window, cx| {
+                open_server_form_dialog(&server, window, cx);
             });
         }
 
@@ -467,7 +468,7 @@ impl Render for ZedisServers {
         let may_change = !account_is_read_only();
 
         if let Some(server) = self.pending_server_form.take() {
-            self.add_or_update_server_dialog(&server, window, cx);
+            open_server_form_dialog(&server, window, cx);
         }
 
         // First-run / empty Home: before any connection is configured, show a
@@ -604,7 +605,7 @@ impl Render for ZedisServers {
                         && let Some(server) = servers.iter().find(|s| s.id == id.as_ref())
                     {
                         let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
-                        this.add_or_update_server_dialog(&clone_of(server, &locale), window, cx);
+                        open_server_form_dialog(&clone_of(server, &locale), window, cx);
                     }
                 }
             }))

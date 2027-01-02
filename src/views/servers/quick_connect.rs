@@ -286,8 +286,8 @@ impl ZedisServers {
                                 .small()
                                 .icon(IconName::Plus)
                                 .label(add_label)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.add_or_update_server_dialog(
+                                .on_click(cx.listener(move |_this, _, window, cx| {
+                                    open_server_form_dialog(
                                         &RedisServer {
                                             port: DEFAULT_REDIS_PORT,
                                             ..Default::default()

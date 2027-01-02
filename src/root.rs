@@ -18,10 +18,10 @@
 use crate::constants::SIDEBAR_AUTO_COLLAPSE_WIDTH;
 use crate::helpers::{ConfigRecovery, apply_font_fallbacks};
 use crate::startup::PKG_NAME;
-use crate::states::{ReadySessionRestore, ZedisGlobalStore};
+use crate::states::{ReadySessionRestore, ServerFormRequest, ZedisGlobalStore};
 use crate::views::{
     ZedisCommandPalette, ZedisContent, ZedisMultiSearch, ZedisRecentKeysPalette, ZedisShortcutsOverlay, ZedisSidebar,
-    ZedisTitleBar,
+    ZedisTitleBar, open_server_form_for_request,
 };
 use gpui::{Bounds, Entity, Pixels, ScrollHandle, Task, Window, div, prelude::*};
 use gpui_kit::component::{ActiveTheme, h_flex, notification::Notification, v_flex};
@@ -70,6 +70,8 @@ pub struct Zedis {
     pending_new_tab: Option<PendingNewTab>,
     /// Deferred workspace-tab restoration ready to materialize on the next frame.
     pending_session_restore: Option<ReadySessionRestore>,
+    /// Queued Add/Edit/Clone server form modal waiting for a `Window` outside `ZedisAppState` borrow.
+    pending_server_form: Option<ServerFormRequest>,
     command_palette: Entity<ZedisCommandPalette>,
     recent_keys_palette: Entity<ZedisRecentKeysPalette>,
     /// The multi-database search palette (⌘⇧F).
@@ -109,8 +111,8 @@ impl Zedis {
         let desktop = DesktopOnly::new(window, cx);
         let shortcuts_overlay = cx.new(|cx| ZedisShortcutsOverlay::new(page_focus, cx));
         let global_state = cx.global::<ZedisGlobalStore>().state();
-        cx.subscribe(&global_state, |this, _global_state, event, cx| {
-            handlers::on_global_event(this, event, cx)
+        cx.subscribe_in(&global_state, window, |this, _global_state, event, window, cx| {
+            handlers::on_global_event(this, event, window, cx)
         })
         .detach();
         cx.observe_window_appearance(window, |this, _window, cx| handlers::on_window_appearance(this, cx))
@@ -127,6 +129,7 @@ impl Zedis {
             synced_alert_servers: HashSet::new(),
             pending_new_tab: None,
             pending_session_restore: None,
+            pending_server_form: None,
             command_palette,
             recent_keys_palette,
             multi_search,
@@ -180,6 +183,15 @@ impl Zedis {
             self.apply_restored_session(plan, window, cx);
         }
         self.open_pending_new_tab(window, cx);
+        self.open_pending_server_form(window, cx);
+    }
+
+    pub(super) fn open_pending_server_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(request) = self.pending_server_form.take() else {
+            return;
+        };
+        self.keep_focus_in_page(window, cx);
+        open_server_form_for_request(&request, window, cx);
     }
 }
 

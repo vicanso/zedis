@@ -284,6 +284,15 @@ impl NotificationAction {
     }
 }
 
+/// Which entry the connection form should open for (without altering the
+/// active route).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerFormRequest {
+    New,
+    Edit(SharedString),
+    Clone(SharedString),
+}
+
 pub enum GlobalEvent {
     /// A notification has been emitted.
     Notification(NotificationAction),
@@ -294,6 +303,8 @@ pub enum GlobalEvent {
     /// Ask the workspace root to focus an alerting server's Metrics Overview
     /// while preserving any open tab, its live DB, and active alerts.
     OpenServerMetrics(SharedString),
+    /// Open the Add / Edit / Clone server form modal over the active view.
+    OpenServerForm(ServerFormRequest),
     /// Server list config has been modified (add/remove/edit) or loaded.
     ServerListUpdated,
     /// Route has been changed.

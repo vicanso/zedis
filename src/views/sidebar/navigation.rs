@@ -55,7 +55,8 @@ pub(super) fn navigate_server(server_id: &SharedString, is_current: bool, mods: 
     let force_new = secondary && mods.shift;
     let default_new_tab = cx.global::<ZedisGlobalStore>().read(cx).sidebar_click_new_tab();
     let want_new_tab = force_new || (default_new_tab != secondary);
-    if is_current && !want_new_tab {
+    let is_server_route = cx.global::<ZedisGlobalStore>().read(cx).route().is_server();
+    if is_current && is_server_route && !want_new_tab {
         return;
     }
     cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {

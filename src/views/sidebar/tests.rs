@@ -722,3 +722,75 @@ fn active_server_group_encloses_tools_and_separates_siblings_in_both_modes(cx: &
     })
     .expect("the window is open");
 }
+
+#[gpui::test]
+fn route_changed_home_clears_active_server_and_allows_reconnecting(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let (handle, sidebar, _) = open_sidebar(cx);
+
+    // Connect server "a" first so it is active in the sidebar.
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |state, cx| state.connect_server("a".to_string(), 0, cx));
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("sidebar-srv-a").selected(), Some(true));
+        assert_eq!(window.find(SIDEBAR_HOME_ITEM_ID).selected(), Some(false));
+    })
+    .expect("window open");
+
+    // Navigate directly via `go_to(Route::Home)` (emits RouteChanged(Home)
+    // without ServerSelected("", 0)). Sidebar must clear its cached server_id,
+    // highlight Home, and allow clicking server "a" to reconnect.
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |state, cx| state.go_to(Route::Home, cx));
+    });
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(sidebar.state.server_id.is_empty());
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(SIDEBAR_HOME_ITEM_ID).selected(), Some(true));
+        assert_eq!(window.find("sidebar-srv-a").selected(), Some(false));
+        window.click("sidebar-srv-a", cx);
+    })
+    .expect("window open");
+    cx.run_until_parked();
+
+    cx.read(|cx| {
+        let state = cx.global::<ZedisGlobalStore>().read(cx);
+        assert_eq!(state.selected_server(), Some(&("a".to_string(), 0)));
+        assert!(matches!(
+            state.route(),
+            Route::Server { id, db: 0, view: ServerView::Editor } if id.as_ref() == "a"
+        ));
+    });
+
+    // Navigating to a non-server route (e.g. Settings/Protos) must still allow
+    // clicking server "a" in the sidebar without short-circuiting.
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |state, cx| state.go_to(Route::Settings, cx));
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-srv-a", cx);
+    })
+    .expect("window open");
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let state = cx.global::<ZedisGlobalStore>().read(cx);
+        assert!(matches!(
+            state.route(),
+            Route::Server { id, db: 0, view: ServerView::Editor } if id.as_ref() == "a"
+        ));
+    });
+}

@@ -16,6 +16,7 @@ tab_limit_body = "Solo puede haber %{max} pestañas abiertas, así que esto se a
 submit = "Enviar"
 cancel = "Cancelar"
 close = "Cerrar"
+back = "Volver"
 confirm = "Confirmar"
 enable = "Habilitar"
 strict_readonly_locked = "El modo de solo lectura estricto está activado en esta conexión y no se puede desbloquear."

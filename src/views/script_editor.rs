@@ -12,21 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::connection::get_servers;
+use crate::connection::{get_server, get_servers};
 use crate::db::{MatchMode, ScriptConfig, ScriptManager};
 use crate::error::Error;
-use crate::helpers::{get_mono_font_family, humanize_keystroke, opens_files, saves_files};
-use crate::states::ZedisGlobalStore;
-use crate::states::i18n_script_editor;
-use crate::states::{GlobalEvent, NotificationAction, ZedisServerState, content_area_width, i18n_common};
+use crate::helpers::{SubEditorEditAction, get_mono_font_family, humanize_keystroke, opens_files, saves_files};
+use crate::states::{
+    GlobalEvent, NotificationAction, Route, ServerView, ZedisGlobalStore, ZedisServerState, content_area_width,
+    i18n_common, i18n_script_editor,
+};
+use crate::views::secondary_window::{active_window_display, open_secondary_window};
 use crate::views::{export_filename, export_to_file_global, open_file};
-use gpui::{App, Entity, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui::{
+    App, Bounds, Entity, FocusHandle, Focusable, Role, SharedString, Subscription, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, div, prelude::*, px, size,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::radio::RadioGroup;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, StyledExt, h_flex};
 use gpui_kit::component::{
     alert::Alert,
     form::{field, v_form},
@@ -40,7 +46,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::error;
 use uuid::Uuid;
-use zedis_ui::ZedisDialog;
+use zedis_ui::{ZedisDialog, panel_header};
+
+pub(crate) const SCRIPT_EDITOR_BACK_ID: &str = "script-editor-back";
+pub(crate) const SCRIPT_EDITOR_CLOSE_ID: &str = "script-editor-close";
 
 #[derive(Debug, Clone)]
 struct KeyValueOption {
@@ -175,9 +184,16 @@ impl TableDelegate for ScriptTableDelegate {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
     Table,
     Edit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostMode {
+    Route,
+    Standalone,
 }
 
 /// `(label, command)` starter templates for the shell-command field, covering
@@ -231,6 +247,8 @@ fn decode_templates() -> [(&'static str, &'static str); 9] {
 }
 
 pub struct ZedisScriptEditor {
+    focus_handle: FocusHandle,
+    host_mode: HostMode,
     server_select_state: Entity<SelectState<Vec<KeyValueOption>>>,
     name_state: Entity<InputState>,
     shell_command_state: Entity<TextareaState>,
@@ -249,6 +267,25 @@ pub struct ZedisScriptEditor {
     _subscriptions: Vec<Subscription>,
 }
 
+impl Focusable for ZedisScriptEditor {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+fn navigate_back_from_route(cx: &mut App) {
+    cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
+        store.update(cx, |state, cx| {
+            let has_valid_server = state.selected_server().is_some_and(|(id, _)| get_server(id).is_ok());
+            if has_valid_server {
+                state.go_to_view(ServerView::Editor, cx);
+            } else {
+                state.go_to(Route::Home, cx);
+            }
+        });
+    });
+}
+
 /// A rule that could not be written or removed is said, not only logged: the
 /// form would otherwise go on sitting there as if Save had not been pressed.
 fn notify_store_error(error: &Error, cx: &mut App) {
@@ -262,6 +299,7 @@ impl ZedisScriptEditor {
     fn create_table_state(
         items: Arc<Vec<(String, ScriptConfig)>>,
         servers: Vec<KeyValueOption>,
+        host_mode: HostMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TableState<ScriptTableDelegate>> {
@@ -275,7 +313,11 @@ impl ZedisScriptEditor {
             view_delete.update(cx, |this, cx| this.handle_delete(row_ix, window, cx));
         };
 
-        let total = (content_area_width(window, cx) - px(32.)).max(px(680.));
+        let available = match host_mode {
+            HostMode::Route => content_area_width(window, cx),
+            HostMode::Standalone => window.viewport_size().width,
+        };
+        let total = (available - px(32.)).max(px(680.));
         let mode_w = px(80.);
         let actions_w = px(88.);
         let flex_w = (total - mode_w - actions_w).max(px(450.));
@@ -294,6 +336,23 @@ impl ZedisScriptEditor {
     }
 
     pub fn new(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::build(server_state, HostMode::Route, window, cx)
+    }
+
+    pub fn new_standalone(server_state: Entity<ZedisServerState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::build(server_state, HostMode::Standalone, window, cx)
+    }
+
+    fn build(
+        server_state: Entity<ZedisServerState>,
+        host_mode: HostMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        if host_mode == HostMode::Standalone {
+            focus_handle.focus(window, cx);
+        }
         let server_id = server_state.read(cx).server_id().to_string();
         let items = ScriptManager::list_with_id();
         let mut subscriptions = Vec::new();
@@ -304,28 +363,20 @@ impl ZedisScriptEditor {
             .map(|s| KeyValueOption::new(s.name.clone().into(), s.id.clone().into()))
             .collect();
 
-        let name_state = cx.new(|cx| {
-            InputState::new(window, cx)
-                .clean_on_escape()
-                .placeholder(i18n_script_editor(cx, "name_placeholder"))
-        });
+        let name_state =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n_script_editor(cx, "name_placeholder")));
         let shell_command_state = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .clean_on_escape()
                 .placeholder(i18n_script_editor(cx, "shell_command_placeholder"))
                 .auto_grow(2, 6)
         });
         let encode_command_state = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .clean_on_escape()
                 .placeholder(i18n_script_editor(cx, "encode_command_placeholder"))
                 .auto_grow(2, 6)
         });
-        let match_pattern_state = cx.new(|cx| {
-            InputState::new(window, cx)
-                .clean_on_escape()
-                .placeholder(i18n_script_editor(cx, "match_pattern_placeholder"))
-        });
+        let match_pattern_state =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n_script_editor(cx, "match_pattern_placeholder")));
 
         let match_mode_select_state = cx.new(|_| 0_usize);
         let found = servers
@@ -375,9 +426,11 @@ impl ZedisScriptEditor {
         clear_error_on_blur!(match_pattern_state);
 
         let items = Arc::new(items);
-        let table_state = Self::create_table_state(items.clone(), servers_for_delegate.clone(), window, cx);
+        let table_state = Self::create_table_state(items.clone(), servers_for_delegate.clone(), host_mode, window, cx);
 
         Self {
+            focus_handle,
+            host_mode,
             server_select_state,
             name_state,
             shell_command_state,
@@ -396,7 +449,19 @@ impl ZedisScriptEditor {
         }
     }
 
-    fn handle_save(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn enter_edit_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.view_mode = ViewMode::Edit;
+        self.name_state.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn go_back_to_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.view_mode = ViewMode::Table;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn handle_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let server_id = self.server_id.clone();
         let name = self.name_state.read(cx).value();
         let shell_command = self.shell_command_state.read(cx).value();
@@ -445,7 +510,7 @@ impl ZedisScriptEditor {
             mode: MatchMode::from(match_mode),
         };
 
-        cx.spawn(async move |handle, cx| {
+        cx.spawn_in(window, async move |handle, cx| {
             let result: Result<(String, ScriptConfig), Error> = cx
                 .background_spawn(async move {
                     ScriptManager::upsert(&id, config.clone())?;
@@ -454,7 +519,7 @@ impl ZedisScriptEditor {
                 .await;
             match result {
                 Ok((id, config)) => {
-                    let _ = handle.update(cx, |this, cx| {
+                    let _ = handle.update_in(cx, |this, window, cx| {
                         let mut items = this.items.as_ref().clone();
                         if let Some(pos) = items.iter().position(|(eid, _)| eid == &id) {
                             items[pos] = (id, config);
@@ -463,8 +528,7 @@ impl ZedisScriptEditor {
                         }
                         this.items = Arc::new(items);
                         this.needs_table_recreate = Some(true);
-                        this.view_mode = ViewMode::Table;
-                        cx.notify();
+                        this.go_back_to_table(window, cx);
                     });
                 }
                 Err(e) => {
@@ -515,8 +579,7 @@ impl ZedisScriptEditor {
         self.match_mode_select_state
             .update(cx, |s, _| *s = cfg.mode.clone().into());
         self.field_errors.update(cx, |s, _| s.clear());
-        self.view_mode = ViewMode::Edit;
-        cx.notify();
+        self.enter_edit_mode(window, cx);
     }
 
     fn handle_delete(&mut self, row_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -572,136 +635,208 @@ impl ZedisScriptEditor {
             .open(window, cx);
     }
 
-    fn render_edit_form(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let match_mode_state = self.match_mode_select_state.clone();
-        let match_mode = *self.match_mode_select_state.read(cx);
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_edit = self.view_mode == ViewMode::Edit;
+        let show_back = is_edit || self.host_mode == HostMode::Route;
+        let show_close = self.host_mode == HostMode::Standalone;
+        let has_server = cx
+            .global::<ZedisGlobalStore>()
+            .read(cx)
+            .selected_server()
+            .is_some_and(|(id, _)| get_server(id).is_ok());
+        let back_tooltip = if !is_edit && has_server {
+            i18n_common(cx, "back_to_editor")
+        } else {
+            SharedString::from(humanize_keystroke("escape"))
+        };
 
-        v_flex()
-            .p_5()
-            .size_full()
-            .gap_3()
-            .child(
-                v_form()
-                    .w_full()
-                    .columns(2)
-                    .child(
-                        field()
-                            .label(i18n_script_editor(cx, "server_name"))
-                            .required(true)
-                            .child(Select::new(&self.server_select_state)),
-                    )
-                    .child(
-                        field()
-                            .label(i18n_script_editor(cx, "name"))
-                            .required(true)
-                            .child(Input::new(&self.name_state)),
-                    )
-                    .child(
-                        field()
-                            .label(i18n_script_editor(cx, "match_pattern"))
-                            .required(true)
-                            .child(Input::new(&self.match_pattern_state).font_family(get_mono_font_family())),
-                    )
-                    .child(
-                        field().label(i18n_script_editor(cx, "mode")).required(true).child(
-                            RadioGroup::horizontal("script-viewer-mode-group")
-                                .mt_2()
-                                .children(vec!["Prefix", "Suffix", "Regex", "Exact"])
-                                .selected_index(Some(match_mode))
-                                .on_click(move |index, _, cx| {
-                                    match_mode_state.update(cx, |s, _| *s = *index);
-                                }),
-                        ),
-                    )
-                    .child(
-                        field()
-                            .col_span(2)
-                            .label(i18n_script_editor(cx, "shell_command"))
-                            .required(true)
-                            .description(i18n_script_editor(cx, "shell_command_hint"))
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .gap_2()
-                                    .child(
-                                        Textarea::new(&self.shell_command_state)
-                                            .w_full()
-                                            // Shell command text reads like code — mono.
-                                            .font_family(get_mono_font_family()),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                Label::new(i18n_script_editor(cx, "templates"))
-                                                    .text_sm()
-                                                    .text_color(cx.theme().muted_foreground),
-                                            )
-                                            .children(decode_templates().into_iter().map(|(label, command)| {
-                                                Button::new(SharedString::from(format!("script-template-{label}")))
-                                                    .outline()
-                                                    .xsmall()
-                                                    .label(label)
-                                                    // Show what will be inserted before clicking.
-                                                    .tooltip(command)
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                                        this.shell_command_state
-                                                            .update(cx, |s, cx| s.set_value(command, window, cx));
-                                                    }))
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        field()
-                            .col_span(2)
-                            .label(i18n_script_editor(cx, "encode_command"))
-                            .description(i18n_script_editor(cx, "encode_command_hint"))
-                            .child(
-                                Textarea::new(&self.encode_command_state)
-                                    .w_full()
-                                    .font_family(get_mono_font_family()),
-                            ),
-                    ),
-            )
-            .when(!self.field_errors.read(cx).is_empty(), |this| {
-                let title = i18n_script_editor(cx, "field_errors_title");
-                let list = self
-                    .field_errors
-                    .read(cx)
-                    .values()
-                    .map(|v| format!("- {v}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let markdown = t!("script_editor.field_errors_message", errors = list);
-                this.child(
-                    Alert::error("sv-form-errors", TextView::markdown("sv-form-errors-msg", markdown))
-                        .title(title)
-                        .mt_4(),
-                )
-            })
+        panel_header()
+            .justify_between()
             .child(
                 h_flex()
-                    .w_full()
-                    .justify_end()
+                    .items_center()
                     .gap_2()
+                    .when(show_back, |this| {
+                        this.child(
+                            Button::new(SCRIPT_EDITOR_BACK_ID)
+                                .ghost()
+                                .small()
+                                .icon(IconName::ArrowLeft)
+                                .label(i18n_common(cx, "back"))
+                                .tooltip(back_tooltip)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.view_mode == ViewMode::Edit {
+                                        this.go_back_to_table(window, cx);
+                                    } else {
+                                        navigate_back_from_route(cx);
+                                    }
+                                })),
+                        )
+                    })
+                    .child(Icon::new(IconName::Binary).small())
+                    .child(Label::new(i18n_script_editor(cx, "title")).font_semibold()),
+            )
+            .when(show_close, |this| {
+                this.child(
+                    Button::new(SCRIPT_EDITOR_CLOSE_ID)
+                        .ghost()
+                        .small()
+                        .icon(IconName::X)
+                        .label(i18n_common(cx, "close"))
+                        .tooltip(humanize_keystroke("escape"))
+                        .on_click(|_, window, _cx| window.remove_window()),
+                )
+            })
+    }
+
+    fn render_edit_fields(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let match_mode_state = self.match_mode_select_state.clone();
+        let match_mode = *self.match_mode_select_state.read(cx);
+        v_form()
+            .w_full()
+            .columns(2)
+            .child(
+                field()
+                    .label(i18n_script_editor(cx, "server_name"))
+                    .required(true)
+                    .child(Select::new(&self.server_select_state)),
+            )
+            .child(
+                field()
+                    .label(i18n_script_editor(cx, "name"))
+                    .required(true)
+                    .child(Input::new(&self.name_state)),
+            )
+            .child(
+                field()
+                    .label(i18n_script_editor(cx, "match_pattern"))
+                    .required(true)
+                    .child(Input::new(&self.match_pattern_state).font_family(get_mono_font_family())),
+            )
+            .child(
+                field().label(i18n_script_editor(cx, "mode")).required(true).child(
+                    RadioGroup::horizontal("script-viewer-mode-group")
+                        .mt_2()
+                        .children(vec!["Prefix", "Suffix", "Regex", "Exact"])
+                        .selected_index(Some(match_mode))
+                        .on_click(move |index, _, cx| {
+                            match_mode_state.update(cx, |s, _| *s = *index);
+                        }),
+                ),
+            )
+            .child(
+                field()
+                    .col_span(2)
+                    .label(i18n_script_editor(cx, "shell_command"))
+                    .required(true)
+                    .description(i18n_script_editor(cx, "shell_command_hint"))
                     .child(
-                        Button::new("sv-btn-cancel")
-                            .icon(IconName::CircleX)
-                            .label(i18n_script_editor(cx, "cancel"))
-                            .on_click(cx.listener(|this, _, _, _| this.view_mode = ViewMode::Table)),
-                    )
-                    .child(
-                        Button::new("sv-btn-save")
-                            .primary()
-                            .icon(IconName::Save)
-                            .label(i18n_script_editor(cx, "save"))
-                            .on_click(cx.listener(|this, _, window, cx| this.handle_save(window, cx))),
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                Textarea::new(&self.shell_command_state)
+                                    .w_full()
+                                    // Shell command text reads like code — mono.
+                                    .font_family(get_mono_font_family()),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Label::new(i18n_script_editor(cx, "templates"))
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .children(decode_templates().into_iter().map(|(label, command)| {
+                                        Button::new(SharedString::from(format!("script-template-{label}")))
+                                            .outline()
+                                            .xsmall()
+                                            .label(label)
+                                            // Show what will be inserted before clicking.
+                                            .tooltip(command)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.shell_command_state
+                                                    .update(cx, |s, cx| s.set_value(command, window, cx));
+                                            }))
+                                    })),
+                            ),
                     ),
             )
+            .child(
+                field()
+                    .col_span(2)
+                    .label(i18n_script_editor(cx, "encode_command"))
+                    .description(i18n_script_editor(cx, "encode_command_hint"))
+                    .child(
+                        Textarea::new(&self.encode_command_state)
+                            .w_full()
+                            .font_family(get_mono_font_family()),
+                    ),
+            )
+    }
+
+    fn render_edit_errors(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let errors = self.field_errors.read(cx);
+        if errors.is_empty() {
+            return None;
+        }
+        let title = i18n_script_editor(cx, "field_errors_title");
+        let list = errors.values().map(|v| format!("- {v}")).collect::<Vec<_>>().join("\n");
+        let markdown = t!("script_editor.field_errors_message", errors = list);
+        Some(
+            Alert::error("sv-form-errors", TextView::markdown("sv-form-errors-msg", markdown))
+                .title(title)
+                .mt_4(),
+        )
+    }
+
+    fn render_edit_footer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        h_flex()
+            .w_full()
+            .flex_none()
+            .justify_end()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(
+                Button::new("sv-btn-cancel")
+                    .outline()
+                    .icon(IconName::CircleX)
+                    .label(i18n_script_editor(cx, "cancel"))
+                    .on_click(cx.listener(|this, _, window, cx| this.go_back_to_table(window, cx))),
+            )
+            .child(
+                Button::new("sv-btn-save")
+                    .primary()
+                    .icon(IconName::Save)
+                    .label(i18n_script_editor(cx, "save"))
+                    .on_click(cx.listener(|this, _, window, cx| this.handle_save(window, cx))),
+            )
+    }
+
+    fn render_edit_form(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let errors = self.render_edit_errors(cx);
+        let form = self.render_edit_fields(cx);
+        let footer = self.render_edit_footer(cx);
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .child(v_flex().w_full().p_4().gap_3().child(form).children(errors)),
+            )
+            .child(footer)
     }
 
     fn handle_export(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -779,18 +914,15 @@ impl ZedisScriptEditor {
 
     fn render_table_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(true) = self.needs_table_recreate.take() {
-            self.table_state = Self::create_table_state(self.items.clone(), self.servers.clone(), window, cx);
+            self.table_state =
+                Self::create_table_state(self.items.clone(), self.servers.clone(), self.host_mode, window, cx);
         }
         v_flex()
-            .size_full()
-            .p_5()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .p_4()
             .gap_3()
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .child(Label::new(i18n_script_editor(cx, "title")).text_xl()),
-            )
             .child(
                 div().flex_1().w_full().relative().child(
                     div().absolute().inset_0().size_full().overflow_hidden().child(
@@ -803,9 +935,9 @@ impl ZedisScriptEditor {
             .child(
                 h_flex()
                     .w_full()
+                    .flex_none()
                     .justify_end()
                     .gap_2()
-                    .p_2()
                     .when(opens_files(), |this| {
                         this.child(
                             Button::new("import-sv-btn")
@@ -836,7 +968,7 @@ impl ZedisScriptEditor {
                             .label(i18n_script_editor(cx, "add"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.reset_form(window, cx);
-                                this.view_mode = ViewMode::Edit;
+                                this.enter_edit_mode(window, cx);
                             })),
                     ),
             )
@@ -880,16 +1012,63 @@ fn parse_imported_scripts(
 
 impl Render for ZedisScriptEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        match self.view_mode {
+        if self.host_mode == HostMode::Standalone
+            && let Some(rem) = cx.global::<ZedisGlobalStore>().read(cx).font_rem_px()
+        {
+            window.set_rem_size(rem);
+        }
+        let body = match self.view_mode {
             ViewMode::Table => self.render_table_view(window, cx).into_any_element(),
             ViewMode::Edit => self.render_edit_form(window, cx).into_any_element(),
-        }
+        };
+
+        v_flex()
+            .id("script-editor")
+            .role(Role::Region)
+            .size_full()
+            .track_focus(&self.focus_handle)
+            .when(self.view_mode == ViewMode::Edit, |this| {
+                this.key_context("SubEditorEdit")
+            })
+            .on_action(cx.listener(|this, _: &SubEditorEditAction, window, cx| {
+                if this.view_mode == ViewMode::Edit {
+                    this.go_back_to_table(window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .child(self.render_header(cx))
+            .child(body)
     }
+}
+
+/// Open the Custom Decoders editor in a secondary desktop window.
+pub fn open_scripts(server_state: Entity<ZedisServerState>, _window: &mut Window, cx: &mut App) {
+    let window_size = size(px(900.), px(640.));
+    let display = active_window_display(cx);
+    open_secondary_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, window_size, cx))),
+            titlebar: Some(TitlebarOptions::default()),
+            window_min_size: Some(size(px(740.), px(500.))),
+            focus: true,
+            ..Default::default()
+        },
+        |cx| i18n_script_editor(cx, "title"),
+        cx,
+        move |window, cx| cx.new(|cx| ZedisScriptEditor::new_standalone(server_state, window, cx)),
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connection::set_servers_cache;
+    use crate::helpers::new_hot_keys;
+    use crate::test_support::{hold_the_server_list, init_ui};
+    use gpui::{AppContext, TestAppContext};
+    use gpui_kit::component::Root;
+    use gpui_kit::test::TestWindowExt;
 
     #[test]
     fn parse_imported_scripts_accepts_array_and_normalizes_server_id() {
@@ -924,5 +1103,105 @@ mod tests {
         assert!(parsed[0].has_encoder());
         assert_eq!(parsed[1].name, "ro-viewer");
         assert!(!parsed[1].has_encoder());
+    }
+
+    #[gpui::test]
+    fn route_and_standalone_modes_support_back_close_and_edit_escape(cx: &mut TestAppContext) {
+        init_ui(cx);
+        cx.update(|cx| cx.bind_keys(new_hot_keys(cx)));
+        let _list = hold_the_server_list();
+        set_servers_cache(Vec::new());
+
+        let server_state = cx.new(|_| ZedisServerState::default());
+        let mut editor = None;
+        let handle = cx.open_window(size(px(960.), px(640.)), |window, cx| {
+            let view = cx.new(|cx| ZedisScriptEditor::new(server_state.clone(), window, cx));
+            editor = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let editor = editor.expect("script editor built");
+        cx.run_until_parked();
+
+        // Route mode table shows Back button (no Close button).
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(SCRIPT_EDITOR_BACK_ID).is_some());
+            assert!(window.try_find(SCRIPT_EDITOR_CLOSE_ID).is_none());
+            window.click("add-sv-btn", cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+
+        // Edit mode focuses name_state; Escape returns to Table without clearing text.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            editor.update(cx, |view, cx| {
+                assert!(matches!(view.view_mode, ViewMode::Edit));
+                view.name_state
+                    .update(cx, |input, cx| input.set_value("my-decoder", window, cx));
+            });
+            window.press("escape", cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+
+        editor.read_with(cx, |view, cx| {
+            assert!(matches!(view.view_mode, ViewMode::Table));
+            assert_eq!(view.name_state.read(cx).value(), "my-decoder");
+        });
+
+        // Header <- Back in Table mode falls back to Route::Home when no server is selected.
+        cx.update(|cx| {
+            cx.global::<ZedisGlobalStore>()
+                .clone()
+                .update(cx, |state, cx| state.go_to(Route::Scripts, cx));
+        });
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(SCRIPT_EDITOR_BACK_ID, cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert_eq!(cx.global::<ZedisGlobalStore>().read(cx).route(), Route::Home);
+        });
+
+        // Standalone secondary window shows Close button; Edit Escape returns to Table,
+        // and second Escape closes the secondary window.
+        let before_windows = cx.windows().len();
+        cx.update_window(handle.into(), |_, window, cx| {
+            open_scripts(server_state, window, cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), before_windows + 1);
+        let secondary = *cx.windows().last().expect("secondary window opened");
+        cx.update_window(secondary, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(SCRIPT_EDITOR_CLOSE_ID).is_some());
+            assert!(window.try_find(SCRIPT_EDITOR_BACK_ID).is_none());
+            window.click("add-sv-btn", cx);
+        })
+        .expect("secondary open");
+        cx.run_until_parked();
+
+        cx.update_window(secondary, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(SCRIPT_EDITOR_BACK_ID).is_some());
+            window.press("escape", cx);
+        })
+        .expect("secondary open");
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), before_windows + 1, "first Escape exits Edit only");
+
+        cx.update_window(secondary, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(SCRIPT_EDITOR_BACK_ID).is_none());
+            window.press("escape", cx);
+        })
+        .expect("secondary open");
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), before_windows, "second Escape closes window");
     }
 }

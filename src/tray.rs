@@ -15,7 +15,7 @@
 use crate::connection::{RedisServer, get_servers};
 use crate::helpers::{channel, pacing};
 use crate::states::{
-    GlobalEvent, RedisMetrics, Route, ZedisAppState, ZedisGlobalStore, get_active_alerts_snapshot, get_metrics_cache,
+    GlobalEvent, RedisMetrics, ZedisAppState, ZedisGlobalStore, get_active_alerts_snapshot, get_metrics_cache,
     i18n_tray, pick_primary_alerting_server,
 };
 use crate::views::open_settings_window;
@@ -328,13 +328,7 @@ fn handle_tray_action(action: TrayAction, cx: &mut App) -> bool {
             bring_main_window_to_front(cx);
             cx.update_global::<ZedisGlobalStore, ()>(|store: &mut ZedisGlobalStore, cx: &mut App| {
                 store.update(cx, |state: &mut ZedisAppState, cx: &mut Context<ZedisAppState>| {
-                    // Clear first: clear_selected_server routes Home
-                    // with no query, so calling it afterwards would
-                    // wipe the `new=true` that opens the dialog.
-                    state.clear_selected_server(cx);
-                    let mut query = HashMap::new();
-                    query.insert("new".to_string(), "true".to_string());
-                    state.go_with_query(Route::Home, query, cx);
+                    state.new_server(cx);
                 });
             });
         }

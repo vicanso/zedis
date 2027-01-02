@@ -16,6 +16,7 @@ tab_limit_body = "最多同时打开 %{max} 个标签页，已改为在当前标
 submit = "提交"
 cancel = "取消"
 close = "关闭"
+back = "返回"
 confirm = "确认"
 enable = "启用"
 strict_readonly_locked = "此连接已启用严格只读模式，无法解锁。"

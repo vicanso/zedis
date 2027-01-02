@@ -16,6 +16,7 @@ tab_limit_body = "Au plus %{max} onglets peuvent être ouverts ; ceci s'est donc
 submit = "Envoyer"
 cancel = "Annuler"
 close = "Fermer"
+back = "Retour"
 confirm = "Confirmer"
 enable = "Activer"
 strict_readonly_locked = "Le mode lecture seule strict est activé sur cette connexion et ne peut pas être déverrouillé."

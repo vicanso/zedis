@@ -16,6 +16,7 @@ tab_limit_body = "No máximo %{max} abas podem estar abertas, então isto abriu 
 submit = "Enviar"
 cancel = "Cancelar"
 close = "Fechar"
+back = "Voltar"
 confirm = "Confirmar"
 enable = "Ativar"
 strict_readonly_locked = "O modo estrito somente leitura está ativado nesta conexão e não pode ser desbloqueado."

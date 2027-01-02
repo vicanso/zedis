@@ -43,24 +43,21 @@ impl ZedisAppState {
         self.session.selected_server.as_ref()
     }
 
-    /// Drop the active connection (Home click): clear the snapshot, announce
-    /// the empty selection, and route to Home.
-    /// Open a server entry's form: the connections page, asked through the
-    /// route to bring the form up for `server_id` (`EDIT_SERVER_QUERY`). The
-    /// selection is kept — the workspace is still that server's.
+    /// Open a server entry's form as a modal over the active view without
+    /// changing routes or dropping the workspace.
     pub fn edit_server(&mut self, server_id: &str, cx: &mut Context<Self>) {
-        let mut query = HashMap::new();
-        query.insert(EDIT_SERVER_QUERY.to_string(), server_id.to_string());
-        self.go_with_query(Route::Home, query, cx);
+        cx.emit(GlobalEvent::OpenServerForm(ServerFormRequest::Edit(
+            server_id.to_string().into(),
+        )));
     }
 
     /// Open the add form pre-filled from `server_id` — the TLS material,
-    /// tunnel and credentials copied, a new entry once saved — through
-    /// the route, as [`Self::edit_server`] does (`CLONE_SERVER_QUERY`).
+    /// tunnel and credentials copied, a new entry once saved — as a modal
+    /// over the active view without changing routes or dropping the workspace.
     pub fn clone_server(&mut self, server_id: &str, cx: &mut Context<Self>) {
-        let mut query = HashMap::new();
-        query.insert(CLONE_SERVER_QUERY.to_string(), server_id.to_string());
-        self.go_with_query(Route::Home, query, cx);
+        cx.emit(GlobalEvent::OpenServerForm(ServerFormRequest::Clone(
+            server_id.to_string().into(),
+        )));
     }
 
     /// Move a connection into `group` (`None`: no group), at the end of
@@ -88,12 +85,10 @@ impl ZedisAppState {
         .detach();
     }
 
-    /// Open a blank server form: the connections page, asked through the
-    /// route (`new`). The selection is kept, as for [`Self::edit_server`].
+    /// Open a blank server form as a modal over the active view without
+    /// changing routes or dropping the workspace.
     pub fn new_server(&mut self, cx: &mut Context<Self>) {
-        let mut query = HashMap::new();
-        query.insert("new".to_string(), "true".to_string());
-        self.go_with_query(Route::Home, query, cx);
+        cx.emit(GlobalEvent::OpenServerForm(ServerFormRequest::New));
     }
 
     pub fn clear_selected_server(&mut self, cx: &mut Context<Self>) {

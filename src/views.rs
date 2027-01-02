@@ -176,15 +176,15 @@ pub use multi_search::ZedisMultiSearch;
 pub(crate) use overlay_handoff::{HeldFocus, OverlayLayout};
 pub use persistence::ZedisPersistence;
 pub use probabilistic_editor::ZedisProbabilisticEditor;
-pub use proto_editor::ZedisProtoEditor;
+pub use proto_editor::{ZedisProtoEditor, open_protos};
 pub use pubsub_channels_dialog::{ChannelPick, open_pubsub_channels_dialog};
 pub use pubsub_editor::ZedisPubsubEditor;
 pub use recent_keys_palette::ZedisRecentKeysPalette;
 #[cfg(not(target_family = "wasm"))]
-pub use script_editor::ZedisScriptEditor;
+pub use script_editor::{ZedisScriptEditor, open_scripts};
 pub use search_manager::ZedisSearchManager;
 pub use servers::ZedisServers;
-pub(crate) use servers::confirm_remove_server;
+pub(crate) use servers::{confirm_remove_server, open_server_form_for_request};
 pub use set_editor::new_set_kv_table;
 pub(crate) use set_ismember_dialog::open_set_ismember_dialog;
 pub use setting_editor::open_settings;

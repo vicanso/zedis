@@ -15,7 +15,8 @@
 //! The add / edit server dialog: every field of a [`RedisServer`] entry, its
 //! validation, the Test button and the save.
 //!
-//! Split out of `servers.rs`; the methods are `ZedisServers`'s as before.
+//! Split out of `servers.rs` as standalone modal helpers so the connection form
+//! can open over any route without navigating back to `Route::Home`.
 
 use super::*;
 use crate::connection::{
@@ -28,105 +29,123 @@ use zedis_db::get_alert_rules_manager;
 /// which discovers one. Standalone and Cluster entries have no master name.
 const SENTINEL_CAPABLE_TYPES: [usize; 2] = [SERVER_TYPE_AUTO, SERVER_TYPE_SENTINEL];
 
-impl ZedisServers {
-    pub(super) fn add_or_update_server_dialog(
-        &mut self,
-        redis_server: &RedisServer,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // Every way here is hidden from a read-only bridge account, whose
-        // save the bridge would refuse; a route or a shortcut is not.
-        if account_is_read_only() {
-            return;
+/// Open the Add / Edit server form as a modal dialog over the current window.
+pub(crate) fn open_server_form_dialog(redis_server: &RedisServer, window: &mut Window, cx: &mut App) {
+    // Every way here is hidden from a read-only bridge account, whose
+    // save the bridge would refuse; a route or a shortcut is not.
+    if account_is_read_only() || window.has_active_dialog(cx) {
+        return;
+    }
+    let server_id = redis_server.id.clone();
+    let foot_server_id = server_id.clone();
+    let is_new = server_id.is_empty();
+
+    let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+    // Separate entity so suffix builder and foot_actions can safely read it
+    // during ZedisForm render without a re-entrant borrow.
+    let candidates: gpui::Entity<Vec<gpui::SharedString>> = cx.new(|_| Vec::new());
+    let candidates_for_suffix = candidates.clone();
+    let fetch_locale = locale.clone();
+
+    let fields: Vec<ZedisFormField> = [
+        address_fields(redis_server, cx),
+        sentinel_fields(redis_server, candidates_for_suffix, fetch_locale, cx),
+        note_fields(redis_server, cx),
+        tls_fields(redis_server, cx),
+        ssh_fields(redis_server, cx),
+        connection_fields(redis_server, cx),
+        safety_fields(redis_server, cx),
+        key_tree_fields(redis_server, cx),
+        sharing_fields(redis_server, is_new, cx),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let title = if is_new {
+        i18n_servers(cx, "add_server_title")
+    } else {
+        i18n_servers(cx, "update_server_title")
+    };
+    let max_h = (window.bounds().size.height - px(300.0)).min(px(600.0));
+
+    ZedisFormOptions::new(fields)
+        .title(title)
+        .tabs(vec![
+            i18n_servers(cx, "tab_general"),
+            i18n_servers(cx, "tab_tls"),
+            i18n_servers(cx, "tab_ssh"),
+            i18n_servers(cx, "tab_advanced"),
+            i18n_servers(cx, "tab_safety"),
+            i18n_servers(cx, "tab_keys"),
+        ])
+        // The button says what it does: add the entry, or save the edit.
+        .confirm_label(i18n_common(cx, if is_new { "add" } else { "save" }))
+        .cancel_label(i18n_common(cx, "cancel"))
+        .dialog_max_height(max_h)
+        .foot_actions(move |_window, cx: &mut Context<zedis_ui::ZedisForm>| {
+            // Candidate master names populated by the suffix fetch button.
+            let current_candidates = candidates.read(cx).clone();
+            let candidates_for_foot = candidates.clone();
+
+            let mut items: Vec<gpui::AnyElement> = vec![];
+            for name in &current_candidates {
+                let n = name.clone();
+                let c = candidates_for_foot.clone();
+                items.push(
+                    Button::new(format!("mc-{n}"))
+                        .xsmall()
+                        .ghost()
+                        .label(n.clone())
+                        .on_click(cx.listener(move |form, _, _, cx| {
+                            form.schedule_field_update("master_name".into(), n.clone());
+                            c.update(cx, |v, _| v.clear());
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            }
+            items.extend(form_foot_actions(&foot_server_id, cx));
+            items
+        })
+        .on_dialog_submit(move |values, _window, cx| {
+            let values: indexmap::IndexMap<String, String> =
+                values.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let redis_server = RedisServer::from_form_data(&server_id, &values);
+            cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
+                store.update(cx, |state, cx| {
+                    if is_new {
+                        state.upsert_server_and_connect(redis_server, cx);
+                    } else {
+                        state.upsert_server(redis_server, cx);
+                    }
+                })
+            });
+            true
+        })
+        .open_dialog(window, cx);
+}
+
+/// Resolve a [`ServerFormRequest`] and open the modal server form dialog.
+pub(crate) fn open_server_form_for_request(request: &ServerFormRequest, window: &mut Window, cx: &mut App) {
+    match request {
+        ServerFormRequest::New => {
+            let server = RedisServer {
+                port: DEFAULT_REDIS_PORT,
+                ..Default::default()
+            };
+            open_server_form_dialog(&server, window, cx);
         }
-        let server_id = redis_server.id.clone();
-        let foot_server_id = server_id.clone();
-        let is_new = server_id.is_empty();
-
-        let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
-        // Separate entity so suffix builder and foot_actions can safely read it
-        // during ZedisForm render without a re-entrant borrow.
-        let candidates: gpui::Entity<Vec<gpui::SharedString>> = cx.new(|_| Vec::new());
-        let candidates_for_suffix = candidates.clone();
-        let fetch_locale = locale.clone();
-
-        let fields: Vec<ZedisFormField> = [
-            address_fields(redis_server, cx),
-            sentinel_fields(redis_server, candidates_for_suffix, fetch_locale, cx),
-            note_fields(redis_server, cx),
-            tls_fields(redis_server, cx),
-            ssh_fields(redis_server, cx),
-            connection_fields(redis_server, cx),
-            safety_fields(redis_server, cx),
-            key_tree_fields(redis_server, cx),
-            sharing_fields(redis_server, is_new, cx),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        let title = if is_new {
-            i18n_servers(cx, "add_server_title")
-        } else {
-            i18n_servers(cx, "update_server_title")
-        };
-        let max_h = (window.bounds().size.height - px(300.0)).min(px(600.0));
-
-        ZedisFormOptions::new(fields)
-            .title(title)
-            .tabs(vec![
-                i18n_servers(cx, "tab_general"),
-                i18n_servers(cx, "tab_tls"),
-                i18n_servers(cx, "tab_ssh"),
-                i18n_servers(cx, "tab_advanced"),
-                i18n_servers(cx, "tab_safety"),
-                i18n_servers(cx, "tab_keys"),
-            ])
-            // The button says what it does: add the entry, or save the edit.
-            .confirm_label(i18n_common(cx, if is_new { "add" } else { "save" }))
-            .cancel_label(i18n_common(cx, "cancel"))
-            .dialog_max_height(max_h)
-            .foot_actions(move |_window, cx: &mut Context<zedis_ui::ZedisForm>| {
-                // Candidate master names populated by the suffix fetch button.
-                let current_candidates = candidates.read(cx).clone();
-                let candidates_for_foot = candidates.clone();
-
-                let mut items: Vec<gpui::AnyElement> = vec![];
-                for name in &current_candidates {
-                    let n = name.clone();
-                    let c = candidates_for_foot.clone();
-                    items.push(
-                        Button::new(format!("mc-{n}"))
-                            .xsmall()
-                            .ghost()
-                            .label(n.clone())
-                            .on_click(cx.listener(move |form, _, _, cx| {
-                                form.schedule_field_update("master_name".into(), n.clone());
-                                c.update(cx, |v, _| v.clear());
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                    );
-                }
-                items.extend(form_foot_actions(&foot_server_id, cx));
-                items
-            })
-            .on_dialog_submit(move |values, _window, cx| {
-                let values: indexmap::IndexMap<String, String> =
-                    values.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-                let redis_server = RedisServer::from_form_data(&server_id, &values);
-                cx.update_global::<ZedisGlobalStore, ()>(|store, cx| {
-                    store.update(cx, |state, cx| {
-                        if is_new {
-                            state.upsert_server_and_connect(redis_server, cx);
-                        } else {
-                            state.upsert_server(redis_server, cx);
-                        }
-                    })
-                });
-                true
-            })
-            .open_dialog(window, cx);
+        ServerFormRequest::Edit(server_id) => {
+            if let Ok(server) = get_server(server_id.as_ref()) {
+                open_server_form_dialog(&server, window, cx);
+            }
+        }
+        ServerFormRequest::Clone(server_id) => {
+            if let Ok(server) = get_server(server_id.as_ref()) {
+                let locale = cx.global::<ZedisGlobalStore>().read(cx).locale().to_string();
+                open_server_form_dialog(&clone_of(&server, &locale), window, cx);
+            }
+        }
     }
 }
 
@@ -776,21 +795,16 @@ mod tests {
     #[gpui::test]
     fn a_connection_string_pasted_into_host_fills_the_form(cx: &mut TestAppContext) {
         init_ui(cx);
-        let mut servers = None;
         let handle = cx.open_window(size(px(1000.), px(900.)), |window, cx| {
             let view = cx.new(|cx| ZedisServers::new(window, cx));
-            servers = Some(view.clone());
             Root::new(view, window, cx)
         });
-        let servers = servers.expect("the window built the list");
         let new_server = RedisServer {
             port: DEFAULT_REDIS_PORT,
             ..Default::default()
         };
         cx.update_window(handle.into(), |_, window, cx| {
-            servers.update(cx, |servers, cx| {
-                servers.add_or_update_server_dialog(&new_server, window, cx)
-            });
+            open_server_form_dialog(&new_server, window, cx);
         })
         .expect("the window is open");
         cx.run_until_parked();
@@ -828,18 +842,13 @@ mod tests {
     fn an_entry_comes_back_from_its_form_as_it_went_in(cx: &mut TestAppContext) {
         init_ui(cx);
         let _list = hold_the_server_list();
-        let mut servers = None;
         let handle = cx.open_window(size(px(1000.), px(900.)), |window, cx| {
             let view = cx.new(|cx| ZedisServers::new(window, cx));
-            servers = Some(view.clone());
             Root::new(view, window, cx)
         });
-        let servers = servers.expect("the window built the list");
         let entry = every_field();
         cx.update_window(handle.into(), |_, window, cx| {
-            servers.update(cx, |servers, cx| {
-                servers.add_or_update_server_dialog(&entry, window, cx)
-            });
+            open_server_form_dialog(&entry, window, cx);
         })
         .expect("the window is open");
         cx.run_until_parked();
@@ -899,21 +908,16 @@ mod tests {
         init_ui(cx);
         let _list = hold_the_server_list();
         crate::connection::set_servers_cache(Vec::new());
-        let mut servers = None;
         let handle = cx.open_window(size(px(1000.), px(900.)), |window, cx| {
             let view = cx.new(|cx| ZedisServers::new(window, cx));
-            servers = Some(view.clone());
             Root::new(view, window, cx)
         });
-        let servers = servers.expect("the window built the list");
         let new_server = RedisServer {
             port: DEFAULT_REDIS_PORT,
             ..Default::default()
         };
         cx.update_window(handle.into(), |_, window, cx| {
-            servers.update(cx, |servers, cx| {
-                servers.add_or_update_server_dialog(&new_server, window, cx)
-            });
+            open_server_form_dialog(&new_server, window, cx);
         })
         .expect("the window is open");
         cx.run_until_parked();
@@ -995,13 +999,10 @@ mod tests {
         init_ui(cx);
         let _list = hold_the_server_list();
         crate::connection::set_servers_cache(Vec::new());
-        let mut servers = None;
         let handle = cx.open_window(size(px(1000.), px(900.)), |window, cx| {
             let view = cx.new(|cx| ZedisServers::new(window, cx));
-            servers = Some(view.clone());
             Root::new(view, window, cx)
         });
-        let servers = servers.expect("the window built the list");
         let existing = RedisServer {
             id: "ssh-jump-validate".into(),
             name: "ssh-jump".into(),
@@ -1013,9 +1014,7 @@ mod tests {
             ..Default::default()
         };
         cx.update_window(handle.into(), |_, window, cx| {
-            servers.update(cx, |servers, cx| {
-                servers.add_or_update_server_dialog(&existing, window, cx)
-            });
+            open_server_form_dialog(&existing, window, cx);
         })
         .expect("the window is open");
         cx.run_until_parked();

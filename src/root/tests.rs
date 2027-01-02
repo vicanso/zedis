@@ -126,10 +126,27 @@ fn the_roots_actions_change_what_they_name(cx: &mut TestAppContext) {
     assert_eq!(stored(cx, |s| s.theme()), Some(ThemeMode::Dark));
     assert!(cx.read(|cx| cx.theme().is_dark()));
 
-    send(cx, handle, &root, SettingsAction::Protos);
-    assert!(matches!(stored(cx, |s| s.route()), Route::Protos));
-    send(cx, handle, &root, SettingsAction::Scripts);
-    assert!(matches!(stored(cx, |s| s.route()), Route::Scripts));
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let before_windows = cx.windows().len();
+        send(cx, handle, &root, SettingsAction::Protos);
+        assert_eq!(stored(cx, |s| s.route()), Route::Home);
+        assert_eq!(cx.windows().len(), before_windows + 1);
+        let proto_win = *cx.windows().last().expect("proto secondary window");
+        cx.update_window(proto_win, |_, window, cx| window.press("escape", cx))
+            .expect("proto window open");
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), before_windows);
+
+        send(cx, handle, &root, SettingsAction::Scripts);
+        assert_eq!(stored(cx, |s| s.route()), Route::Home);
+        assert_eq!(cx.windows().len(), before_windows + 1);
+        let script_win = *cx.windows().last().expect("script secondary window");
+        cx.update_window(script_win, |_, window, cx| window.press("escape", cx))
+            .expect("script window open");
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), before_windows);
+    }
 
     cx.update(|cx| {
         cx.global::<ZedisGlobalStore>()
@@ -928,4 +945,281 @@ fn opening_server_metrics_focuses_alerting_tab_and_db_preserving_tabs_and_alerts
 
     get_active_alerts_snapshot().clear();
     smol::block_on(save_servers(before)).expect("restore servers");
+}
+
+#[gpui::test]
+fn server_form_actions_open_modal_without_leaving_server_route_or_dropping_editor_suite(cx: &mut TestAppContext) {
+    use gpui::ElementId;
+    use std::sync::Arc;
+
+    init_ui(cx);
+    let _list = hold_the_server_list();
+    let before = get_servers().unwrap_or_default();
+    // Connect while cache is empty so `select()` fails locally without spawning `async-io` I/O,
+    // then populate the cache + emit `ServerListUpdated` for sidebar and edit/clone forms.
+    set_servers_cache(Vec::new());
+
+    let (handle, root) = open_root(cx);
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |state, cx| state.connect_server("srv-form-test".into(), 0, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        root.update(cx, |root, cx| {
+            root.active_content()
+                .read(cx)
+                .server_state()
+                .update(cx, |state, _| state.bind_failed_server_for_test("srv-form-test", 0));
+        });
+    });
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("window open");
+    cx.run_until_parked();
+
+    // Visit a survives_navigation tool panel (`Config`) while cache is still empty so no `async-io`
+    // socket dial starts, then return to `Editor` so both `editor_suite` and a kept `tool_views`
+    // slot exist on the active tab.
+    send(cx, handle, &root, ServerToolsAction::Config);
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("window open");
+    send(cx, handle, &root, ServerToolsAction::Config);
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("window open");
+
+    set_servers_cache(vec![RedisServer {
+        id: "srv-form-test".to_string(),
+        name: "Form Cache".to_string(),
+        host: "127.0.0.1".to_string(),
+        port: 46399,
+        ..Default::default()
+    }]);
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |_, cx| cx.emit(GlobalEvent::ServerListUpdated));
+    });
+    cx.run_until_parked();
+
+    let expected_route = Route::Server {
+        id: "srv-form-test".into(),
+        db: 0,
+        view: ServerView::Editor,
+    };
+    assert_eq!(stored(cx, |s| s.route()), expected_route);
+    let suite_ids = root.read_with(cx, |root, cx| {
+        let content = root.active_content().read(cx);
+        assert!(content.has_kept_tool_view(ServerView::Config));
+        let ids = content.editor_suite_entity_ids();
+        assert!(ids.0.is_some() && ids.1.is_some(), "editor_suite must be built");
+        ids
+    });
+
+    let field_host = ElementId::NamedChild(Arc::new("dialog-form".into()), "field-host".into());
+
+    // 1) Right-click Edit… in the sidebar opens the form modal over Route::Server.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.right_click("sidebar-srv-srv-form-test", cx);
+    })
+    .expect("window open");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // ServerMenu order: Open (0), OpenInNewTab (1), separator (2), Edit (3)
+        window.within("popup-menu").click(3, cx);
+    })
+    .expect("window open");
+    cx.run_until_parked();
+
+    assert!(dialog_open(cx, handle), "Edit… must open modal dialog");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(field_host.clone()).value(), Some("127.0.0.1"));
+    })
+    .expect("window open");
+    assert_eq!(stored(cx, |s| s.route()), expected_route);
+    root.read_with(cx, |root, cx| {
+        let content = root.active_content().read(cx);
+        assert_eq!(content.editor_suite_entity_ids(), suite_ids);
+        assert!(content.has_kept_tool_view(ServerView::Config));
+    });
+
+    send(cx, handle, &root, NavAction::Back);
+    assert!(!dialog_open(cx, handle));
+
+    // 2) `new_server` (File -> New Connection) opens modal without dropping editor_suite.
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |state, cx| state.new_server(cx));
+    });
+    cx.run_until_parked();
+    assert!(dialog_open(cx, handle), "new_server must open modal dialog");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(field_host.clone()).value(), Some(""));
+    })
+    .expect("window open");
+    assert_eq!(stored(cx, |s| s.route()), expected_route);
+    root.read_with(cx, |root, cx| {
+        let content = root.active_content().read(cx);
+        assert_eq!(content.editor_suite_entity_ids(), suite_ids);
+        assert!(content.has_kept_tool_view(ServerView::Config));
+    });
+
+    send(cx, handle, &root, NavAction::Back);
+    assert!(!dialog_open(cx, handle));
+
+    // 3) `clone_server` opens modal without dropping editor_suite.
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |state, cx| state.clone_server("srv-form-test", cx));
+    });
+    cx.run_until_parked();
+    assert!(dialog_open(cx, handle), "clone_server must open modal dialog");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(field_host).value(), Some("127.0.0.1"));
+    })
+    .expect("window open");
+    assert_eq!(stored(cx, |s| s.route()), expected_route);
+    root.read_with(cx, |root, cx| {
+        assert_eq!(root.active_content().read(cx).editor_suite_entity_ids(), suite_ids);
+    });
+
+    send(cx, handle, &root, NavAction::Back);
+    assert!(!dialog_open(cx, handle));
+    set_servers_cache(before);
+}
+
+#[gpui::test]
+fn protos_and_scripts_are_non_destructive_and_escape_never_strands(cx: &mut TestAppContext) {
+    init_ui(cx);
+    let _list = hold_the_server_list();
+    let before = get_servers().unwrap_or_default();
+    set_servers_cache(Vec::new());
+
+    let (handle, root) = open_root(cx);
+
+    // 1) Route::Protos & Route::Scripts when selected_server is None:
+    // NavAction::Back (Escape) falls back to Route::Home instead of stranding.
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |state, cx| state.go_to(Route::Protos, cx));
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("window open");
+    assert_eq!(stored(cx, |s| s.route()), Route::Protos);
+    send(cx, handle, &root, NavAction::Back);
+    assert_eq!(stored(cx, |s| s.route()), Route::Home);
+
+    #[cfg(not(target_family = "wasm"))]
+    {
+        cx.update(|cx| {
+            cx.global::<ZedisGlobalStore>()
+                .clone()
+                .update(cx, |state, cx| state.go_to(Route::Scripts, cx));
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("window open");
+        assert_eq!(stored(cx, |s| s.route()), Route::Scripts);
+        send(cx, handle, &root, NavAction::Back);
+        assert_eq!(stored(cx, |s| s.route()), Route::Home);
+    }
+
+    // 2) From an active Route::Server, both SettingsAction::Protos / Scripts
+    // (secondary windows) AND Route::Protos / Scripts preserve editor_suite.
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |state, cx| state.connect_server("srv-nav-test".into(), 0, cx));
+    });
+    cx.run_until_parked();
+    set_servers_cache(vec![RedisServer {
+        id: "srv-nav-test".to_string(),
+        name: "Nav Cache".to_string(),
+        host: "127.0.0.1".to_string(),
+        port: 46399,
+        ..Default::default()
+    }]);
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |_, cx| cx.emit(GlobalEvent::ServerListUpdated));
+        root.update(cx, |root, cx| {
+            root.active_content()
+                .read(cx)
+                .server_state()
+                .update(cx, |state, _| state.bind_failed_server_for_test("srv-nav-test", 0));
+        });
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("window open");
+    cx.run_until_parked();
+
+    let server_route = Route::Server {
+        id: "srv-nav-test".into(),
+        db: 0,
+        view: ServerView::Editor,
+    };
+    let suite_ids = root.read_with(cx, |root, cx| {
+        let ids = root.active_content().read(cx).editor_suite_entity_ids();
+        assert!(ids.0.is_some() && ids.1.is_some());
+        ids
+    });
+
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let before_windows = cx.windows().len();
+        send(cx, handle, &root, SettingsAction::Protos);
+        assert_eq!(stored(cx, |s| s.route()), server_route);
+        assert_eq!(cx.windows().len(), before_windows + 1);
+        root.read_with(cx, |root, cx| {
+            assert_eq!(root.active_content().read(cx).editor_suite_entity_ids(), suite_ids);
+        });
+        let proto_win = *cx.windows().last().expect("proto secondary window");
+        cx.update_window(proto_win, |_, window, cx| window.press("escape", cx))
+            .expect("proto window open");
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), before_windows);
+
+        send(cx, handle, &root, SettingsAction::Scripts);
+        assert_eq!(stored(cx, |s| s.route()), server_route);
+        assert_eq!(cx.windows().len(), before_windows + 1);
+        root.read_with(cx, |root, cx| {
+            assert_eq!(root.active_content().read(cx).editor_suite_entity_ids(), suite_ids);
+        });
+        let script_win = *cx.windows().last().expect("script secondary window");
+        cx.update_window(script_win, |_, window, cx| window.press("escape", cx))
+            .expect("script window open");
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), before_windows);
+    }
+
+    // Direct Route::Protos -> NavAction::Back preserves editor_suite too.
+    cx.update(|cx| {
+        cx.global::<ZedisGlobalStore>()
+            .clone()
+            .update(cx, |state, cx| state.go_to(Route::Protos, cx));
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("window open");
+    root.read_with(cx, |root, cx| {
+        assert_eq!(root.active_content().read(cx).editor_suite_entity_ids(), suite_ids);
+    });
+    send(cx, handle, &root, NavAction::Back);
+    assert_eq!(stored(cx, |s| s.route()), server_route);
+    root.read_with(cx, |root, cx| {
+        assert_eq!(root.active_content().read(cx).editor_suite_entity_ids(), suite_ids);
+    });
+
+    set_servers_cache(before);
 }

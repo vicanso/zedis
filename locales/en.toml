@@ -16,6 +16,7 @@ tab_limit_body = "Up to %{max} tabs can be open, so this one opened in the curre
 submit = "Submit"
 cancel = "Cancel"
 close = "Close"
+back = "Back"
 confirm = "Confirm"
 enable = "Enable"
 strict_readonly_locked = "Strict read-only mode is enabled on this connection and cannot be unlocked."

@@ -170,9 +170,12 @@ impl ZedisContent {
         if route != Route::Home {
             self.servers.take();
         }
-        // Editor suite: keep for any `Route::Server` so tool pages don't
-        // wipe expand/scroll/multi-select/keyword. Drop only off-server.
-        if !route.is_server() {
+        // Editor suite: keep for any `Route::Server` and across non-server
+        // sub-editors (`Protos`, `Scripts`) so opening/closing them via route
+        // never wipes expand/scroll/multi-select/keyword. Drop only when
+        // leaving to Home / Settings.
+        let keep_server_workspace = route.is_server() || matches!(route, Route::Protos | Route::Scripts);
+        if !keep_server_workspace {
             self.drop_editor_suite();
         }
         if route != Route::Protos {
@@ -191,7 +194,7 @@ impl ZedisContent {
         // "unavailable" after the command it waited for had come.
         let current_tool = route.server_view();
         self.tool_views.retain(|view, slot| {
-            Some(*view) == current_tool || (route.is_server() && view.survives_navigation() && !slot.is_placeholder)
+            Some(*view) == current_tool || (keep_server_workspace && view.survives_navigation() && !slot.is_placeholder)
         });
     }
 
@@ -487,10 +490,32 @@ impl ZedisContent {
                 let servers = self.ensure_servers(window, cx);
                 servers.focus_handle(cx).focus(window, cx);
             }
+            Route::Protos => {
+                let proto_editor = self.ensure_proto_editor(window, cx);
+                proto_editor.focus_handle(cx).focus(window, cx);
+            }
+            #[cfg(not(target_family = "wasm"))]
+            Route::Scripts => {
+                let script_editor = self.ensure_script_editor(window, cx);
+                script_editor.focus_handle(cx).focus(window, cx);
+            }
             _ => {
                 self.focus_handle.focus(window, cx);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn editor_suite_entity_ids(&self) -> (Option<gpui::EntityId>, Option<gpui::EntityId>) {
+        (
+            self.key_tree.as_ref().map(|entity| entity.entity_id()),
+            self.value_editor.as_ref().map(|entity| entity.entity_id()),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_kept_tool_view(&self, view: ServerView) -> bool {
+        self.tool_views.contains_key(&view)
     }
 
     /// Render the server management view (home page)
@@ -518,27 +543,23 @@ impl ZedisContent {
         )
     }
 
-    fn render_proto_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let proto_editor = self
-            .proto_editor
+    fn ensure_proto_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<ZedisProtoEditor> {
+        self.proto_editor
             .get_or_insert_with(|| {
                 debug!("Creating new proto editor view");
                 cx.new(|cx| ZedisProtoEditor::new(self.server_state.clone(), window, cx))
             })
-            .clone();
-        div().size_full().child(proto_editor)
+            .clone()
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn render_script_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let script_editor = self
-            .script_editor
+    fn ensure_script_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<ZedisScriptEditor> {
+        self.script_editor
             .get_or_insert_with(|| {
                 debug!("Creating new script editor view");
                 cx.new(|cx| ZedisScriptEditor::new(self.server_state.clone(), window, cx))
             })
-            .clone();
-        div().size_full().child(script_editor)
+            .clone()
     }
 
     /// Cached tool-panel view for a server route, created on first visit.
@@ -784,17 +805,19 @@ impl Render for ZedisContent {
                 .into_any_element()
             }
             Route::Protos => {
+                let proto_editor = self.ensure_proto_editor(window, cx);
                 if should_focus {
-                    self.focus_handle.focus(window, cx);
+                    proto_editor.focus_handle(cx).focus(window, cx);
                 }
-                base.child(self.render_proto_editor(window, cx)).into_any_element()
+                base.child(div().size_full().child(proto_editor)).into_any_element()
             }
             #[cfg(not(target_family = "wasm"))]
             Route::Scripts => {
+                let script_editor = self.ensure_script_editor(window, cx);
                 if should_focus {
-                    self.focus_handle.focus(window, cx);
+                    script_editor.focus_handle(cx).focus(window, cx);
                 }
-                base.child(self.render_script_editor(window, cx)).into_any_element()
+                base.child(div().size_full().child(script_editor)).into_any_element()
             }
             _ => {
                 if should_focus {
